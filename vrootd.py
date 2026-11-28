@@ -1,0 +1,730 @@
+#!/usr/bin/env python3
+"""
+vrootd.py - Zero-dependency Docker Engine HTTP API (v1.24-v1.47) Daemon over Unix Socket!
+Features:
+- Real-time /events NDJSON chunked streaming (watches container start/die/stop in <0.25s!)
+- Full Traefik v3 Docker Provider compatibility (/version, /_ping, /containers/json, /containers/{id}/json, /events)
+- Container CRUD (create/start/stop/delete/logs)
+"""
+import argparse
+import hashlib
+import http.server
+import json
+import os
+import queue
+import re
+import socket
+import socketserver
+import struct
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+from pathlib import Path
+
+BASE_DIR = Path(__file__).resolve().parent
+VRUN_PY = BASE_DIR / "vrun.py"
+STORE_DIR = BASE_DIR / "oci-store"
+IMAGES_DIR = STORE_DIR / "images"
+CONTAINERS_DIR = STORE_DIR / "containers"
+
+API_VERSION = "1.47"
+MIN_API_VERSION = "1.24"
+
+# Real-time event pub/sub hub for /events streaming (Traefik / Dozzle / Portainer!)
+_event_lock = threading.Lock()
+_event_subs = []  # list of queue.Queue
+
+
+def broadcast_event(action: str, st: dict):
+    now = time.time()
+    attrs = dict(st.get("labels") or {})
+    attrs["name"] = st["name"]
+    attrs["image"] = st["image"]
+    ev = {
+        "status": action,
+        "id": st["_id"],
+        "from": st["image"],
+        "Type": "container",
+        "Action": action,
+        "Actor": {
+            "ID": st["_id"],
+            "Attributes": attrs,
+        },
+        "scope": "local",
+        "time": int(now),
+        "timeNano": int(now * 1e9),
+    }
+    payload = (json.dumps(ev) + "\n").encode("utf-8")
+    with _event_lock:
+        for q in list(_event_subs):
+            try:
+                q.put_nowait(payload)
+            except queue.Full:
+                pass
+
+
+def pid_alive(pid: int) -> bool:
+    if not pid or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def cid_for(name: str) -> str:
+    return hashlib.sha256(f"vroot:{name}".encode()).hexdigest()
+
+
+def run_vrun(argv, timeout=180):
+    p = subprocess.run(
+        [sys.executable, str(VRUN_PY)] + argv,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        timeout=timeout,
+    )
+    return p.returncode, p.stdout
+
+
+def load_all_containers():
+    CONTAINERS_DIR.mkdir(parents=True, exist_ok=True)
+    res = []
+    for d in sorted(CONTAINERS_DIR.iterdir()):
+        sf = d / "state.json"
+        if not sf.exists():
+            continue
+        try:
+            st = json.loads(sf.read_text())
+            st["_alive"] = pid_alive(st.get("pid", 0))
+            st["_id"] = cid_for(st["name"])
+            res.append(st)
+        except Exception:
+            continue
+    return res
+
+
+def find_container(ref: str):
+    for st in load_all_containers():
+        if st["name"] == ref or st["_id"] == ref or st["_id"].startswith(ref):
+            return st
+    return None
+
+
+def container_rss_mb(root_pid: int) -> float:
+    """Sum VmRSS (MB) across container root_pid and its process group/children."""
+    if not pid_alive(root_pid):
+        return 0.0
+    pids = {root_pid}
+    try:
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            p = int(entry)
+            try:
+                stxt = Path(f"/proc/{p}/stat").read_text()
+                fields = stxt[stxt.rfind(")") + 2:].split()
+                if int(fields[1]) == root_pid or int(fields[2]) == root_pid:
+                    pids.add(p)
+            except OSError:
+                continue
+    except OSError:
+        pass
+    rss_kb = 0
+    for p in pids:
+        try:
+            for line in Path(f"/proc/{p}/status").read_text().splitlines():
+                if line.startswith("VmRSS:"):
+                    rss_kb += int(line.split()[1])
+                    break
+        except OSError:
+            pass
+    return rss_kb / 1024.0
+
+
+def container_watcher_loop():
+    """Watches container transitions for live /events + enforces --restart & --mem RSS watchdog!"""
+    import signal as _sig
+    prev = {}  # name -> (alive, pid, labels_json)
+    last_restart = {}  # name -> monotonic timestamp
+    tick = 0
+    for st in load_all_containers():
+        prev[st["name"]] = (st["_alive"], st.get("pid", 0), json.dumps(st.get("labels") or {}, sort_keys=True))
+
+    while True:
+        time.sleep(0.25)
+        tick += 1
+        try:
+            cur_list = load_all_containers()
+            cur_map = {}
+            now_mono = time.monotonic()
+            for st in cur_list:
+                name = st["name"]
+                sig = (st["_alive"], st.get("pid", 0), json.dumps(st.get("labels") or {}, sort_keys=True))
+                cur_map[name] = (sig, st)
+                old = prev.get(name)
+                if old is None:
+                    if st["_alive"]:
+                        broadcast_event("start", st)
+                else:
+                    old_alive, old_pid, _ = old
+                    if not old_alive and st["_alive"]:
+                        broadcast_event("start", st)
+                    elif old_alive and st["_alive"] and old_pid != st.get("pid", 0):
+                        broadcast_event("start", st)
+                    elif old_alive and not st["_alive"]:
+                        broadcast_event("die", st)
+                        broadcast_event("stop", st)
+
+                # Every 1.0s: enforce --mem RSS watchdog & --restart policy!
+                if tick % 4 == 0:
+                    mem_lim = int(st.get("mem_limit_mb") or 0)
+                    if st["_alive"] and mem_lim > 0:
+                        rss_mb = container_rss_mb(st["pid"])
+                        if rss_mb > mem_lim:
+                            print(f"[vrootd watchdog] OOM: '{name}' RSS {rss_mb:.1f} MB > limit {mem_lim} MB -> SIGKILL")
+                            sys.stdout.flush()
+                            broadcast_event("oom", st)
+                            try:
+                                os.killpg(st["pid"], _sig.SIGKILL)
+                            except OSError:
+                                try:
+                                    os.kill(st["pid"], _sig.SIGKILL)
+                                except OSError:
+                                    pass
+                    policy = st.get("restart") or "no"
+                    if not st["_alive"] and policy in ("always", "on-failure") and not st.get("stopped_by_user"):
+                        if now_mono - last_restart.get(name, 0) >= 2.0:
+                            last_restart[name] = now_mono
+                            print(f"[vrootd watchdog] Auto-restarting '{name}' (policy={policy})")
+                            sys.stdout.flush()
+                            threading.Thread(target=run_vrun, args=(["start", name],), daemon=True).start()
+
+            for name, (old_alive, _, _) in list(prev.items()):
+                if name not in cur_map and old_alive:
+                    fake_st = {"name": name, "image": "", "_id": cid_for(name), "labels": {}}
+                    broadcast_event("die", fake_st)
+                    broadcast_event("destroy", fake_st)
+            prev = {name: sig for name, (sig, _) in cur_map.items()}
+        except Exception:
+            pass
+
+
+def container_to_summary(st):
+    alive = st["_alive"]
+    ports = []
+    seen = set()
+    for p in st.get("ports") or []:
+        if ":" in p:
+            hp, gp = p.split(":", 1)
+            seen.add(int(gp))
+            ports.append({
+                "IP": "0.0.0.0",
+                "PrivatePort": int(gp),
+                "PublicPort": int(hp),
+                "Type": "tcp",
+            })
+    for ep in st.get("exposed_ports") or []:
+        gp = int(ep.split("/")[0])
+        if gp not in seen:
+            ports.append({"PrivatePort": gp, "Type": "tcp"})
+    return {
+        "Id": st["_id"],
+        "Names": [f"/{st['name']}"],
+        "Image": st["image"],
+        "ImageID": "sha256:" + hashlib.sha256(st["image"].encode()).hexdigest(),
+        "Command": " ".join(st.get("cmd") or []),
+        "Created": int(st.get("started_at", time.time())),
+        "Ports": ports,
+        "Labels": st.get("labels") or {},
+        "State": "running" if alive else "exited",
+        "Status": "Up" if alive else "Exited",
+        "HostConfig": {"NetworkMode": "vroot"},
+        "NetworkSettings": {
+            "Networks": {
+                "vroot": {
+                    "IPAddress": st.get("ip", "127.10.0.2"),
+                    "Gateway": "127.10.0.1",
+                    "IPPrefixLen": 16,
+                }
+            }
+        },
+        "Mounts": [],
+    }
+
+
+def container_to_inspect(st):
+    alive = st["_alive"]
+    ip = st.get("ip", "127.10.0.2")
+    port_bindings = {}
+    exposed = {}
+    ports_map = {}
+    for ep in st.get("exposed_ports") or []:
+        key = ep if "/" in ep else f"{ep}/tcp"
+        exposed[key] = {}
+        ports_map[key] = None
+    for p in st.get("ports") or []:
+        if ":" in p:
+            hp, gp = p.split(":", 1)
+            key = f"{gp}/tcp"
+            port_bindings[key] = [{"HostIp": "0.0.0.0", "HostPort": hp}]
+            ports_map[key] = [{"HostIp": "0.0.0.0", "HostPort": hp}]
+            exposed[key] = {}
+    return {
+        "Id": st["_id"],
+        "Created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(st.get("started_at", time.time()))),
+        "Name": f"/{st['name']}",
+        "State": {
+            "Status": "running" if alive else "exited",
+            "Running": alive,
+            "Paused": False,
+            "Restarting": False,
+            "OOMKilled": False,
+            "Dead": False,
+            "Pid": st.get("pid", 0) if alive else 0,
+            "ExitCode": 0,
+        },
+        "Image": "sha256:" + hashlib.sha256(st["image"].encode()).hexdigest(),
+        "Config": {
+            "Hostname": st["name"],
+            "Image": st["image"],
+            "Cmd": st.get("cmd") or [],
+            "Env": [f"{k}={v}" for k, v in (st.get("env") or {}).items()],
+            "WorkingDir": st.get("workdir", "/"),
+            "ExposedPorts": exposed,
+            "Labels": st.get("labels") or {},
+        },
+        "HostConfig": {
+            "PortBindings": port_bindings,
+            "NetworkMode": "vroot",
+        },
+        "NetworkSettings": {
+            "Bridge": "",
+            "IPAddress": ip,
+            "Gateway": "127.10.0.1",
+            "IPPrefixLen": 16,
+            "Ports": ports_map,
+            "Networks": {
+                "vroot": {
+                    "NetworkID": "vroot-net-01",
+                    "IPAddress": ip,
+                    "Gateway": "127.10.0.1",
+                    "IPPrefixLen": 16,
+                }
+            },
+        },
+    }
+
+
+def strip_api_prefix(path: str) -> str:
+    return re.sub(r"^/v\d+\.\d+", "", path) or "/"
+
+
+class DockerAPIHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def _send(self, code: int, body: bytes, content_type="application/json"):
+        self.send_response(code)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Api-Version", API_VERSION)
+        self.send_header("Docker-Experimental", "false")
+        self.send_header("OSType", "linux")
+        self.send_header("Server", "vrootd/0.7 (linux)")
+        self.end_headers()
+        if body:
+            self.wfile.write(body)
+
+    def send_json(self, obj, code=200):
+        self._send(code, json.dumps(obj).encode("utf-8"))
+
+    def read_json(self):
+        n = int(self.headers.get("Content-Length", "0"))
+        return json.loads(self.rfile.read(n).decode("utf-8")) if n > 0 else {}
+
+    def do_HEAD(self):
+        u = urllib.parse.urlparse(self.path)
+        p = strip_api_prefix(u.path)
+        if p == "/_ping":
+            self.send_response(200)
+            self.send_header("Api-Version", API_VERSION)
+            self.send_header("OSType", "linux")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        else:
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    def do_GET(self):
+        u = urllib.parse.urlparse(self.path)
+        p = strip_api_prefix(u.path)
+        q = urllib.parse.parse_qs(u.query)
+
+        if p == "/_ping":
+            self._send(200, b"OK", "text/plain; charset=utf-8")
+            return
+
+        if p == "/version":
+            self.send_json({
+                "Platform": {"Name": "vroot Engine (Android Non-Root Virtual Kernel)"},
+                "Version": "0.7.0-vroot",
+                "ApiVersion": API_VERSION,
+                "MinAPIVersion": MIN_API_VERSION,
+                "Os": "linux",
+                "Arch": "arm64",
+                "KernelVersion": os.uname().release,
+            })
+            return
+
+        if p == "/info":
+            cs = load_all_containers()
+            running = sum(1 for c in cs if c["_alive"])
+            imgs = list(IMAGES_DIR.iterdir()) if IMAGES_DIR.exists() else []
+            mem_total = 0
+            try:
+                for ln in Path("/proc/meminfo").read_text().splitlines():
+                    if ln.startswith("MemTotal:"):
+                        mem_total = int(ln.split()[1]) * 1024
+                        break
+            except OSError:
+                pass
+            self.send_json({
+                "ID": "vroot-android-node",
+                "Containers": len(cs),
+                "ContainersRunning": running,
+                "ContainersPaused": 0,
+                "ContainersStopped": len(cs) - running,
+                "Images": len(imgs),
+                "Driver": "vroot-overlay",
+                "OperatingSystem": "Android (vroot userspace virtual kernel)",
+                "OSType": "linux",
+                "Architecture": "aarch64",
+                "NCPU": os.cpu_count() or 4,
+                "MemTotal": mem_total,
+                "KernelVersion": os.uname().release,
+                "Name": "vroot-android",
+                "ServerVersion": "0.7.0-vroot",
+            })
+            return
+
+        if p == "/images/json":
+            out = []
+            if IMAGES_DIR.exists():
+                for d in sorted(IMAGES_DIR.iterdir()):
+                    mf = d / "meta.json"
+                    if not mf.exists():
+                        continue
+                    m = json.loads(mf.read_text())
+                    ref = m.get("ref", d.name)
+                    out.append({
+                        "Id": "sha256:" + hashlib.sha256(ref.encode()).hexdigest(),
+                        "RepoTags": [ref],
+                        "Created": int(mf.stat().st_mtime),
+                        "Size": 0,
+                    })
+            self.send_json(out)
+            return
+
+        if p == "/containers/json":
+            show_all = (q.get("all") or ["0"])[0] in ("1", "true", "True")
+            cs = load_all_containers()
+            out = [container_to_summary(c) for c in cs if show_all or c["_alive"]]
+            self.send_json(out)
+            return
+
+        m = re.match(r"^/containers/([^/]+)/json$", p)
+        if m:
+            st = find_container(m.group(1))
+            if not st:
+                self.send_json({"message": "No such container"}, 404)
+                return
+            self.send_json(container_to_inspect(st))
+            return
+
+        m = re.match(r"^/containers/([^/]+)/logs$", p)
+        if m:
+            st = find_container(m.group(1))
+            if not st:
+                self.send_json({"message": "No such container"}, 404)
+                return
+            lf = CONTAINERS_DIR / st["name"] / "container.log"
+            data = lf.read_bytes()[-16384:] if lf.exists() else b""
+            self._send(200, data, "text/plain; charset=utf-8")
+            return
+
+        if p == "/events":
+            # Real-time chunked NDJSON event stream (keeps Traefik Docker provider subscribed!)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("Api-Version", API_VERSION)
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            self.wfile.flush()
+
+            sub_q = queue.Queue(maxsize=128)
+            with _event_lock:
+                _event_subs.append(sub_q)
+            try:
+                while True:
+                    try:
+                        chunk = sub_q.get(timeout=15.0)
+                    except queue.Empty:
+                        continue
+                    hdr = f"{len(chunk):x}\r\n".encode("ascii")
+                    self.wfile.write(hdr + chunk + b"\r\n")
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+            finally:
+                with _event_lock:
+                    if sub_q in _event_subs:
+                        _event_subs.remove(sub_q)
+            return
+
+        self.send_json({"message": f"vrootd: endpoint {p} not implemented"}, 404)
+
+    def do_POST(self):
+        u = urllib.parse.urlparse(self.path)
+        p = strip_api_prefix(u.path)
+        q = urllib.parse.parse_qs(u.query)
+        body = self.read_json()
+
+        if p == "/containers/create":
+            name = (q.get("name") or [f"c-{int(time.time()) % 100000}"])[0]
+            image = body.get("Image", "alpine:latest")
+            hc = body.get("HostConfig") or {}
+            ports = []
+            for gp_proto, bindings in (hc.get("PortBindings") or {}).items():
+                gp = gp_proto.split("/")[0]
+                for b in bindings or []:
+                    hp = b.get("HostPort") or gp
+                    ports.append(f"{hp}:{gp}")
+            binds = hc.get("Binds") or []
+            env = {}
+            for kv in body.get("Env") or []:
+                if "=" in kv:
+                    k, v = kv.split("=", 1)
+                    env[k] = v
+            cdir = CONTAINERS_DIR / name
+            cdir.mkdir(parents=True, exist_ok=True)
+            state = {
+                "name": name,
+                "image": image,
+                "pid": 0,
+                "ip": f"127.10.{(hash(name) & 0x7f) + 1}.{(hash(name + 'x') & 0x7f) + 2}",
+                "ports": ports,
+                "user_volumes": binds,
+                "volumes": binds,
+                "env": env,
+                "workdir": body.get("WorkingDir") or "/",
+                "cmd": body.get("Cmd") or [],
+                "labels": body.get("Labels") or {},
+                "started_at": time.time(),
+            }
+            (cdir / "state.json").write_text(json.dumps(state, indent=2))
+            self.send_json({"Id": cid_for(name), "Warnings": []}, 201)
+            return
+
+        m = re.match(r"^/containers/([^/]+)/start$", p)
+        if m:
+            st = find_container(m.group(1))
+            if not st:
+                self.send_json({"message": "No such container"}, 404)
+                return
+            argv = ["run", "-d", "--name", st["name"]]
+            for pm in st.get("ports") or []:
+                argv += ["-p", pm]
+            for v in st.get("user_volumes") or []:
+                argv += ["-v", v]
+            for k, v in (st.get("env") or {}).items():
+                argv += ["-e", f"{k}={v}"]
+            for k, v in (st.get("labels") or {}).items():
+                argv += ["-l", f"{k}={v}"]
+            argv.append(st["image"])
+            if st.get("cmd"):
+                argv += st["cmd"]
+            rc, out = run_vrun(argv)
+            if rc != 0:
+                self.send_json({"message": out}, 500)
+                return
+            self._send(204, b"")
+            return
+
+        m = re.match(r"^/containers/([^/]+)/stop$", p)
+        if m:
+            st = find_container(m.group(1))
+            if not st:
+                self.send_json({"message": "No such container"}, 404)
+                return
+            run_vrun(["stop", st["name"]])
+            self._send(204, b"")
+            return
+
+        self.send_json({"message": f"vrootd: POST {p} not implemented"}, 404)
+
+    def do_DELETE(self):
+        u = urllib.parse.urlparse(self.path)
+        p = strip_api_prefix(u.path)
+        m = re.match(r"^/containers/([^/]+)$", p)
+        if m:
+            st = find_container(m.group(1))
+            if not st:
+                self.send_json({"message": "No such container"}, 404)
+                return
+            run_vrun(["rm", "-f", st["name"]])
+            self._send(204, b"")
+            return
+        self.send_json({"message": f"vrootd: DELETE {p} not implemented"}, 404)
+
+
+class ThreadingUnixHTTPServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+
+
+def parse_dns_qname(pkt: bytes, offset: int = 12):
+    labels = []
+    pos = offset
+    while pos < len(pkt):
+        ln = pkt[pos]
+        if ln == 0:
+            pos += 1
+            break
+        if (ln & 0xC0) == 0xC0:
+            pos += 2
+            break
+        pos += 1
+        labels.append(pkt[pos:pos + ln].decode("ascii", "ignore"))
+        pos += ln
+    return ".".join(labels).lower(), pos
+
+
+def build_dns_a_reply(req: bytes, qend: int, ip_str: str) -> bytes:
+    txid = req[:2]
+    rd = req[2] & 0x01
+    flags = bytes([0x84 | rd, 0x80])  # QR=1, AA=1, RA=1, NOERROR
+    header = txid + flags + struct.pack("!HHHH", 1, 1, 0, 0)
+    question = req[12:qend + 4]
+    # Pointer to name at offset 12 (0xC00C), Type A (1), Class IN (1), TTL 5s, RDLEN 4
+    answer = struct.pack("!HHHLH", 0xC00C, 1, 1, 5, 4) + socket.inet_aton(ip_str)
+    return header + question + answer
+
+
+def build_dns_empty_reply(req: bytes, qend: int) -> bytes:
+    txid = req[:2]
+    rd = req[2] & 0x01
+    flags = bytes([0x84 | rd, 0x80])  # NOERROR, 0 answers (for AAAA queries on internal IPv4-only services)
+    header = txid + flags + struct.pack("!HHHH", 1, 0, 0, 0)
+    return header + req[12:qend + 4]
+
+
+def forward_dns_upstream(req: bytes) -> bytes:
+    for upstream in ("8.8.8.8", "1.1.1.1"):
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.settimeout(2.5)
+            s.sendto(req, (upstream, 53))
+            resp, _ = s.recvfrom(4096)
+            return resp
+        except OSError:
+            continue
+        finally:
+            s.close()
+    return b""
+
+
+def lookup_container_ip(qname: str):
+    # Strip optional search suffixes (.vroot, .local, .internal)
+    cand = qname.rstrip(".")
+    names_to_try = [cand]
+    for suf in (".vroot.local", ".vroot", ".local", ".internal"):
+        if cand.endswith(suf):
+            names_to_try.append(cand[:-len(suf)])
+    for st in load_all_containers():
+        cname = st["name"].lower()
+        if cname in names_to_try or any(a.lower() in names_to_try for a in (st.get("aliases") or [])):
+            if st.get("ip"):
+                return st["ip"]
+    return None
+
+
+def micro_dns_server_loop(bind_host="127.0.0.1", bind_port=10053):
+    """Built-in Micro-DNS (vroot-dns): resolves live container names -> 127.10.x.y & forwards external DNS!"""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        sock.bind((bind_host, bind_port))
+    except OSError as e:
+        print(f"[vroot-dns] Warning: cannot bind {bind_host}:{bind_port}: {e}")
+        return
+    print(f"[vroot-dns] Internal Micro-DNS listening on udp://{bind_host}:{bind_port} (guest :53)")
+    sys.stdout.flush()
+
+    while True:
+        try:
+            req, addr = sock.recvfrom(4096)
+            if len(req) < 12:
+                continue
+            qname, qend = parse_dns_qname(req, 12)
+            if qend + 4 > len(req):
+                continue
+            qtype, _qclass = struct.unpack("!HH", req[qend:qend + 4])
+            ip = lookup_container_ip(qname)
+            if ip:
+                if qtype == 1:  # A record
+                    resp = build_dns_a_reply(req, qend, ip)
+                else:  # AAAA or others: NOERROR empty so client immediately uses A record
+                    resp = build_dns_empty_reply(req, qend)
+                sock.sendto(resp, addr)
+            else:
+                # Forward external domain queries in a daemon thread so internal DNS never blocks!
+                def _fwd(pkt=req, client=addr):
+                    ans = forward_dns_upstream(pkt)
+                    if ans:
+                        try:
+                            sock.sendto(ans, client)
+                        except OSError:
+                            pass
+                threading.Thread(target=_fwd, daemon=True).start()
+        except OSError:
+            break
+        except Exception:
+            pass
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--socket", default=str(BASE_DIR / "vroot.sock"))
+    ap.add_argument("--dns-port", type=int, default=10053)
+    args = ap.parse_args()
+    sock_path = Path(args.socket).expanduser()
+    if sock_path.exists():
+        sock_path.unlink()
+    sock_path.parent.mkdir(parents=True, exist_ok=True)
+
+    watcher = threading.Thread(target=container_watcher_loop, daemon=True)
+    watcher.start()
+    dns_thr = threading.Thread(target=micro_dns_server_loop, args=("127.0.0.1", args.dns_port), daemon=True)
+    dns_thr.start()
+
+    srv = ThreadingUnixHTTPServer(str(sock_path), DockerAPIHandler)
+    os.chmod(sock_path, 0o666)
+    print(f"[vrootd] Docker Engine API v{API_VERSION} (+ live /events) listening on unix://{sock_path}")
+    sys.stdout.flush()
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        print("\n[vrootd] Stopped.")
+    finally:
+        sock_path.unlink(missing_ok=True)
+
+
+if __name__ == "__main__":
+    main()

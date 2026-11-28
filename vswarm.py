@@ -1,0 +1,928 @@
+#!/usr/bin/env python3
+"""
+vswarm.py - Zero-dependency Multi-Node Phone Swarm Orchestrator for vroot/vrun!
+Turn 2+ Android phones (or local nodes) on the same Wi-Fi/LAN into a native container cluster:
+- Manager node (HTTP JSON API + cluster registry + heartbeat tracker + least-loaded scheduler)
+- Worker agent (registers with token, reports live RAM/CPU/containers, executes remote vrun run/stop/rm/logs/exec)
+- Built-in Round-Robin Ingress HTTP Load Balancer with automatic failover across nodes!
+"""
+import argparse
+import http.client
+import http.server
+import json
+import os
+import platform
+import secrets
+import shlex
+import signal
+import socket
+import socketserver
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+BASE_DIR = Path(__file__).resolve().parent
+VRUN_PY = BASE_DIR / "vrun.py"
+STORE_DIR = BASE_DIR / "oci-store"
+CONTAINERS_DIR = STORE_DIR / "containers"
+SWARM_DIR = STORE_DIR / "swarm"
+MANAGER_CFG = SWARM_DIR / "manager.json"
+WORKER_CFG = SWARM_DIR / "worker.json"
+
+
+def detect_lan_ip() -> str:
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("8.8.8.8", 80))
+        ip = s.getsockname()[0]
+        if ip and not ip.startswith("127."):
+            return ip
+    except OSError:
+        pass
+    finally:
+        s.close()
+    return "127.0.0.1"
+
+
+def pid_alive(pid: int) -> bool:
+    if not pid or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def local_node_metrics(node_name: str = "", role: str = "manager"):
+    mem_total = mem_avail = 0
+    try:
+        for ln in Path("/proc/meminfo").read_text().splitlines():
+            if ln.startswith("MemTotal:"):
+                mem_total = int(ln.split()[1])
+            elif ln.startswith("MemAvailable:"):
+                mem_avail = int(ln.split()[1])
+    except OSError:
+        pass
+
+    model = ""
+    android_ver = ""
+    try:
+        model = subprocess.check_output(["getprop", "ro.product.model"], text=True, timeout=1).strip()
+    except Exception:
+        model = platform.node() or platform.machine()
+    try:
+        android_ver = subprocess.check_output(["getprop", "ro.build.version.release"], text=True, timeout=1).strip()
+    except Exception:
+        pass
+
+    containers = []
+    if CONTAINERS_DIR.exists():
+        for d in sorted(CONTAINERS_DIR.iterdir()):
+            sf = d / "state.json"
+            if not sf.exists():
+                continue
+            try:
+                st = json.loads(sf.read_text())
+            except Exception:
+                continue
+            labels = st.get("labels") or {}
+            owner_node = labels.get("vswarm.node")
+            if owner_node and node_name and owner_node != node_name:
+                continue
+            if not owner_node and role == "worker":
+                # Avoid duplicating unlabeled manager containers during same-host worker tests
+                if MANAGER_CFG.exists():
+                    continue
+            alive = pid_alive(st.get("pid", 0))
+            containers.append({
+                "name": st.get("name", d.name),
+                "image": st.get("image", "-"),
+                "status": f"Up ({st['health']})" if (alive and st.get("health")) else ("Up" if alive else "Exited"),
+                "alive": alive,
+                "ip": st.get("ip", "-"),
+                "ports": st.get("ports") or [],
+                "labels": labels,
+                "pid": st.get("pid", 0),
+            })
+
+    return {
+        "model": model or "Android",
+        "android": android_ver or platform.system(),
+        "arch": platform.machine(),
+        "cpus": os.cpu_count() or 1,
+        "mem_total_mb": round(mem_total / 1024.0, 1),
+        "mem_avail_mb": round(mem_avail / 1024.0, 1),
+        "containers": containers,
+    }
+
+
+def run_vrun(argv, timeout=180):
+    p = subprocess.run(
+        [sys.executable, str(VRUN_PY)] + argv,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        timeout=timeout,
+    )
+    return p.returncode, p.stdout
+
+
+def http_api(base_url: str, path: str, token: str, payload=None, timeout=30):
+    url = base_url.rstrip("/") + path
+    headers = {"X-Swarm-Token": token}
+    data = None
+    method = "GET"
+    if payload is not None:
+        method = "POST"
+        data = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+# ---------------- Local Agent Endpoints (shared by both Manager & Worker!) ----------------
+
+def handle_agent_post(path: str, body: dict):
+    if path == "/agent/run":
+        argv = ["run", "-d"]
+        if body.get("name"):
+            argv += ["--name", body["name"]]
+        for pm in body.get("ports") or []:
+            argv += ["-p", pm]
+        for vol in body.get("volumes") or []:
+            argv += ["-v", vol]
+        for kv in body.get("env") or []:
+            argv += ["-e", kv]
+        for lb in body.get("labels") or []:
+            argv += ["-l", lb]
+        argv.append(body["image"])
+        if body.get("cmd"):
+            argv += body["cmd"]
+        rc, out = run_vrun(argv, timeout=300)
+        return {"ok": rc == 0, "rc": rc, "output": out}
+
+    if path == "/agent/stop":
+        rc, out = run_vrun(["stop", body["name"]])
+        return {"ok": rc == 0, "rc": rc, "output": out}
+
+    if path == "/agent/rm":
+        rc, out = run_vrun(["rm", "-f", body["name"]])
+        return {"ok": rc == 0, "rc": rc, "output": out}
+
+    if path == "/agent/logs":
+        lf = CONTAINERS_DIR / body["name"] / "container.log"
+        txt = lf.read_text(errors="replace")[-16000:] if lf.exists() else ""
+        return {"ok": True, "output": txt}
+
+    if path == "/agent/exec":
+        cmd = body.get("cmd") or ["/bin/sh", "-c", "id"]
+        rc, out = run_vrun(["exec", body["name"]] + cmd, timeout=30)
+        return {"ok": rc == 0, "rc": rc, "output": out}
+
+    return None
+
+
+# ---------------- Ingress Round-Robin Load Balancer ----------------
+
+class SwarmIngressProxy:
+    def __init__(self, manager_state, service_name: str, listen_host: str, listen_port: int):
+        self.state = manager_state
+        self.service_name = service_name
+        self.listen_host = listen_host
+        self.listen_port = listen_port
+        self._rr = 0
+        self._lock = threading.Lock()
+        self._server = None
+
+    def get_backends(self):
+        """Return list of (node_name, container_name, host_ip, host_port) for running replicas."""
+        backends = []
+        nodes = self.state.get_nodes_snapshot()
+        for nd in nodes:
+            if not nd["ready"]:
+                continue
+            addr_host = urllib.parse.urlparse(nd["advertise_url"]).hostname or "127.0.0.1"
+            for c in nd.get("containers") or []:
+                if not c.get("alive"):
+                    continue
+                svc_lbl = (c.get("labels") or {}).get("vswarm.service", "")
+                if svc_lbl == self.service_name or c["name"] == self.service_name or c["name"].startswith(self.service_name + "-"):
+                    if c.get("ports"):
+                        hp = int(c["ports"][0].split(":", 1)[0])
+                        backends.append((nd["name"], c["name"], addr_host, hp))
+        return backends
+
+    def start(self):
+        proxy = self
+
+        class LBHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def _forward(self):
+                backends = proxy.get_backends()
+                if not backends:
+                    msg = f"vswarm ingress: no healthy replicas for service '{proxy.service_name}'\n".encode()
+                    self.send_response(503)
+                    self.send_header("Content-Length", str(len(msg)))
+                    self.end_headers()
+                    self.wfile.write(msg)
+                    return
+
+                content_len = int(self.headers.get("Content-Length", "0"))
+                req_body = self.rfile.read(content_len) if content_len > 0 else None
+
+                with proxy._lock:
+                    start_idx = proxy._rr % len(backends)
+                    proxy._rr += 1
+
+                last_err = ""
+                for attempt in range(len(backends)):
+                    nname, cname, host, port = backends[(start_idx + attempt) % len(backends)]
+                    try:
+                        conn = http.client.HTTPConnection(host, port, timeout=5)
+                        fwd_hdrs = {k: v for k, v in self.headers.items() if k.lower() not in ("host", "connection")}
+                        fwd_hdrs["Host"] = f"{host}:{port}"
+                        fwd_hdrs["X-Forwarded-By"] = "vroot-swarm"
+                        conn.request(self.command, self.path, body=req_body, headers=fwd_hdrs)
+                        resp = conn.getresponse()
+                        resp_body = resp.read()
+                        self.send_response(resp.status)
+                        for k, v in resp.getheaders():
+                            if k.lower() in ("transfer-encoding", "connection", "content-length"):
+                                continue
+                            self.send_header(k, v)
+                        self.send_header("Content-Length", str(len(resp_body)))
+                        self.send_header("X-Vroot-Swarm-Node", nname)
+                        self.send_header("X-Vroot-Swarm-Replica", cname)
+                        self.end_headers()
+                        self.wfile.write(resp_body)
+                        conn.close()
+                        return
+                    except Exception as e:
+                        last_err = str(e)
+                        continue
+
+                msg = f"vswarm ingress: all backends failed ({last_err})\n".encode()
+                self.send_response(502)
+                self.send_header("Content-Length", str(len(msg)))
+                self.end_headers()
+                self.wfile.write(msg)
+
+            def do_GET(self): self._forward()
+            def do_POST(self): self._forward()
+            def do_PUT(self): self._forward()
+            def do_DELETE(self): self._forward()
+            def do_HEAD(self): self._forward()
+
+        self._server = ThreadingHTTPServer((self.listen_host, self.listen_port), LBHandler)
+        t = threading.Thread(target=self._server.serve_forever, daemon=True)
+        t.start()
+
+    def stop(self):
+        if self._server:
+            self._server.shutdown()
+            self._server.server_close()
+
+
+# ---------------- Swarm Manager Server ----------------
+
+class SwarmManagerState:
+    def __init__(self, node_name: str, token: str, advertise_url: str):
+        self.node_name = node_name
+        self.token = token
+        self.advertise_url = advertise_url
+        self.lock = threading.Lock()
+        self.nodes = {}  # node_name -> dict
+        self.ingresses = {}  # service_name -> (port, SwarmIngressProxy)
+        self.refresh_self()
+
+    def refresh_self(self):
+        m = local_node_metrics(self.node_name, "manager")
+        with self.lock:
+            self.nodes[self.node_name] = {
+                "name": self.node_name,
+                "role": "manager",
+                "advertise_url": self.advertise_url,
+                "last_seen": time.time(),
+                **m,
+            }
+
+    def register_node(self, info: dict):
+        with self.lock:
+            n = dict(info)
+            n["last_seen"] = time.time()
+            n.setdefault("role", "worker")
+            self.nodes[n["name"]] = n
+
+    def get_nodes_snapshot(self):
+        self.refresh_self()
+        now = time.time()
+        out = []
+        with self.lock:
+            for name in sorted(self.nodes.keys()):
+                nd = dict(self.nodes[name])
+                age = now - nd.get("last_seen", 0)
+                nd["age_sec"] = round(age, 1)
+                nd["ready"] = (nd["role"] == "manager") or (age <= 12.0)
+                nd["status"] = "Ready" if nd["ready"] else "Down"
+                out.append(nd)
+        return out
+
+    def find_container_node(self, cname: str):
+        for nd in self.get_nodes_snapshot():
+            if not nd["ready"]:
+                continue
+            for c in nd.get("containers") or []:
+                if c["name"] == cname:
+                    return nd
+        return None
+
+
+def start_manager_daemon(args):
+    SWARM_DIR.mkdir(parents=True, exist_ok=True)
+    lan_ip = args.advertise_ip or detect_lan_ip()
+    token = args.token or secrets.token_hex(12)
+    adv_url = f"http://{lan_ip}:{args.port}"
+    state = SwarmManagerState(args.name, token, adv_url)
+
+    class ManagerHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def _send_json(self, obj, code=200):
+            data = json.dumps(obj).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _auth_ok(self):
+            return self.headers.get("X-Swarm-Token", "") == state.token
+
+        def _read_json(self):
+            n = int(self.headers.get("Content-Length", "0"))
+            return json.loads(self.rfile.read(n).decode("utf-8")) if n > 0 else {}
+
+        def do_GET(self):
+            if not self._auth_ok():
+                self._send_json({"ok": False, "error": "unauthorized"}, 401)
+                return
+            if self.path == "/swarm/state":
+                nodes = state.get_nodes_snapshot()
+                ing = {svc: port for svc, (port, _p) in state.ingresses.items()}
+                self._send_json({"ok": True, "manager": state.node_name, "nodes": nodes, "ingresses": ing})
+                return
+            self._send_json({"ok": False, "error": "not found"}, 404)
+
+        def do_POST(self):
+            if not self._auth_ok():
+                self._send_json({"ok": False, "error": "unauthorized"}, 401)
+                return
+            body = self._read_json()
+
+            if self.path in ("/swarm/register", "/swarm/heartbeat"):
+                state.register_node(body)
+                self._send_json({"ok": True, "manager": state.node_name})
+                return
+
+            # Local agent endpoint when manager schedules on itself
+            agent_res = handle_agent_post(self.path, body)
+            if agent_res is not None:
+                state.refresh_self()
+                self._send_json(agent_res)
+                return
+
+            if self.path == "/swarm/deploy":
+                svc_name = body["name"]
+                image = body["image"]
+                replicas = max(1, int(body.get("replicas", 1)))
+                ports = body.get("ports") or []
+                env = body.get("env") or []
+                volumes = body.get("volumes") or []
+                cmd = body.get("cmd") or []
+                target_node = body.get("node")
+                lb_port = body.get("lb_port")
+
+                ready_nodes = [n for n in state.get_nodes_snapshot() if n["ready"]]
+                if target_node:
+                    ready_nodes = [n for n in ready_nodes if n["name"] == target_node]
+                if not ready_nodes:
+                    self._send_json({"ok": False, "error": "No Ready nodes available"}, 400)
+                    return
+
+                # Score nodes: fewest running containers first, then most free RAM!
+                ready_nodes.sort(key=lambda n: (
+                    sum(1 for c in (n.get("containers") or []) if c.get("alive")),
+                    -n.get("mem_avail_mb", 0),
+                ))
+
+                # Track per-host-IP port bump so replicas on the same physical phone never collide!
+                host_port_bump = {}
+                results = []
+                for idx in range(replicas):
+                    nd = ready_nodes[idx % len(ready_nodes)]
+                    nname = nd["name"]
+                    nhost = urllib.parse.urlparse(nd["advertise_url"]).hostname or nname
+                    r_on_host = host_port_bump.get(nhost, 0)
+                    host_port_bump[nhost] = r_on_host + 1
+
+                    cname = svc_name if replicas == 1 else f"{svc_name}-{idx + 1}"
+                    adj_ports = []
+                    for pm in ports:
+                        if ":" in pm:
+                            hp_s, gp_s = pm.split(":", 1)
+                            adj_ports.append(f"{int(hp_s) + r_on_host}:{gp_s}")
+                        else:
+                            adj_ports.append(pm)
+
+                    payload = {
+                        "name": cname,
+                        "image": image,
+                        "ports": adj_ports,
+                        "env": env,
+                        "volumes": volumes,
+                        "labels": [f"vswarm.service={svc_name}", f"vswarm.node={nname}"],
+                        "cmd": cmd,
+                    }
+                    if nname == state.node_name:
+                        res = handle_agent_post("/agent/run", payload)
+                    else:
+                        try:
+                            res = http_api(nd["advertise_url"], "/agent/run", state.token, payload, timeout=300)
+                        except Exception as e:
+                            res = {"ok": False, "output": f"RPC error to {nname}: {e}"}
+                    results.append({
+                        "replica": cname,
+                        "node": nname,
+                        "ports": adj_ports,
+                        "ok": res.get("ok", False),
+                        "output": res.get("output", ""),
+                    })
+
+                # Refresh remote node metrics immediately after deploy
+                for nd in ready_nodes:
+                    if nd["name"] != state.node_name:
+                        try:
+                            st_r = http_api(nd["advertise_url"], "/agent/metrics", state.token, timeout=5)
+                            if st_r.get("ok"):
+                                state.register_node(st_r["node"])
+                        except Exception:
+                            pass
+                state.refresh_self()
+
+                lb_info = None
+                if lb_port:
+                    lp = int(lb_port)
+                    if svc_name in state.ingresses:
+                        try:
+                            state.ingresses[svc_name][1].stop()
+                        except Exception:
+                            pass
+                    proxy = SwarmIngressProxy(state, svc_name, args.host, lp)
+                    proxy.start()
+                    state.ingresses[svc_name] = (lp, proxy)
+                    lb_info = f"http://{lan_ip}:{lp}"
+
+                self._send_json({"ok": all(r["ok"] for r in results), "results": results, "ingress": lb_info})
+                return
+
+            if self.path == "/swarm/proxy":
+                svc_name = body["service"]
+                lp = int(body["port"])
+                if svc_name in state.ingresses:
+                    try:
+                        state.ingresses[svc_name][1].stop()
+                    except Exception:
+                        pass
+                proxy = SwarmIngressProxy(state, svc_name, args.host, lp)
+                proxy.start()
+                state.ingresses[svc_name] = (lp, proxy)
+                self._send_json({"ok": True, "url": f"http://{lan_ip}:{lp}"})
+                return
+
+            if self.path in ("/swarm/stop", "/swarm/rm", "/swarm/logs", "/swarm/exec"):
+                cname = body["name"]
+                nd = state.find_container_node(cname)
+                if not nd:
+                    self._send_json({"ok": False, "output": f"Container '{cname}' not found in cluster"}, 404)
+                    return
+                agent_path = self.path.replace("/swarm/", "/agent/")
+                if nd["name"] == state.node_name:
+                    res = handle_agent_post(agent_path, body)
+                else:
+                    res = http_api(nd["advertise_url"], agent_path, state.token, body, timeout=60)
+                res["node"] = nd["name"]
+                state.refresh_self()
+                self._send_json(res)
+                return
+
+            self._send_json({"ok": False, "error": "not found"}, 404)
+
+    srv = ThreadingHTTPServer((args.host, args.port), ManagerHandler)
+    cfg = {
+        "role": "manager",
+        "name": args.name,
+        "host": args.host,
+        "port": args.port,
+        "advertise_url": adv_url,
+        "local_url": f"http://127.0.0.1:{args.port}",
+        "token": token,
+        "pid": os.getpid(),
+        "started_at": time.time(),
+    }
+    MANAGER_CFG.write_text(json.dumps(cfg, indent=2))
+    print(f"[vswarm] Manager '{args.name}' listening on {args.host}:{args.port} (LAN: {adv_url})")
+    print(f"[vswarm] Join other Android phones on the same Wi-Fi with:")
+    print(f"    vrun swarm join {lan_ip}:{args.port} --token {token} --name phone-2")
+    sys.stdout.flush()
+
+    def _shutdown(_sig, _frm):
+        threading.Thread(target=srv.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _shutdown)
+    signal.signal(signal.SIGINT, _shutdown)
+    try:
+        srv.serve_forever()
+    finally:
+        for _svc, (_lp, p) in list(state.ingresses.items()):
+            try:
+                p.stop()
+            except Exception:
+                pass
+        srv.server_close()
+        if MANAGER_CFG.exists():
+            try:
+                c = json.loads(MANAGER_CFG.read_text())
+                if c.get("pid") == os.getpid():
+                    MANAGER_CFG.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+
+# ---------------- Swarm Worker Agent ----------------
+
+def start_worker_daemon(args):
+    SWARM_DIR.mkdir(parents=True, exist_ok=True)
+    mgr_url = args.manager if args.manager.startswith("http") else f"http://{args.manager}"
+    lan_ip = args.advertise_ip or detect_lan_ip()
+    if "127.0.0.1" in mgr_url or "localhost" in mgr_url:
+        lan_ip = args.advertise_ip or "127.0.0.1"
+    adv_url = f"http://{lan_ip}:{args.port}"
+    token = args.token
+    node_name = args.name or f"worker-{secrets.token_hex(2)}"
+
+    def build_node_payload():
+        return {
+            "name": node_name,
+            "role": "worker",
+            "advertise_url": adv_url,
+            **local_node_metrics(node_name, "worker"),
+        }
+
+    class WorkerHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def _send_json(self, obj, code=200):
+            data = json.dumps(obj).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _auth_ok(self):
+            return self.headers.get("X-Swarm-Token", "") == token
+
+        def _read_json(self):
+            n = int(self.headers.get("Content-Length", "0"))
+            return json.loads(self.rfile.read(n).decode("utf-8")) if n > 0 else {}
+
+        def do_GET(self):
+            if not self._auth_ok():
+                self._send_json({"ok": False, "error": "unauthorized"}, 401)
+                return
+            if self.path == "/agent/metrics":
+                self._send_json({"ok": True, "node": build_node_payload()})
+                return
+            self._send_json({"ok": False, "error": "not found"}, 404)
+
+        def do_POST(self):
+            if not self._auth_ok():
+                self._send_json({"ok": False, "error": "unauthorized"}, 401)
+                return
+            body = self._read_json()
+            res = handle_agent_post(self.path, body)
+            if res is not None:
+                self._send_json(res)
+                return
+            self._send_json({"ok": False, "error": "not found"}, 404)
+
+    srv = ThreadingHTTPServer((args.host, args.port), WorkerHandler)
+    stop_ev = threading.Event()
+
+    # Register immediately with manager
+    try:
+        reg = http_api(mgr_url, "/swarm/register", token, build_node_payload(), timeout=10)
+        if not reg.get("ok"):
+            raise RuntimeError(str(reg))
+    except Exception as e:
+        srv.server_close()
+        print(f"[vswarm] Failed to join manager at {mgr_url}: {e}", file=sys.stderr)
+        sys.exit(1)
+
+    def hb_loop():
+        while not stop_ev.wait(3.0):
+            try:
+                http_api(mgr_url, "/swarm/heartbeat", token, build_node_payload(), timeout=5)
+            except Exception:
+                pass
+
+    threading.Thread(target=hb_loop, daemon=True).start()
+
+    wcfg_file = SWARM_DIR / f"worker-{node_name}.json"
+    wcfg = {
+        "role": "worker",
+        "name": node_name,
+        "manager_url": mgr_url,
+        "advertise_url": adv_url,
+        "port": args.port,
+        "pid": os.getpid(),
+    }
+    wcfg_file.write_text(json.dumps(wcfg, indent=2))
+    print(f"[vswarm] Worker '{node_name}' joined manager {mgr_url} (agent at {adv_url})")
+    sys.stdout.flush()
+
+    def _shutdown(_sig, _frm):
+        stop_ev.set()
+        threading.Thread(target=srv.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _shutdown)
+    signal.signal(signal.SIGINT, _shutdown)
+    try:
+        srv.serve_forever()
+    finally:
+        stop_ev.set()
+        srv.server_close()
+        wcfg_file.unlink(missing_ok=True)
+
+
+# ---------------- CLI Client Helpers ----------------
+
+def load_manager_client(args):
+    if getattr(args, "manager", None) and getattr(args, "token", None):
+        url = args.manager if args.manager.startswith("http") else f"http://{args.manager}"
+        return url, args.token
+    if not MANAGER_CFG.exists():
+        print("[vswarm] No active local Swarm manager. Run: vrun swarm init", file=sys.stderr)
+        sys.exit(1)
+    cfg = json.loads(MANAGER_CFG.read_text())
+    if not pid_alive(cfg.get("pid", 0)):
+        print("[vswarm] Swarm manager is not running. Run: vrun swarm init", file=sys.stderr)
+        sys.exit(1)
+    return cfg["local_url"], cfg["token"]
+
+
+def cmd_nodes(args):
+    url, token = load_manager_client(args)
+    st = http_api(url, "/swarm/state", token)
+    print(f"{'NODE':14s} {'ROLE':8s} {'STATUS':7s} {'ADDRESS':24s} {'DEVICE':16s} {'RAM FREE/TOTAL':18s} {'CONTAINERS'}")
+    for n in st.get("nodes") or []:
+        up_cnt = sum(1 for c in (n.get("containers") or []) if c.get("alive"))
+        tot_cnt = len(n.get("containers") or [])
+        ram = f"{n.get('mem_avail_mb',0)/1024:.1f}/{n.get('mem_total_mb',0)/1024:.1f} GB"
+        print(f"{n['name']:14s} {n['role']:8s} {n['status']:7s} {n['advertise_url']:24s} {n.get('model','-'):16s} {ram:18s} {up_cnt}/{tot_cnt} Up")
+    if st.get("ingresses"):
+        print("\nActive Ingress Load Balancers:")
+        for svc, port in st["ingresses"].items():
+            print(f"  - {svc} -> port :{port}")
+
+
+def cmd_swarm_ps(args):
+    url, token = load_manager_client(args)
+    st = http_api(url, "/swarm/state", token)
+    print(f"{'NODE':14s} {'CONTAINER':18s} {'IMAGE':24s} {'STATUS':14s} {'PORTS':16s} {'NODE URL'}")
+    found = False
+    for n in st.get("nodes") or []:
+        host = urllib.parse.urlparse(n["advertise_url"]).hostname or "127.0.0.1"
+        for c in n.get("containers") or []:
+            if not args.all and not c.get("alive"):
+                continue
+            found = True
+            ports = ",".join(c.get("ports") or []) or "-"
+            url_str = f"http://{host}:{c['ports'][0].split(':')[0]}" if c.get("ports") else "-"
+            print(f"{n['name']:14s} {c['name']:18s} {c['image']:24s} {c['status']:14s} {ports:16s} {url_str}")
+    if not found:
+        print("(no running containers across cluster)")
+
+
+def cmd_deploy(args):
+    url, token = load_manager_client(args)
+    payload = {
+        "name": args.name,
+        "image": args.image,
+        "replicas": args.replicas,
+        "ports": args.publish or [],
+        "env": args.env or [],
+        "volumes": args.volume or [],
+        "node": args.node,
+        "lb_port": args.lb_port,
+        "cmd": args.cmd or [],
+    }
+    res = http_api(url, "/swarm/deploy", token, payload, timeout=300)
+    for r in res.get("results") or []:
+        mark = "OK" if r["ok"] else "FAIL"
+        pstr = ",".join(r.get("ports") or []) or "-"
+        print(f"[vswarm deploy] [{mark}] {r['replica']} -> node '{r['node']}' (ports: {pstr})")
+        if not r["ok"] and r.get("output"):
+            print("   ", r["output"].strip())
+    if res.get("ingress"):
+        print(f"[vswarm ingress] Load Balancer LIVE at {res['ingress']} -> service '{args.name}'!")
+    if not res.get("ok"):
+        sys.exit(1)
+
+
+def cmd_proxy(args):
+    url, token = load_manager_client(args)
+    res = http_api(url, "/swarm/proxy", token, {"service": args.service, "port": args.port})
+    print(f"[vswarm ingress] Load Balancer LIVE at {res['url']} -> service '{args.service}'")
+
+
+def cmd_remote_action(args, action):
+    url, token = load_manager_client(args)
+    payload = {"name": args.name}
+    if action == "exec":
+        payload["cmd"] = args.cmd if args.cmd else ["/bin/sh", "-c", "id && hostname"]
+    res = http_api(url, f"/swarm/{action}", token, payload, timeout=60)
+    if action in ("logs", "exec"):
+        sys.stdout.write(res.get("output", ""))
+    else:
+        print(f"[vswarm {action}] ({res.get('node', '?')}) {res.get('output', '').strip()}")
+    if not res.get("ok", True):
+        sys.exit(1)
+
+
+def cmd_leave(args):
+    stopped = 0
+    if MANAGER_CFG.exists():
+        cfg = json.loads(MANAGER_CFG.read_text())
+        pid = cfg.get("pid", 0)
+        if pid_alive(pid):
+            try:
+                os.kill(pid, signal.SIGTERM)
+                stopped += 1
+                print(f"[vswarm] Stopped local manager '{cfg.get('name')}' (pid={pid})")
+            except OSError:
+                pass
+        MANAGER_CFG.unlink(missing_ok=True)
+    if SWARM_DIR.exists():
+        for wf in SWARM_DIR.glob("worker-*.json"):
+            try:
+                cfg = json.loads(wf.read_text())
+                pid = cfg.get("pid", 0)
+                if pid_alive(pid):
+                    os.kill(pid, signal.SIGTERM)
+                    stopped += 1
+                    print(f"[vswarm] Stopped local worker '{cfg.get('name')}' (pid={pid})")
+            except Exception:
+                pass
+            wf.unlink(missing_ok=True)
+    if stopped == 0:
+        print("[vswarm] No active local swarm daemons found.")
+
+
+def main():
+    p = argparse.ArgumentParser(prog="vrun swarm", description="Multi-Node Phone Swarm Orchestrator")
+    sub = p.add_subparsers(dest="cmd_action", required=True)
+
+    sp_init = sub.add_parser("init", help="Initialize Swarm Manager on this phone")
+    sp_init.add_argument("--name", default="phone-1", help="Manager node name (default: phone-1)")
+    sp_init.add_argument("--host", default="0.0.0.0", help="Bind address (default: 0.0.0.0)")
+    sp_init.add_argument("--port", type=int, default=2377, help="Manager port (default: 2377)")
+    sp_init.add_argument("--advertise-ip", help="Override advertised LAN IP")
+    sp_init.add_argument("--token", help="Custom cluster join token")
+    sp_init.add_argument("-d", "--detach", action="store_true", help="Run manager in background")
+
+    sp_join = sub.add_parser("join", help="Join this phone as a Worker node to a Manager")
+    sp_join.add_argument("manager", help="Manager address (IP:PORT)")
+    sp_join.add_argument("--token", required=True, help="Cluster join token")
+    sp_join.add_argument("--name", default="", help="Worker node name (e.g. phone-2)")
+    sp_join.add_argument("--host", default="0.0.0.0")
+    sp_join.add_argument("--port", type=int, default=2378, help="Worker agent port (default: 2378)")
+    sp_join.add_argument("--advertise-ip", help="Override advertised LAN IP")
+    sp_join.add_argument("-d", "--detach", action="store_true", help="Run worker in background")
+
+    sp_nodes = sub.add_parser("nodes", help="List all phones/nodes in the Swarm")
+    sp_nodes.add_argument("--manager", help="Remote manager IP:PORT")
+    sp_nodes.add_argument("--token", help="Cluster token")
+
+    sp_ps = sub.add_parser("ps", help="List containers across all Swarm nodes")
+    sp_ps.add_argument("-a", "--all", action="store_true", help="Include exited containers")
+    sp_ps.add_argument("--manager", help="Remote manager IP:PORT")
+    sp_ps.add_argument("--token", help="Cluster token")
+
+    sp_dep = sub.add_parser("deploy", help="Schedule & deploy replicated service across cluster")
+    sp_dep.add_argument("--name", required=True, help="Service name prefix")
+    sp_dep.add_argument("--replicas", type=int, default=1, help="Number of replicas across nodes")
+    sp_dep.add_argument("-p", "--publish", action="append", help="HOST:CONTAINER port")
+    sp_dep.add_argument("-e", "--env", action="append")
+    sp_dep.add_argument("-v", "--volume", action="append")
+    sp_dep.add_argument("--node", help="Pin deployment to a specific node name")
+    sp_dep.add_argument("--lb-port", type=int, help="Auto-start Round-Robin Ingress Load Balancer on this port")
+    sp_dep.add_argument("image", help="OCI image (e.g. nginx:alpine)")
+    sp_dep.add_argument("cmd", nargs=argparse.REMAINDER)
+
+    sp_prx = sub.add_parser("proxy", help="Expose a service via Round-Robin Ingress Load Balancer")
+    sp_prx.add_argument("service", help="Service name prefix")
+    sp_prx.add_argument("--port", type=int, required=True, help="Ingress HTTP port")
+
+    for act in ("stop", "rm", "logs"):
+        sp_a = sub.add_parser(act, help=f"Run '{act}' on a container anywhere in the cluster")
+        sp_a.add_argument("name")
+
+    sp_ex = sub.add_parser("exec", help="Execute command in a container anywhere in the cluster")
+    sp_ex.add_argument("name")
+    sp_ex.add_argument("cmd", nargs=argparse.REMAINDER)
+
+    sub.add_parser("leave", help="Stop local Swarm manager/worker daemons")
+
+    args = p.parse_args()
+
+    if args.cmd_action == "init":
+        if args.detach:
+            SWARM_DIR.mkdir(parents=True, exist_ok=True)
+            logf = open(SWARM_DIR / "manager.log", "wb")
+            child_argv = [sys.executable, str(Path(__file__).resolve()), "init",
+                          "--name", args.name, "--host", args.host, "--port", str(args.port)]
+            if args.advertise_ip:
+                child_argv += ["--advertise-ip", args.advertise_ip]
+            if args.token:
+                child_argv += ["--token", args.token]
+            subprocess.Popen(child_argv, stdin=subprocess.DEVNULL, stdout=logf, stderr=subprocess.STDOUT, start_new_session=True)
+            logf.close()
+            for _ in range(30):
+                if MANAGER_CFG.exists():
+                    cfg = json.loads(MANAGER_CFG.read_text())
+                    if pid_alive(cfg.get("pid", 0)):
+                        lan_ip = urllib.parse.urlparse(cfg["advertise_url"]).hostname
+                        print(f"[vswarm] Manager '{cfg['name']}' UP in background (pid={cfg['pid']}, {cfg['advertise_url']})")
+                        print(f"[vswarm] Join command for other phones:")
+                        print(f"    vrun swarm join {lan_ip}:{cfg['port']} --token {cfg['token']} --name phone-2 -d")
+                        return
+                time.sleep(0.1)
+            print(f"[vswarm] Manager failed to start; check {SWARM_DIR / 'manager.log'}", file=sys.stderr)
+            sys.exit(1)
+        start_manager_daemon(args)
+
+    elif args.cmd_action == "join":
+        if args.detach:
+            SWARM_DIR.mkdir(parents=True, exist_ok=True)
+            wname = args.name or f"worker-{secrets.token_hex(2)}"
+            logf = open(SWARM_DIR / f"worker-{wname}.log", "wb")
+            child_argv = [sys.executable, str(Path(__file__).resolve()), "join",
+                          args.manager, "--token", args.token, "--name", wname,
+                          "--host", args.host, "--port", str(args.port)]
+            if args.advertise_ip:
+                child_argv += ["--advertise-ip", args.advertise_ip]
+            subprocess.Popen(child_argv, stdin=subprocess.DEVNULL, stdout=logf, stderr=subprocess.STDOUT, start_new_session=True)
+            logf.close()
+            wcfg = SWARM_DIR / f"worker-{wname}.json"
+            for _ in range(30):
+                if wcfg.exists():
+                    print(f"[vswarm] Worker '{wname}' joined {args.manager} in background (port={args.port})")
+                    return
+                time.sleep(0.1)
+            print(f"[vswarm] Worker failed to join; check {SWARM_DIR / f'worker-{wname}.log'}", file=sys.stderr)
+            sys.exit(1)
+        start_worker_daemon(args)
+
+    elif args.cmd_action == "nodes":
+        cmd_nodes(args)
+    elif args.cmd_action == "ps":
+        cmd_swarm_ps(args)
+    elif args.cmd_action == "deploy":
+        cmd_deploy(args)
+    elif args.cmd_action == "proxy":
+        cmd_proxy(args)
+    elif args.cmd_action in ("stop", "rm", "logs", "exec"):
+        cmd_remote_action(args, args.cmd_action)
+    elif args.cmd_action == "leave":
+        cmd_leave(args)
+
+
+if __name__ == "__main__":
+    main()

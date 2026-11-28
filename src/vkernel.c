@@ -1,0 +1,1502 @@
+#include "vroot.h"
+
+// --- Port Mapping Helpers (IPv4 + IPv6!) ---
+static uint16_t map_guest_to_host_port(uint16_t gport) {
+    if (g_vstate) {
+        for (int i = 0; i < g_vstate->port_map_count; i++) {
+            if (g_vstate->port_maps[i].guest_port == gport) {
+                return g_vstate->port_maps[i].host_port;
+            }
+        }
+    }
+    if (gport > 0 && gport < 1024) {
+        return (uint16_t)(gport + DEFAULT_PORT_OFFSET);
+    }
+    return gport;
+}
+
+static uint16_t map_host_to_guest_port(uint16_t hport) {
+    if (g_vstate) {
+        for (int i = 0; i < g_vstate->port_map_count; i++) {
+            if (g_vstate->port_maps[i].host_port == hport) {
+                return g_vstate->port_maps[i].guest_port;
+            }
+        }
+    }
+    if (hport > DEFAULT_PORT_OFFSET && hport < DEFAULT_PORT_OFFSET + 1024) {
+        return (uint16_t)(hport - DEFAULT_PORT_OFFSET);
+    }
+    return hport;
+}
+
+
+// --- Built-in Non-Root Syscall Tracer (--trace) ---
+static const char *vtrace_name(long nr) {
+    switch (nr) {
+    case __NR_openat: return "openat";
+    case __NR_close: return "close";
+    case __NR_getdents64: return "getdents64";
+    case __NR_lseek: return "lseek";
+    case __NR_newfstatat: return "newfstatat";
+    case __NR_fstat: return "fstat";
+    case __NR_statx: return "statx";
+    case __NR_faccessat: return "faccessat";
+    case __NR_faccessat2: return "faccessat2";
+    case __NR_readlinkat: return "readlinkat";
+    case __NR_mkdirat: return "mkdirat";
+    case __NR_unlinkat: return "unlinkat";
+    case __NR_symlinkat: return "symlinkat";
+    case __NR_linkat: return "linkat";
+    case __NR_renameat: return "renameat";
+    case __NR_renameat2: return "renameat2";
+    case __NR_fchmodat: return "fchmodat";
+    case __NR_fchmod: return "fchmod";
+    case __NR_fchownat: return "fchownat";
+    case __NR_fchown: return "fchown";
+    case __NR_utimensat: return "utimensat";
+    case __NR_truncate: return "truncate";
+    case __NR_statfs: return "statfs";
+    case __NR_chdir: return "chdir";
+    case __NR_getcwd: return "getcwd";
+    case __NR_execve: return "execve";
+    case __NR_execveat: return "execveat";
+    case __NR_clone: return "clone";
+    case __NR_clone3: return "clone3";
+    case __NR_bind: return "bind";
+    case __NR_connect: return "connect";
+    case __NR_getsockname: return "getsockname";
+    case __NR_sendto: return "sendto";
+    case __NR_recvfrom: return "recvfrom";
+    case __NR_sendmsg: return "sendmsg";
+    case __NR_recvmsg: return "recvmsg";
+    case __NR_shmget: return "shmget";
+    case __NR_shmat: return "shmat";
+    case __NR_shmdt: return "shmdt";
+    case __NR_shmctl: return "shmctl";
+    case __NR_getpid: return "getpid";
+    case __NR_getppid: return "getppid";
+    case __NR_kill: return "kill";
+    case __NR_tgkill: return "tgkill";
+    case __NR_uname: return "uname";
+    case __NR_prlimit64: return "prlimit64";
+    case __NR_brk: return "brk";
+    case __NR_rt_sigaction: return "rt_sigaction";
+    case __NR_rt_sigprocmask: return "rt_sigprocmask";
+    case __NR_getuid: return "getuid";
+    case __NR_geteuid: return "geteuid";
+    case __NR_getgid: return "getgid";
+    case __NR_getegid: return "getegid";
+    default: return NULL;
+    }
+}
+
+static void vtrace_append(char *buf, size_t bsz, size_t *pos, const char *s) {
+    while (*s && *pos + 1 < bsz) buf[(*pos)++] = *s++;
+    buf[*pos] = '\0';
+}
+
+static void vtrace_emit(long nr, const char *hint, long ret) {
+    char line[512];
+    char nb[32];
+    size_t pos = 0;
+    line[0] = '\0';
+    vtrace_append(line, sizeof(line), &pos, "[vtrace pid=");
+    k_utoa((unsigned long)svc1(__NR_gettid, 0), nb);
+    vtrace_append(line, sizeof(line), &pos, nb);
+    vtrace_append(line, sizeof(line), &pos, "] ");
+    const char *nm = vtrace_name(nr);
+    if (nm) {
+        vtrace_append(line, sizeof(line), &pos, nm);
+    } else {
+        vtrace_append(line, sizeof(line), &pos, "sys#");
+        k_utoa((unsigned long)nr, nb);
+        vtrace_append(line, sizeof(line), &pos, nb);
+    }
+    vtrace_append(line, sizeof(line), &pos, "(");
+    if (hint && hint[0]) {
+        vtrace_append(line, sizeof(line), &pos, "\"");
+        vtrace_append(line, sizeof(line), &pos, hint);
+        vtrace_append(line, sizeof(line), &pos, "\"");
+    }
+    vtrace_append(line, sizeof(line), &pos, ") = ");
+    k_itoa(ret, nb);
+    vtrace_append(line, sizeof(line), &pos, nb);
+    vtrace_append(line, sizeof(line), &pos, "\n");
+    svc3(__NR_write, 2, (long)line, (long)pos);
+}
+
+// --- Virtual Kernel Syscall Handler ---
+void vroot_sigsys_handler(int sig, siginfo_t *info, void *uctx) {
+    (void)sig; (void)info;
+    ucontext_t *uc = (ucontext_t *)uctx;
+    unsigned long long *r = uc->uc_mcontext.regs;
+    long nr = (long)r[8];
+    long a0 = (long)r[0], a1 = (long)r[1], a2 = (long)r[2];
+    long a3 = (long)r[3], a4 = (long)r[4], a5 = (long)r[5];
+    long ret = -ENOSYS;
+
+    char p1[MAX_PATH], p2[MAX_PATH];
+    p1[0] = '\0';
+    p2[0] = '\0';
+
+    switch (nr) {
+    // --- Virtual PID 1 Namespace Emulation ---
+    case __NR_getpid: {
+        long p = svc1(__NR_getpid, 0);
+        if (g_vstate && g_vstate->init_pid > 0 && p == (long)g_vstate->init_pid) ret = 1;
+        else ret = p;
+        break;
+    }
+    case __NR_getppid: {
+        long p = svc1(__NR_getppid, 0);
+        if (g_vstate && g_vstate->init_pid > 0) {
+            long me = svc1(__NR_getpid, 0);
+            if (me == (long)g_vstate->init_pid) ret = 0;
+            else if (p == (long)g_vstate->init_pid) ret = 1;
+            else ret = p;
+        } else {
+            ret = p;
+        }
+        break;
+    }
+    case __NR_kill: {
+        long target = a0;
+        if (g_vstate && g_vstate->init_pid > 0 && target == 1) target = (long)g_vstate->init_pid;
+        ret = svc2(__NR_kill, target, a1);
+        break;
+    }
+    case __NR_tgkill: {
+        long tgid = a0, tid = a1;
+        if (g_vstate && g_vstate->init_pid > 0) {
+            if (tgid == 1) tgid = (long)g_vstate->init_pid;
+            if (tid == 1) tid = (long)g_vstate->init_pid;
+        }
+        ret = svc3(__NR_tgkill, tgid, tid, a2);
+        break;
+    }
+
+    case __NR_getuid:  ret = (long)g_virt_uid;  break;
+    case __NR_geteuid: ret = (long)g_virt_euid; break;
+    case __NR_getgid:  ret = (long)g_virt_gid;  break;
+    case __NR_getegid: ret = (long)g_virt_egid; break;
+    case __NR_getresuid:
+        if (a0) *(uid_t *)a0 = g_virt_uid;
+        if (a1) *(uid_t *)a1 = g_virt_euid;
+        if (a2) *(uid_t *)a2 = g_virt_suid;
+        ret = 0;
+        break;
+    case __NR_getresgid:
+        if (a0) *(gid_t *)a0 = g_virt_gid;
+        if (a1) *(gid_t *)a1 = g_virt_egid;
+        if (a2) *(gid_t *)a2 = g_virt_sgid;
+        ret = 0;
+        break;
+    case __NR_setuid:
+        g_virt_uid = g_virt_euid = g_virt_suid = (uid_t)a0;
+        ret = 0;
+        break;
+    case __NR_setgid:
+        g_virt_gid = g_virt_egid = g_virt_sgid = (gid_t)a0;
+        ret = 0;
+        break;
+    case __NR_setreuid:
+        if ((int)a0 != -1) g_virt_uid = (uid_t)a0;
+        if ((int)a1 != -1) g_virt_euid = g_virt_suid = (uid_t)a1;
+        ret = 0;
+        break;
+    case __NR_setregid:
+        if ((int)a0 != -1) g_virt_gid = (gid_t)a0;
+        if ((int)a1 != -1) g_virt_egid = g_virt_sgid = (gid_t)a1;
+        ret = 0;
+        break;
+    case __NR_setresuid:
+        if ((int)a0 != -1) g_virt_uid = (uid_t)a0;
+        if ((int)a1 != -1) g_virt_euid = (uid_t)a1;
+        if ((int)a2 != -1) g_virt_suid = (uid_t)a2;
+        ret = 0;
+        break;
+    case __NR_setresgid:
+        if ((int)a0 != -1) g_virt_gid = (gid_t)a0;
+        if ((int)a1 != -1) g_virt_egid = (gid_t)a1;
+        if ((int)a2 != -1) g_virt_sgid = (gid_t)a2;
+        ret = 0;
+        break;
+    case __NR_setfsuid:
+        ret = (long)g_virt_euid;
+        break;
+    case __NR_setfsgid:
+        ret = (long)g_virt_egid;
+        break;
+    case __NR_setgroups:
+        ret = 0;
+        break;
+    case __NR_getgroups:
+        if (a0 > 0 && a1) { ((gid_t *)a1)[0] = g_virt_gid; ret = 1; }
+        else ret = 1;
+        break;
+    case __NR_capget: {
+        // Linux capability header/data ABI
+        struct vcap_hdr { uint32_t version; int pid; };
+        struct vcap_data { uint32_t effective; uint32_t permitted; uint32_t inheritable; };
+        if (!a0) { ret = -EFAULT; break; }
+        struct vcap_hdr *hdr = (struct vcap_hdr *)a0;
+        if (hdr->version != 0x20080522U && hdr->version != 0x20071026U && hdr->version != 0x19980330U) {
+            hdr->version = 0x20080522U; // _LINUX_CAPABILITY_VERSION_3
+            ret = a1 ? -EINVAL : 0;
+            break;
+        }
+        if (a1) {
+            struct vcap_data *d = (struct vcap_data *)a1;
+            d[0].effective = 0xffffffffU;
+            d[0].permitted = 0xffffffffU;
+            d[0].inheritable = 0;
+            if (hdr->version != 0x19980330U) {
+                d[1].effective = 0x000001ffU;
+                d[1].permitted = 0x000001ffU;
+                d[1].inheritable = 0;
+            }
+        }
+        ret = 0;
+        break;
+    }
+    case __NR_capset:
+        ret = 0;
+        break;
+
+    case __NR_uname:
+        ret = svc1(__NR_uname, a0);
+        if (ret == 0 && a0 && g_vstate) {
+            struct utsname *u = (struct utsname *)a0;
+            k_strlcpy(u->nodename, g_vstate->hostname, sizeof(u->nodename));
+        }
+        break;
+    case __NR_sethostname:
+        if (a0 && a1 > 0 && g_vstate) {
+            size_t n = (size_t)a1;
+            if (n >= sizeof(g_vstate->hostname)) n = sizeof(g_vstate->hostname) - 1;
+            k_memcpy(g_vstate->hostname, (const char *)a0, n);
+            g_vstate->hostname[n] = '\0';
+        }
+        ret = 0;
+        break;
+
+    case __NR_mount:
+    case __NR_umount2:
+    case __NR_chroot:
+        ret = 0;
+        break;
+
+    case __NR_brk:
+        ret = 0;
+        break;
+
+    case __NR_rt_sigaction:
+        if (a0 == SIGSYS || a0 == VROOT_KILL_THREAD_SIG || (g_vstate && g_vstate->debug && a0 == SIGTRAP)) {
+            ret = 0;
+        } else if (a1) {
+            struct {
+                void *handler;
+                unsigned long flags;
+                void *restorer;
+                uint64_t mask;
+            } ksa;
+            k_memcpy(&ksa, (const void *)a1, sizeof(ksa));
+            // Never allow guest signal handlers to block SIGSYS or thread-reap signal!
+            ksa.mask &= ~(1ULL << (SIGSYS - 1));
+            ksa.mask &= ~(1ULL << (VROOT_KILL_THREAD_SIG - 1));
+            ret = svc4(__NR_rt_sigaction, a0, (long)&ksa, a2, a3);
+        } else {
+            ret = svc4(__NR_rt_sigaction, a0, a1, a2, a3);
+        }
+        break;
+    case __NR_rt_sigprocmask:
+        if (a1 && (a0 == SIG_BLOCK || a0 == SIG_SETMASK)) {
+            uint64_t mask = *(uint64_t *)a1;
+            mask &= ~(1ULL << (SIGSYS - 1));
+            mask &= ~(1ULL << (VROOT_KILL_THREAD_SIG - 1));
+            ret = svc4(__NR_rt_sigprocmask, a0, (long)&mask, a2, a3);
+        } else {
+            ret = svc4(__NR_rt_sigprocmask, a0, a1, a2, a3);
+        }
+        break;
+
+    case __NR_clone3:
+        ret = -ENOSYS;
+        break;
+    case __NR_clone: {
+        unsigned long flags = (unsigned long)a0;
+        long orig_stack = a1;
+        if ((flags & CLONE_VFORK) && !(flags & CLONE_THREAD)) {
+            flags &= ~(unsigned long)(CLONE_VM | CLONE_VFORK);
+            a1 = 0; // Keep child on parent stack copy while inside SIGSYS handler!
+        }
+        ret = svc5(__NR_clone, (long)flags, a1, a2, a3, a4);
+        if (ret == 0 && orig_stack != 0) {
+            // Newly forked process (isolated CoW memory!) may use a tiny posix_spawn child_stack:
+            // arm private g_altstack_mem for this child until its execve() resets SS_DISABLE!
+            stack_t ss = { .ss_sp = g_altstack_mem, .ss_flags = 0, .ss_size = ALTSTACK_SZ };
+            svc2(__NR_sigaltstack, (long)&ss, 0);
+            uc->uc_mcontext.sp = (uint64_t)orig_stack;
+        }
+        break;
+    }
+    case __NR_execve: {
+        if (g_vstate && g_vstate->trace) vtrace_emit(nr, (const char *)a0, 0);
+        int rc = stage_execve((const char *)a0, (char *const *)a1, (char *const *)a2);
+        if (rc < 0) {
+            ret = rc;
+        } else {
+            uc->uc_mcontext.pc = (uint64_t)(uintptr_t)in_process_execve_trampoline;
+            uc->uc_mcontext.sp = (uint64_t)(uintptr_t)(g_loader_stack_mem + LOADER_STACK_SZ - 16);
+            return;
+        }
+        break;
+    }
+    case __NR_execveat: {
+        const char *path = (const char *)a1;
+        char full[MAX_PATH];
+        if (path && path[0] != '/') {
+            if (get_dirfd_guest_path((int)a0, full, sizeof(full))) {
+                size_t l = k_strlen(full);
+                if (l > 1) { full[l++] = '/'; full[l] = '\0'; }
+                k_strlcpy(full + l, path, sizeof(full) - l);
+                path = full;
+            }
+        }
+        int rc = stage_execve(path, (char *const *)a2, (char *const *)a3);
+        if (rc < 0) {
+            ret = rc;
+        } else {
+            uc->uc_mcontext.pc = (uint64_t)(uintptr_t)in_process_execve_trampoline;
+            uc->uc_mcontext.sp = (uint64_t)(uintptr_t)(g_loader_stack_mem + LOADER_STACK_SZ - 16);
+            return;
+        }
+        break;
+    }
+
+    case __NR_openat: {
+        int follow = !((a2 & O_NOFOLLOW) != 0);
+        char gpath[MAX_PATH];
+        int rc = resolve_path((int)a0, (const char *)a1, p1, sizeof(p1), gpath, sizeof(gpath), follow);
+        if (rc < 0) { ret = rc; break; }
+        // On Android PTYs, opening /proc/self/fd/0..2 by path can fail with EACCES under SELinux;
+        // duping the fd directly always works on both PTY and pipes!
+        if (k_strcmp(p1, "/proc/self/fd/0") == 0 ||
+            k_strcmp(p1, "/proc/self/fd/1") == 0 ||
+            k_strcmp(p1, "/proc/self/fd/2") == 0) {
+            int src_fd = p1[14] - '0';
+            int cmd = (a2 & O_CLOEXEC) ? F_DUPFD_CLOEXEC : F_DUPFD;
+            ret = svc3(__NR_fcntl, src_fd, cmd, 0);
+            break;
+        }
+        if (g_upper_len > 0 && is_overlay_path(gpath)) {
+            char up[MAX_PATH], lo[MAX_PATH];
+            ovl_join(g_upper, g_upper_len, gpath, up, sizeof(up));
+            int want_write = (a2 & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND)) != 0;
+            if (want_write) {
+                struct stat ust, lst;
+                int up_ex = ovl_lstat_exists(up, &ust);
+                int lo_ex = 0;
+                if (!up_ex && !ovl_is_hidden_lower(gpath)) {
+                    ovl_join(g_rootfs, g_rootfs_len, gpath, lo, sizeof(lo));
+                    lo_ex = ovl_lstat_exists(lo, &lst);
+                }
+                if ((a2 & O_CREAT) && (a2 & O_EXCL) && (up_ex || lo_ex)) {
+                    ret = -EEXIST;
+                    break;
+                }
+                if (!up_ex) {
+                    if (lo_ex) {
+                        int skip_data = ((a2 & O_TRUNC) != 0) && ((a2 & O_APPEND) == 0);
+                        int cu = ovl_copy_up(gpath, skip_data);
+                        if (cu < 0) { ret = cu; break; }
+                    } else if (a2 & O_CREAT) {
+                        if (!ovl_parent_exists(gpath)) { ret = -ENOENT; break; }
+                        ovl_mkdir_parents(up);
+                        ovl_clear_whiteout(gpath);
+                    }
+                }
+                ret = svc4(__NR_openat, AT_FDCWD, (long)up, a2, a3);
+            } else {
+                ret = svc4(__NR_openat, AT_FDCWD, (long)p1, a2, a3);
+            }
+            if (ret >= 0) {
+                struct stat ost, ust;
+                if (svc2(__NR_fstat, ret, (long)&ost) == 0 && S_ISDIR(ost.st_mode) &&
+                    ovl_lstat_exists(up, &ust) && S_ISDIR(ust.st_mode)) {
+                    ovl_dir_track((int)ret, gpath);
+                }
+            }
+            break;
+        }
+        ret = svc4(__NR_openat, AT_FDCWD, (long)p1, a2, a3);
+        break;
+    }
+    case __NR_getdents64: {
+        if (__atomic_load_n(&g_ovl_dir_active, __ATOMIC_ACQUIRE) <= 0) {
+            ret = svc3(__NR_getdents64, a0, a1, a2);
+            break;
+        }
+        k_lock(&g_ovl_lock);
+        struct ovl_dir_slot *slot = NULL;
+        for (int i = 0; i < MAX_OVL_DIRS; i++) {
+            if (g_ovl_dirs[i].in_use && g_ovl_dirs[i].fd == (int)a0) {
+                slot = &g_ovl_dirs[i];
+                break;
+            }
+        }
+        if (!slot) {
+            k_unlock(&g_ovl_lock);
+            ret = svc3(__NR_getdents64, a0, a1, a2);
+            break;
+        }
+        if (slot->phase >= 2 || a2 <= 0) {
+            k_unlock(&g_ovl_lock);
+            ret = 0;
+            break;
+        }
+        char tmp[4096];
+        size_t chunk = ((size_t)a2 < sizeof(tmp)) ? (size_t)a2 : sizeof(tmp);
+        size_t out_pos = 0;
+        long err = 0;
+        while (out_pos == 0 && slot->phase < 2) {
+            if (slot->phase == 0) {
+                long n = svc3(__NR_getdents64, slot->fd, (long)tmp, (long)chunk);
+                if (n < 0) { err = n; break; }
+                if (n == 0) {
+                    if (slot->is_opaque) {
+                        slot->phase = 2;
+                        break;
+                    }
+                    char lo[MAX_PATH];
+                    ovl_join(g_rootfs, g_rootfs_len, slot->guest_path, lo, sizeof(lo));
+                    slot->lower_fd = (int)svc4(__NR_openat, AT_FDCWD, (long)lo, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+                    if (slot->lower_fd < 0) {
+                        slot->phase = 2;
+                        break;
+                    }
+                    slot->phase = 1;
+                    continue;
+                }
+                long pos = 0;
+                while (pos < n) {
+                    struct v_dirent64 *d = (struct v_dirent64 *)(tmp + pos);
+                    if (k_strncmp(d->d_name, ".wh.", 4) == 0) {
+                        if (k_strcmp(d->d_name, ".wh..wh..opq") != 0) {
+                            ovl_seen_add(slot, d->d_name + 4);
+                        }
+                    } else {
+                        ovl_seen_add(slot, d->d_name);
+                        if (out_pos + d->d_reclen <= (size_t)a2) {
+                            k_memcpy((uint8_t *)a1 + out_pos, d, d->d_reclen);
+                            out_pos += d->d_reclen;
+                        }
+                    }
+                    pos += d->d_reclen;
+                }
+            } else {
+                long n = svc3(__NR_getdents64, slot->lower_fd, (long)tmp, (long)chunk);
+                if (n <= 0) {
+                    if (slot->lower_fd >= 0) {
+                        svc1(__NR_close, slot->lower_fd);
+                        slot->lower_fd = -1;
+                    }
+                    slot->phase = 2;
+                    if (n < 0) err = n;
+                    break;
+                }
+                long pos = 0;
+                while (pos < n) {
+                    struct v_dirent64 *d = (struct v_dirent64 *)(tmp + pos);
+                    if (!ovl_seen_has(slot, d->d_name)) {
+                        ovl_seen_add(slot, d->d_name);
+                        if (out_pos + d->d_reclen <= (size_t)a2) {
+                            k_memcpy((uint8_t *)a1 + out_pos, d, d->d_reclen);
+                            out_pos += d->d_reclen;
+                        }
+                    }
+                    pos += d->d_reclen;
+                }
+            }
+        }
+        k_unlock(&g_ovl_lock);
+        ret = (err < 0) ? err : (long)out_pos;
+        break;
+    }
+    case __NR_lseek: {
+        if (a1 == 0 && a2 == SEEK_SET && __atomic_load_n(&g_ovl_dir_active, __ATOMIC_ACQUIRE) > 0) {
+            k_lock(&g_ovl_lock);
+            for (int i = 0; i < MAX_OVL_DIRS; i++) {
+                if (g_ovl_dirs[i].in_use && g_ovl_dirs[i].fd == (int)a0) {
+                    if (g_ovl_dirs[i].lower_fd >= 0) {
+                        svc1(__NR_close, g_ovl_dirs[i].lower_fd);
+                        g_ovl_dirs[i].lower_fd = -1;
+                    }
+                    g_ovl_dirs[i].phase = 0;
+                    g_ovl_dirs[i].seen_count = 0;
+                    break;
+                }
+            }
+            k_unlock(&g_ovl_lock);
+        }
+        ret = svc3(__NR_lseek, a0, a1, a2);
+        break;
+    }
+    case __NR_close:
+        ovl_dir_close_slot((int)a0);
+        ret = svc1(__NR_close, a0);
+        break;
+    case __NR_faccessat:
+    case __NR_faccessat2: {
+        // Android seccomp blocks faccessat2 (439); polyfill via faccessat (48)!
+        int follow = (nr == __NR_faccessat2) ? !((a3 & AT_SYMLINK_NOFOLLOW) != 0) : 1;
+        int rc = resolve_path((int)a0, (const char *)a1, p1, sizeof(p1), NULL, 0, follow);
+        ret = (rc < 0) ? rc : svc3(__NR_faccessat, AT_FDCWD, (long)p1, a2);
+        break;
+    }
+    case __NR_newfstatat: {
+        if ((a3 & AT_EMPTY_PATH) && (!a1 || ((const char *)a1)[0] == '\0')) {
+            ret = svc4(__NR_newfstatat, a0, a1, a2, a3);
+        } else {
+            int follow = !((a3 & AT_SYMLINK_NOFOLLOW) != 0);
+            int rc = resolve_path((int)a0, (const char *)a1, p1, sizeof(p1), NULL, 0, follow);
+            ret = (rc < 0) ? rc : svc4(__NR_newfstatat, AT_FDCWD, (long)p1, a2, a3);
+        }
+        if (ret == 0 && a2) {
+            struct stat *st = (struct stat *)a2;
+            st->st_uid = g_virt_euid;
+            st->st_gid = g_virt_egid;
+        }
+        break;
+    }
+    case __NR_fstat:
+        ret = svc2(__NR_fstat, a0, a1);
+        if (ret == 0 && a1) {
+            struct stat *st = (struct stat *)a1;
+            st->st_uid = g_virt_euid;
+            st->st_gid = g_virt_egid;
+        }
+        break;
+    case __NR_statx: {
+        if ((a2 & AT_EMPTY_PATH) && (!a1 || ((const char *)a1)[0] == '\0')) {
+            ret = svc5(__NR_statx, a0, a1, a2, a3, a4);
+        } else {
+            int follow = !((a2 & AT_SYMLINK_NOFOLLOW) != 0);
+            int rc = resolve_path((int)a0, (const char *)a1, p1, sizeof(p1), NULL, 0, follow);
+            ret = (rc < 0) ? rc : svc5(__NR_statx, AT_FDCWD, (long)p1, a2, a3, a4);
+        }
+        if (ret == 0 && a4) {
+            struct statx *sx = (struct statx *)a4;
+            sx->stx_uid = g_virt_euid;
+            sx->stx_gid = g_virt_egid;
+        }
+        break;
+    }
+    case __NR_readlinkat: {
+        const char *in = (const char *)a1;
+        if (in && (k_strcmp(in, "/proc/self/exe") == 0 || k_strcmp(in, "/proc/thread-self/exe") == 0)) {
+            size_t len = k_strlen(g_current_exe);
+            if (len > (size_t)a3) len = (size_t)a3;
+            k_memcpy((void *)a2, g_current_exe, len);
+            ret = (long)len;
+            break;
+        }
+        int rc = resolve_path((int)a0, in, p1, sizeof(p1), NULL, 0, 0);
+        if (rc < 0) { ret = rc; break; }
+        char tmp[MAX_PATH];
+        long n = svc4(__NR_readlinkat, AT_FDCWD, (long)p1, (long)tmp, sizeof(tmp) - 1);
+        if (n < 0) { ret = n; break; }
+        tmp[n] = '\0';
+        char out[MAX_PATH];
+        host_to_guest(tmp, out, sizeof(out));
+        size_t olen = k_strlen(out);
+        if (olen > (size_t)a3) olen = (size_t)a3;
+        k_memcpy((void *)a2, out, olen);
+        ret = (long)olen;
+        break;
+    }
+    case __NR_mkdirat: {
+        char gpath[MAX_PATH];
+        int rc = resolve_path((int)a0, (const char *)a1, p1, sizeof(p1), gpath, sizeof(gpath), 0);
+        if (rc < 0) { ret = rc; break; }
+        if (g_upper_len > 0 && is_overlay_path(gpath)) {
+            char up[MAX_PATH], lo[MAX_PATH];
+            ovl_join(g_upper, g_upper_len, gpath, up, sizeof(up));
+            ovl_join(g_rootfs, g_rootfs_len, gpath, lo, sizeof(lo));
+            if (ovl_lstat_exists(up, NULL)) { ret = -EEXIST; break; }
+            int hidden = ovl_is_hidden_lower(gpath);
+            struct stat lst;
+            int lo_ex = ovl_lstat_exists(lo, &lst);
+            if (!hidden && lo_ex) { ret = -EEXIST; break; }
+            if (!ovl_parent_exists(gpath)) { ret = -ENOENT; break; }
+            ovl_mkdir_parents(up);
+            ovl_clear_whiteout(gpath);
+            ret = svc3(__NR_mkdirat, AT_FDCWD, (long)up, a2 | 0700);
+            if (ret == 0 && lo_ex && S_ISDIR(lst.st_mode)) {
+                ovl_mark_opaque(gpath);
+            }
+            break;
+        }
+        ret = svc3(__NR_mkdirat, AT_FDCWD, (long)p1, a2 | 0700);
+        break;
+    }
+    case __NR_unlinkat: {
+        char gpath[MAX_PATH];
+        int rc = resolve_path((int)a0, (const char *)a1, p1, sizeof(p1), gpath, sizeof(gpath), 0);
+        if (rc < 0) { ret = rc; break; }
+        // Also clean up any remapped AF_UNIX backing socket if present
+        char usock[108];
+        remap_unix_path(gpath, usock, sizeof(usock));
+        svc3(__NR_unlinkat, AT_FDCWD, (long)usock, 0);
+        if (g_upper_len > 0 && is_overlay_path(gpath)) {
+            char up[MAX_PATH], lo[MAX_PATH];
+            ovl_join(g_upper, g_upper_len, gpath, up, sizeof(up));
+            ovl_join(g_rootfs, g_rootfs_len, gpath, lo, sizeof(lo));
+            struct stat ust, lst;
+            int up_ex = ovl_lstat_exists(up, &ust);
+            int hidden = ovl_is_hidden_lower(gpath);
+            int lo_ex = (!hidden) ? ovl_lstat_exists(lo, &lst) : 0;
+            if (!up_ex && !lo_ex) { ret = -ENOENT; break; }
+            if (a2 & AT_REMOVEDIR) {
+                int is_dir = up_ex ? S_ISDIR(ust.st_mode) : S_ISDIR(lst.st_mode);
+                if (!is_dir) { ret = -ENOTDIR; break; }
+                if (!ovl_dir_is_empty(gpath)) { ret = -ENOTEMPTY; break; }
+                if (up_ex) {
+                    ovl_rm_whiteouts_in_dir(up);
+                    long r2 = svc3(__NR_unlinkat, AT_FDCWD, (long)up, AT_REMOVEDIR);
+                    if (r2 < 0) { ret = r2; break; }
+                }
+                if (lo_ex || ovl_lstat_exists(lo, NULL)) ovl_create_whiteout(gpath);
+                ret = 0;
+            } else {
+                int is_dir = up_ex ? S_ISDIR(ust.st_mode) : S_ISDIR(lst.st_mode);
+                if (is_dir) { ret = -EISDIR; break; }
+                if (up_ex) {
+                    long r2 = svc3(__NR_unlinkat, AT_FDCWD, (long)up, 0);
+                    if (r2 < 0) { ret = r2; break; }
+                }
+                if (lo_ex || ovl_lstat_exists(lo, NULL)) ovl_create_whiteout(gpath);
+                ret = 0;
+            }
+            break;
+        }
+        ret = svc3(__NR_unlinkat, AT_FDCWD, (long)p1, a2);
+        break;
+    }
+    case __NR_symlinkat: {
+        char gpath[MAX_PATH];
+        int rc = resolve_path((int)a1, (const char *)a2, p1, sizeof(p1), gpath, sizeof(gpath), 0);
+        if (rc < 0) { ret = rc; break; }
+        if (g_upper_len > 0 && is_overlay_path(gpath)) {
+            char up[MAX_PATH], lo[MAX_PATH];
+            ovl_join(g_upper, g_upper_len, gpath, up, sizeof(up));
+            ovl_join(g_rootfs, g_rootfs_len, gpath, lo, sizeof(lo));
+            if (ovl_lstat_exists(up, NULL) || (!ovl_is_hidden_lower(gpath) && ovl_lstat_exists(lo, NULL))) {
+                ret = -EEXIST;
+                break;
+            }
+            if (!ovl_parent_exists(gpath)) { ret = -ENOENT; break; }
+            ovl_mkdir_parents(up);
+            ovl_clear_whiteout(gpath);
+            ret = svc3(__NR_symlinkat, a0, AT_FDCWD, (long)up);
+            break;
+        }
+        ret = svc3(__NR_symlinkat, a0, AT_FDCWD, (long)p1);
+        break;
+    }
+    case __NR_linkat: {
+        int follow = (a4 & AT_SYMLINK_FOLLOW) != 0;
+        char g2[MAX_PATH];
+        int rc1 = resolve_path((int)a0, (const char *)a1, p1, sizeof(p1), NULL, 0, follow);
+        int rc2 = resolve_path((int)a2, (const char *)a3, p2, sizeof(p2), g2, sizeof(g2), 0);
+        if (rc1 < 0) { ret = rc1; break; }
+        if (rc2 < 0) { ret = rc2; break; }
+        if (g_upper_len > 0 && is_overlay_path(g2)) {
+            char up2[MAX_PATH], lo2[MAX_PATH];
+            ovl_join(g_upper, g_upper_len, g2, up2, sizeof(up2));
+            ovl_join(g_rootfs, g_rootfs_len, g2, lo2, sizeof(lo2));
+            if (ovl_lstat_exists(up2, NULL) || (!ovl_is_hidden_lower(g2) && ovl_lstat_exists(lo2, NULL))) {
+                ret = -EEXIST;
+                break;
+            }
+            if (!ovl_parent_exists(g2)) { ret = -ENOENT; break; }
+            ovl_mkdir_parents(up2);
+            ovl_clear_whiteout(g2);
+            k_strlcpy(p2, up2, sizeof(p2));
+        }
+        ret = svc5(__NR_linkat, AT_FDCWD, (long)p1, AT_FDCWD, (long)p2, a4);
+        // Android SELinux blocks hardlinks (EACCES/EPERM) -> fallback to copy!
+        if (ret == -EACCES || ret == -EPERM) {
+            struct stat st;
+            int st_flags = follow ? 0 : AT_SYMLINK_NOFOLLOW;
+            if (svc4(__NR_newfstatat, AT_FDCWD, (long)p1, (long)&st, st_flags) == 0 && S_ISREG(st.st_mode)) {
+                int sfd = (int)svc4(__NR_openat, AT_FDCWD, (long)p1, O_RDONLY, 0);
+                if (sfd >= 0) {
+                    int dfd = (int)svc4(__NR_openat, AT_FDCWD, (long)p2, O_WRONLY | O_CREAT | O_EXCL, (st.st_mode & 0777) | 0600);
+                    if (dfd >= 0) {
+                        char cbuf[4096];
+                        long nr_b;
+                        long copy_err = 0;
+                        while ((nr_b = svc3(__NR_read, sfd, (long)cbuf, sizeof(cbuf))) > 0) {
+                            long off = 0;
+                            while (off < nr_b) {
+                                long nw = svc3(__NR_write, dfd, (long)(cbuf + off), nr_b - off);
+                                if (nw < 0) { copy_err = nw; break; }
+                                off += nw;
+                            }
+                            if (copy_err < 0) break;
+                        }
+                        svc1(__NR_close, dfd);
+                        ret = copy_err < 0 ? copy_err : 0;
+                    } else {
+                        ret = dfd;
+                    }
+                    svc1(__NR_close, sfd);
+                }
+            }
+        }
+        break;
+    }
+    case __NR_renameat:
+    case __NR_renameat2: {
+        char g1[MAX_PATH], g2[MAX_PATH];
+        int rc1 = resolve_path((int)a0, (const char *)a1, p1, sizeof(p1), g1, sizeof(g1), 0);
+        int rc2 = resolve_path((int)a2, (const char *)a3, p2, sizeof(p2), g2, sizeof(g2), 0);
+        if (rc1 < 0) { ret = rc1; break; }
+        if (rc2 < 0) { ret = rc2; break; }
+        if (g_upper_len > 0 && (is_overlay_path(g1) || is_overlay_path(g2))) {
+            int src_ovl = is_overlay_path(g1);
+            int dst_ovl = is_overlay_path(g2);
+            int src_lo_ex = 0;
+            struct stat st1;
+            if (src_ovl) {
+                char up1[MAX_PATH], lo1[MAX_PATH];
+                ovl_join(g_upper, g_upper_len, g1, up1, sizeof(up1));
+                ovl_join(g_rootfs, g_rootfs_len, g1, lo1, sizeof(lo1));
+                src_lo_ex = ovl_lstat_exists(lo1, NULL);
+                if (!ovl_lstat_exists(up1, &st1)) {
+                    if (ovl_is_hidden_lower(g1) || !ovl_lstat_exists(lo1, &st1)) {
+                        ret = -ENOENT;
+                        break;
+                    }
+                }
+                if (S_ISDIR(st1.st_mode)) ovl_copy_up_tree(g1, 0);
+                else {
+                    int cu = ovl_copy_up(g1, 0);
+                    if (cu < 0) { ret = cu; break; }
+                }
+                k_strlcpy(p1, up1, sizeof(p1));
+            }
+            int dst_lo_dir = 0;
+            if (dst_ovl) {
+                char up2[MAX_PATH], lo2[MAX_PATH];
+                ovl_join(g_upper, g_upper_len, g2, up2, sizeof(up2));
+                ovl_join(g_rootfs, g_rootfs_len, g2, lo2, sizeof(lo2));
+                if (!ovl_parent_exists(g2)) { ret = -ENOENT; break; }
+                ovl_mkdir_parents(up2);
+                ovl_clear_whiteout(g2);
+                struct stat lst2;
+                if (ovl_lstat_exists(lo2, &lst2) && S_ISDIR(lst2.st_mode)) dst_lo_dir = 1;
+                k_strlcpy(p2, up2, sizeof(p2));
+            }
+            ret = svc5(nr, AT_FDCWD, (long)p1, AT_FDCWD, (long)p2, a4);
+            if (ret == 0) {
+                if (src_ovl && src_lo_ex) ovl_create_whiteout(g1);
+                if (dst_ovl && dst_lo_dir && S_ISDIR(st1.st_mode)) ovl_mark_opaque(g2);
+            }
+            break;
+        }
+        ret = svc5(nr, AT_FDCWD, (long)p1, AT_FDCWD, (long)p2, a4);
+        break;
+    }
+    case __NR_fchmodat: {
+        char gpath[MAX_PATH];
+        int rc = resolve_path((int)a0, (const char *)a1, p1, sizeof(p1), gpath, sizeof(gpath), 1);
+        if (rc < 0) { ret = rc; break; }
+        if (g_upper_len > 0 && is_overlay_path(gpath)) {
+            int cu = ovl_copy_up(gpath, 0);
+            if (cu < 0) { ret = cu; break; }
+            ovl_join(g_upper, g_upper_len, gpath, p1, sizeof(p1));
+        }
+        long mode = a2 | 0600;
+        ret = svc4(__NR_fchmodat, AT_FDCWD, (long)p1, mode, a3);
+        if (ret == -EPERM) ret = 0;
+        break;
+    }
+    case __NR_fchmod:
+        ret = svc2(__NR_fchmod, a0, a1 | 0600);
+        if (ret == -EPERM) ret = 0;
+        break;
+    case __NR_fchownat:
+    case __NR_fchown:
+        ret = 0;
+        break;
+    case __NR_utimensat: {
+        if (!a1) {
+            ret = svc4(__NR_utimensat, a0, 0, a2, a3);
+        } else {
+            int follow = !((a3 & AT_SYMLINK_NOFOLLOW) != 0);
+            char gpath[MAX_PATH];
+            int rc = resolve_path((int)a0, (const char *)a1, p1, sizeof(p1), gpath, sizeof(gpath), follow);
+            if (rc < 0) { ret = rc; break; }
+            if (g_upper_len > 0 && is_overlay_path(gpath)) {
+                int cu = ovl_copy_up(gpath, 0);
+                if (cu < 0) { ret = cu; break; }
+                ovl_join(g_upper, g_upper_len, gpath, p1, sizeof(p1));
+            }
+            ret = svc4(__NR_utimensat, AT_FDCWD, (long)p1, a2, a3);
+        }
+        break;
+    }
+    case __NR_truncate: {
+        char gpath[MAX_PATH];
+        int rc = resolve_path(AT_FDCWD, (const char *)a0, p1, sizeof(p1), gpath, sizeof(gpath), 1);
+        if (rc < 0) { ret = rc; break; }
+        if (g_upper_len > 0 && is_overlay_path(gpath)) {
+            int cu = ovl_copy_up(gpath, (a1 == 0));
+            if (cu < 0) { ret = cu; break; }
+            ovl_join(g_upper, g_upper_len, gpath, p1, sizeof(p1));
+        }
+        ret = svc2(__NR_truncate, (long)p1, a1);
+        break;
+    }
+    case __NR_statfs: {
+        int rc = resolve_path(AT_FDCWD, (const char *)a0, p1, sizeof(p1), NULL, 0, 1);
+        ret = (rc < 0) ? rc : svc2(__NR_statfs, (long)p1, a1);
+        break;
+    }
+    case __NR_chdir: {
+        int rc = resolve_path(AT_FDCWD, (const char *)a0, p1, sizeof(p1), NULL, 0, 1);
+        ret = (rc < 0) ? rc : svc1(__NR_chdir, (long)p1);
+        break;
+    }
+    case __NR_getcwd: {
+        char host_cwd[MAX_PATH], guest_cwd[MAX_PATH];
+        long r2 = svc2(__NR_getcwd, (long)host_cwd, sizeof(host_cwd));
+        if (r2 < 0) { ret = r2; break; }
+        host_to_guest(host_cwd, guest_cwd, sizeof(guest_cwd));
+        size_t l = k_strlen(guest_cwd) + 1;
+        if (l > (size_t)a1) { ret = -ERANGE; break; }
+        k_memcpy((void *)a0, guest_cwd, l);
+        ret = (long)l;
+        break;
+    }
+
+    // --- Networking: IPv4 + IPv6 port map + AF_UNIX short-path remap! ---
+    case __NR_bind:
+    case __NR_connect: {
+        if (a1 && a2 >= (long)sizeof(sa_family_t)) {
+            sa_family_t fam = ((const struct sockaddr *)a1)->sa_family;
+            if (fam == AF_INET && a2 >= (long)sizeof(struct sockaddr_in)) {
+                struct sockaddr_in sin;
+                k_memcpy(&sin, (const void *)a1, sizeof(sin));
+                uint16_t port = ntohs(sin.sin_port);
+                uint16_t mapped = map_guest_to_host_port(port);
+                int changed = 0;
+                // Per-container virtual IP isolation (0.0.0.0 -> 127.10.x.y) for unmapped listening ports (port != 0!)
+                if (nr == __NR_bind && port != 0 && g_vstate && g_vstate->vnet_ip != 0 &&
+                    sin.sin_addr.s_addr == htonl(INADDR_ANY)) {
+                    int explicitly_published = 0;
+                    for (int k = 0; k < g_vstate->port_map_count; k++) {
+                        if (g_vstate->port_maps[k].guest_port == port) {
+                            explicitly_published = 1;
+                            break;
+                        }
+                    }
+                    if (!explicitly_published) {
+                        sin.sin_addr.s_addr = g_vstate->vnet_ip;
+                        changed = 1;
+                    }
+                }
+                // Remap port < 1024 on bind, OR on connect to ANY 127.x.x.x loopback/VNET container IP!
+                int is_loopback_net = ((ntohl(sin.sin_addr.s_addr) >> 24) == 127);
+                if (mapped != port && (nr == __NR_bind || is_loopback_net)) {
+                    // For inter-container connect to ANOTHER container's 127.10.x.y:80, use +10000 offset
+                    // instead of our own container's -p host mapping!
+                    if (nr == __NR_connect && port < 1024 && g_vstate &&
+                        sin.sin_addr.s_addr != htonl(INADDR_LOOPBACK) &&
+                        sin.sin_addr.s_addr != g_vstate->vnet_ip) {
+                        sin.sin_port = htons((uint16_t)(port + DEFAULT_PORT_OFFSET));
+                    } else {
+                        sin.sin_port = htons(mapped);
+                    }
+                    changed = 1;
+                }
+                if (changed) {
+                    ret = svc3(nr, a0, (long)&sin, (long)sizeof(sin));
+                    break;
+                }
+                // Inside a VNET container, if connect(127.0.0.1:port) gets ECONNREFUSED,
+                // transparently retry the container's own VNET IP (127.10.x.y:port) so `redis-cli ping` & `curl localhost` work!
+                if (nr == __NR_connect && sin.sin_addr.s_addr == htonl(INADDR_LOOPBACK) &&
+                    g_vstate && g_vstate->vnet_ip != 0) {
+                    ret = svc3(nr, a0, a1, a2);
+                    if (ret == -ECONNREFUSED) {
+                        sin.sin_addr.s_addr = g_vstate->vnet_ip;
+                        ret = svc3(nr, a0, (long)&sin, (long)sizeof(sin));
+                    }
+                    break;
+                }
+            } else if (fam == AF_INET6 && a2 >= (long)sizeof(struct sockaddr_in6)) {
+                struct sockaddr_in6 sin6;
+                k_memcpy(&sin6, (const void *)a1, sizeof(sin6));
+                uint16_t port = ntohs(sin6.sin6_port);
+                uint16_t mapped = map_guest_to_host_port(port);
+                int changed = 0;
+                // Check if sin6_addr is :: (in6addr_any)
+                int is_any6 = 1;
+                for (int k = 0; k < 16; k++) {
+                    if (sin6.sin6_addr.s6_addr[k] != 0) { is_any6 = 0; break; }
+                }
+                // Per-container dual-stack IPv6 isolation: isolate [::]:PORT (port != 0!) to ::ffff:127.11.x.y
+                if (nr == __NR_bind && port != 0 && is_any6 && g_vstate && g_vstate->vnet_ip != 0) {
+                    int explicitly_published = 0;
+                    for (int k = 0; k < g_vstate->port_map_count; k++) {
+                        if (g_vstate->port_maps[k].guest_port == port) {
+                            explicitly_published = 1;
+                            break;
+                        }
+                    }
+                    if (!explicitly_published) {
+                        int zero = 0;
+                        svc5(__NR_setsockopt, a0, IPPROTO_IPV6, IPV6_V6ONLY, (long)&zero, sizeof(zero));
+                        // Build ::ffff:127.11.x.y (distinct from IPv4 127.10.x.y so dual-socket apps never self-collide!)
+                        uint32_t ip4 = ntohl(g_vstate->vnet_ip);
+                        ip4 = (ip4 & 0xff00ffffU) | 0x000b0000U; // 127.10.x.y -> 127.11.x.y
+                        uint32_t ip4_net = htonl(ip4);
+                        k_memset(&sin6.sin6_addr, 0, 16);
+                        sin6.sin6_addr.s6_addr[10] = 0xff;
+                        sin6.sin6_addr.s6_addr[11] = 0xff;
+                        k_memcpy(&sin6.sin6_addr.s6_addr[12], &ip4_net, 4);
+                        changed = 1;
+                    }
+                }
+                // Only remap port < 1024 on bind, OR connect to ::1 / ::ffff:127.x.x.x (NEVER external DNS :53 / HTTPS :443!)
+                int is_v6_loopback = 0;
+                if (sin6.sin6_addr.s6_addr[15] == 1) {
+                    is_v6_loopback = 1;
+                    for (int k = 0; k < 15; k++) if (sin6.sin6_addr.s6_addr[k] != 0) { is_v6_loopback = 0; break; }
+                }
+                int is_v4mapped_loopback = (sin6.sin6_addr.s6_addr[10] == 0xff &&
+                                            sin6.sin6_addr.s6_addr[11] == 0xff &&
+                                            sin6.sin6_addr.s6_addr[12] == 127);
+                for (int k = 0; k < 10; k++) if (sin6.sin6_addr.s6_addr[k] != 0) is_v4mapped_loopback = 0;
+
+                if (mapped != port && (nr == __NR_bind || is_v6_loopback || is_v4mapped_loopback)) {
+                    if (nr == __NR_connect && port < 1024 && is_v4mapped_loopback) {
+                        sin6.sin6_port = htons((uint16_t)(port + DEFAULT_PORT_OFFSET));
+                    } else {
+                        sin6.sin6_port = htons(mapped);
+                    }
+                    changed = 1;
+                }
+                if (changed) {
+                    ret = svc3(nr, a0, (long)&sin6, (long)sizeof(sin6));
+                    break;
+                }
+            } else if (fam == AF_UNIX && a2 > (long)offsetof(struct sockaddr_un, sun_path)) {
+                const struct sockaddr_un *su = (const struct sockaddr_un *)a1;
+                if (su->sun_path[0] != '\0') { // non-abstract socket
+                    char gsock[MAX_PATH], hsock[MAX_PATH];
+                    size_t plen = (size_t)(a2 - (long)offsetof(struct sockaddr_un, sun_path));
+                    if (plen >= sizeof(gsock)) plen = sizeof(gsock) - 1;
+                    k_memcpy(gsock, su->sun_path, plen);
+                    gsock[plen] = '\0';
+                    resolve_path(AT_FDCWD, gsock, hsock, sizeof(hsock), gsock, sizeof(gsock), 0);
+                    if (nr == __NR_connect && k_strlen(hsock) < sizeof(((struct sockaddr_un *)0)->sun_path)) {
+                        struct stat hst;
+                        if (svc4(__NR_newfstatat, AT_FDCWD, (long)hsock, (long)&hst, 0) == 0 && S_ISSOCK(hst.st_mode)) {
+                            // Direct connect to real host-mounted Unix socket (e.g. /var/run/docker.sock -> vroot.sock!)
+                            struct sockaddr_un hsu;
+                            k_memset(&hsu, 0, sizeof(hsu));
+                            hsu.sun_family = AF_UNIX;
+                            k_strlcpy(hsu.sun_path, hsock, sizeof(hsu.sun_path));
+                            socklen_t hlen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + k_strlen(hsu.sun_path) + 1);
+                            ret = svc3(nr, a0, (long)&hsu, hlen);
+                            break;
+                        }
+                    }
+                    struct sockaddr_un nsu;
+                    k_memset(&nsu, 0, sizeof(nsu));
+                    nsu.sun_family = AF_UNIX;
+                    remap_unix_path(gsock, nsu.sun_path, sizeof(nsu.sun_path));
+                    if (nr == __NR_bind) {
+                        // Remove stale backing socket if placeholder doesn't exist
+                        struct stat pst;
+                        if (svc4(__NR_newfstatat, AT_FDCWD, (long)hsock, (long)&pst, AT_SYMLINK_NOFOLLOW) < 0) {
+                            svc3(__NR_unlinkat, AT_FDCWD, (long)nsu.sun_path, 0);
+                        }
+                    }
+                    socklen_t nlen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + k_strlen(nsu.sun_path) + 1);
+                    ret = svc3(nr, a0, (long)&nsu, nlen);
+                    if (nr == __NR_bind && ret == 0) {
+                        // Create placeholder at guest path so chmod/stat/unlink (e.g. PostgreSQL .s.PGSQL.5432) succeed!
+                        if (g_upper_len > 0 && is_overlay_path(gsock)) {
+                            ovl_join(g_upper, g_upper_len, gsock, hsock, sizeof(hsock));
+                            ovl_mkdir_parents(hsock);
+                            ovl_clear_whiteout(gsock);
+                        }
+                        int pfd = (int)svc4(__NR_openat, AT_FDCWD, (long)hsock, O_CREAT | O_WRONLY, 0666);
+                        if (pfd >= 0) svc1(__NR_close, pfd);
+                    }
+                    break;
+                }
+            }
+        }
+        ret = svc3(nr, a0, a1, a2);
+        break;
+    }
+    case __NR_getsockname: {
+        ret = svc3(__NR_getsockname, a0, a1, a2);
+        if (ret == 0 && a1 && a2) {
+            sa_family_t fam = ((struct sockaddr *)a1)->sa_family;
+            if (fam == AF_INET && *(socklen_t *)a2 >= sizeof(struct sockaddr_in)) {
+                struct sockaddr_in *sin = (struct sockaddr_in *)a1;
+                sin->sin_port = htons(map_host_to_guest_port(ntohs(sin->sin_port)));
+            } else if (fam == AF_INET6 && *(socklen_t *)a2 >= sizeof(struct sockaddr_in6)) {
+                struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)a1;
+                sin6->sin6_port = htons(map_host_to_guest_port(ntohs(sin6->sin6_port)));
+            }
+        }
+        break;
+    }
+
+    case __NR_sendto: {
+        // Transparently redirect UDP DNS queries (127.0.0.1:53 / ::1:53 / ::ffff:127.0.0.1:53) -> :10053 (vroot-dns!)
+        if (a4 && a5 >= (long)sizeof(sa_family_t)) {
+            sa_family_t fam = ((const struct sockaddr *)a4)->sa_family;
+            if (fam == AF_INET && a5 >= (long)sizeof(struct sockaddr_in)) {
+                struct sockaddr_in sin;
+                k_memcpy(&sin, (const void *)a4, sizeof(sin));
+                uint16_t port = ntohs(sin.sin_port);
+                if (port > 0 && port < 1024 && ((ntohl(sin.sin_addr.s_addr) >> 24) == 127)) {
+                    sin.sin_port = htons((uint16_t)(port + DEFAULT_PORT_OFFSET));
+                    ret = svc6(__NR_sendto, a0, a1, a2, a3, (long)&sin, (long)sizeof(sin));
+                    break;
+                }
+            } else if (fam == AF_INET6 && a5 >= (long)sizeof(struct sockaddr_in6)) {
+                struct sockaddr_in6 sin6;
+                k_memcpy(&sin6, (const void *)a4, sizeof(sin6));
+                uint16_t port = ntohs(sin6.sin6_port);
+                int is_v6_lo = (sin6.sin6_addr.s6_addr[15] == 1);
+                for (int k = 0; k < 15 && is_v6_lo; k++) if (sin6.sin6_addr.s6_addr[k] != 0) is_v6_lo = 0;
+                int is_v4_lo = (sin6.sin6_addr.s6_addr[10] == 0xff && sin6.sin6_addr.s6_addr[11] == 0xff && sin6.sin6_addr.s6_addr[12] == 127);
+                for (int k = 0; k < 10 && is_v4_lo; k++) if (sin6.sin6_addr.s6_addr[k] != 0) is_v4_lo = 0;
+                if (port > 0 && port < 1024 && (is_v6_lo || is_v4_lo)) {
+                    sin6.sin6_port = htons((uint16_t)(port + DEFAULT_PORT_OFFSET));
+                    ret = svc6(__NR_sendto, a0, a1, a2, a3, (long)&sin6, (long)sizeof(sin6));
+                    break;
+                }
+            }
+        }
+        ret = svc6(__NR_sendto, a0, a1, a2, a3, a4, (long)r[5]);
+        break;
+    }
+    case __NR_recvfrom: {
+        // Reverse-map reply source port (e.g. vroot-dns :10053 -> :53) so musl/glibc getaddrinfo accepts it!
+        ret = svc6(__NR_recvfrom, a0, a1, a2, a3, a4, a5);
+        if (ret >= 0 && a4 && a5) {
+            socklen_t alen = *(socklen_t *)a5;
+            if (alen >= sizeof(sa_family_t)) {
+                sa_family_t fam = ((struct sockaddr *)a4)->sa_family;
+                if (fam == AF_INET && alen >= sizeof(struct sockaddr_in)) {
+                    struct sockaddr_in *sin = (struct sockaddr_in *)a4;
+                    if ((ntohl(sin->sin_addr.s_addr) >> 24) == 127) {
+                        sin->sin_port = htons(map_host_to_guest_port(ntohs(sin->sin_port)));
+                    }
+                } else if (fam == AF_INET6 && alen >= sizeof(struct sockaddr_in6)) {
+                    struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)a4;
+                    sin6->sin6_port = htons(map_host_to_guest_port(ntohs(sin6->sin6_port)));
+                }
+            }
+        }
+        break;
+    }
+    case __NR_recvmsg: {
+        // Reverse-map reply source port on msg_name (used by musl 1.2.5+ __res_msend_rc & glibc/Go!)
+        ret = svc3(__NR_recvmsg, a0, a1, a2);
+        if (ret >= 0 && a1) {
+            struct msghdr *msg = (struct msghdr *)a1;
+            if (msg->msg_name && msg->msg_namelen >= sizeof(sa_family_t)) {
+                sa_family_t fam = ((struct sockaddr *)msg->msg_name)->sa_family;
+                if (fam == AF_INET && msg->msg_namelen >= sizeof(struct sockaddr_in)) {
+                    struct sockaddr_in *sin = (struct sockaddr_in *)msg->msg_name;
+                    if ((ntohl(sin->sin_addr.s_addr) >> 24) == 127) {
+                        sin->sin_port = htons(map_host_to_guest_port(ntohs(sin->sin_port)));
+                    }
+                } else if (fam == AF_INET6 && msg->msg_namelen >= sizeof(struct sockaddr_in6)) {
+                    struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)msg->msg_name;
+                    sin6->sin6_port = htons(map_host_to_guest_port(ntohs(sin6->sin6_port)));
+                }
+            }
+        }
+        break;
+    }
+    case __NR_sendmsg: {
+        if (a1) {
+            struct msghdr *msg = (struct msghdr *)a1;
+            if (msg->msg_name && msg->msg_namelen >= sizeof(sa_family_t)) {
+                sa_family_t fam = ((const struct sockaddr *)msg->msg_name)->sa_family;
+                if (fam == AF_INET && msg->msg_namelen >= sizeof(struct sockaddr_in)) {
+                    struct sockaddr_in sin;
+                    k_memcpy(&sin, msg->msg_name, sizeof(sin));
+                    uint16_t port = ntohs(sin.sin_port);
+                    if (port > 0 && port < 1024 && ((ntohl(sin.sin_addr.s_addr) >> 24) == 127)) {
+                        sin.sin_port = htons((uint16_t)(port + DEFAULT_PORT_OFFSET));
+                        struct msghdr m2 = *msg;
+                        m2.msg_name = &sin;
+                        m2.msg_namelen = sizeof(sin);
+                        ret = svc3(__NR_sendmsg, a0, (long)&m2, a2);
+                        break;
+                    }
+                } else if (fam == AF_INET6 && msg->msg_namelen >= sizeof(struct sockaddr_in6)) {
+                    struct sockaddr_in6 sin6;
+                    k_memcpy(&sin6, msg->msg_name, sizeof(sin6));
+                    uint16_t port = ntohs(sin6.sin6_port);
+                    int is_v6_lo = (sin6.sin6_addr.s6_addr[15] == 1);
+                    for (int k = 0; k < 15 && is_v6_lo; k++) if (sin6.sin6_addr.s6_addr[k] != 0) is_v6_lo = 0;
+                    int is_v4_lo = (sin6.sin6_addr.s6_addr[10] == 0xff && sin6.sin6_addr.s6_addr[11] == 0xff && sin6.sin6_addr.s6_addr[12] == 127);
+                    for (int k = 0; k < 10 && is_v4_lo; k++) if (sin6.sin6_addr.s6_addr[k] != 0) is_v4_lo = 0;
+                    if (port > 0 && port < 1024 && (is_v6_lo || is_v4_lo)) {
+                        sin6.sin6_port = htons((uint16_t)(port + DEFAULT_PORT_OFFSET));
+                        struct msghdr m2 = *msg;
+                        m2.msg_name = &sin6;
+                        m2.msg_namelen = sizeof(sin6);
+                        ret = svc3(__NR_sendmsg, a0, (long)&m2, a2);
+                        break;
+                    }
+                }
+            }
+        }
+        ret = svc3(__NR_sendmsg, a0, a1, a2);
+        break;
+    }
+
+    // --- Virtual SysV Shared Memory (vshm) for PostgreSQL & IPC (atomic spinlock-protected!) ---
+    case __NR_shmget: {
+        // shmget(key, size, shmflg)
+        int key = (int)a0;
+        size_t size = (size_t)a1;
+        int shmflg = (int)a2;
+        if (!g_vstate) { ret = -ENOSYS; break; }
+        k_lock(&g_vstate->shm_lock);
+        int found = -1;
+        if (key != 0) { // IPC_PRIVATE == 0
+            for (int k = 0; k < MAX_VSHM; k++) {
+                if (g_vstate->shms[k].in_use && g_vstate->shms[k].key == key) {
+                    found = k;
+                    break;
+                }
+            }
+        }
+        if (found >= 0) {
+            if ((shmflg & 01000) && (shmflg & 02000)) { // IPC_CREAT | IPC_EXCL
+                k_unlock(&g_vstate->shm_lock);
+                ret = -EEXIST;
+                break;
+            }
+            ret = g_vstate->shms[found].id;
+            k_unlock(&g_vstate->shm_lock);
+            break;
+        }
+        if (key != 0 && !(shmflg & 01000)) { // !IPC_CREAT
+            k_unlock(&g_vstate->shm_lock);
+            ret = -ENOENT;
+            break;
+        }
+        int slot = -1;
+        for (int k = 0; k < MAX_VSHM; k++) {
+            if (!g_vstate->shms[k].in_use) { slot = k; break; }
+        }
+        if (slot < 0) { k_unlock(&g_vstate->shm_lock); ret = -ENOSPC; break; }
+
+        size_t aligned_sz = (size + 4095) & ~(size_t)4095;
+        if (aligned_sz == 0) aligned_sz = 4096;
+        int shmid = ++g_vstate->next_shmid;
+        struct vshm_entry *e = &g_vstate->shms[slot];
+        k_memset(e, 0, sizeof(*e));
+        e->in_use = 1;
+        e->id = shmid;
+        e->key = key;
+        e->size = aligned_sz;
+        e->cpid = (pid_t)svc1(__NR_getpid, 0);
+        e->lpid = e->cpid;
+
+        // Create backing file via guest /tmp/.vshm-<id> (respects per-container /tmp bind mount!)
+        char gvpath[64], bpath[256], nb[32];
+        k_strlcpy(gvpath, "/tmp/.vshm-", sizeof(gvpath));
+        k_utoa((unsigned long)shmid, nb);
+        k_strlcpy(gvpath + k_strlen(gvpath), nb, sizeof(gvpath) - k_strlen(gvpath));
+        guest_to_host(gvpath, bpath, sizeof(bpath));
+        k_strlcpy(e->backing_path, bpath, sizeof(e->backing_path));
+
+        int fd = (int)svc4(__NR_openat, AT_FDCWD, (long)bpath, O_RDWR | O_CREAT | O_TRUNC, 0600);
+        if (fd < 0) {
+            e->in_use = 0;
+            k_unlock(&g_vstate->shm_lock);
+            ret = fd;
+            break;
+        }
+        long tr = svc2(__NR_ftruncate, fd, (long)aligned_sz);
+        svc1(__NR_close, fd);
+        if (tr < 0) {
+            svc3(__NR_unlinkat, AT_FDCWD, (long)bpath, 0);
+            e->in_use = 0;
+            k_unlock(&g_vstate->shm_lock);
+            ret = tr;
+            break;
+        }
+        k_unlock(&g_vstate->shm_lock);
+        ret = shmid;
+        break;
+    }
+    case __NR_shmat: {
+        // shmat(shmid, shmaddr, shmflg)
+        int shmid = (int)a0;
+        void *shmaddr = (void *)a1;
+        int shmflg = (int)a2;
+        if (!g_vstate) { ret = -ENOSYS; break; }
+        k_lock(&g_vstate->shm_lock);
+        struct vshm_entry *e = NULL;
+        for (int k = 0; k < MAX_VSHM; k++) {
+            if (g_vstate->shms[k].in_use && g_vstate->shms[k].id == shmid) {
+                e = &g_vstate->shms[k];
+                break;
+            }
+        }
+        if (!e) { k_unlock(&g_vstate->shm_lock); ret = -EINVAL; break; }
+        int rdonly = (shmflg & 010000) != 0; // SHM_RDONLY
+        int fd = (int)svc4(__NR_openat, AT_FDCWD, (long)e->backing_path, rdonly ? O_RDONLY : O_RDWR, 0);
+        if (fd < 0) { k_unlock(&g_vstate->shm_lock); ret = fd; break; }
+        int prot = rdonly ? PROT_READ : (PROT_READ | PROT_WRITE);
+        int flags = MAP_SHARED | (shmaddr ? MAP_FIXED : 0);
+        size_t seg_sz = e->size;
+        long addr = svc6(__NR_mmap, (long)shmaddr, (long)seg_sz, prot, flags, fd, 0);
+        svc1(__NR_close, fd);
+        if (addr < 0 && addr > -4096) { k_unlock(&g_vstate->shm_lock); ret = addr; break; }
+        e->nattch++;
+        e->lpid = (pid_t)svc1(__NR_getpid, 0);
+        k_unlock(&g_vstate->shm_lock);
+        k_lock(&g_shm_att_lock);
+        for (int k = 0; k < MAX_VSHM_ATTACH; k++) {
+            if (g_shm_attaches[k].addr == NULL) {
+                g_shm_attaches[k].addr = (void *)addr;
+                g_shm_attaches[k].size = seg_sz;
+                g_shm_attaches[k].shmid = shmid;
+                break;
+            }
+        }
+        k_unlock(&g_shm_att_lock);
+        ret = addr;
+        break;
+    }
+    case __NR_shmdt: {
+        // shmdt(shmaddr)
+        void *shmaddr = (void *)a0;
+        k_lock(&g_shm_att_lock);
+        int idx = -1;
+        for (int k = 0; k < MAX_VSHM_ATTACH; k++) {
+            if (g_shm_attaches[k].addr == shmaddr) { idx = k; break; }
+        }
+        if (idx < 0) { k_unlock(&g_shm_att_lock); ret = -EINVAL; break; }
+        size_t sz = g_shm_attaches[idx].size;
+        int shmid = g_shm_attaches[idx].shmid;
+        g_shm_attaches[idx].addr = NULL;
+        k_unlock(&g_shm_att_lock);
+        svc2(__NR_munmap, (long)shmaddr, (long)sz);
+        if (g_vstate) {
+            k_lock(&g_vstate->shm_lock);
+            for (int k = 0; k < MAX_VSHM; k++) {
+                if (g_vstate->shms[k].in_use && g_vstate->shms[k].id == shmid) {
+                    if (g_vstate->shms[k].nattch > 0) g_vstate->shms[k].nattch--;
+                    if (g_vstate->shms[k].rmid && g_vstate->shms[k].nattch == 0) {
+                        svc3(__NR_unlinkat, AT_FDCWD, (long)g_vstate->shms[k].backing_path, 0);
+                        g_vstate->shms[k].in_use = 0;
+                    }
+                    break;
+                }
+            }
+            k_unlock(&g_vstate->shm_lock);
+        }
+        ret = 0;
+        break;
+    }
+    case __NR_shmctl: {
+        // shmctl(shmid, cmd, buf)
+        int shmid = (int)a0;
+        int cmd = (int)a1 & ~0x100; // mask IPC_64
+        void *buf = (void *)a2;
+        if (!g_vstate) { ret = -ENOSYS; break; }
+        k_lock(&g_vstate->shm_lock);
+        struct vshm_entry *e = NULL;
+        for (int k = 0; k < MAX_VSHM; k++) {
+            if (g_vstate->shms[k].in_use && g_vstate->shms[k].id == shmid) {
+                e = &g_vstate->shms[k];
+                break;
+            }
+        }
+        if (!e) { k_unlock(&g_vstate->shm_lock); ret = -EINVAL; break; }
+        if (cmd == 0) { // IPC_RMID
+            e->rmid = 1;
+            if (e->nattch == 0) {
+                svc3(__NR_unlinkat, AT_FDCWD, (long)e->backing_path, 0);
+                e->in_use = 0;
+            }
+            ret = 0;
+        } else if (cmd == 2 && buf) { // IPC_STAT
+            // Linux AArch64 shmid64_ds layout
+            struct v_ipc64_perm {
+                int key; uint32_t uid; uint32_t gid; uint32_t cuid; uint32_t cgid;
+                uint32_t mode; uint16_t seq; uint16_t pad2;
+                unsigned long unused1; unsigned long unused2;
+            };
+            struct v_shmid64_ds {
+                struct v_ipc64_perm shm_perm;
+                size_t shm_segsz;
+                long shm_atime; long shm_dtime; long shm_ctime;
+                int shm_cpid; int shm_lpid;
+                unsigned long shm_nattch;
+                unsigned long unused4; unsigned long unused5;
+            };
+            struct v_shmid64_ds ds;
+            k_memset(&ds, 0, sizeof(ds));
+            ds.shm_perm.key = e->key;
+            ds.shm_perm.mode = 0600;
+            ds.shm_segsz = e->size;
+            ds.shm_cpid = e->cpid;
+            ds.shm_lpid = e->lpid;
+            ds.shm_nattch = (unsigned long)e->nattch;
+            k_memcpy(buf, &ds, sizeof(ds));
+            ret = 0;
+        } else {
+            ret = 0;
+        }
+        k_unlock(&g_vstate->shm_lock);
+        break;
+    }
+
+    // --- Android Seccomp Polyfills ---
+    case __NR_accept:
+        ret = svc4(__NR_accept4, a0, a1, a2, 0);
+        break;
+    case __NR_prlimit64:
+        ret = svc4(__NR_prlimit64, a0, a1, a2, a3);
+        if (ret == -EPERM) ret = 0; // Nginx/Redis try raising RLIMIT_NOFILE
+        break;
+    case __NR_setpriority:
+    case __NR_sched_setscheduler:
+    case __NR_sched_setparam:
+    case __NR_sched_setaffinity:
+    case __NR_mlock:
+    case __NR_mlockall:
+    case __NR_set_robust_list:
+    case __NR_membarrier:
+        ret = 0;
+        break;
+    case __NR_rseq:
+    case __NR_seccomp:
+    case 436: // __NR_close_range
+    case 437: // __NR_openat2
+    case 425: // __NR_io_uring_setup
+        ret = -ENOSYS;
+        break;
+
+    default:
+        if (g_vstate && g_vstate->debug) {
+            char nb[32];
+            k_utoa((unsigned long)nr, nb);
+            k_write_str(2, "[vroot:unhandled_nr=");
+            k_write_str(2, nb);
+            k_write_str(2, "]\n");
+        }
+        ret = -ENOSYS;
+        break;
+    }
+
+    if (g_vstate && g_vstate->trace) {
+        char g_hint[MAX_PATH];
+        g_hint[0] = '\0';
+        if (p1[0]) host_to_guest(p1, g_hint, sizeof(g_hint));
+        vtrace_emit(nr, g_hint, ret);
+    }
+
+    r[0] = (uint64_t)ret;
+}
+
+int install_vroot_seccomp(void) {
+    uint64_t ip_lo_addr = (uint64_t)(uintptr_t)real_svc_start;
+    uint64_t ip_hi_addr = (uint64_t)(uintptr_t)real_svc_end;
+    uint32_t hi32 = (uint32_t)(ip_lo_addr >> 32);
+    uint32_t lo32_start = (uint32_t)(ip_lo_addr & 0xffffffffULL);
+    uint32_t lo32_end = (uint32_t)(ip_hi_addr & 0xffffffffULL);
+
+    static const uint32_t trapped_syscalls[] = {
+        __NR_getpid, __NR_getppid, __NR_kill, __NR_tgkill,
+        __NR_getuid, __NR_geteuid, __NR_getgid, __NR_getegid,
+        __NR_getresuid, __NR_getresgid,
+        __NR_setuid, __NR_setgid, __NR_setreuid, __NR_setregid,
+        __NR_setresuid, __NR_setresgid, __NR_setfsuid, __NR_setfsgid,
+        __NR_getgroups, __NR_setgroups, __NR_capget, __NR_capset,
+        __NR_uname, __NR_sethostname,
+        __NR_mount, __NR_umount2, __NR_chroot,
+        __NR_brk,
+        __NR_rt_sigaction, __NR_rt_sigprocmask,
+        __NR_clone, __NR_clone3, __NR_execve, __NR_execveat,
+        __NR_openat, __NR_faccessat, __NR_faccessat2,
+        __NR_newfstatat, __NR_fstat, __NR_statx, __NR_readlinkat,
+        __NR_mkdirat, __NR_unlinkat, __NR_symlinkat, __NR_linkat,
+        __NR_renameat, __NR_renameat2, __NR_fchmodat, __NR_fchmod,
+        __NR_fchownat, __NR_fchown,
+        __NR_utimensat, __NR_truncate, __NR_statfs, __NR_chdir, __NR_getcwd,
+        __NR_bind, __NR_connect, __NR_getsockname, __NR_sendto, __NR_recvfrom, __NR_sendmsg, __NR_recvmsg,
+        __NR_shmget, __NR_shmat, __NR_shmdt, __NR_shmctl,
+        __NR_prlimit64, __NR_seccomp,
+    };
+    const size_t n_trapped = sizeof(trapped_syscalls) / sizeof(trapped_syscalls[0]);
+
+    struct sock_filter f[256];
+    size_t idx = 0;
+
+    f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
+    f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_rt_sigreturn, 0, 1);
+    f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+
+    f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, instruction_pointer) + 4);
+    f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, hi32, 0, 4);
+    f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, instruction_pointer));
+    f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, lo32_start, 0, 2);
+    f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JGT | BPF_K, lo32_end, 1, 0);
+    f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+
+    f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
+    // Only trap clone() when CLONE_VFORK is set and CLONE_THREAD is NOT set!
+    // Multi-threaded pthread_create (CLONE_THREAD) MUST run natively in kernel so child_stack stays intact!
+    f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_clone, 0, 5);
+    f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0]));
+    f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, CLONE_THREAD, 2, 0);
+    f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, CLONE_VFORK, 0, 1);
+    f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP);
+    f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+
+    for (size_t i = 0; i < n_trapped; i++) {
+        if (trapped_syscalls[i] == __NR_clone) continue;
+        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, trapped_syscalls[i], 0, 1);
+        f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP);
+    }
+    if (g_upper_len > 0) {
+        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_getdents64, 0, 1);
+        f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP);
+        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_lseek, 0, 1);
+        f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP);
+        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_close, 0, 1);
+        f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP);
+    }
+
+    f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) return -1;
+    struct sock_fprog prog = { .len = (unsigned short)idx, .filter = f };
+    if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) != 0) return -1;
+    return 0;
+}
+

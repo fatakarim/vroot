@@ -1,0 +1,30 @@
+# Compiled binaries & build artifacts
+vroot
+probe_kernel
+*.o
+*.out
+
+# Python bytecode
+__pycache__/
+*.pyc
+*.pyo
+
+# Runtime OCI store, container data & logs
+oci-store/
+pgdata/
+rootfs/
+alpine.tar.gz
+*.log
+*.sock
+*.pid
+last_benchmark.json
+
+# Local desktop / experimental sandboxes
+brave-app/
+brave-profile/
+gui-app/
+demo-app/
+demo-web/
+launch-brave.sh
+stack.json
+.env

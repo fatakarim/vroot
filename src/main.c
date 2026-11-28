@@ -1,0 +1,283 @@
+#include "vroot.h"
+
+struct vkernel_state *g_vstate = NULL;
+struct vshm_attach g_shm_attaches[MAX_VSHM_ATTACH];
+volatile int g_shm_att_lock = 0;
+
+char g_rootfs[MAX_PATH];
+size_t g_rootfs_len = 0;
+char g_upper[MAX_PATH];
+size_t g_upper_len = 0;
+char g_sock_dir[128] = "/data/data/com.termux/files/usr/tmp";
+
+struct ovl_dir_slot g_ovl_dirs[MAX_OVL_DIRS];
+volatile int g_ovl_dir_active = 0;
+volatile int g_ovl_lock = 0;
+char g_current_exe[MAX_PATH] = "/bin/sh";
+
+uid_t g_virt_uid = 0, g_virt_euid = 0, g_virt_suid = 0;
+gid_t g_virt_gid = 0, g_virt_egid = 0, g_virt_sgid = 0;
+
+struct guest_map g_guest_maps[MAX_GUEST_MAPS];
+int g_guest_map_count = 0;
+
+uint8_t *g_altstack_mem = NULL;
+uint8_t *g_loader_stack_mem = NULL;
+
+char g_exec_host_path[MAX_PATH];
+char g_exec_guest_path[MAX_PATH];
+char *g_exec_argv[MAX_EXEC_ARGS];
+char *g_exec_envp[MAX_EXEC_ENVS];
+char g_exec_strbuf[EXEC_STRBUF_SZ];
+int g_exec_argc = 0;
+int g_exec_envc = 0;
+
+static char *find_in_path(const char *cmd, char *buf, size_t bufsz) {
+    if (strchr(cmd, '/')) {
+        snprintf(buf, bufsz, "%s", cmd);
+        return buf;
+    }
+    const char *path = getenv("PATH");
+    if (!path) path = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+    char copy[1024];
+    snprintf(copy, sizeof(copy), "%s", path);
+    char *save = NULL;
+    for (char *tok = strtok_r(copy, ":", &save); tok; tok = strtok_r(NULL, ":", &save)) {
+        char cand_guest[MAX_PATH], cand_host[MAX_PATH];
+        snprintf(cand_guest, sizeof(cand_guest), "%s/%s", tok, cmd);
+        if (resolve_path(AT_FDCWD, cand_guest, cand_host, sizeof(cand_host), NULL, 0, 1) == 0) {
+            struct stat st;
+            if (stat(cand_host, &st) == 0 && !S_ISDIR(st.st_mode)) {
+                snprintf(buf, bufsz, "%s", cand_guest);
+                return buf;
+            }
+        }
+    }
+    snprintf(buf, bufsz, "%s", cmd);
+    return buf;
+}
+
+int main(int argc, char **argv) {
+    const char *hostname = "vroot-android";
+    const char *workdir = "/";
+    const char *vnet_ip_str = NULL;
+    const char *upper_arg = NULL;
+    int inherit_env = 0;
+    int enable_pid1 = 0;
+    int debug = 0;
+    int trace = 0;
+    struct port_map pmaps[MAX_PORT_MAPS];
+    int pmap_count = 0;
+    struct bind_mount binds[MAX_BIND_MOUNTS];
+    int bind_count = 0;
+
+    int i = 1;
+    while (i < argc && argv[i][0] == '-') {
+        if (strcmp(argv[i], "--hostname") == 0 && i + 1 < argc) {
+            hostname = argv[++i];
+        } else if (strcmp(argv[i], "--workdir") == 0 && i + 1 < argc) {
+            workdir = argv[++i];
+        } else if (strcmp(argv[i], "--ip") == 0 && i + 1 < argc) {
+            vnet_ip_str = argv[++i];
+        } else if (strcmp(argv[i], "--upper") == 0 && i + 1 < argc) {
+            upper_arg = argv[++i];
+        } else if (strcmp(argv[i], "--inherit-env") == 0) {
+            inherit_env = 1;
+        } else if (strcmp(argv[i], "--pid1") == 0) {
+            enable_pid1 = 1;
+        } else if (strcmp(argv[i], "--debug") == 0) {
+            debug = 1;
+        } else if (strcmp(argv[i], "--trace") == 0) {
+            trace = 1;
+        } else if (strcmp(argv[i], "--map-port") == 0 && i + 1 < argc) {
+            // format: GUEST:HOST (e.g. 80:8080)
+            unsigned int gp = 0, hp = 0;
+            if (sscanf(argv[++i], "%u:%u", &gp, &hp) == 2 && pmap_count < MAX_PORT_MAPS) {
+                pmaps[pmap_count].guest_port = (uint16_t)gp;
+                pmaps[pmap_count].host_port = (uint16_t)hp;
+                pmap_count++;
+            }
+        } else if (strcmp(argv[i], "--bind") == 0 && i + 1 < argc) {
+            // format: HOST_PATH:GUEST_PATH
+            const char *spec = argv[++i];
+            const char *colon = strchr(spec, ':');
+            if (colon && bind_count < MAX_BIND_MOUNTS) {
+                char hraw[MAX_PATH], hreal[MAX_PATH];
+                size_t hl = (size_t)(colon - spec);
+                if (hl >= sizeof(hraw)) hl = sizeof(hraw) - 1;
+                memcpy(hraw, spec, hl);
+                hraw[hl] = '\0';
+                const char *gp = colon + 1;
+                if (realpath(hraw, hreal) && gp[0] == '/') {
+                    snprintf(binds[bind_count].host_prefix, sizeof(binds[bind_count].host_prefix), "%s", hreal);
+                    snprintf(binds[bind_count].guest_prefix, sizeof(binds[bind_count].guest_prefix), "%s", gp);
+                    size_t gl = strlen(binds[bind_count].guest_prefix);
+                    while (gl > 1 && binds[bind_count].guest_prefix[gl - 1] == '/') {
+                        binds[bind_count].guest_prefix[--gl] = '\0';
+                    }
+                    binds[bind_count].guest_len = gl;
+                    bind_count++;
+                    // Also alias /var/run/... <-> /run/... since Alpine/Debian symlink /var/run -> /run!
+                    if (strncmp(gp, "/var/run/", 9) == 0 && bind_count < MAX_BIND_MOUNTS) {
+                        snprintf(binds[bind_count].host_prefix, sizeof(binds[bind_count].host_prefix), "%s", hreal);
+                        snprintf(binds[bind_count].guest_prefix, sizeof(binds[bind_count].guest_prefix), "/run/%s", gp + 9);
+                        size_t al = strlen(binds[bind_count].guest_prefix);
+                        while (al > 1 && binds[bind_count].guest_prefix[al - 1] == '/') binds[bind_count].guest_prefix[--al] = '\0';
+                        binds[bind_count].guest_len = al;
+                        bind_count++;
+                    }
+                }
+            }
+        } else if (strcmp(argv[i], "--") == 0) {
+            i++;
+            break;
+        } else {
+            break;
+        }
+        i++;
+    }
+
+    if (i >= argc) {
+        fprintf(stderr, "Usage: %s [--hostname H] [--workdir W] [--upper DIR] [--map-port G:H] [--inherit-env] <rootfs> [cmd args...]\n", argv[0]);
+        return 1;
+    }
+
+    // Auto-detect writable temp dir for AF_UNIX short-path sockets (works on Termux AND standard ARM64 Linux!)
+    const char *env_tmp = getenv("TMPDIR");
+    if (env_tmp && env_tmp[0] == '/' && strlen(env_tmp) < 90) {
+        snprintf(g_sock_dir, sizeof(g_sock_dir), "%s", env_tmp);
+    } else if (access("/data/data/com.termux/files/usr/tmp", W_OK) == 0) {
+        snprintf(g_sock_dir, sizeof(g_sock_dir), "/data/data/com.termux/files/usr/tmp");
+    } else {
+        snprintf(g_sock_dir, sizeof(g_sock_dir), "/tmp");
+    }
+
+    if (!realpath(argv[i], g_rootfs)) {
+        perror("realpath(rootfs)");
+        return 1;
+    }
+    g_rootfs_len = strlen(g_rootfs);
+    while (g_rootfs_len > 1 && g_rootfs[g_rootfs_len - 1] == '/') {
+        g_rootfs[--g_rootfs_len] = '\0';
+    }
+    if (upper_arg) {
+        mkdir(upper_arg, 0755);
+        if (!realpath(upper_arg, g_upper)) {
+            perror("realpath(upper)");
+            return 1;
+        }
+        g_upper_len = strlen(g_upper);
+        while (g_upper_len > 1 && g_upper[g_upper_len - 1] == '/') {
+            g_upper[--g_upper_len] = '\0';
+        }
+    }
+    i++;
+
+    const char *raw_cmd = (i < argc) ? argv[i] : "/bin/sh";
+    char *default_argv[] = { "/bin/sh", NULL };
+    char **guest_argv = (i < argc) ? &argv[i] : default_argv;
+
+    char *default_envp[] = {
+        "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "HOME=/root",
+        "USER=root",
+        "LOGNAME=root",
+        "TERM=xterm-256color",
+        "PS1=root@vroot:\\w# ",
+        NULL
+    };
+    char **guest_envp = inherit_env ? environ : default_envp;
+
+    size_t vstate_sz = (sizeof(struct vkernel_state) + 4095) & ~(size_t)4095;
+    g_vstate = mmap(NULL, vstate_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    g_altstack_mem = mmap(NULL, ALTSTACK_SZ, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    g_loader_stack_mem = mmap(NULL, LOADER_STACK_SZ, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (g_vstate == MAP_FAILED || g_altstack_mem == MAP_FAILED || g_loader_stack_mem == MAP_FAILED) {
+        perror("mmap");
+        return 1;
+    }
+    snprintf(g_vstate->hostname, sizeof(g_vstate->hostname), "%s", hostname);
+    g_vstate->port_map_count = pmap_count;
+    for (int k = 0; k < pmap_count; k++) g_vstate->port_maps[k] = pmaps[k];
+    g_vstate->bind_count = bind_count;
+    for (int k = 0; k < bind_count; k++) g_vstate->binds[k] = binds[k];
+    if (vnet_ip_str) {
+        struct in_addr ina;
+        if (inet_pton(AF_INET, vnet_ip_str, &ina) == 1) g_vstate->vnet_ip = ina.s_addr;
+    }
+    if (enable_pid1) {
+        g_vstate->init_pid = getpid();
+        prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
+    }
+    g_vstate->debug = debug;
+    g_vstate->trace = trace;
+
+    // Keep sigaltstack disabled by default so every pthread runs SIGSYS on its own private stack (zero race!),
+    // while Go runtime's per-M gsignal stacks and CLONE_VFORK children still benefit from SA_ONSTACK!
+    {
+        stack_t ss = { .ss_sp = NULL, .ss_flags = SS_DISABLE, .ss_size = 0 };
+        (void)sigaltstack(&ss, NULL);
+    }
+
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = vroot_sigsys_handler;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    // Shield SIGSYS handler from async nested signals (SIGALRM/SIGCHLD/SIGUSR1) while SIGSYS is masked!
+    sigfillset(&sa.sa_mask);
+    sigdelset(&sa.sa_mask, SIGSEGV);
+    sigdelset(&sa.sa_mask, SIGBUS);
+    sigdelset(&sa.sa_mask, SIGTRAP);
+    sigdelset(&sa.sa_mask, SIGILL);
+    if (sigaction(SIGSYS, &sa, NULL) != 0) { perror("sigaction(SIGSYS)"); return 1; }
+    {
+        struct sigaction ksa;
+        memset(&ksa, 0, sizeof(ksa));
+        ksa.sa_handler = kill_sibling_thread_handler;
+        ksa.sa_flags = SA_RESTART;
+        sigemptyset(&ksa.sa_mask);
+        sigaction(VROOT_KILL_THREAD_SIG, &ksa, NULL);
+    }
+    if (debug) {
+        struct sigaction ssa;
+        memset(&ssa, 0, sizeof(ssa));
+        ssa.sa_sigaction = debug_segv_handler;
+        ssa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+        sigemptyset(&ssa.sa_mask);
+        sigaction(SIGSEGV, &ssa, NULL);
+        sigaction(SIGTRAP, &ssa, NULL);
+    }
+
+    // Set initial working directory inside rootfs (never mutating read-only lower when --upper is set!)
+    char host_wd[MAX_PATH], guest_wd[MAX_PATH];
+    if (resolve_path(AT_FDCWD, workdir, host_wd, sizeof(host_wd), guest_wd, sizeof(guest_wd), 1) == 0) {
+        struct stat wst;
+        if (stat(host_wd, &wst) != 0) {
+            if (g_upper_len > 0 && is_overlay_path(guest_wd)) {
+                ovl_join(g_upper, g_upper_len, guest_wd, host_wd, sizeof(host_wd));
+                ovl_mkdir_parents(host_wd);
+                mkdir(host_wd, 0755);
+            } else {
+                mkdir(host_wd, 0755);
+            }
+        }
+        if (chdir(host_wd) != 0) (void)chdir(g_upper_len > 0 ? g_upper : g_rootfs);
+    } else {
+        (void)chdir(g_upper_len > 0 ? g_upper : g_rootfs);
+    }
+
+    char resolved_cmd[MAX_PATH];
+    find_in_path(raw_cmd, resolved_cmd, sizeof(resolved_cmd));
+
+    if (stage_execve(resolved_cmd, guest_argv, guest_envp) != 0) {
+        fprintf(stderr, "vroot: cannot stage command: %s\n", resolved_cmd);
+        return 1;
+    }
+
+    if (install_vroot_seccomp() != 0) {
+        perror("install_vroot_seccomp");
+        return 1;
+    }
+
+    in_process_execve_trampoline();
+}

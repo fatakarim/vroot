@@ -1,0 +1,41 @@
+services:
+  db:
+    image: postgres:16-alpine
+    container_name: db
+    environment:
+      POSTGRES_USER: ${PG_USER:-postgres}
+      POSTGRES_PASSWORD: ${PG_PASS:-vrootpass}
+      POSTGRES_DB: ${PG_DB:-vrootdb}
+      PGDATA: /var/lib/postgresql/data
+    volumes:
+      - ./pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d vrootdb"]
+      interval: 1s
+      timeout: 5s
+      retries: 20
+
+  cache:
+    image: redis:alpine
+    container_name: cache
+    entrypoint: ""
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "-h", "cache", "ping"]
+      interval: 1s
+      timeout: 3s
+      retries: 10
+
+  web:
+    image: nginx:alpine
+    container_name: web
+    ports:
+      - "${WEB_PORT:-8080}:80"
+    depends_on:
+      db:
+        condition: service_healthy
+      cache:
+        condition: service_healthy
+    labels:
+      traefik.enable: "true"
+      traefik.http.routers.web.rule: "Host(`web.local`)"

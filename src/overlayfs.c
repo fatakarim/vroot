@@ -1,0 +1,682 @@
+#include "vroot.h"
+
+// --- Path Virtualization ---
+int is_host_passthrough(const char *guest_path) {
+    if (k_strcmp(guest_path, "/dev") == 0 || k_strncmp(guest_path, "/dev/", 5) == 0) {
+        if (k_strncmp(guest_path, "/dev/shm", 8) == 0) return 0;
+        if (k_strcmp(guest_path, "/dev/stdin") == 0) return 0;
+        if (k_strcmp(guest_path, "/dev/stdout") == 0) return 0;
+        if (k_strcmp(guest_path, "/dev/stderr") == 0) return 0;
+        if (k_strncmp(guest_path, "/dev/fd/", 8) == 0) return 0;
+        return 1;
+    }
+    if (k_strcmp(guest_path, "/proc") == 0 || k_strncmp(guest_path, "/proc/", 6) == 0) {
+        return 1;
+    }
+    if (k_strcmp(guest_path, "/sys") == 0 || k_strncmp(guest_path, "/sys/", 5) == 0) {
+        return 1;
+    }
+    return 0;
+}
+
+int host_to_guest(const char *host, char *guest, size_t gsz) {
+    // Reverse-map bind mounts first
+    if (g_vstate && g_vstate->bind_count > 0) {
+        for (int i = 0; i < g_vstate->bind_count; i++) {
+            size_t hl = k_strlen(g_vstate->binds[i].host_prefix);
+            if (hl > 0 && k_strncmp(host, g_vstate->binds[i].host_prefix, hl) == 0 &&
+                (host[hl] == '\0' || host[hl] == '/')) {
+                k_strlcpy(guest, g_vstate->binds[i].guest_prefix, gsz);
+                size_t gl = k_strlen(guest);
+                k_strlcpy(guest + gl, host + hl, gsz - gl);
+                return 1;
+            }
+        }
+    }
+    // Reverse-map OverlayFS upperdir
+    if (g_upper_len > 0 && k_strncmp(host, g_upper, g_upper_len) == 0 &&
+        (host[g_upper_len] == '\0' || host[g_upper_len] == '/')) {
+        if (host[g_upper_len] == '\0') k_strlcpy(guest, "/", gsz);
+        else k_strlcpy(guest, host + g_upper_len, gsz);
+        return 1;
+    }
+    if (k_strncmp(host, g_rootfs, g_rootfs_len) == 0 &&
+        (host[g_rootfs_len] == '\0' || host[g_rootfs_len] == '/')) {
+        if (host[g_rootfs_len] == '\0') k_strlcpy(guest, "/", gsz);
+        else k_strlcpy(guest, host + g_rootfs_len, gsz);
+        return 1;
+    }
+    k_strlcpy(guest, host, gsz);
+    return 0;
+}
+
+// --- True Userspace OverlayFS Helpers (Copy-on-Write + Whiteouts + Opaque Dirs) ---
+static uint64_t k_fnv1a(const char *s) {
+    uint64_t h = 1469598103934665603ULL;
+    for (size_t i = 0; s[i]; i++) h = (h ^ (uint8_t)s[i]) * 1099511628211ULL;
+    return h;
+}
+
+static int is_bind_mounted(const char *guest) {
+    if (!g_vstate || g_vstate->bind_count <= 0) return 0;
+    for (int i = 0; i < g_vstate->bind_count; i++) {
+        size_t bl = g_vstate->binds[i].guest_len;
+        if (bl > 0 && k_strncmp(guest, g_vstate->binds[i].guest_prefix, bl) == 0 &&
+            (guest[bl] == '\0' || guest[bl] == '/')) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int is_overlay_path(const char *guest) {
+    if (g_upper_len == 0 || !guest || guest[0] != '/') return 0;
+    if (is_host_passthrough(guest)) return 0;
+    if (k_strcmp(guest, "/dev/stdin") == 0 || k_strcmp(guest, "/dev/stdout") == 0 ||
+        k_strcmp(guest, "/dev/stderr") == 0 || k_strncmp(guest, "/dev/fd/", 8) == 0 ||
+        k_strncmp(guest, "/dev/shm", 8) == 0) return 0;
+    if (is_bind_mounted(guest)) return 0;
+    return 1;
+}
+
+void ovl_join(const char *base, size_t blen, const char *guest, char *out, size_t osz) {
+    if (blen >= osz) blen = osz - 1;
+    k_memcpy(out, base, blen);
+    if (k_strcmp(guest, "/") == 0) {
+        out[blen] = '\0';
+    } else {
+        k_strlcpy(out + blen, guest, osz - blen);
+    }
+}
+
+int ovl_lstat_exists(const char *hpath, struct stat *st_out) {
+    struct stat st;
+    if (svc4(__NR_newfstatat, AT_FDCWD, (long)hpath, (long)&st, AT_SYMLINK_NOFOLLOW) == 0) {
+        if (st_out) *st_out = st;
+        return 1;
+    }
+    return 0;
+}
+
+static void ovl_whiteout_path(const char *guest, char *wh_out, size_t osz) {
+    // /a/b/c -> <g_upper>/a/b/.wh.c
+    size_t gl = k_strlen(guest);
+    while (gl > 1 && guest[gl - 1] == '/') gl--;
+    size_t slash = gl;
+    while (slash > 0 && guest[slash - 1] != '/') slash--;
+    size_t bl = g_upper_len;
+    if (bl >= osz) bl = osz - 1;
+    k_memcpy(wh_out, g_upper, bl);
+    size_t pos = bl;
+    if (slash > 1) {
+        size_t plen = slash - 1; // up to before last '/'
+        if (pos + plen >= osz) plen = osz - 1 - pos;
+        k_memcpy(wh_out + pos, guest, plen);
+        pos += plen;
+    }
+    k_strlcpy(wh_out + pos, "/.wh.", osz - pos);
+    pos = k_strlen(wh_out);
+    size_t nlen = gl - slash;
+    if (pos + nlen >= osz) nlen = osz - 1 - pos;
+    k_memcpy(wh_out + pos, guest + slash, nlen);
+    wh_out[pos + nlen] = '\0';
+}
+
+int ovl_is_opaque_dir(const char *guest_dir) {
+    char opq[MAX_PATH];
+    ovl_join(g_upper, g_upper_len, guest_dir, opq, sizeof(opq));
+    size_t l = k_strlen(opq);
+    k_strlcpy(opq + l, "/.wh..wh..opq", sizeof(opq) - l);
+    return ovl_lstat_exists(opq, NULL);
+}
+
+int ovl_is_hidden_lower(const char *guest) {
+    // Returns 1 if `guest` or any ancestor is whited-out (or lives under an opaque upper dir while absent in upper)
+    if (k_strcmp(guest, "/") == 0) return 0;
+    char prefix[MAX_PATH], wh[MAX_PATH], up[MAX_PATH];
+    size_t gl = k_strlen(guest);
+    size_t pos = 1;
+    while (pos <= gl) {
+        if (pos == gl || guest[pos] == '/') {
+            size_t plen = pos;
+            if (plen >= sizeof(prefix)) plen = sizeof(prefix) - 1;
+            k_memcpy(prefix, guest, plen);
+            prefix[plen] = '\0';
+            ovl_whiteout_path(prefix, wh, sizeof(wh));
+            if (ovl_lstat_exists(wh, NULL)) return 1;
+            if (pos < gl && ovl_is_opaque_dir(prefix)) {
+                // Ancestor dir is opaque: only entries physically in upper exist!
+                ovl_join(g_upper, g_upper_len, guest, up, sizeof(up));
+                if (!ovl_lstat_exists(up, NULL)) return 1;
+            }
+        }
+        pos++;
+    }
+    return 0;
+}
+
+void ovl_mkdir_parents(const char *upper_path) {
+    char tmp[MAX_PATH];
+    k_strlcpy(tmp, upper_path, sizeof(tmp));
+    size_t len = k_strlen(tmp);
+    for (size_t i = g_upper_len + 1; i < len; i++) {
+        if (tmp[i] == '/') {
+            tmp[i] = '\0';
+            svc3(__NR_mkdirat, AT_FDCWD, (long)tmp, 0755);
+            tmp[i] = '/';
+        }
+    }
+}
+
+void ovl_clear_whiteout(const char *guest) {
+    if (k_strcmp(guest, "/") == 0) return;
+    char wh[MAX_PATH];
+    ovl_whiteout_path(guest, wh, sizeof(wh));
+    svc3(__NR_unlinkat, AT_FDCWD, (long)wh, 0);
+}
+
+void ovl_create_whiteout(const char *guest) {
+    if (k_strcmp(guest, "/") == 0) return;
+    char wh[MAX_PATH];
+    ovl_whiteout_path(guest, wh, sizeof(wh));
+    ovl_mkdir_parents(wh);
+    int fd = (int)svc4(__NR_openat, AT_FDCWD, (long)wh, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+    if (fd >= 0) svc1(__NR_close, fd);
+}
+
+static int ovl_copy_up_file_data(const char *lower, const char *upper, mode_t mode) {
+    int sfd = (int)svc4(__NR_openat, AT_FDCWD, (long)lower, O_RDONLY, 0);
+    if (sfd < 0) return sfd;
+    int dfd = (int)svc4(__NR_openat, AT_FDCWD, (long)upper, O_WRONLY | O_CREAT | O_TRUNC, (mode & 0777) | 0600);
+    if (dfd < 0) { svc1(__NR_close, sfd); return dfd; }
+    char buf[8192];
+    long nr_b, err = 0;
+    while ((nr_b = svc3(__NR_read, sfd, (long)buf, sizeof(buf))) > 0) {
+        long off = 0;
+        while (off < nr_b) {
+            long nw = svc3(__NR_write, dfd, (long)(buf + off), nr_b - off);
+            if (nw < 0) { err = nw; break; }
+            off += nw;
+        }
+        if (err < 0) break;
+    }
+    svc1(__NR_close, dfd);
+    svc1(__NR_close, sfd);
+    return (int)err;
+}
+
+int ovl_copy_up(const char *guest, int skip_file_contents) {
+    if (!is_overlay_path(guest)) return 0;
+    char up[MAX_PATH], lo[MAX_PATH];
+    ovl_join(g_upper, g_upper_len, guest, up, sizeof(up));
+    if (ovl_lstat_exists(up, NULL)) return 0;
+    if (ovl_is_hidden_lower(guest)) return -ENOENT;
+    ovl_join(g_rootfs, g_rootfs_len, guest, lo, sizeof(lo));
+    struct stat st;
+    if (!ovl_lstat_exists(lo, &st)) return -ENOENT;
+
+    ovl_mkdir_parents(up);
+    ovl_clear_whiteout(guest);
+    if (S_ISDIR(st.st_mode)) {
+        long r = svc3(__NR_mkdirat, AT_FDCWD, (long)up, (st.st_mode & 0777) | 0700);
+        return (r < 0 && r != -EEXIST) ? (int)r : 0;
+    }
+    if (S_ISLNK(st.st_mode)) {
+        char tgt[MAX_PATH];
+        long n = svc4(__NR_readlinkat, AT_FDCWD, (long)lo, (long)tgt, sizeof(tgt) - 1);
+        if (n < 0) return (int)n;
+        tgt[n] = '\0';
+        long r = svc3(__NR_symlinkat, (long)tgt, AT_FDCWD, (long)up);
+        return (r < 0 && r != -EEXIST) ? (int)r : 0;
+    }
+    if (S_ISREG(st.st_mode)) {
+        if (skip_file_contents) {
+            int fd = (int)svc4(__NR_openat, AT_FDCWD, (long)up, O_WRONLY | O_CREAT | O_TRUNC, (st.st_mode & 0777) | 0600);
+            if (fd < 0) return fd;
+            svc1(__NR_close, fd);
+            return 0;
+        }
+        return ovl_copy_up_file_data(lo, up, st.st_mode);
+    }
+    return 0;
+}
+
+static void ovl_dir_close_slot_locked(int fd) {
+    if (g_ovl_dir_active <= 0) return;
+    for (int i = 0; i < MAX_OVL_DIRS; i++) {
+        if (g_ovl_dirs[i].in_use && g_ovl_dirs[i].fd == fd) {
+            if (g_ovl_dirs[i].lower_fd >= 0) svc1(__NR_close, g_ovl_dirs[i].lower_fd);
+            g_ovl_dirs[i].in_use = 0;
+            g_ovl_dirs[i].fd = -1;
+            g_ovl_dirs[i].lower_fd = -1;
+            g_ovl_dir_active--;
+            break;
+        }
+    }
+}
+
+void ovl_dir_close_slot(int fd) {
+    if (__atomic_load_n(&g_ovl_dir_active, __ATOMIC_ACQUIRE) <= 0) return;
+    k_lock(&g_ovl_lock);
+    ovl_dir_close_slot_locked(fd);
+    k_unlock(&g_ovl_lock);
+}
+
+void ovl_dir_track(int fd, const char *guest) {
+    int opaque = ovl_is_opaque_dir(guest);
+    k_lock(&g_ovl_lock);
+    ovl_dir_close_slot_locked(fd);
+    for (int i = 0; i < MAX_OVL_DIRS; i++) {
+        if (!g_ovl_dirs[i].in_use) {
+            g_ovl_dirs[i].in_use = 1;
+            g_ovl_dirs[i].fd = fd;
+            g_ovl_dirs[i].lower_fd = -1;
+            g_ovl_dirs[i].phase = 0;
+            g_ovl_dirs[i].is_opaque = opaque;
+            k_strlcpy(g_ovl_dirs[i].guest_path, guest, sizeof(g_ovl_dirs[i].guest_path));
+            g_ovl_dirs[i].seen_count = 0;
+            g_ovl_dir_active++;
+            break;
+        }
+    }
+    k_unlock(&g_ovl_lock);
+}
+
+int ovl_seen_has(struct ovl_dir_slot *s, const char *name) {
+    uint64_t h = k_fnv1a(name);
+    for (int i = 0; i < s->seen_count; i++) {
+        if (s->seen_hashes[i] == h) return 1;
+    }
+    return 0;
+}
+
+void ovl_seen_add(struct ovl_dir_slot *s, const char *name) {
+    if (s->seen_count >= MAX_OVL_SEEN) return;
+    uint64_t h = k_fnv1a(name);
+    for (int i = 0; i < s->seen_count; i++) {
+        if (s->seen_hashes[i] == h) return;
+    }
+    s->seen_hashes[s->seen_count++] = h;
+}
+
+void ovl_mark_opaque(const char *guest_dir) {
+    char opq[MAX_PATH];
+    ovl_join(g_upper, g_upper_len, guest_dir, opq, sizeof(opq));
+    size_t l = k_strlen(opq);
+    k_strlcpy(opq + l, "/.wh..wh..opq", sizeof(opq) - l);
+    ovl_mkdir_parents(opq);
+    int fd = (int)svc4(__NR_openat, AT_FDCWD, (long)opq, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+    if (fd >= 0) svc1(__NR_close, fd);
+}
+
+int ovl_parent_exists(const char *guest) {
+    if (!guest || guest[0] != '/') return 0;
+    size_t gl = k_strlen(guest);
+    while (gl > 1 && guest[gl - 1] == '/') gl--;
+    size_t slash = gl;
+    while (slash > 0 && guest[slash - 1] != '/') slash--;
+    if (slash <= 1) return 1; // parent is "/"
+    char par[MAX_PATH], up[MAX_PATH], lo[MAX_PATH];
+    size_t plen = slash - 1;
+    if (plen >= sizeof(par)) plen = sizeof(par) - 1;
+    k_memcpy(par, guest, plen);
+    par[plen] = '\0';
+    struct stat st;
+    ovl_join(g_upper, g_upper_len, par, up, sizeof(up));
+    if (ovl_lstat_exists(up, &st)) return S_ISDIR(st.st_mode);
+    if (ovl_is_hidden_lower(par)) return 0;
+    ovl_join(g_rootfs, g_rootfs_len, par, lo, sizeof(lo));
+    if (ovl_lstat_exists(lo, &st)) return S_ISDIR(st.st_mode);
+    return 0;
+}
+
+int ovl_dir_is_empty(const char *guest_dir) {
+    char up[MAX_PATH], lo[MAX_PATH], buf[2048];
+    ovl_join(g_upper, g_upper_len, guest_dir, up, sizeof(up));
+    int ufd = (int)svc4(__NR_openat, AT_FDCWD, (long)up, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+    if (ufd >= 0) {
+        for (;;) {
+            long n = svc3(__NR_getdents64, ufd, (long)buf, sizeof(buf));
+            if (n <= 0) break;
+            long pos = 0;
+            while (pos < n) {
+                struct v_dirent64 *d = (struct v_dirent64 *)(buf + pos);
+                if (k_strcmp(d->d_name, ".") != 0 && k_strcmp(d->d_name, "..") != 0 &&
+                    k_strncmp(d->d_name, ".wh.", 4) != 0) {
+                    svc1(__NR_close, ufd);
+                    return 0;
+                }
+                pos += d->d_reclen;
+            }
+        }
+        svc1(__NR_close, ufd);
+    }
+    if (ovl_is_opaque_dir(guest_dir)) return 1;
+    ovl_join(g_rootfs, g_rootfs_len, guest_dir, lo, sizeof(lo));
+    int lfd = (int)svc4(__NR_openat, AT_FDCWD, (long)lo, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+    if (lfd >= 0) {
+        for (;;) {
+            long n = svc3(__NR_getdents64, lfd, (long)buf, sizeof(buf));
+            if (n <= 0) break;
+            long pos = 0;
+            while (pos < n) {
+                struct v_dirent64 *d = (struct v_dirent64 *)(buf + pos);
+                if (k_strcmp(d->d_name, ".") != 0 && k_strcmp(d->d_name, "..") != 0) {
+                    char child_g[MAX_PATH], wh[MAX_PATH];
+                    k_strlcpy(child_g, guest_dir, sizeof(child_g));
+                    size_t cl = k_strlen(child_g);
+                    if (cl > 1 && cl + 1 < sizeof(child_g)) { child_g[cl++] = '/'; child_g[cl] = '\0'; }
+                    k_strlcpy(child_g + cl, d->d_name, sizeof(child_g) - cl);
+                    ovl_whiteout_path(child_g, wh, sizeof(wh));
+                    if (!ovl_lstat_exists(wh, NULL)) {
+                        svc1(__NR_close, lfd);
+                        return 0;
+                    }
+                }
+                pos += d->d_reclen;
+            }
+        }
+        svc1(__NR_close, lfd);
+    }
+    return 1;
+}
+
+void ovl_rm_whiteouts_in_dir(const char *up_dir) {
+    int fd = (int)svc4(__NR_openat, AT_FDCWD, (long)up_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+    if (fd < 0) return;
+    char buf[2048];
+    for (;;) {
+        long n = svc3(__NR_getdents64, fd, (long)buf, sizeof(buf));
+        if (n <= 0) break;
+        long pos = 0;
+        while (pos < n) {
+            struct v_dirent64 *d = (struct v_dirent64 *)(buf + pos);
+            if (k_strncmp(d->d_name, ".wh.", 4) == 0) {
+                svc3(__NR_unlinkat, fd, (long)d->d_name, 0);
+            }
+            pos += d->d_reclen;
+        }
+    }
+    svc1(__NR_close, fd);
+}
+
+void ovl_copy_up_tree(const char *guest, int depth) {
+    if (depth > 16 || !is_overlay_path(guest)) return;
+    ovl_copy_up(guest, 0);
+    if (ovl_is_opaque_dir(guest)) return;
+    char lo[MAX_PATH];
+    ovl_join(g_rootfs, g_rootfs_len, guest, lo, sizeof(lo));
+    int lfd = (int)svc4(__NR_openat, AT_FDCWD, (long)lo, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+    if (lfd < 0) return;
+    char buf[2048];
+    for (;;) {
+        long n = svc3(__NR_getdents64, lfd, (long)buf, sizeof(buf));
+        if (n <= 0) break;
+        long pos = 0;
+        while (pos < n) {
+            struct v_dirent64 *d = (struct v_dirent64 *)(buf + pos);
+            if (k_strcmp(d->d_name, ".") != 0 && k_strcmp(d->d_name, "..") != 0) {
+                char child_g[MAX_PATH], child_lo[MAX_PATH];
+                k_strlcpy(child_g, guest, sizeof(child_g));
+                size_t cl = k_strlen(child_g);
+                if (cl > 1 && cl + 1 < sizeof(child_g)) { child_g[cl++] = '/'; child_g[cl] = '\0'; }
+                k_strlcpy(child_g + cl, d->d_name, sizeof(child_g) - cl);
+                if (!ovl_is_hidden_lower(child_g)) {
+                    struct stat cst;
+                    ovl_join(g_rootfs, g_rootfs_len, child_g, child_lo, sizeof(child_lo));
+                    if (ovl_lstat_exists(child_lo, &cst)) {
+                        if (S_ISDIR(cst.st_mode)) ovl_copy_up_tree(child_g, depth + 1);
+                        else ovl_copy_up(child_g, 0);
+                    }
+                }
+            }
+            pos += d->d_reclen;
+        }
+    }
+    svc1(__NR_close, lfd);
+}
+
+void guest_to_host(const char *guest, char *host, size_t hsz) {
+    if (k_strcmp(guest, "/proc/self/exe") == 0 || k_strcmp(guest, "/proc/thread-self/exe") == 0) {
+        guest_to_host(g_current_exe, host, hsz);
+        return;
+    }
+    if (k_strcmp(guest, "/dev/stdin") == 0)  { k_strlcpy(host, "/proc/self/fd/0", hsz); return; }
+    if (k_strcmp(guest, "/dev/stdout") == 0) { k_strlcpy(host, "/proc/self/fd/1", hsz); return; }
+    if (k_strcmp(guest, "/dev/stderr") == 0) { k_strlcpy(host, "/proc/self/fd/2", hsz); return; }
+    if (k_strncmp(guest, "/dev/fd/", 8) == 0) {
+        k_strlcpy(host, "/proc/self/fd/", hsz);
+        k_strlcpy(host + 14, guest + 8, hsz - 14);
+        return;
+    }
+    // Remap /proc/1/... to real init_pid when Virtual PID 1 is active!
+    if (g_vstate && g_vstate->init_pid > 0 &&
+        (k_strcmp(guest, "/proc/1") == 0 || k_strncmp(guest, "/proc/1/", 8) == 0)) {
+        char pidbuf[32];
+        k_utoa((unsigned long)g_vstate->init_pid, pidbuf);
+        k_strlcpy(host, "/proc/", hsz);
+        size_t pos = k_strlen(host);
+        k_strlcpy(host + pos, pidbuf, hsz - pos);
+        pos = k_strlen(host);
+        k_strlcpy(host + pos, guest + 7, hsz - pos);
+        return;
+    }
+    if (is_host_passthrough(guest)) {
+        k_strlcpy(host, guest, hsz);
+        return;
+    }
+    if (k_strncmp(guest, "/dev/shm", 8) == 0 && (guest[8] == '\0' || guest[8] == '/')) {
+        k_strlcpy(host, g_rootfs, hsz);
+        size_t pos = k_strlen(host);
+        k_strlcpy(host + pos, "/tmp", hsz - pos);
+        pos = k_strlen(host);
+        k_strlcpy(host + pos, guest + 8, hsz - pos);
+        return;
+    }
+    if (k_strcmp(guest, "/") == 0) {
+        if (g_upper_len > 0) {
+            k_strlcpy(host, g_upper, hsz);
+            return;
+        }
+        k_strlcpy(host, g_rootfs, hsz);
+        return;
+    }
+    // Check virtual bind mounts (longest-prefix match!)
+    if (g_vstate && g_vstate->bind_count > 0) {
+        int best = -1;
+        size_t best_len = 0;
+        for (int i = 0; i < g_vstate->bind_count; i++) {
+            size_t bl = g_vstate->binds[i].guest_len;
+            if (bl > best_len &&
+                k_strncmp(guest, g_vstate->binds[i].guest_prefix, bl) == 0 &&
+                (guest[bl] == '\0' || guest[bl] == '/')) {
+                best = i;
+                best_len = bl;
+            }
+        }
+        if (best >= 0) {
+            k_strlcpy(host, g_vstate->binds[best].host_prefix, hsz);
+            size_t hl = k_strlen(host);
+            k_strlcpy(host + hl, guest + best_len, hsz - hl);
+            return;
+        }
+    }
+    // True Userspace OverlayFS lookup: upperdir beats lowerdir; whiteouts hide lowerdir!
+    if (g_upper_len > 0) {
+        char up[MAX_PATH];
+        ovl_join(g_upper, g_upper_len, guest, up, sizeof(up));
+        if (ovl_lstat_exists(up, NULL) || ovl_is_hidden_lower(guest)) {
+            k_strlcpy(host, up, hsz);
+            return;
+        }
+    }
+    size_t rlen = g_rootfs_len;
+    if (rlen >= hsz) rlen = hsz - 1;
+    k_memcpy(host, g_rootfs, rlen);
+    k_strlcpy(host + rlen, guest, hsz - rlen);
+}
+
+int get_dirfd_guest_path(int dirfd, char *guest_dir, size_t gsz) {
+    char host_dir[MAX_PATH];
+    if (dirfd == AT_FDCWD) {
+        long r = svc2(__NR_getcwd, (long)host_dir, sizeof(host_dir));
+        if (r <= 0) { k_strlcpy(guest_dir, "/", gsz); return 0; }
+        host_to_guest(host_dir, guest_dir, gsz);
+        return 1;
+    }
+    char fdpath[64];
+    k_strlcpy(fdpath, "/proc/self/fd/", sizeof(fdpath));
+    k_utoa((unsigned long)dirfd, fdpath + k_strlen(fdpath));
+    long n = svc4(__NR_readlinkat, AT_FDCWD, (long)fdpath, (long)host_dir, sizeof(host_dir) - 1);
+    if (n <= 0) return 0;
+    host_dir[n] = '\0';
+    if (host_to_guest(host_dir, guest_dir, gsz)) return 1;
+    // Host passthrough dirs (/proc, /sys, /dev) are valid guest paths too (needed for fstatat(proc_fd, "self/task/")!)
+    if (is_host_passthrough(host_dir)) return 1;
+    return 0;
+}
+
+int resolve_path(int dirfd, const char *in_path, char *host_out, size_t host_sz,
+                        char *guest_out, size_t guest_sz, int follow_last) {
+    if (!in_path) return -EFAULT;
+    if (in_path[0] == '\0') return -ENOENT;
+
+    if (k_strncmp(in_path, g_rootfs, g_rootfs_len) == 0 &&
+        (in_path[g_rootfs_len] == '/' || in_path[g_rootfs_len] == '\0')) {
+        k_strlcpy(host_out, in_path, host_sz);
+        if (guest_out) host_to_guest(in_path, guest_out, guest_sz);
+        return 0;
+    }
+    if (g_upper_len > 0 && k_strncmp(in_path, g_upper, g_upper_len) == 0 &&
+        (in_path[g_upper_len] == '/' || in_path[g_upper_len] == '\0')) {
+        k_strlcpy(host_out, in_path, host_sz);
+        if (guest_out) host_to_guest(in_path, guest_out, guest_sz);
+        return 0;
+    }
+
+    if (in_path[0] == '/' && is_host_passthrough(in_path)) {
+        guest_to_host(in_path, host_out, host_sz);
+        if (guest_out) k_strlcpy(guest_out, in_path, guest_sz);
+        return 0;
+    }
+
+    char cur[MAX_PATH];
+    char rem[MAX_PATH];
+
+    if (in_path[0] == '/') {
+        cur[0] = '/'; cur[1] = '\0';
+        k_strlcpy(rem, in_path + 1, sizeof(rem));
+    } else {
+        if (!get_dirfd_guest_path(dirfd, cur, sizeof(cur))) {
+            k_strlcpy(host_out, in_path, host_sz);
+            if (guest_out) k_strlcpy(guest_out, in_path, guest_sz);
+            return 0;
+        }
+        k_strlcpy(rem, in_path, sizeof(rem));
+    }
+
+    int symlinks = 0;
+    while (rem[0] != '\0') {
+        size_t s = 0;
+        while (rem[s] == '/') s++;
+        if (rem[s] == '\0') break;
+
+        size_t e = s;
+        while (rem[e] && rem[e] != '/') e++;
+        char comp[256];
+        size_t clen = e - s;
+        if (clen >= sizeof(comp)) clen = sizeof(comp) - 1;
+        k_memcpy(comp, rem + s, clen);
+        comp[clen] = '\0';
+
+        char next_rem[MAX_PATH];
+        while (rem[e] == '/') e++;
+        int has_more = (rem[e] != '\0');
+        k_strlcpy(next_rem, rem + e, sizeof(next_rem));
+
+        if (k_strcmp(comp, ".") == 0) {
+            k_strlcpy(rem, next_rem, sizeof(rem));
+            continue;
+        }
+        if (k_strcmp(comp, "..") == 0) {
+            size_t cl = k_strlen(cur);
+            if (cl > 1) {
+                while (cl > 1 && cur[cl - 1] != '/') cl--;
+                if (cl > 1) cl--;
+                cur[cl] = '\0';
+            }
+            k_strlcpy(rem, next_rem, sizeof(rem));
+            continue;
+        }
+
+        char candidate[MAX_PATH];
+        size_t cl = k_strlen(cur);
+        k_strlcpy(candidate, cur, sizeof(candidate));
+        if (cl > 1 && cl + 1 < sizeof(candidate)) {
+            candidate[cl++] = '/';
+            candidate[cl] = '\0';
+        }
+        k_strlcpy(candidate + cl, comp, sizeof(candidate) - cl);
+
+        int should_follow = has_more || follow_last;
+        if (should_follow && !is_host_passthrough(candidate) &&
+            k_strcmp(candidate, "/dev/stdin") != 0 &&
+            k_strcmp(candidate, "/dev/stdout") != 0 &&
+            k_strcmp(candidate, "/dev/stderr") != 0 &&
+            k_strncmp(candidate, "/dev/fd/", 8) != 0) {
+            char cand_host[MAX_PATH];
+            guest_to_host(candidate, cand_host, sizeof(cand_host));
+            char linkbuf[MAX_PATH];
+            long n = svc4(__NR_readlinkat, AT_FDCWD, (long)cand_host, (long)linkbuf, sizeof(linkbuf) - 1);
+            if (n > 0) {
+                linkbuf[n] = '\0';
+                symlinks++;
+                if (symlinks > 40) return -ELOOP;
+
+                char combined[MAX_PATH];
+                if (linkbuf[0] == '/') {
+                    cur[0] = '/'; cur[1] = '\0';
+                    k_strlcpy(combined, linkbuf + 1, sizeof(combined));
+                } else {
+                    k_strlcpy(combined, linkbuf, sizeof(combined));
+                }
+                if (has_more) {
+                    size_t l = k_strlen(combined);
+                    if (l + 1 < sizeof(combined)) { combined[l++] = '/'; combined[l] = '\0'; }
+                    k_strlcpy(combined + l, next_rem, sizeof(combined) - l);
+                }
+                k_strlcpy(rem, combined, sizeof(rem));
+                continue;
+            }
+        }
+
+        k_strlcpy(cur, candidate, sizeof(cur));
+        k_strlcpy(rem, next_rem, sizeof(rem));
+    }
+
+    guest_to_host(cur, host_out, host_sz);
+    if (guest_out) k_strlcpy(guest_out, cur, guest_sz);
+    return 0;
+}
+
+// --- Short-path AF_UNIX socket hash (beats Linux 108-byte sun_path limit!) ---
+void remap_unix_path(const char *guest_path, char *out, size_t outsz) {
+    uint64_t h = 1469598103934665603ULL;
+    for (size_t i = 0; g_rootfs[i]; i++) h = (h ^ (uint8_t)g_rootfs[i]) * 1099511628211ULL;
+    h = (h ^ ':') * 1099511628211ULL;
+    for (size_t i = 0; guest_path[i]; i++) h = (h ^ (uint8_t)guest_path[i]) * 1099511628211ULL;
+
+    static const char hex[] = "0123456789abcdef";
+    char hbuf[17];
+    for (int i = 15; i >= 0; i--) { hbuf[i] = hex[h & 0xf]; h >>= 4; }
+    hbuf[16] = '\0';
+
+    k_strlcpy(out, g_sock_dir, outsz);
+    size_t pos = k_strlen(out);
+    k_strlcpy(out + pos, "/vr-", outsz - pos);
+    pos = k_strlen(out);
+    k_strlcpy(out + pos, hbuf, outsz - pos);
+    pos = k_strlen(out);
+    k_strlcpy(out + pos, ".sock", outsz - pos);
+}
+

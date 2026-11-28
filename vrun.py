@@ -1,0 +1,1983 @@
+#!/usr/bin/env python3
+"""
+vrun.py - Zero-dependency OCI Container Engine CLI on top of vroot!
+Supports: pull, images, run (-d, -p, -v, -e, --name, --ip), ps, logs, stop, rm.
+Runs real ARM64 Linux Docker Hub images natively without root, PRoot, or QEMU.
+"""
+import argparse
+import hashlib
+import json
+import os
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.request
+from pathlib import Path
+
+BASE_DIR = Path(__file__).resolve().parent
+VROOT_BIN = BASE_DIR / "vroot"
+STORE_DIR = BASE_DIR / "oci-store"
+BLOBS_DIR = STORE_DIR / "blobs"
+IMAGES_DIR = STORE_DIR / "images"
+CONTAINERS_DIR = STORE_DIR / "containers"
+SNAPSHOTS_DIR = STORE_DIR / "snapshots"
+
+
+def parse_image_ref(ref: str):
+    if ":" in ref.split("/")[-1]:
+        repo, tag = ref.rsplit(":", 1)
+    else:
+        repo, tag = ref, "latest"
+    if "/" not in repo:
+        repo = f"library/{repo}"
+    return repo, tag
+
+
+def http_json(url: str, headers=None):
+    req = urllib.request.Request(url, headers=headers or {})
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def get_token(repo: str) -> str:
+    url = f"https://auth.docker.io/token?service=registry.docker.io&scope=repository:{repo}:pull"
+    return http_json(url)["token"]
+
+
+def download_blob(repo: str, digest: str, token: str, dest: Path):
+    if dest.exists() and dest.stat().st_size > 0:
+        return
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_suffix(".tmp")
+    url = f"https://registry-1.docker.io/v2/{repo}/blobs/{digest}"
+    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
+    with urllib.request.urlopen(req, timeout=120) as resp, open(tmp, "wb") as f:
+        shutil.copyfileobj(resp, f, length=256 * 1024)
+    tmp.replace(dest)
+
+
+def image_key(repo: str, tag: str) -> str:
+    return f"{repo.replace('/', '_')}__{tag}"
+
+
+def extract_oci_layer(blob_path: Path, rootfs: Path):
+    with tarfile.open(blob_path, "r:*") as tf:
+        members = tf.getmembers()
+        for m in members:
+            rel = m.name.lstrip("./")
+            if not rel:
+                continue
+            parts = Path(rel).parts
+            name = parts[-1]
+            parent = rootfs.joinpath(*parts[:-1]) if len(parts) > 1 else rootfs
+            if name == ".wh..wh..opq":
+                if parent.exists() and parent.is_dir():
+                    for child in list(parent.iterdir()):
+                        if child.is_dir() and not child.is_symlink():
+                            shutil.rmtree(child, ignore_errors=True)
+                        else:
+                            child.unlink(missing_ok=True)
+            elif name.startswith(".wh."):
+                target = parent / name[4:]
+                if target.is_dir() and not target.is_symlink():
+                    shutil.rmtree(target, ignore_errors=True)
+                elif target.exists() or target.is_symlink():
+                    target.unlink(missing_ok=True)
+
+        for m in members:
+            rel = m.name.lstrip("./")
+            if not rel:
+                continue
+            name = Path(rel).name
+            if name.startswith(".wh."):
+                continue
+            if m.ischr() or m.isblk() or m.isfifo():
+                continue
+
+            dest = rootfs / rel
+            try:
+                dest.resolve(strict=False).relative_to(rootfs.resolve(strict=False))
+            except ValueError:
+                continue
+
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if m.isdir():
+                dest.mkdir(parents=True, exist_ok=True)
+                try:
+                    os.chmod(dest, (m.mode & 0o777) | 0o700)
+                except OSError:
+                    pass
+            elif m.issym():
+                if dest.exists() or dest.is_symlink():
+                    if dest.is_dir() and not dest.is_symlink():
+                        shutil.rmtree(dest, ignore_errors=True)
+                    else:
+                        dest.unlink(missing_ok=True)
+                os.symlink(m.linkname, dest)
+            elif m.islnk():
+                link_target = rootfs / m.linkname.lstrip("./")
+                if dest.exists() or dest.is_symlink():
+                    dest.unlink(missing_ok=True)
+                if link_target.is_symlink():
+                    os.symlink(os.readlink(link_target), dest)
+                elif link_target.exists():
+                    try:
+                        if hasattr(os, "link"):
+                            os.link(link_target, dest)
+                        else:
+                            shutil.copy2(link_target, dest)
+                    except OSError:
+                        shutil.copy2(link_target, dest)
+            elif m.isreg():
+                if dest.exists() or dest.is_symlink():
+                    if dest.is_dir() and not dest.is_symlink():
+                        shutil.rmtree(dest, ignore_errors=True)
+                    else:
+                        dest.unlink(missing_ok=True)
+                src = tf.extractfile(m)
+                if src is not None:
+                    with open(dest, "wb") as out:
+                        shutil.copyfileobj(src, out, length=128 * 1024)
+                    try:
+                        os.chmod(dest, (m.mode & 0o777) | 0o600)
+                    except OSError:
+                        pass
+
+
+def pull_image(ref: str):
+    repo, tag = parse_image_ref(ref)
+    key = image_key(repo, tag)
+    img_dir = IMAGES_DIR / key
+    meta_file = img_dir / "meta.json"
+    rootfs_dir = img_dir / "rootfs"
+
+    print(f"[vrun] Pulling {repo}:{tag} (linux/arm64)...")
+    token = get_token(repo)
+    accept = ", ".join([
+        "application/vnd.oci.image.index.v1+json",
+        "application/vnd.docker.distribution.manifest.list.v2+json",
+        "application/vnd.oci.image.manifest.v1+json",
+        "application/vnd.docker.distribution.manifest.v2+json",
+    ])
+    headers = {"Authorization": f"Bearer {token}", "Accept": accept}
+    manifest = http_json(f"https://registry-1.docker.io/v2/{repo}/manifests/{tag}", headers)
+
+    if "manifests" in manifest:
+        chosen = None
+        for m in manifest["manifests"]:
+            plat = m.get("platform", {})
+            if plat.get("os") == "linux" and plat.get("architecture") == "arm64":
+                chosen = m["digest"]
+                break
+        if not chosen:
+            raise RuntimeError(f"No linux/arm64 manifest found for {repo}:{tag}")
+        manifest = http_json(f"https://registry-1.docker.io/v2/{repo}/manifests/{chosen}", headers)
+
+    cfg_digest = manifest["config"]["digest"]
+    cfg_blob = BLOBS_DIR / cfg_digest.replace(":", "_")
+    download_blob(repo, cfg_digest, token, cfg_blob)
+    cfg = json.loads(cfg_blob.read_text(encoding="utf-8"))
+
+    layers = manifest.get("layers", [])
+    layer_paths = []
+    for idx, layer in enumerate(layers, 1):
+        d = layer["digest"]
+        sz_mb = layer.get("size", 0) / (1024 * 1024)
+        blob = BLOBS_DIR / d.replace(":", "_")
+        print(f"  layer {idx}/{len(layers)}: {d[:19]}... ({sz_mb:.2f} MB)")
+        download_blob(repo, d, token, blob)
+        layer_paths.append(blob)
+
+    if rootfs_dir.exists():
+        shutil.rmtree(rootfs_dir)
+    rootfs_dir.mkdir(parents=True, exist_ok=True)
+
+    print(f"[vrun] Extracting {len(layer_paths)} layers...")
+    for blob in layer_paths:
+        extract_oci_layer(blob, rootfs_dir)
+
+    for d in ("tmp", "etc", "root", "proc", "sys", "dev", "run"):
+        (rootfs_dir / d).mkdir(parents=True, exist_ok=True)
+
+    meta = {"ref": f"{repo}:{tag}", "config": cfg.get("config", {})}
+    meta_file.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    print(f"[vrun] Ready: {repo}:{tag}")
+    return img_dir, meta
+
+
+def pid_alive(pid: int) -> bool:
+    if not pid or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def alloc_vnet_ip(cname: str) -> str:
+    h = hashlib.sha256(cname.encode()).digest()
+    x = (h[0] % 250) + 1
+    y = (h[1] % 250) + 2
+    return f"127.10.{x}.{y}"
+
+
+def cmd_images():
+    if not IMAGES_DIR.exists():
+        print("(no images pulled yet)")
+        return
+    print(f"{'IMAGE':30s}  {'ENTRYPOINT / CMD'}")
+    for d in sorted(IMAGES_DIR.iterdir()):
+        mf = d / "meta.json"
+        if mf.exists():
+            m = json.loads(mf.read_text())
+            cfg = m.get("config", {})
+            ep = " ".join(cfg.get("Entrypoint") or [])
+            cm = " ".join(cfg.get("Cmd") or [])
+            print(f"{m['ref']:30s}  {(ep + ' ' + cm).strip()}")
+
+
+def cmd_ps():
+    CONTAINERS_DIR.mkdir(parents=True, exist_ok=True)
+    print(f"{'NAME':16s} {'IMAGE':24s} {'STATUS':10s} {'VNET IP':15s} {'PORTS':18s} {'PID'}")
+    found = False
+    for d in sorted(CONTAINERS_DIR.iterdir()):
+        sf = d / "state.json"
+        if not sf.exists():
+            continue
+        found = True
+        st = json.loads(sf.read_text())
+        alive = pid_alive(st.get("pid", 0))
+        status = "Up" if alive else "Exited"
+        if alive and st.get("health"):
+            status = f"Up ({st['health']})"
+        ports = ",".join(st.get("ports") or []) or "-"
+        print(f"{st['name']:16s} {st['image']:24s} {status:16s} {st.get('ip','-'):15s} {ports:18s} {st.get('pid', '-')}")
+    if not found:
+        print("(no containers)")
+
+
+def cmd_logs(args):
+    lf = CONTAINERS_DIR / args.name / "container.log"
+    if not lf.exists():
+        print(f"vrun: no logs for container '{args.name}'", file=sys.stderr)
+        sys.exit(1)
+    if args.follow:
+        with open(lf, "r", errors="replace") as f:
+            sys.stdout.write(f.read())
+            sys.stdout.flush()
+            try:
+                while True:
+                    line = f.readline()
+                    if line:
+                        sys.stdout.write(line)
+                        sys.stdout.flush()
+                    else:
+                        time.sleep(0.2)
+            except KeyboardInterrupt:
+                pass
+    else:
+        sys.stdout.write(lf.read_text(errors="replace"))
+
+
+def cmd_stop(args):
+    sf = CONTAINERS_DIR / args.name / "state.json"
+    if not sf.exists():
+        print(f"vrun: container '{args.name}' not found", file=sys.stderr)
+        sys.exit(1)
+    st = json.loads(sf.read_text())
+    st["stopped_by_user"] = True
+    sf.write_text(json.dumps(st, indent=2))
+    pid = st.get("pid", 0)
+    if pid_alive(pid):
+        try:
+            os.killpg(pid, signal.SIGTERM)
+        except OSError:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+        for _ in range(30):
+            if not pid_alive(pid):
+                break
+            time.sleep(0.1)
+        if pid_alive(pid):
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        print(f"Stopped {args.name} (pid {pid})")
+    else:
+        print(f"{args.name} is already stopped")
+
+
+def cmd_rm(args):
+    cdir = CONTAINERS_DIR / args.name
+    if not cdir.exists():
+        print(f"vrun: container '{args.name}' not found", file=sys.stderr)
+        sys.exit(1)
+    sf = cdir / "state.json"
+    if sf.exists():
+        st = json.loads(sf.read_text())
+        if pid_alive(st.get("pid", 0)):
+            if args.force:
+                cmd_stop(args)
+            else:
+                print(f"vrun: container '{args.name}' is still running (use -f or stop first)", file=sys.stderr)
+                sys.exit(1)
+    shutil.rmtree(cdir, ignore_errors=True)
+    print(f"Removed {args.name}")
+
+
+def cmd_prune(args):
+    """Reclaim disk space by removing OCI blob cache, exited containers, and optionally unused snapshots/images."""
+    freed = 0
+    if BLOBS_DIR.exists():
+        b_sz = dir_size_bytes(BLOBS_DIR)
+        shutil.rmtree(BLOBS_DIR, ignore_errors=True)
+        BLOBS_DIR.mkdir(parents=True, exist_ok=True)
+        freed += b_sz
+        if b_sz:
+            print(f"[vrun prune] Cleared OCI blob cache ({format_bytes(b_sz)})")
+
+    if CONTAINERS_DIR.exists():
+        for d in sorted(CONTAINERS_DIR.iterdir()):
+            sf = d / "state.json"
+            if not sf.exists():
+                continue
+            try:
+                st = json.loads(sf.read_text())
+            except Exception:
+                continue
+            if not pid_alive(st.get("pid", 0)):
+                csz = dir_size_bytes(d)
+                shutil.rmtree(d, ignore_errors=True)
+                freed += csz
+                print(f"[vrun prune] Removed stopped container '{d.name}' ({format_bytes(csz)})")
+
+    if args.snapshots and SNAPSHOTS_DIR.exists():
+        ssz = dir_size_bytes(SNAPSHOTS_DIR)
+        shutil.rmtree(SNAPSHOTS_DIR, ignore_errors=True)
+        SNAPSHOTS_DIR.mkdir(parents=True, exist_ok=True)
+        freed += ssz
+        if ssz:
+            print(f"[vrun prune] Cleared snapshots ({format_bytes(ssz)})")
+
+    print(f"[vrun prune] Total reclaimed: {format_bytes(freed)}")
+
+
+def cmd_start(args):
+    sf = CONTAINERS_DIR / args.name / "state.json"
+    if not sf.exists():
+        print(f"vrun: container '{args.name}' not found", file=sys.stderr)
+        sys.exit(1)
+    st = json.loads(sf.read_text())
+    if pid_alive(st.get("pid", 0)):
+        print(f"{args.name} is already running (pid {st['pid']})")
+        return
+    run_ns = argparse.Namespace(
+        image=st["image"],
+        name=st["name"],
+        ip=st.get("ip"),
+        publish=st.get("ports") or [],
+        volume=st.get("user_volumes") if "user_volumes" in st else (st.get("volumes") or []),
+        env=[f"{k}={v}" for k, v in (st.get("env") or {}).items()],
+        label=[f"{k}={v}" for k, v in (st.get("labels") or {}).items()],
+        workdir=st.get("workdir"),
+        entrypoint="",
+        cmd=st.get("cmd") or [],
+        detach=True,
+        debug=False,
+        trace=False,
+        cores=st.get("cores"),
+        restart=st.get("restart") or "no",
+        mem=st.get("mem_limit_mb") or 0,
+        extra_hosts=st.get("extra_hosts") or [],
+    )
+    cmd_run(run_ns)
+
+
+def parse_dockerfile_lines(text: str):
+    instructions = []
+    buf = ""
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not buf and (not line or line.startswith("#")):
+            continue
+        if line.endswith("\\"):
+            buf += line[:-1] + " "
+        else:
+            buf += line
+            full = buf.strip()
+            buf = ""
+            if full and not full.startswith("#"):
+                parts = full.split(None, 1)
+                op = parts[0].upper()
+                arg = parts[1].strip() if len(parts) > 1 else ""
+                instructions.append((op, arg))
+    return instructions
+
+
+def parse_json_or_shell(arg: str):
+    if arg.startswith("["):
+        return json.loads(arg)
+    return ["/bin/sh", "-c", arg]
+
+
+def copy_into_rootfs(src: Path, dst_rootfs: Path, dst_guest: str):
+    rel = dst_guest.lstrip("/")
+    dst = dst_rootfs / rel
+    if dst_guest.endswith("/") or (dst.exists() and dst.is_dir()):
+        dst.mkdir(parents=True, exist_ok=True)
+        target = dst / src.name
+    else:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        target = dst
+    if src.is_dir():
+        if target.exists() and not target.is_dir():
+            target.unlink()
+        shutil.copytree(src, target, symlinks=True, dirs_exist_ok=True)
+    else:
+        if target.exists() or target.is_symlink():
+            if target.is_dir() and not target.is_symlink():
+                shutil.rmtree(target)
+            else:
+                target.unlink()
+        shutil.copy2(src, target, follow_symlinks=False)
+
+
+def cmd_build(args):
+    ctx = Path(args.context).expanduser().resolve()
+    df = Path(args.file).expanduser().resolve() if args.file else (ctx / "Dockerfile")
+    if not df.exists():
+        print(f"vrun build: Dockerfile not found at {df}", file=sys.stderr)
+        sys.exit(1)
+
+    repo, tag = parse_image_ref(args.tag)
+    key = image_key(repo, tag)
+    instructions = parse_dockerfile_lines(df.read_text(encoding="utf-8"))
+    if not instructions or instructions[0][0] != "FROM":
+        print("vrun build: Dockerfile must start with FROM", file=sys.stderr)
+        sys.exit(1)
+
+    print(f"[vrun build] Building {repo}:{tag} from {df}")
+    build_tmp = Path(tempfile.mkdtemp(prefix="vrun-build-", dir=str(STORE_DIR)))
+    stages = {}
+    cur_rootfs = None
+    cur_cfg = {"Env": [], "Entrypoint": None, "Cmd": None, "WorkingDir": "/", "ExposedPorts": {}}
+    cur_env = {
+        "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "HOME": "/root",
+        "USER": "root",
+        "TERM": "xterm-256color",
+    }
+    stage_idx = 0
+
+    try:
+        for step_no, (op, arg) in enumerate(instructions, 1):
+            print(f"Step {step_no}/{len(instructions)} : {op} {arg}")
+            sys.stdout.flush()
+
+            if op == "FROM":
+                toks = arg.split()
+                base_ref = toks[0]
+                stage_name = toks[2] if len(toks) >= 3 and toks[1].upper() == "AS" else str(stage_idx)
+                stage_idx += 1
+
+                if base_ref in stages:
+                    src_rootfs = stages[base_ref]
+                    base_cfg = {}
+                else:
+                    brepo, btag = parse_image_ref(base_ref)
+                    bdir = IMAGES_DIR / image_key(brepo, btag)
+                    if not (bdir / "meta.json").exists():
+                        bdir, bmeta = pull_image(base_ref)
+                    else:
+                        bmeta = json.loads((bdir / "meta.json").read_text())
+                    src_rootfs = bdir / "rootfs"
+                    base_cfg = bmeta.get("config", {})
+
+                cur_rootfs = build_tmp / f"stage_{stage_idx}"
+                shutil.copytree(src_rootfs, cur_rootfs, symlinks=True)
+                stages[stage_name] = cur_rootfs
+                cur_cfg = {
+                    "Env": list(base_cfg.get("Env") or []),
+                    "Entrypoint": base_cfg.get("Entrypoint"),
+                    "Cmd": base_cfg.get("Cmd"),
+                    "WorkingDir": base_cfg.get("WorkingDir") or "/",
+                    "ExposedPorts": dict(base_cfg.get("ExposedPorts") or {}),
+                }
+                cur_env = {
+                    "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                    "HOME": "/root",
+                    "USER": "root",
+                    "TERM": "xterm-256color",
+                }
+                for kv in cur_cfg["Env"]:
+                    if "=" in kv:
+                        k, v = kv.split("=", 1)
+                        cur_env[k] = v
+
+            elif op == "WORKDIR":
+                wd = arg.strip()
+                if not wd.startswith("/"):
+                    wd = os.path.normpath(os.path.join(cur_cfg["WorkingDir"], wd))
+                cur_cfg["WorkingDir"] = wd
+                (cur_rootfs / wd.lstrip("/")).mkdir(parents=True, exist_ok=True)
+
+            elif op == "ENV":
+                toks = shlex.split(arg)
+                if len(toks) >= 2 and "=" not in toks[0]:
+                    k, v = toks[0], " ".join(toks[1:])
+                    cur_env[k] = v
+                else:
+                    for t in toks:
+                        if "=" in t:
+                            k, v = t.split("=", 1)
+                            cur_env[k] = v
+                cur_cfg["Env"] = [f"{k}={v}" for k, v in cur_env.items()]
+
+            elif op == "EXPOSE":
+                for p in arg.split():
+                    cur_cfg["ExposedPorts"][p if "/" in p else f"{p}/tcp"] = {}
+
+            elif op in ("COPY", "ADD"):
+                toks = shlex.split(arg)
+                from_stage = None
+                filtered = []
+                for t in toks:
+                    if t.startswith("--from="):
+                        from_stage = t.split("=", 1)[1]
+                    elif t.startswith("--"):
+                        continue
+                    else:
+                        filtered.append(t)
+                if len(filtered) < 2:
+                    raise RuntimeError(f"Invalid {op}: {arg}")
+                srcs, dst_guest = filtered[:-1], filtered[-1]
+                if not dst_guest.startswith("/"):
+                    dst_guest = os.path.normpath(os.path.join(cur_cfg["WorkingDir"], dst_guest))
+                src_base = stages[from_stage] if (from_stage and from_stage in stages) else ctx
+                for s in srcs:
+                    sp = (src_base / s.lstrip("/")) if from_stage else (src_base / s)
+                    if not sp.exists():
+                        raise RuntimeError(f"{op} source not found: {sp}")
+                    copy_into_rootfs(sp, cur_rootfs, dst_guest)
+
+            elif op == "RUN":
+                (cur_rootfs / "etc" / "resolv.conf").write_text("nameserver 8.8.8.8\nnameserver 1.1.1.1\n")
+                (cur_rootfs / "etc" / "hosts").write_text("127.0.0.1 localhost vroot-build\n::1 localhost\n")
+                run_cmd = parse_json_or_shell(arg)
+                vcmd = [
+                    str(VROOT_BIN),
+                    "--hostname", "vroot-build",
+                    "--workdir", cur_cfg["WorkingDir"],
+                    "--inherit-env",
+                    str(cur_rootfs),
+                ] + run_cmd
+                res = subprocess.run(vcmd, env=cur_env)
+                if res.returncode != 0:
+                    raise RuntimeError(f"RUN step failed with exit code {res.returncode}")
+
+            elif op == "ENTRYPOINT":
+                cur_cfg["Entrypoint"] = parse_json_or_shell(arg)
+
+            elif op == "CMD":
+                cur_cfg["Cmd"] = parse_json_or_shell(arg)
+
+        # Commit final stage into IMAGES_DIR
+        img_dir = IMAGES_DIR / key
+        if img_dir.exists():
+            shutil.rmtree(img_dir)
+        img_dir.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(cur_rootfs), str(img_dir / "rootfs"))
+        meta = {"ref": f"{repo}:{tag}", "config": cur_cfg, "built_locally": True}
+        (img_dir / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        print(f"[vrun build] Successfully built {repo}:{tag}!")
+    finally:
+        shutil.rmtree(build_tmp, ignore_errors=True)
+
+
+def cmd_exec(args):
+    sf = CONTAINERS_DIR / args.name / "state.json"
+    if not sf.exists():
+        print(f"vrun: container '{args.name}' not found", file=sys.stderr)
+        sys.exit(1)
+    st = json.loads(sf.read_text())
+    rootfs = st["rootfs"]
+    env = st.get("env") or {
+        "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "HOME": "/root",
+        "USER": "root",
+        "TERM": "xterm-256color",
+    }
+    vroot_cmd = [
+        str(VROOT_BIN),
+        "--hostname", st["name"],
+        "--workdir", args.workdir or st.get("workdir") or "/",
+        "--ip", st.get("ip") or alloc_vnet_ip(st["name"]),
+        "--inherit-env",
+    ]
+    upper = st.get("upper")
+    if upper and os.path.isdir(upper):
+        vroot_cmd.extend(["--upper", upper])
+    if args.debug:
+        vroot_cmd.append("--debug")
+    if getattr(args, "trace", False):
+        vroot_cmd.append("--trace")
+    for pm in st.get("ports") or []:
+        if ":" in pm:
+            hp, gp = pm.split(":", 1)
+            vroot_cmd.extend(["--map-port", f"{gp}:{hp}"])
+    for vol in st.get("volumes") or []:
+        if ":" in vol:
+            hp, gp = vol.split(":", 1)
+            hp_real = os.path.abspath(os.path.expanduser(hp))
+            vroot_cmd.extend(["--bind", f"{hp_real}:{gp}"])
+    vroot_cmd.append(rootfs)
+    vroot_cmd.extend(args.cmd if args.cmd else ["/bin/sh"])
+    os.execve(str(VROOT_BIN), vroot_cmd, env)
+
+
+def unix_sock_alive(path: Path) -> bool:
+    if not path.exists():
+        return False
+    import socket
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        s.settimeout(0.5)
+        s.connect(str(path))
+        s.close()
+        return True
+    except OSError:
+        s.close()
+        return False
+
+
+def cmd_x11(args):
+    tmpdir = Path(os.environ.get("TMPDIR", "/data/data/com.termux/files/usr/tmp"))
+    x11_pid_file = STORE_DIR / "termux-x11.pid"
+    disp_num = args.display.lstrip(":")
+    sock = tmpdir / ".X11-unix" / f"X{disp_num}"
+
+    if args.x11_action == "status":
+        alive = sock.exists()
+        print(f"[vrun x11] Display {args.display}: {'UP (' + str(sock) + ')' if alive else 'STOPPED'}")
+        return
+
+    if args.x11_action == "stop":
+        if x11_pid_file.exists():
+            try:
+                pid = int(x11_pid_file.read_text().strip())
+                os.killpg(pid, signal.SIGTERM)
+            except Exception:
+                pass
+            x11_pid_file.unlink(missing_ok=True)
+        subprocess.run(["pkill", "-f", "termux.x11"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(["pkill", "-x", "Xvnc"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(["pkill", "-f", "virgl_test_server"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(0.2)
+        if sock.exists():
+            sock.unlink(missing_ok=True)
+        vsock = tmpdir / ".virgl_test"
+        if vsock.exists():
+            vsock.unlink(missing_ok=True)
+        print("[vrun x11] Stopped X11 & VirGL GPU server.")
+        return
+
+    # Start VirGL Android Hardware GPU Server with --multi-clients (pinned to big cores if taskset available!)
+    vsock = tmpdir / ".virgl_test"
+    if shutil.which("virgl_test_server_android") and not unix_sock_alive(vsock):
+        vsock.unlink(missing_ok=True)
+        vlog = open(STORE_DIR / "virgl.log", "wb")
+        vcmd = ["virgl_test_server_android", "--multi-clients"]
+        if shutil.which("taskset"):
+            vcmd = ["taskset", "-c", "4-7"] + vcmd
+        subprocess.Popen(
+            vcmd,
+            stdin=subprocess.DEVNULL, stdout=vlog, stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        vlog.close()
+        for _ in range(20):
+            if vsock.exists():
+                break
+            time.sleep(0.1)
+        if vsock.exists():
+            print(f"[vrun x11] Hardware GPU VirGL server UP (--multi-clients, {vsock})")
+
+    # Start PulseAudio with anonymous local TCP/Unix access + AAudio sink (ignore failure if already running)
+    if shutil.which("pulseaudio"):
+        subprocess.run(
+            ["pulseaudio", "--start",
+             "--load=module-native-protocol-tcp auth-ip-acl=127.0.0.1 auth-anonymous=1",
+             "--exit-idle-time=-1"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+
+    if unix_sock_alive(sock):
+        print(f"[vrun x11] X11 display {args.display} already running ({sock})")
+        return
+    elif sock.exists():
+        sock.unlink(missing_ok=True)
+
+    # 1. Try native Termux:X11 first (if APK is installed, pinned to big cores 4-7)
+    started_mode = None
+    if shutil.which("termux-x11"):
+        log_path = STORE_DIR / "termux-x11.log"
+        log_f = open(log_path, "wb")
+        xcmd = ["termux-x11", args.display]
+        if shutil.which("taskset"):
+            xcmd = ["taskset", "-c", "4-7"] + xcmd
+        p = subprocess.Popen(
+            xcmd,
+            stdin=subprocess.DEVNULL, stdout=log_f, stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        log_f.close()
+        for _ in range(40):
+            if sock.exists():
+                x11_pid_file.write_text(str(p.pid))
+                started_mode = f"Termux:X11 (pid={p.pid}, socket={sock})"
+                break
+            if p.poll() is not None:
+                break
+            time.sleep(0.15)
+        if not started_mode and p.poll() is None:
+            try:
+                os.killpg(p.pid, signal.SIGTERM)
+            except OSError:
+                pass
+
+    # 2. Fallback to Xvnc (works even before Termux:X11 APK is installed, accessible via VNC :5900!)
+    if not started_mode and shutil.which("Xvnc"):
+        log_path = STORE_DIR / "xvnc.log"
+        log_f = open(log_path, "wb")
+        p = subprocess.Popen(
+            ["Xvnc", args.display, "-geometry", "1280x720", "-depth", "24",
+             "-SecurityTypes", "None", "-rfbport", str(5900 + int(disp_num))],
+            stdin=subprocess.DEVNULL, stdout=log_f, stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        log_f.close()
+        for _ in range(25):
+            if sock.exists():
+                x11_pid_file.write_text(str(p.pid))
+                started_mode = f"Xvnc (pid={p.pid}, socket={sock}, VNC=127.0.0.1:{5900 + int(disp_num)})"
+                break
+            if p.poll() is not None:
+                break
+            time.sleep(0.15)
+
+    if started_mode:
+        print(f"[vrun x11] Display {args.display} is UP via {started_mode}")
+    else:
+        print(f"[vrun x11] Failed to start X11 {args.display}. Install Termux:X11 APK or pkg install tigervnc.")
+
+
+def cmd_gpu(args):
+    """Run an X11/OpenGL app with bare-metal Adreno Turnip Vulkan + Zink Hardware Acceleration!"""
+    env = os.environ.copy()
+    env["DISPLAY"] = args.display
+    env["MESA_LOADER_DRIVER_OVERRIDE"] = "zink"
+    env["GALLIUM_DRIVER"] = "zink"
+    env["TU_DEBUG"] = "noconform"
+    env["vblank_mode"] = "0"
+    icd = "/data/data/com.termux/files/usr/share/vulkan/icd.d/freedreno_icd.aarch64.json"
+    if os.path.exists(icd):
+        env["VK_ICD_FILENAMES"] = icd
+    cmd = args.cmd if args.cmd else ["glxgears", "-info"]
+    os.execvpe(cmd[0], cmd, env)
+
+
+def cmd_desktop(args):
+    """Start/stop native Termux XFCE4 Desktop with Adreno Turnip+Zink Hardware GPU on Termux:X11!"""
+    desk_pid_file = STORE_DIR / "xfce4.pid"
+    if args.desktop_action == "stop":
+        if desk_pid_file.exists():
+            try:
+                os.killpg(int(desk_pid_file.read_text().strip()), signal.SIGTERM)
+            except Exception:
+                pass
+            desk_pid_file.unlink(missing_ok=True)
+        for pat in ("xfce4-session", "xfwm4", "xfce4-panel", "xfdesktop", "xfsettingsd", "thunar"):
+            subprocess.run(["pkill", "-x", pat], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        cmd_x11(argparse.Namespace(x11_action="stop", display=args.display))
+        print("[vrun desktop] Stopped XFCE4 Desktop.")
+        return
+
+    # Avoid conflict with termux-services tx11-xfce4 if present
+    if shutil.which("sv"):
+        subprocess.run(["sv", "down", "tx11-xfce4"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    cmd_x11(argparse.Namespace(x11_action="start", display=args.display))
+    if not shutil.which("startxfce4"):
+        print("[vrun desktop] Error: xfce4 belum terpasang (pkg install xfce4)", file=sys.stderr)
+        sys.exit(1)
+
+    env = os.environ.copy()
+    env["DISPLAY"] = args.display
+    env["PULSE_SERVER"] = "tcp:127.0.0.1:4713"
+    env["GTK_THEME"] = "Fluent-Dark"
+    env["MESA_LOADER_DRIVER_OVERRIDE"] = "zink"
+    env["GALLIUM_DRIVER"] = "zink"
+    env["TU_DEBUG"] = "noconform"
+    env["vblank_mode"] = "0"
+    icd = "/data/data/com.termux/files/usr/share/vulkan/icd.d/freedreno_icd.aarch64.json"
+    if os.path.exists(icd):
+        env["VK_ICD_FILENAMES"] = icd
+
+    log_f = open(STORE_DIR / "xfce4.log", "wb")
+    launch = ["dbus-launch", "--exit-with-session", "startxfce4"] if shutil.which("dbus-launch") else ["startxfce4"]
+    if shutil.which("taskset"):
+        launch = ["taskset", "-c", "4-7"] + launch
+    p = subprocess.Popen(
+        launch, env=env, stdin=subprocess.DEVNULL, stdout=log_f, stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+    log_f.close()
+    desk_pid_file.write_text(str(p.pid))
+    print(f"[vrun desktop] Native XFCE4 + Adreno Turnip GPU is UP (pid={p.pid}, display={args.display})!")
+    print("[vrun desktop] Buka aplikasi Termux:X11 di HP kamu!")
+
+
+def cmd_stack(args):
+    sfile = Path(args.file).expanduser()
+    if not sfile.exists():
+        print(f"vrun: stack file not found: {sfile}", file=sys.stderr)
+        sys.exit(1)
+    spec = json.loads(sfile.read_text(encoding="utf-8"))
+    services = spec.get("services", {})
+
+    if args.stack_action == "down":
+        for name in services:
+            if (CONTAINERS_DIR / name / "state.json").exists():
+                cmd_stop(argparse.Namespace(name=name))
+        return
+
+    # Pre-compute VNET IPs for all services so every container gets full internal /etc/hosts!
+    extra_hosts = []
+    svc_ips = {}
+    for name, scfg in services.items():
+        ip = scfg.get("ip") or alloc_vnet_ip(name)
+        svc_ips[name] = ip
+        extra_hosts.append(f"{ip} {name}")
+
+    for name, scfg in services.items():
+        # Stop previous instance if still running
+        if (CONTAINERS_DIR / name / "state.json").exists():
+            st = json.loads((CONTAINERS_DIR / name / "state.json").read_text())
+            if pid_alive(st.get("pid", 0)):
+                cmd_stop(argparse.Namespace(name=name))
+
+        run_ns = argparse.Namespace(
+            image=scfg["image"],
+            name=name,
+            ip=svc_ips[name],
+            publish=scfg.get("ports") or [],
+            volume=scfg.get("volumes") or [],
+            env=scfg.get("env") or [],
+            workdir=scfg.get("workdir"),
+            entrypoint=scfg.get("entrypoint"),
+            cmd=scfg.get("cmd") or [],
+            detach=True,
+            debug=args.debug,
+            extra_hosts=extra_hosts,
+        )
+        cmd_run(run_ns)
+    print(f"[vrun] Stack '{spec.get('name', sfile.stem)}' is UP ({len(services)} services)!")
+
+
+def prepare_container_overlay(cname: str, image_rootfs: Path, vnet_ip: str, extra_hosts=None):
+    """True Userspace OverlayFS upperdir + isolated ephemeral /tmp & /run binds (~1ms startup, zero rootfs copy!)."""
+    cdir = CONTAINERS_DIR / cname
+    upper = cdir / "upper"
+    rw = cdir / "rw"
+    binds = []
+
+    # 1. Per-container Copy-on-Write upperdir (only stores modified/created files + .wh.* whiteouts!)
+    etc_dir = upper / "etc"
+    etc_dir.mkdir(parents=True, exist_ok=True)
+    # If vroot-dns (vrootd) is active, use ONLY 127.0.0.1 (vroot-dns forwards external domains to 8.8.8.8/1.1.1.1!)
+    dns_active = unix_sock_alive(BASE_DIR / "vroot.sock")
+    if dns_active:
+        (etc_dir / "resolv.conf").write_text("nameserver 127.0.0.1\n")
+    else:
+        (etc_dir / "resolv.conf").write_text("nameserver 8.8.8.8\nnameserver 1.1.1.1\n")
+    hosts_lines = ["127.0.0.1 localhost", f"{vnet_ip} {cname}", "::1 localhost"]
+    for eh in extra_hosts or []:
+        if eh not in hosts_lines:
+            hosts_lines.append(eh)
+    (etc_dir / "hosts").write_text("\n".join(hosts_lines) + "\n")
+
+    # 2. Ephemeral per-container /tmp & /run (keeps sockets, PID files, vshm out of upperdir delta!)
+    for sub, gpath in (("tmp", "/tmp"), ("run", "/run")):
+        d = rw / sub
+        d.mkdir(parents=True, exist_ok=True)
+        binds.append(f"{d}:{gpath}")
+
+    return upper, binds
+
+
+def apply_upper_to_rootfs(upper_dir: Path, target_rootfs: Path):
+    """Apply an OverlayFS upperdir (including .wh.<name> whiteouts & .wh..wh..opq opaque dirs) onto a rootfs."""
+    for root, dirs, files in os.walk(upper_dir, topdown=True, followlinks=False):
+        rel = Path(root).relative_to(upper_dir)
+        dst_dir = target_rootfs / rel
+
+        # 1. Opaque directory marker wipes lower contents first
+        if ".wh..wh..opq" in files:
+            if dst_dir.exists() and dst_dir.is_dir():
+                for child in list(dst_dir.iterdir()):
+                    if child.is_dir() and not child.is_symlink():
+                        shutil.rmtree(child, ignore_errors=True)
+                    else:
+                        child.unlink(missing_ok=True)
+        dst_dir.mkdir(parents=True, exist_ok=True)
+
+        # 2. Apply single-entry whiteouts (.wh.<name>)
+        for f in files:
+            if f == ".wh..wh..opq":
+                continue
+            if f.startswith(".wh."):
+                victim = dst_dir / f[4:]
+                if victim.is_dir() and not victim.is_symlink():
+                    shutil.rmtree(victim, ignore_errors=True)
+                elif victim.exists() or victim.is_symlink():
+                    victim.unlink(missing_ok=True)
+
+        # 3. Preserve symlinked directories
+        keep_dirs = []
+        for d in dirs:
+            sp = Path(root) / d
+            dp = dst_dir / d
+            if sp.is_symlink():
+                if dp.is_dir() and not dp.is_symlink():
+                    shutil.rmtree(dp, ignore_errors=True)
+                elif dp.exists() or dp.is_symlink():
+                    dp.unlink(missing_ok=True)
+                os.symlink(os.readlink(sp), dp)
+            else:
+                if dp.exists() and (dp.is_symlink() or not dp.is_dir()):
+                    dp.unlink(missing_ok=True)
+                dp.mkdir(parents=True, exist_ok=True)
+                keep_dirs.append(d)
+        dirs[:] = keep_dirs
+
+        # 4. Copy regular files and symlinks (skip whiteout markers & special files)
+        for f in files:
+            if f.startswith(".wh."):
+                continue
+            sp = Path(root) / f
+            dp = dst_dir / f
+            if _is_special_file(sp):
+                continue
+            if dp.is_dir() and not dp.is_symlink():
+                shutil.rmtree(dp, ignore_errors=True)
+            elif dp.exists() or dp.is_symlink():
+                dp.unlink(missing_ok=True)
+            if sp.is_symlink():
+                os.symlink(os.readlink(sp), dp)
+            else:
+                try:
+                    shutil.copy2(sp, dp)
+                except OSError:
+                    pass
+
+
+def _is_special_file(path: Path) -> bool:
+    """Skip sockets, FIFOs, device nodes, and ephemeral vshm/pid files during snapshot/clone."""
+    import stat as _stat
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return True
+    mode = st.st_mode
+    if _stat.S_ISSOCK(mode) or _stat.S_ISFIFO(mode) or _stat.S_ISCHR(mode) or _stat.S_ISBLK(mode):
+        return True
+    name = path.name
+    if name.startswith(".vshm-") or name.startswith(".s.PGSQL.") or name.endswith(".pid") or name == "postmaster.pid":
+        return True
+    return False
+
+
+def safe_copytree(src: Path, dst: Path):
+    """Copy a directory tree preserving symlinks while skipping sockets/FIFOs/ephemeral runtime files."""
+    if dst.exists():
+        shutil.rmtree(dst, ignore_errors=True)
+    dst.mkdir(parents=True, exist_ok=True)
+    for root, dirs, files in os.walk(src, followlinks=False):
+        rel = Path(root).relative_to(src)
+        target_dir = dst / rel
+        target_dir.mkdir(parents=True, exist_ok=True)
+        # Preserve symlinked directories
+        keep_dirs = []
+        for d in dirs:
+            sp = Path(root) / d
+            dp = target_dir / d
+            if sp.is_symlink():
+                if dp.exists() or dp.is_symlink():
+                    dp.unlink(missing_ok=True)
+                os.symlink(os.readlink(sp), dp)
+            else:
+                keep_dirs.append(d)
+        dirs[:] = keep_dirs
+        for f in files:
+            sp = Path(root) / f
+            dp = target_dir / f
+            if _is_special_file(sp):
+                continue
+            if sp.is_symlink():
+                if dp.exists() or dp.is_symlink():
+                    dp.unlink(missing_ok=True)
+                os.symlink(os.readlink(sp), dp)
+            else:
+                try:
+                    shutil.copy2(sp, dp)
+                except OSError:
+                    pass
+
+
+def dir_size_bytes(path: Path) -> int:
+    total = 0
+    if not path.exists():
+        return 0
+    for root, _dirs, files in os.walk(path, followlinks=False):
+        for f in files:
+            try:
+                total += os.lstat(Path(root) / f).st_size
+            except OSError:
+                pass
+    return total
+
+
+def format_bytes(n: int) -> str:
+    if n < 1024:
+        return f"{n} B"
+    if n < 1024 * 1024:
+        return f"{n / 1024:.1f} KB"
+    return f"{n / (1024 * 1024):.2f} MB"
+
+
+def cmd_snapshot(args):
+    SNAPSHOTS_DIR.mkdir(parents=True, exist_ok=True)
+    act = args.snap_action
+
+    if act in ("list", "ls"):
+        snaps = []
+        for d in sorted(SNAPSHOTS_DIR.iterdir()):
+            mf = d / "snap.json"
+            if not mf.exists():
+                continue
+            try:
+                meta = json.loads(mf.read_text())
+            except Exception:
+                continue
+            if args.container and meta.get("container") != args.container:
+                continue
+            snaps.append(meta)
+        if not snaps:
+            print("(no snapshots)")
+            return
+        print(f"{'SNAPSHOT':24s} {'CONTAINER':14s} {'IMAGE':22s} {'SIZE':10s} {'CREATED':19s} {'NOTE'}")
+        for m in snaps:
+            ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(m.get("created_at", 0)))
+            sz = format_bytes(m.get("size_bytes", 0))
+            print(f"{m['id']:24s} {m['container']:14s} {m.get('image','-'):22s} {sz:10s} {ts:19s} {m.get('note','')}")
+        return
+
+    if act in ("rm", "delete"):
+        sid = args.container  # positional slot 1 holds snap_id for rm
+        if not sid:
+            print("vrun snapshot rm: snapshot name required", file=sys.stderr)
+            sys.exit(1)
+        sdir = SNAPSHOTS_DIR / sid
+        if not sdir.exists():
+            print(f"vrun snapshot: '{sid}' not found", file=sys.stderr)
+            sys.exit(1)
+        shutil.rmtree(sdir, ignore_errors=True)
+        print(f"[vrun snapshot] Deleted snapshot '{sid}'")
+        return
+
+    if act == "create":
+        cname = args.container
+        if not cname:
+            print("vrun snapshot create: container name required", file=sys.stderr)
+            sys.exit(1)
+        cdir = CONTAINERS_DIR / cname
+        sf = cdir / "state.json"
+        if not sf.exists():
+            print(f"vrun snapshot: container '{cname}' not found", file=sys.stderr)
+            sys.exit(1)
+        t0 = time.monotonic()
+        st = json.loads(sf.read_text())
+        snap_id = args.name or f"{cname}-{time.strftime('%Y%m%d-%H%M%S')}"
+        sdir = SNAPSHOTS_DIR / snap_id
+        if sdir.exists():
+            shutil.rmtree(sdir, ignore_errors=True)
+        sdir.mkdir(parents=True, exist_ok=True)
+
+        # Save state.json + OverlayFS upper/ delta + container rw/
+        shutil.copy2(sf, sdir / "state.json")
+        if (cdir / "upper").exists():
+            safe_copytree(cdir / "upper", sdir / "upper")
+        if (cdir / "rw").exists():
+            safe_copytree(cdir / "rw", sdir / "rw")
+
+        # Save directory bind volumes unless --no-volumes
+        backed_vols = []
+        if not args.no_volumes:
+            for idx, vol in enumerate(st.get("user_volumes") or []):
+                if ":" not in vol:
+                    continue
+                hp_raw, gp = vol.split(":", 1)
+                hp = Path(os.path.abspath(os.path.expanduser(hp_raw)))
+                if hp.is_dir() and not _is_special_file(hp):
+                    vdest = sdir / "vols" / f"vol_{idx}"
+                    safe_copytree(hp, vdest)
+                    backed_vols.append({"idx": idx, "host_path": str(hp), "guest_path": gp})
+
+        sz = dir_size_bytes(sdir)
+        meta = {
+            "id": snap_id,
+            "container": cname,
+            "image": st.get("image", ""),
+            "created_at": time.time(),
+            "was_running": pid_alive(st.get("pid", 0)),
+            "volumes": backed_vols,
+            "size_bytes": sz,
+            "note": args.message or "",
+        }
+        (sdir / "snap.json").write_text(json.dumps(meta, indent=2))
+        dt_ms = (time.monotonic() - t0) * 1000
+        print(f"[vrun snapshot] Created '{snap_id}' from '{cname}' ({format_bytes(sz)}, {len(backed_vols)} vol(s)) in {dt_ms:.1f} ms!")
+        return
+
+    if act == "restore":
+        cname = args.container
+        snap_id = args.name
+        if not cname or not snap_id:
+            print("Usage: vrun snapshot restore <container> <snapshot_name> [--start]", file=sys.stderr)
+            sys.exit(1)
+        sdir = SNAPSHOTS_DIR / snap_id
+        mf = sdir / "snap.json"
+        if not mf.exists():
+            print(f"vrun snapshot: '{snap_id}' not found", file=sys.stderr)
+            sys.exit(1)
+        t0 = time.monotonic()
+        meta = json.loads(mf.read_text())
+        cdir = CONTAINERS_DIR / cname
+        was_running = False
+        if (cdir / "state.json").exists():
+            cur_st = json.loads((cdir / "state.json").read_text())
+            if pid_alive(cur_st.get("pid", 0)):
+                was_running = True
+                cmd_stop(argparse.Namespace(name=cname))
+
+        cdir.mkdir(parents=True, exist_ok=True)
+        # Restore state.json (preserve target container name & VNET IP if restoring to same/new name)
+        snap_st = json.loads((sdir / "state.json").read_text())
+        snap_st["name"] = cname
+        snap_st["pid"] = 0
+        if cname != meta.get("container"):
+            snap_st["ip"] = alloc_vnet_ip(cname)
+        (cdir / "state.json").write_text(json.dumps(snap_st, indent=2))
+
+        # Restore OverlayFS upper/ delta & rw/
+        if (sdir / "upper").exists():
+            safe_copytree(sdir / "upper", cdir / "upper")
+            snap_st["upper"] = str(cdir / "upper")
+        elif (cdir / "upper").exists():
+            shutil.rmtree(cdir / "upper", ignore_errors=True)
+        if (sdir / "rw").exists():
+            safe_copytree(sdir / "rw", cdir / "rw")
+
+        # Restore backed-up volumes (in-place if same container, isolated if restoring to a new container name)
+        restored_vols = 0
+        same_target = (cname == meta.get("container"))
+        updated_user_vols = list(snap_st.get("user_volumes") or [])
+        for vinfo in meta.get("volumes") or []:
+            vsrc = sdir / "vols" / f"vol_{vinfo['idx']}"
+            if vsrc.exists():
+                if same_target:
+                    hp = Path(vinfo["host_path"])
+                    safe_copytree(vsrc, hp)
+                else:
+                    hp = cdir / "vols" / f"vol_{vinfo['idx']}"
+                    safe_copytree(vsrc, hp)
+                    if vinfo["idx"] < len(updated_user_vols):
+                        updated_user_vols[vinfo["idx"]] = f"{hp}:{vinfo['guest_path']}"
+                restored_vols += 1
+        if not same_target:
+            snap_st["user_volumes"] = updated_user_vols
+            snap_st["volumes"] = updated_user_vols
+            (cdir / "state.json").write_text(json.dumps(snap_st, indent=2))
+
+        dt_ms = (time.monotonic() - t0) * 1000
+        print(f"[vrun snapshot] Restored '{cname}' <- '{snap_id}' ({restored_vols} vol(s)) in {dt_ms:.1f} ms!")
+        if args.start or was_running:
+            cmd_start(argparse.Namespace(name=cname))
+        return
+
+
+def cmd_clone(args):
+    src_name = args.source
+    dst_name = args.target
+    src_dir = CONTAINERS_DIR / src_name
+    src_sf = src_dir / "state.json"
+    if not src_sf.exists():
+        print(f"vrun clone: source container '{src_name}' not found", file=sys.stderr)
+        sys.exit(1)
+    dst_dir = CONTAINERS_DIR / dst_name
+    if (dst_dir / "state.json").exists():
+        dst_st_old = json.loads((dst_dir / "state.json").read_text())
+        if pid_alive(dst_st_old.get("pid", 0)):
+            print(f"vrun clone: target '{dst_name}' is already running (stop or rm it first)", file=sys.stderr)
+            sys.exit(1)
+
+    t0 = time.monotonic()
+    st = json.loads(src_sf.read_text())
+    dst_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Clone OverlayFS upper/ delta & rw/
+    if (src_dir / "upper").exists():
+        safe_copytree(src_dir / "upper", dst_dir / "upper")
+    if (src_dir / "rw").exists():
+        safe_copytree(src_dir / "rw", dst_dir / "rw")
+
+    # 2. Clone directory volumes into private dst_dir/vols/ so clone is 100% isolated from source!
+    new_user_vols = []
+    cloned_vol_count = 0
+    for idx, vol in enumerate(st.get("user_volumes") or []):
+        if ":" not in vol:
+            new_user_vols.append(vol)
+            continue
+        hp_raw, gp = vol.split(":", 1)
+        hp = Path(os.path.abspath(os.path.expanduser(hp_raw)))
+        if hp.is_dir() and not _is_special_file(hp):
+            vdest = dst_dir / "vols" / f"vol_{idx}"
+            safe_copytree(hp, vdest)
+            new_user_vols.append(f"{vdest}:{gp}")
+            cloned_vol_count += 1
+        else:
+            new_user_vols.append(vol)
+
+    # 3. Assign fresh VNET IP & optional new port mappings
+    new_ip = args.ip or alloc_vnet_ip(dst_name)
+    new_ports = args.publish if args.publish is not None else []
+    new_st = dict(st)
+    new_st["name"] = dst_name
+    new_st["pid"] = 0
+    new_st["ip"] = new_ip
+    new_st["upper"] = str(dst_dir / "upper")
+    new_st["ports"] = new_ports
+    new_st["user_volumes"] = new_user_vols
+    new_st["volumes"] = new_user_vols
+    new_st["cloned_from"] = src_name
+    new_st["started_at"] = time.time()
+    new_st.pop("health", None)
+    (dst_dir / "state.json").write_text(json.dumps(new_st, indent=2))
+
+    dt_ms = (time.monotonic() - t0) * 1000
+    print(f"[vrun clone] Cloned '{src_name}' -> '{dst_name}' (ip={new_ip}, {cloned_vol_count} isolated vol(s)) in {dt_ms:.1f} ms!")
+    if args.start:
+        cmd_start(argparse.Namespace(name=dst_name))
+    else:
+        print(f"[vrun clone] Start anytime with: vrun start {dst_name}")
+
+
+def cmd_commit(args):
+    cname = args.container
+    cdir = CONTAINERS_DIR / cname
+    sf = cdir / "state.json"
+    if not sf.exists():
+        print(f"vrun commit: container '{cname}' not found", file=sys.stderr)
+        sys.exit(1)
+
+    t0 = time.monotonic()
+    st = json.loads(sf.read_text())
+    src_rootfs = Path(st["rootfs"])
+    if not src_rootfs.exists():
+        print(f"vrun commit: base rootfs not found at {src_rootfs}", file=sys.stderr)
+        sys.exit(1)
+
+    repo, tag = parse_image_ref(args.image)
+    key = image_key(repo, tag)
+    img_dir = IMAGES_DIR / key
+    tmp_dir = Path(tempfile.mkdtemp(prefix="vrun-commit-", dir=str(STORE_DIR)))
+    try:
+        new_rootfs = tmp_dir / "rootfs"
+        shutil.copytree(src_rootfs, new_rootfs, symlinks=True)
+
+        # Merge True OverlayFS upper/ delta (including .wh.* whiteouts & opaque dirs) into new OCI image!
+        upper = cdir / "upper"
+        if upper.exists():
+            apply_upper_to_rootfs(upper, new_rootfs)
+        # Backwards-compat: also merge legacy rw/ dirs if present
+        rw = cdir / "rw"
+        for sub, gpath in (("etc", "etc"), ("root", "root"), ("var_cache", "var/cache")):
+            s = rw / sub
+            if s.exists():
+                safe_copytree(s, new_rootfs / gpath)
+
+        # Merge directory volumes into image if --include-volumes is set
+        if args.include_volumes:
+            for vol in st.get("user_volumes") or []:
+                if ":" not in vol:
+                    continue
+                hp_raw, gp = vol.split(":", 1)
+                hp = Path(os.path.abspath(os.path.expanduser(hp_raw)))
+                if hp.is_dir() and gp.startswith("/") and gp != "/":
+                    safe_copytree(hp, new_rootfs / gp.lstrip("/"))
+
+        # Load base meta config and overlay container env/workdir/cmd
+        base_meta_file = src_rootfs.parent / "meta.json"
+        base_cfg = {}
+        if base_meta_file.exists():
+            base_cfg = json.loads(base_meta_file.read_text()).get("config", {})
+        new_cfg = dict(base_cfg)
+        if st.get("workdir"):
+            new_cfg["WorkingDir"] = st["workdir"]
+        if st.get("env"):
+            new_cfg["Env"] = [f"{k}={v}" for k, v in st["env"].items()]
+        if args.cmd:
+            new_cfg["Entrypoint"] = None
+            new_cfg["Cmd"] = args.cmd
+
+        if img_dir.exists():
+            shutil.rmtree(img_dir)
+        img_dir.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(new_rootfs), str(img_dir / "rootfs"))
+        meta = {
+            "ref": f"{repo}:{tag}",
+            "config": new_cfg,
+            "built_locally": True,
+            "committed_from": cname,
+            "committed_at": time.time(),
+        }
+        (img_dir / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        dt_ms = (time.monotonic() - t0) * 1000
+        print(f"[vrun commit] Committed container '{cname}' -> image '{repo}:{tag}' in {dt_ms:.1f} ms!")
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def parse_cpuset(spec: str):
+    """Parse CPU affinity spec like '0-3', '4-7', or '0,2,4-5' into a set of ints."""
+    cpus = set()
+    for part in spec.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            lo, hi = part.split("-", 1)
+            cpus.update(range(int(lo), int(hi) + 1))
+        else:
+            cpus.add(int(part))
+    return cpus
+
+
+def collect_container_proc_stats(root_pid: int):
+    """Aggregate RSS (KB), CPU jiffies, process count, and thread count for container process group/tree."""
+    if not pid_alive(root_pid):
+        return None
+    pids = set()
+    try:
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            p = int(entry)
+            try:
+                stat_txt = Path(f"/proc/{p}/stat").read_text()
+                rparen = stat_txt.rfind(")")
+                fields = stat_txt[rparen + 2:].split()
+                ppid = int(fields[1])
+                pgrp = int(fields[2])
+                if p == root_pid or pgrp == root_pid or ppid == root_pid:
+                    pids.add(p)
+            except OSError:
+                continue
+    except OSError:
+        pids.add(root_pid)
+    if not pids:
+        pids.add(root_pid)
+
+    rss_kb = 0
+    jiffies = 0
+    threads = 0
+    for p in pids:
+        try:
+            stat_txt = Path(f"/proc/{p}/stat").read_text()
+            rparen = stat_txt.rfind(")")
+            fields = stat_txt[rparen + 2:].split()
+            jiffies += int(fields[11]) + int(fields[12])  # utime + stime
+            threads += int(fields[17])
+        except Exception:
+            pass
+        try:
+            for line in Path(f"/proc/{p}/status").read_text().splitlines():
+                if line.startswith("VmRSS:"):
+                    rss_kb += int(line.split()[1])
+                    break
+        except Exception:
+            pass
+    return {"procs": len(pids), "threads": threads, "rss_kb": rss_kb, "jiffies": jiffies}
+
+
+def cmd_top(args):
+    """Show live CPU%, RSS RAM, threads, CPU affinity, and OverlayFS delta of running containers."""
+    CONTAINERS_DIR.mkdir(parents=True, exist_ok=True)
+    clk_tck = os.sysconf(os.sysconf_names["SC_CLK_TCK"]) if hasattr(os, "sysconf") else 100
+    running = []
+    for d in sorted(CONTAINERS_DIR.iterdir()):
+        sf = d / "state.json"
+        if not sf.exists():
+            continue
+        try:
+            st = json.loads(sf.read_text())
+        except Exception:
+            continue
+        if pid_alive(st.get("pid", 0)):
+            running.append((d, st))
+    if not running:
+        print("(no running containers)")
+        return
+
+    s1 = {}
+    t1 = time.monotonic()
+    for _d, st in running:
+        s1[st["name"]] = collect_container_proc_stats(st["pid"])
+    time.sleep(0.35)
+    t2 = time.monotonic()
+    dt = max(t2 - t1, 0.05)
+
+    print(f"{'NAME':14s} {'PID':7s} {'CPU%':6s} {'MEM (RSS)':14s} {'PROCS/THR':9s} {'CORES':7s} {'RESTART':10s} {'UPPER'}")
+    for d, st in running:
+        st2 = collect_container_proc_stats(st["pid"])
+        st1 = s1.get(st["name"])
+        if not st2:
+            continue
+        dj = max(0, st2["jiffies"] - (st1["jiffies"] if st1 else st2["jiffies"]))
+        cpu_pct = (dj / clk_tck) / dt * 100.0
+        rss_mb = st2["rss_kb"] / 1024.0
+        lim = st.get("mem_limit_mb") or 0
+        mem_str = f"{rss_mb:.1f}/{lim}M" if lim else f"{rss_mb:.1f} MB"
+        up_sz = format_bytes(dir_size_bytes(d / "upper")) if (d / "upper").exists() else "-"
+        pt = f"{st2['procs']}/{st2['threads']}"
+        print(f"{st['name']:14s} {str(st['pid']):7s} {cpu_pct:5.1f}% {mem_str:14s} {pt:9s} {(st.get('cores') or 'all'):7s} {(st.get('restart') or 'no'):10s} {up_sz}")
+
+
+def cmd_strace(args):
+    """Built-in non-root syscall tracer using vroot --trace (no ptrace/root required!)."""
+    target = args.target
+    if (CONTAINERS_DIR / target / "state.json").exists():
+        exec_ns = argparse.Namespace(name=target, workdir=args.workdir, debug=False, trace=True, cmd=args.cmd)
+        cmd_exec(exec_ns)
+    else:
+        run_ns = argparse.Namespace(
+            image=target, name=None, ip=None, publish=[], volume=[], env=[], label=[],
+            workdir=args.workdir, entrypoint=None, cmd=args.cmd, detach=False,
+            debug=False, trace=True, cores=None, restart="no", mem=0, gui=False,
+        )
+        cmd_run(run_ns)
+
+
+def cmd_doctor():
+    """Run comprehensive self-diagnostics on host kernel, vroot binary, OverlayFS, vrootd, DNS, RAM, and disk."""
+    import platform
+    print("=== vrun doctor (vroot v1.4 diagnostics) ===")
+    ok_cnt = 0
+    warn_cnt = 0
+
+    def chk(status, label, detail):
+        nonlocal ok_cnt, warn_cnt
+        icon = "OK" if status == "ok" else ("WARN" if status == "warn" else "FAIL")
+        if status == "ok":
+            ok_cnt += 1
+        else:
+            warn_cnt += 1
+        print(f"  [{icon:4s}] {label:26s}: {detail}")
+
+    krel = os.uname().release if hasattr(os, "uname") else platform.release()
+    chk("ok", "Kernel / Arch", f"{krel} ({platform.machine()})")
+    if VROOT_BIN.exists() and os.access(VROOT_BIN, os.X_OK):
+        chk("ok", "vroot binary", f"{VROOT_BIN} ({format_bytes(VROOT_BIN.stat().st_size)})")
+    else:
+        chk("fail", "vroot binary", f"missing or not executable at {VROOT_BIN}")
+
+    # CPU big/little topology
+    freqs = {}
+    for cpu_idx in range(os.cpu_count() or 1):
+        fp = Path(f"/sys/devices/system/cpu/cpu{cpu_idx}/cpufreq/cpuinfo_max_freq")
+        if fp.exists():
+            try:
+                ghz = int(fp.read_text().strip()) / 1_000_000.0
+                freqs.setdefault(f"{ghz:.2f}GHz", []).append(cpu_idx)
+            except Exception:
+                pass
+    topo = ", ".join(f"cpu{min(v)}-{max(v)}@{k}" for k, v in sorted(freqs.items())) if freqs else f"{os.cpu_count()} cores"
+    chk("ok", "CPU topology", topo)
+
+    # RAM
+    meminfo = {}
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            parts = line.split()
+            if len(parts) >= 2:
+                meminfo[parts[0].rstrip(":")] = int(parts[1])
+    except Exception:
+        pass
+    mem_avail_mb = meminfo.get("MemAvailable", 0) / 1024.0
+    mem_tot_mb = meminfo.get("MemTotal", 0) / 1024.0
+    chk("ok" if mem_avail_mb >= 512 else "warn", "Host RAM", f"{mem_avail_mb:.0f} MB available / {mem_tot_mb:.0f} MB total")
+
+    # Disk
+    du = shutil.disk_usage(str(STORE_DIR if STORE_DIR.exists() else BASE_DIR))
+    free_gb = du.free / (1024 ** 3)
+    chk("ok" if free_gb >= 5.0 else "warn", "Storage free", f"{free_gb:.1f} GB free / {du.total / (1024 ** 3):.1f} GB total")
+
+    # vrootd & vroot-dns
+    sock_up = unix_sock_alive(BASE_DIR / "vroot.sock")
+    chk("ok" if sock_up else "warn", "vrootd Docker API", "UP (vroot.sock)" if sock_up else "STOPPED (start via: vrun daemon &)")
+
+    # Images & containers
+    imgs = [d.name for d in IMAGES_DIR.iterdir() if (d / "meta.json").exists()] if IMAGES_DIR.exists() else []
+    c_total = 0
+    c_up = 0
+    if CONTAINERS_DIR.exists():
+        for d in CONTAINERS_DIR.iterdir():
+            sf = d / "state.json"
+            if sf.exists():
+                c_total += 1
+                try:
+                    if pid_alive(json.loads(sf.read_text()).get("pid", 0)):
+                        c_up += 1
+                except Exception:
+                    pass
+    chk("ok", "OCI Store", f"{len(imgs)} image(s), {c_up}/{c_total} container(s) running")
+
+    # Quick live SECCOMP_RET_TRAP + OverlayFS smoke check
+    sample_rf = None
+    for d in sorted(IMAGES_DIR.iterdir()) if IMAGES_DIR.exists() else []:
+        sh_p = d / "rootfs" / "bin" / "sh"
+        if sh_p.exists() or sh_p.is_symlink():
+            sample_rf = d / "rootfs"
+            break
+    if sample_rf and VROOT_BIN.exists():
+        tmp_up = Path(tempfile.mkdtemp(prefix="vdoc-up-", dir=str(STORE_DIR)))
+        try:
+            t0 = time.monotonic()
+            r = subprocess.run(
+                [str(VROOT_BIN), "--pid1", "--upper", str(tmp_up), str(sample_rf), "/bin/sh", "-c",
+                 "echo ok > /etc/.vdoc_test && test -f /etc/.vdoc_test && test $$ -eq 1"],
+                capture_output=True, text=True, timeout=10,
+            )
+            dt_ms = (time.monotonic() - t0) * 1000
+            clean_base = not (sample_rf / "etc" / ".vdoc_test").exists()
+            if r.returncode == 0 and clean_base:
+                chk("ok", "SECCOMP+PID1+OverlayFS", f"PASS in {dt_ms:.1f} ms (base rootfs untouched)")
+            else:
+                chk("fail", "SECCOMP+PID1+OverlayFS", f"rc={r.returncode}, clean_base={clean_base}")
+        except Exception as e:
+            chk("fail", "SECCOMP+PID1+OverlayFS", str(e))
+        finally:
+            shutil.rmtree(tmp_up, ignore_errors=True)
+    else:
+        chk("warn", "SECCOMP+PID1+OverlayFS", "skipped (no image with /bin/sh pulled yet)")
+
+    print(f"Summary: {ok_cnt} OK, {warn_cnt} WARN/FAIL")
+
+
+def cmd_run(args):
+    repo, tag = parse_image_ref(args.image)
+    key = image_key(repo, tag)
+    img_dir = IMAGES_DIR / key
+    meta_file = img_dir / "meta.json"
+
+    if not meta_file.exists():
+        img_dir, meta = pull_image(args.image)
+    else:
+        meta = json.loads(meta_file.read_text(encoding="utf-8"))
+
+    rootfs = img_dir / "rootfs"
+    cfg = meta.get("config", {})
+
+    cname = args.name or f"{repo.split('/')[-1]}-{int(time.time()) % 10000}"
+    vnet_ip = args.ip or alloc_vnet_ip(cname)
+
+    upper_dir, overlay_binds = prepare_container_overlay(
+        cname, rootfs, vnet_ip, getattr(args, "extra_hosts", None)
+    )
+
+    env = {
+        "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "HOME": "/root",
+        "USER": "root",
+        "TERM": "xterm-256color",
+    }
+    for kv in cfg.get("Env") or []:
+        if "=" in kv:
+            k, v = kv.split("=", 1)
+            env[k] = v
+    for kv in args.env or []:
+        if "=" in kv:
+            k, v = kv.split("=", 1)
+            env[k] = v
+
+    entrypoint = list(cfg.get("Entrypoint") or [])
+    default_cmd = list(cfg.get("Cmd") or [])
+    if args.entrypoint is not None:
+        entrypoint = [args.entrypoint] if args.entrypoint else []
+    cmd_parts = entrypoint + (args.cmd if args.cmd else default_cmd)
+    if not cmd_parts:
+        cmd_parts = ["/bin/sh"]
+
+    workdir = args.workdir or cfg.get("WorkingDir") or "/"
+
+    vroot_cmd = [
+        str(VROOT_BIN),
+        "--hostname", cname,
+        "--workdir", workdir,
+        "--ip", vnet_ip,
+        "--upper", str(upper_dir),
+        "--pid1",
+        "--inherit-env",
+    ]
+    if args.debug:
+        vroot_cmd.append("--debug")
+    if getattr(args, "trace", False):
+        vroot_cmd.append("--trace")
+    for pm in args.publish or []:
+        if ":" in pm:
+            hp, gp = pm.split(":", 1)
+            vroot_cmd.extend(["--map-port", f"{gp}:{hp}"])
+    all_volumes = list(overlay_binds)
+    for vol in args.volume or []:
+        if ":" in vol:
+            hp, gp = vol.split(":", 1)
+            hp_real = os.path.abspath(os.path.expanduser(hp))
+            if not os.path.exists(hp_real):
+                os.makedirs(hp_real, exist_ok=True)
+            all_volumes.append(f"{hp_real}:{gp}")
+    # Auto-wire Termux-X11, strict 0700 XDG_RUNTIME_DIR, VirGL & PulseAudio sockets when --gui is enabled!
+    if getattr(args, "gui", False):
+        tmpdir = Path(os.environ.get("TMPDIR", "/data/data/com.termux/files/usr/tmp"))
+        x11_dir = tmpdir / ".X11-unix"
+        x11_dir.mkdir(parents=True, exist_ok=True)
+        rt_dir = CONTAINERS_DIR / cname / "rw" / "tmp" / "runtime-0"
+        rt_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(rt_dir, 0o700)
+        except OSError:
+            pass
+        disp = os.environ.get("DISPLAY", ":0")
+        env["DISPLAY"] = disp
+        env.setdefault("QT_X11_NO_MITSHM", "1")
+        env.setdefault("GDK_DISABLE_MITSHM", "1")
+        env.setdefault("NO_AT_BRIDGE", "1")
+        env["XDG_RUNTIME_DIR"] = "/tmp/runtime-0"
+        # Bind host Termux-X11 socket dir into container /tmp/.X11-unix (longest-prefix beats /tmp!)
+        all_volumes.append(f"{x11_dir}:/tmp/.X11-unix")
+        # Pass VirGL socket if present (usable by Debian/Ubuntu virpipe containers)
+        vsock = tmpdir / ".virgl_test"
+        if vsock.exists():
+            all_volumes.append(f"{vsock}:/tmp/.virgl_test")
+        # Pass PulseAudio socket if present, else TCP 127.0.0.1:4713
+        pulse_candidates = [
+            tmpdir / "pulse-socket",
+            Path("/data/data/com.termux/files/usr/var/run/pulse/native"),
+        ]
+        pulse_bound = False
+        for ps in pulse_candidates:
+            if ps.exists():
+                all_volumes.append(f"{ps}:/tmp/pulse.sock")
+                env["PULSE_SERVER"] = "unix:/tmp/pulse.sock"
+                pulse_bound = True
+                break
+        if not pulse_bound:
+            env.setdefault("PULSE_SERVER", "tcp:127.0.0.1:4713")
+
+    for vol in all_volumes:
+        vroot_cmd.extend(["--bind", vol])
+
+    vroot_cmd.append(str(rootfs))
+    vroot_cmd.extend(cmd_parts)
+
+    cores_spec = getattr(args, "cores", None)
+    cpu_set = parse_cpuset(cores_spec) if cores_spec else None
+
+    if args.detach:
+        cdir = CONTAINERS_DIR / cname
+        cdir.mkdir(parents=True, exist_ok=True)
+        log_path = cdir / "container.log"
+        log_f = open(log_path, "wb")
+
+        def _preexec():
+            os.setsid()
+            if cpu_set and hasattr(os, "sched_setaffinity"):
+                try:
+                    os.sched_setaffinity(0, cpu_set)
+                except OSError:
+                    pass
+
+        proc = subprocess.Popen(
+            vroot_cmd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=log_f,
+            stderr=subprocess.STDOUT,
+            preexec_fn=_preexec,
+        )
+        log_f.close()
+        labels = {}
+        for lb in getattr(args, "label", None) or []:
+            if "=" in lb:
+                k, v = lb.split("=", 1)
+                labels[k] = v
+            else:
+                labels[lb] = ""
+        state = {
+            "name": cname,
+            "image": f"{repo}:{tag}",
+            "rootfs": str(rootfs),
+            "upper": str(upper_dir),
+            "workdir": workdir,
+            "env": env,
+            "pid": proc.pid,
+            "ip": vnet_ip,
+            "ports": args.publish or [],
+            "exposed_ports": list((cfg.get("ExposedPorts") or {}).keys()),
+            "volumes": all_volumes,
+            "user_volumes": args.volume or [],
+            "extra_hosts": getattr(args, "extra_hosts", None) or [],
+            "labels": labels,
+            "cores": cores_spec,
+            "restart": getattr(args, "restart", None) or "no",
+            "mem_limit_mb": int(getattr(args, "mem", 0) or 0),
+            "stopped_by_user": False,
+            "cmd": cmd_parts,
+            "started_at": time.time(),
+        }
+        (cdir / "state.json").write_text(json.dumps(state, indent=2))
+        extra_info = []
+        if cores_spec:
+            extra_info.append(f"cores={cores_spec}")
+        if state["restart"] != "no":
+            extra_info.append(f"restart={state['restart']}")
+        if state["mem_limit_mb"]:
+            extra_info.append(f"mem={state['mem_limit_mb']}MB")
+        extra_s = (", " + ", ".join(extra_info)) if extra_info else ""
+        print(f"[vrun] Started '{cname}' in background (pid={proc.pid}, ip={vnet_ip}{extra_s})")
+        if args.publish:
+            print(f"[vrun] Ports (host:container): {', '.join(args.publish)}")
+        return
+
+    print(f"[vrun] Starting {repo}:{tag} ({cname}, ip={vnet_ip}) -> {' '.join(cmd_parts)}")
+    if args.publish:
+        print(f"[vrun] Ports (host:container): {', '.join(args.publish)}")
+    if args.volume:
+        print(f"[vrun] Volumes: {', '.join(args.volume)}")
+    sys.stdout.flush()
+    if cpu_set and hasattr(os, "sched_setaffinity"):
+        try:
+            os.sched_setaffinity(0, cpu_set)
+        except OSError:
+            pass
+    os.execve(str(VROOT_BIN), vroot_cmd, env)
+
+
+def main():
+    p = argparse.ArgumentParser(prog="vrun", description="Rootless OCI container runner on vroot")
+    sub = p.add_subparsers(dest="action", required=True)
+
+    sp_pull = sub.add_parser("pull", help="Pull an ARM64 OCI image from Docker Hub")
+    sp_pull.add_argument("image")
+
+    sub.add_parser("images", help="List pulled images")
+    sub.add_parser("ps", help="List containers")
+    sub.add_parser("top", help="Live CPU%%, RSS RAM, threads, and OverlayFS delta of running containers")
+    sub.add_parser("doctor", help="Run host/kernel/vroot/OverlayFS/vrootd self-diagnostics")
+
+    sp_bench = sub.add_parser("bench", help="Reproducible Native vs vroot (vs PRoot) microbenchmark & Markdown report")
+    sp_bench.add_argument("--markdown", action="store_true", help="Output GitHub Markdown compatibility report")
+    sp_bench.add_argument("--json", action="store_true", help="Output JSON benchmark results")
+
+    sp_strace = sub.add_parser("strace", help="Built-in non-root syscall tracer (vroot --trace)")
+    sp_strace.add_argument("--workdir", help="Override working directory")
+    sp_strace.add_argument("target", help="Running container name OR OCI image")
+    sp_strace.add_argument("cmd", nargs=argparse.REMAINDER)
+
+    sp_logs = sub.add_parser("logs", help="View container logs")
+    sp_logs.add_argument("-f", "--follow", action="store_true")
+    sp_logs.add_argument("name")
+
+    sp_stop = sub.add_parser("stop", help="Stop a running container")
+    sp_stop.add_argument("name")
+
+    sp_start = sub.add_parser("start", help="Start a stopped container")
+    sp_start.add_argument("name")
+
+    sp_rm = sub.add_parser("rm", help="Remove a container")
+    sp_rm.add_argument("-f", "--force", action="store_true")
+    sp_rm.add_argument("name")
+
+    sp_prune = sub.add_parser("prune", help="Reclaim storage (OCI blob cache, stopped containers, optional snapshots)")
+    sp_prune.add_argument("--snapshots", action="store_true", help="Also delete all saved snapshots")
+
+    sp_build = sub.add_parser("build", help="Build a container image from a Dockerfile")
+    sp_build.add_argument("-t", "--tag", required=True, help="Image tag (e.g. myapp:v1)")
+    sp_build.add_argument("-f", "--file", help="Path to Dockerfile")
+    sp_build.add_argument("context", nargs="?", default=".", help="Build context directory")
+
+    sp_ui = sub.add_parser("ui", help="Launch real-time Web Control Panel")
+    sp_ui.add_argument("-p", "--port", type=int, default=9000, help="HTTP port (default: 9000)")
+    sp_ui.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
+
+    sp_daemon = sub.add_parser("daemon", help="Start vrootd Docker Engine API Unix socket daemon")
+    sp_daemon.add_argument("--socket", default=str(BASE_DIR / "vroot.sock"), help="Unix socket path")
+
+    sp_x11 = sub.add_parser("x11", help="Start/stop Termux-X11 display server & PulseAudio for --gui containers")
+    sp_x11.add_argument("x11_action", choices=["start", "stop", "status"])
+    sp_x11.add_argument("--display", default=":0", help="X11 display (default: :0)")
+
+    sp_gpu = sub.add_parser("gpu", help="Run app on bare-metal Adreno Turnip+Zink Hardware GPU (500+ FPS!)")
+    sp_gpu.add_argument("--display", default=":0")
+    sp_gpu.add_argument("cmd", nargs=argparse.REMAINDER)
+
+    sp_desk = sub.add_parser("desktop", help="Start/stop Native Termux XFCE4 + Adreno GPU Desktop")
+    sp_desk.add_argument("desktop_action", choices=["start", "stop"])
+    sp_desk.add_argument("--display", default=":0")
+
+    sp_exec = sub.add_parser("exec", help="Execute a command inside a container")
+    sp_exec.add_argument("--workdir", help="Override working directory")
+    sp_exec.add_argument("--debug", action="store_true")
+    sp_exec.add_argument("--trace", action="store_true", help="Enable non-root syscall trace")
+    sp_exec.add_argument("name")
+    sp_exec.add_argument("cmd", nargs=argparse.REMAINDER)
+
+    sp_stack = sub.add_parser("stack", help="Manage multi-container stack from JSON file")
+    sp_stack.add_argument("stack_action", choices=["up", "down"])
+    sp_stack.add_argument("file")
+    sp_stack.add_argument("--debug", action="store_true")
+
+    sp_comp = sub.add_parser("compose", help="Run standard docker-compose.yml (depends_on, healthcheck, env_file)")
+    sp_comp.add_argument("-f", "--file", default="docker-compose.yml")
+    sp_comp.add_argument("compose_action", choices=["up", "down", "ps"])
+    sp_comp.add_argument("-d", "--detach", action="store_true")
+    sp_comp.add_argument("--debug", action="store_true")
+
+    sp_snap = sub.add_parser("snapshot", help="Instant container snapshot create/list/restore/rm")
+    sp_snap.add_argument("snap_action", choices=["create", "list", "ls", "restore", "rm", "delete"])
+    sp_snap.add_argument("container", nargs="?", help="Container name (or snapshot ID for rm)")
+    sp_snap.add_argument("name", nargs="?", help="Snapshot name")
+    sp_snap.add_argument("-m", "--message", default="", help="Optional snapshot note")
+    sp_snap.add_argument("--no-volumes", action="store_true", help="Skip backing up mounted volumes")
+    sp_snap.add_argument("--start", action="store_true", help="Start container after restore")
+
+    sp_clone = sub.add_parser("clone", help="Instantly clone a container (overlay + isolated volumes + fresh VNET IP)")
+    sp_clone.add_argument("source", help="Source container name")
+    sp_clone.add_argument("target", help="New cloned container name")
+    sp_clone.add_argument("-p", "--publish", action="append", help="Port mapping HOST:CONTAINER for the clone")
+    sp_clone.add_argument("--ip", help="Override VNET IP for the clone")
+    sp_clone.add_argument("-s", "--start", action="store_true", help="Start cloned container immediately")
+
+    sp_commit = sub.add_parser("commit", help="Commit container changes into a new reusable OCI image")
+    sp_commit.add_argument("container", help="Source container name")
+    sp_commit.add_argument("image", help="Target image tag (e.g. my-app:snap1)")
+    sp_commit.add_argument("--include-volumes", action="store_true", help="Bake mounted directory volumes into image")
+    sp_commit.add_argument("--cmd", nargs="+", help="Override default CMD in committed image")
+
+    sp_swarm = sub.add_parser("swarm", help="Multi-Node Phone Swarm cluster (init/join/nodes/ps/deploy/proxy/leave)")
+    sp_swarm.add_argument("swarm_args", nargs=argparse.REMAINDER)
+
+    sp_run = sub.add_parser("run", help="Run an OCI image natively via vroot")
+    sp_run.add_argument("-d", "--detach", action="store_true", help="Run container in background")
+    sp_run.add_argument("-p", "--publish", action="append", help="Map HOST:CONTAINER port")
+    sp_run.add_argument("-v", "--volume", action="append", help="Bind mount HOST_DIR:CONTAINER_DIR")
+    sp_run.add_argument("-e", "--env", action="append", help="Set env KEY=VAL")
+    sp_run.add_argument("-l", "--label", action="append", help="Set container label KEY=VAL")
+    sp_run.add_argument("--gui", action="store_true", help="Passthrough Termux-X11 (/tmp/.X11-unix) & PulseAudio")
+    sp_run.add_argument("--name", help="Container name & hostname")
+    sp_run.add_argument("--ip", help="Virtual IP (default: auto 127.10.x.y)")
+    sp_run.add_argument("--workdir", help="Working directory inside container")
+    sp_run.add_argument("--entrypoint", help="Override entrypoint")
+    sp_run.add_argument("--cores", help="Pin container to CPU cores (e.g. 0-3 or 4-7)")
+    sp_run.add_argument("--restart", choices=["no", "always", "on-failure"], default="no", help="Restart policy (enforced by vrootd)")
+    sp_run.add_argument("--mem", type=int, default=0, help="Memory RSS watchdog limit in MB (enforced by vrootd)")
+    sp_run.add_argument("--debug", action="store_true", help="Log unhandled syscalls / crash info")
+    sp_run.add_argument("--trace", action="store_true", help="Trace trapped syscalls to stderr")
+    sp_run.add_argument("image")
+    sp_run.add_argument("cmd", nargs=argparse.REMAINDER)
+
+    args = p.parse_args()
+    if args.action == "pull":
+        pull_image(args.image)
+    elif args.action == "images":
+        cmd_images()
+    elif args.action == "ps":
+        cmd_ps()
+    elif args.action == "top":
+        cmd_top(args)
+    elif args.action == "doctor":
+        cmd_doctor()
+    elif args.action == "bench":
+        bargs = [sys.executable, str(BASE_DIR / "vbench.py")]
+        if args.markdown:
+            bargs.append("--markdown")
+        if args.json:
+            bargs.append("--json")
+        os.execv(sys.executable, bargs)
+    elif args.action == "strace":
+        cmd_strace(args)
+    elif args.action == "logs":
+        cmd_logs(args)
+    elif args.action == "stop":
+        cmd_stop(args)
+    elif args.action == "start":
+        cmd_start(args)
+    elif args.action == "rm":
+        cmd_rm(args)
+    elif args.action == "prune":
+        cmd_prune(args)
+    elif args.action == "build":
+        cmd_build(args)
+    elif args.action == "ui":
+        os.execv(sys.executable, [sys.executable, str(BASE_DIR / "vrun_ui.py"), "--host", args.host, "--port", str(args.port)])
+    elif args.action == "daemon":
+        os.execv(sys.executable, [sys.executable, str(BASE_DIR / "vrootd.py"), "--socket", args.socket])
+    elif args.action == "x11":
+        cmd_x11(args)
+    elif args.action == "gpu":
+        cmd_gpu(args)
+    elif args.action == "desktop":
+        cmd_desktop(args)
+    elif args.action == "exec":
+        cmd_exec(args)
+    elif args.action == "stack":
+        cmd_stack(args)
+    elif args.action == "compose":
+        cargs = [sys.executable, str(BASE_DIR / "vcompose.py"), "-f", args.file, args.compose_action]
+        if args.detach:
+            cargs.append("-d")
+        if args.debug:
+            cargs.append("--debug")
+        os.execv(sys.executable, cargs)
+    elif args.action == "snapshot":
+        cmd_snapshot(args)
+    elif args.action == "clone":
+        cmd_clone(args)
+    elif args.action == "commit":
+        cmd_commit(args)
+    elif args.action == "swarm":
+        os.execv(sys.executable, [sys.executable, str(BASE_DIR / "vswarm.py")] + (args.swarm_args or ["-h"]))
+    elif args.action == "run":
+        cmd_run(args)
+
+
+if __name__ == "__main__":
+    main()

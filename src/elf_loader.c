@@ -1,0 +1,541 @@
+#include "vroot.h"
+
+// --- ELF Loader ---
+static void record_guest_map(void *addr, size_t len) {
+    if (g_guest_map_count < MAX_GUEST_MAPS) {
+        g_guest_maps[g_guest_map_count].addr = addr;
+        g_guest_maps[g_guest_map_count].len = len;
+        g_guest_map_count++;
+    }
+}
+
+static void unmap_all_guest_maps(void) {
+    for (int i = 0; i < g_guest_map_count; i++) {
+        svc2(__NR_munmap, (long)g_guest_maps[i].addr, (long)g_guest_maps[i].len);
+    }
+    g_guest_map_count = 0;
+}
+
+struct loaded_elf {
+    uintptr_t base;
+    uintptr_t entry;
+    uintptr_t phdr_vaddr;
+    uint16_t phent;
+    uint16_t phnum;
+    char interp[256];
+    int has_interp;
+};
+
+static long pread_all(int fd, void *buf, size_t count, off_t offset) {
+    size_t done = 0;
+    while (done < count) {
+        long r = svc4(__NR_pread64, fd, (long)((uint8_t *)buf + done),
+                      (long)(count - done), (long)(offset + (off_t)done));
+        if (r < 0) {
+            if (r == -EINTR) continue;
+            return r;
+        }
+        if (r == 0) break;
+        done += (size_t)r;
+    }
+    return (long)done;
+}
+
+static int load_elf_file(const char *host_path, struct loaded_elf *out) {
+    k_memset(out, 0, sizeof(*out));
+    int fd = (int)svc4(__NR_openat, AT_FDCWD, (long)host_path, O_RDONLY, 0);
+    if (fd < 0) return fd;
+
+    Elf64_Ehdr eh;
+    if (pread_all(fd, &eh, sizeof(eh), 0) != (long)sizeof(eh)) {
+        svc1(__NR_close, fd);
+        return -ENOEXEC;
+    }
+    if (eh.e_ident[EI_MAG0] != ELFMAG0 || eh.e_ident[EI_MAG1] != ELFMAG1 ||
+        eh.e_ident[EI_MAG2] != ELFMAG2 || eh.e_ident[EI_MAG3] != ELFMAG3 ||
+        eh.e_ident[EI_CLASS] != ELFCLASS64 || eh.e_machine != EM_AARCH64) {
+        svc1(__NR_close, fd);
+        return -ENOEXEC;
+    }
+    if (eh.e_phnum > 64 || eh.e_phentsize != sizeof(Elf64_Phdr)) {
+        svc1(__NR_close, fd);
+        return -ENOEXEC;
+    }
+
+    Elf64_Phdr phdrs[64];
+    size_t ph_bytes = (size_t)eh.e_phnum * sizeof(Elf64_Phdr);
+    if (pread_all(fd, phdrs, ph_bytes, (off_t)eh.e_phoff) != (long)ph_bytes) {
+        svc1(__NR_close, fd);
+        return -ENOEXEC;
+    }
+
+    uintptr_t min_v = (uintptr_t)-1;
+    uintptr_t max_v = 0;
+    for (int i = 0; i < eh.e_phnum; i++) {
+        if (phdrs[i].p_type == PT_LOAD) {
+            uintptr_t lo = phdrs[i].p_vaddr & ~(uintptr_t)0xfff;
+            uintptr_t hi = (phdrs[i].p_vaddr + phdrs[i].p_memsz + 0xfff) & ~(uintptr_t)0xfff;
+            if (lo < min_v) min_v = lo;
+            if (hi > max_v) max_v = hi;
+        } else if (phdrs[i].p_type == PT_INTERP && phdrs[i].p_filesz < sizeof(out->interp)) {
+            if (pread_all(fd, out->interp, phdrs[i].p_filesz, (off_t)phdrs[i].p_offset) > 0) {
+                out->interp[phdrs[i].p_filesz] = '\0';
+                out->has_interp = 1;
+            }
+        }
+    }
+    if (min_v >= max_v) {
+        svc1(__NR_close, fd);
+        return -ENOEXEC;
+    }
+
+    size_t total_sz = max_v - min_v;
+    int map_flags = MAP_PRIVATE | MAP_ANONYMOUS;
+    void *hint = NULL;
+    if (eh.e_type == ET_EXEC) {
+        hint = (void *)min_v;
+        map_flags |= MAP_FIXED;
+    }
+    // Reserve full contiguous address span as PROT_NONE first (just like Linux fs/binfmt_elf.c!)
+    long mapped = svc6(__NR_mmap, (long)hint, (long)total_sz,
+                       PROT_NONE, map_flags, -1, 0);
+    if (mapped < 0 && mapped > -4096) {
+        svc1(__NR_close, fd);
+        return (int)mapped;
+    }
+    uintptr_t load_bias = (eh.e_type == ET_DYN) ? ((uintptr_t)mapped - min_v) : 0;
+    record_guest_map((void *)mapped, total_sz);
+
+    uintptr_t phdr_vaddr = 0;
+    for (int i = 0; i < eh.e_phnum; i++) {
+        if (phdrs[i].p_type == PT_PHDR) phdr_vaddr = load_bias + phdrs[i].p_vaddr;
+        if (phdrs[i].p_type != PT_LOAD) continue;
+
+        int prot = 0;
+        if (phdrs[i].p_flags & PF_R) prot |= PROT_READ;
+        if (phdrs[i].p_flags & PF_W) prot |= PROT_WRITE;
+        if (phdrs[i].p_flags & PF_X) prot |= PROT_EXEC;
+
+        uintptr_t vaddr = load_bias + phdrs[i].p_vaddr;
+        uintptr_t seg_lo = vaddr & ~(uintptr_t)0xfff;
+        uintptr_t file_hi = (vaddr + phdrs[i].p_filesz + 0xfff) & ~(uintptr_t)0xfff;
+        uintptr_t mem_hi  = (vaddr + phdrs[i].p_memsz + 0xfff) & ~(uintptr_t)0xfff;
+
+        if (((phdrs[i].p_offset & 0xfff) == (phdrs[i].p_vaddr & 0xfff)) && phdrs[i].p_filesz > 0) {
+            // File-backed mmap directly with final prot (avoids RW->RX execmem & shares clean code pages!)
+            off_t file_off = (off_t)(phdrs[i].p_offset & ~(uintptr_t)0xfff);
+            long r = svc6(__NR_mmap, (long)seg_lo, (long)(file_hi - seg_lo),
+                          prot, MAP_PRIVATE | MAP_FIXED, fd, (long)file_off);
+            if (r < 0 && r > -4096) {
+                svc1(__NR_close, fd);
+                return (int)r;
+            }
+            // Zero-fill trailing .bss bytes in the last file-backed writable page
+            if ((phdrs[i].p_flags & PF_W) && (vaddr + phdrs[i].p_filesz) < file_hi) {
+                size_t zlen = file_hi - (vaddr + phdrs[i].p_filesz);
+                k_memset((void *)(vaddr + phdrs[i].p_filesz), 0, zlen);
+            }
+            // Map remaining anonymous .bss pages if p_memsz > file_hi
+            if (mem_hi > file_hi) {
+                long br = svc6(__NR_mmap, (long)file_hi, (long)(mem_hi - file_hi),
+                               prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+                if (br < 0 && br > -4096) {
+                    svc1(__NR_close, fd);
+                    return (int)br;
+                }
+            }
+        } else {
+            // Fallback for zero-filesz or unaligned segments
+            long r = svc6(__NR_mmap, (long)seg_lo, (long)(mem_hi - seg_lo),
+                          PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+            if (r < 0 && r > -4096) {
+                svc1(__NR_close, fd);
+                return (int)r;
+            }
+            if (phdrs[i].p_filesz > 0) {
+                if (pread_all(fd, (void *)vaddr, phdrs[i].p_filesz, (off_t)phdrs[i].p_offset) !=
+                    (long)phdrs[i].p_filesz) {
+                    svc1(__NR_close, fd);
+                    return -EIO;
+                }
+            }
+            if (prot != (PROT_READ | PROT_WRITE)) {
+                if (prot & PROT_EXEC) __builtin___clear_cache((char *)seg_lo, (char *)mem_hi);
+                svc3(__NR_mprotect, (long)seg_lo, (long)(mem_hi - seg_lo), prot);
+            }
+        }
+
+        if (!phdr_vaddr && eh.e_phoff >= phdrs[i].p_offset &&
+            eh.e_phoff < phdrs[i].p_offset + phdrs[i].p_filesz) {
+            phdr_vaddr = load_bias + phdrs[i].p_vaddr + (eh.e_phoff - phdrs[i].p_offset);
+        }
+    }
+
+    svc1(__NR_close, fd);
+    out->base = load_bias;
+    out->entry = load_bias + eh.e_entry;
+    out->phdr_vaddr = phdr_vaddr;
+    out->phent = eh.e_phentsize;
+    out->phnum = eh.e_phnum;
+    return 0;
+}
+
+static void close_cloexec_fds(void) {
+    // Enumerate /proc/self/fd so FDs >= 256 with FD_CLOEXEC are closed reliably!
+    int dfd = (int)svc4(__NR_openat, AT_FDCWD, (long)"/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+    if (dfd < 0) {
+        for (int fd = 3; fd < 1024; fd++) {
+            long fl = svc2(__NR_fcntl, fd, F_GETFD);
+            if (fl >= 0 && (fl & FD_CLOEXEC)) svc1(__NR_close, fd);
+        }
+        return;
+    }
+    int to_close[512];
+    int nclose = 0;
+    char buf[4096];
+    for (;;) {
+        long n = svc3(__NR_getdents64, dfd, (long)buf, sizeof(buf));
+        if (n <= 0) break;
+        long pos = 0;
+        while (pos < n) {
+            struct v_dirent64 *d = (struct v_dirent64 *)(buf + pos);
+            if (d->d_name[0] >= '0' && d->d_name[0] <= '9') {
+                int fd = (int)k_atou(d->d_name);
+                if (fd >= 3 && fd != dfd) {
+                    long fl = svc2(__NR_fcntl, fd, F_GETFD);
+                    if (fl >= 0 && (fl & FD_CLOEXEC) && nclose < 512) {
+                        to_close[nclose++] = fd;
+                    }
+                }
+            }
+            pos += d->d_reclen;
+        }
+    }
+    svc1(__NR_close, dfd);
+    for (int i = 0; i < nclose; i++) svc1(__NR_close, to_close[i]);
+}
+
+void debug_segv_handler(int sig, siginfo_t *info, void *uctx) {
+    ucontext_t *uc = (ucontext_t *)uctx;
+    char b[32];
+    k_write_str(2, "\n[VROOT CRASH] sig="); k_utoa((unsigned long)sig, b); k_write_str(2, b);
+    k_write_str(2, " exe="); k_write_str(2, g_current_exe);
+    k_write_str(2, " addr="); k_hex64((uint64_t)(uintptr_t)info->si_addr, b); k_write_str(2, b);
+    k_write_str(2, " pc="); k_hex64(uc->uc_mcontext.pc, b); k_write_str(2, b);
+    k_write_str(2, " lr="); k_hex64(uc->uc_mcontext.regs[30], b); k_write_str(2, b);
+    k_write_str(2, " sp="); k_hex64(uc->uc_mcontext.sp, b); k_write_str(2, b);
+    k_write_str(2, " base0="); k_hex64(g_guest_map_count > 0 ? (uint64_t)(uintptr_t)g_guest_maps[0].addr : 0, b); k_write_str(2, b);
+    k_write_str(2, " si_code="); k_utoa((unsigned long)info->si_code, b); k_write_str(2, b);
+    k_write_str(2, "\n");
+    svc1(__NR_exit_group, 139);
+}
+
+void kill_sibling_thread_handler(int sig) {
+    (void)sig;
+    // SYS_exit (93) terminates ONLY this thread (leaving the execve thread alive!)
+    svc1(__NR_exit, 0);
+}
+
+// Userspace equivalent of Linux kernel de_thread(): terminate all sibling threads before unmapping ELF!
+static void terminate_sibling_threads(void) {
+    long my_pid = svc1(__NR_getpid, 0);
+    long my_tid = svc1(__NR_gettid, 0);
+
+    struct linux_dirent64 {
+        uint64_t d_ino;
+        int64_t  d_off;
+        uint16_t d_reclen;
+        uint8_t  d_type;
+        char     d_name[];
+    };
+
+    for (int round = 0; round < 50; round++) {
+        int dfd = (int)svc4(__NR_openat, AT_FDCWD, (long)"/proc/self/task", O_RDONLY | O_DIRECTORY, 0);
+        if (dfd < 0) return;
+        char buf[2048];
+        int others = 0;
+        for (;;) {
+            long n = svc3(__NR_getdents64, dfd, (long)buf, sizeof(buf));
+            if (n <= 0) break;
+            long pos = 0;
+            while (pos < n) {
+                struct linux_dirent64 *d = (struct linux_dirent64 *)(buf + pos);
+                if (d->d_name[0] >= '0' && d->d_name[0] <= '9') {
+                    long tid = (long)k_atou(d->d_name);
+                    if (tid != my_tid && tid > 0) {
+                        others++;
+                        svc3(__NR_tgkill, my_pid, tid, VROOT_KILL_THREAD_SIG);
+                    }
+                }
+                pos += d->d_reclen;
+            }
+        }
+        svc1(__NR_close, dfd);
+        if (others == 0) return;
+        struct timespec ts = { .tv_sec = 0, .tv_nsec = 2000000 }; // 2ms
+        svc2(__NR_nanosleep, (long)&ts, 0);
+    }
+}
+
+static void reset_signals_on_exec(void) {
+    struct kernel_sigaction {
+        void *sa_handler_fn;
+        unsigned long sa_flags;
+        void *sa_restorer;
+        uint64_t sa_mask;
+    };
+    struct kernel_sigaction old_sa, dfl_sa;
+    k_memset(&dfl_sa, 0, sizeof(dfl_sa));
+    dfl_sa.sa_handler_fn = (void *)SIG_DFL;
+
+    for (int sig = 1; sig < 64; sig++) {
+        if (sig == SIGKILL || sig == SIGSTOP || sig == SIGSYS || sig == VROOT_KILL_THREAD_SIG) continue;
+        if (g_vstate && g_vstate->debug && (sig == SIGSEGV || sig == SIGTRAP)) continue;
+        long r = svc4(__NR_rt_sigaction, sig, 0, (long)&old_sa, 8);
+        if (r == 0 && old_sa.sa_handler_fn != (void *)SIG_IGN &&
+            old_sa.sa_handler_fn != (void *)SIG_DFL) {
+            svc4(__NR_rt_sigaction, sig, (long)&dfl_sa, 0, 8);
+        }
+    }
+}
+
+void __attribute__((noreturn)) in_process_execve_trampoline(void) {
+    terminate_sibling_threads();
+    unmap_all_guest_maps();
+    close_cloexec_fds();
+    // Reset OverlayFS directory merge tracking table & locks after execve
+    g_ovl_lock = 0;
+    g_shm_att_lock = 0;
+    g_ovl_dir_active = 0;
+    for (int i = 0; i < MAX_OVL_DIRS; i++) {
+        g_ovl_dirs[i].in_use = 0;
+        g_ovl_dirs[i].fd = -1;
+        g_ovl_dirs[i].lower_fd = -1;
+    }
+    reset_signals_on_exec();
+    // Disable sigaltstack on fresh execve so every pthread uses its own private stack (zero shared-altstack race!),
+    // while Go runtime still installs per-M gsignal stacks on demand, and ensure SIGSYS is unblocked!
+    {
+        stack_t ss = { .ss_sp = NULL, .ss_flags = SS_DISABLE, .ss_size = 0 };
+        svc2(__NR_sigaltstack, (long)&ss, 0);
+        uint64_t unblock = (1ULL << (SIGSYS - 1)) | (1ULL << (VROOT_KILL_THREAD_SIG - 1));
+        svc4(__NR_rt_sigprocmask, SIG_UNBLOCK, (long)&unblock, 0, 8);
+    }
+
+    char final_host[MAX_PATH];
+    char final_guest[MAX_PATH];
+    k_strlcpy(final_host, g_exec_host_path, sizeof(final_host));
+    k_strlcpy(final_guest, g_exec_guest_path, sizeof(final_guest));
+
+    static char sb_buf[2048];
+    size_t sb_off = 0;
+
+    int shebang_depth = 0;
+    while (shebang_depth < 4) {
+        int fd = (int)svc4(__NR_openat, AT_FDCWD, (long)final_host, O_RDONLY, 0);
+        if (fd < 0) break;
+        char hdr[256];
+        long n = pread_all(fd, hdr, sizeof(hdr) - 1, 0);
+        svc1(__NR_close, fd);
+        if (n < 3 || hdr[0] != '#' || hdr[1] != '!') break;
+        hdr[n] = '\0';
+
+        char *p = hdr + 2;
+        while (*p == ' ' || *p == '\t') p++;
+        char *interp = p;
+        while (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') p++;
+        char *opt_arg = NULL;
+        if (*p == ' ' || *p == '\t') {
+            *p++ = '\0';
+            while (*p == ' ' || *p == '\t') p++;
+            if (*p && *p != '\n' && *p != '\r') {
+                opt_arg = p;
+                while (*p && *p != '\n' && *p != '\r') p++;
+                while (p > opt_arg && (p[-1] == ' ' || p[-1] == '\t')) p--;
+                *p = '\0';
+            }
+        } else {
+            *p = '\0';
+        }
+        if (!interp[0]) break;
+
+        size_t ilen = k_strlen(interp) + 1;
+        char *s_interp = sb_buf + sb_off;
+        k_memcpy(s_interp, interp, ilen);
+        sb_off += ilen;
+
+        char *s_opt = NULL;
+        if (opt_arg) {
+            size_t olen = k_strlen(opt_arg) + 1;
+            s_opt = sb_buf + sb_off;
+            k_memcpy(s_opt, opt_arg, olen);
+            sb_off += olen;
+        }
+
+        size_t glen = k_strlen(final_guest) + 1;
+        char *s_script = sb_buf + sb_off;
+        k_memcpy(s_script, final_guest, glen);
+        sb_off += glen;
+
+        int shift = opt_arg ? 2 : 1;
+        if (g_exec_argc + shift < MAX_EXEC_ARGS - 1) {
+            for (int i = g_exec_argc; i >= 1; i--) g_exec_argv[i + shift] = g_exec_argv[i];
+            g_exec_argv[shift] = s_script;
+            g_exec_argv[0] = s_interp;
+            if (opt_arg) g_exec_argv[1] = s_opt;
+            g_exec_argc += shift;
+            g_exec_argv[g_exec_argc] = NULL;
+        }
+
+        if (resolve_path(AT_FDCWD, s_interp, final_host, sizeof(final_host),
+                         final_guest, sizeof(final_guest), 1) != 0) {
+            break;
+        }
+        shebang_depth++;
+    }
+
+    k_strlcpy(g_current_exe, final_guest, sizeof(g_current_exe));
+
+    struct loaded_elf main_elf, interp_elf;
+    if (load_elf_file(final_host, &main_elf) != 0) {
+        k_write_str(2, "vroot: failed to load ELF: ");
+        k_write_str(2, final_host);
+        k_write_str(2, "\n");
+        svc1(__NR_exit_group, 127);
+    }
+
+    uintptr_t start_entry = main_elf.entry;
+    uintptr_t interp_base = 0;
+
+    if (main_elf.has_interp) {
+        char interp_host[MAX_PATH];
+        if (resolve_path(AT_FDCWD, main_elf.interp, interp_host, sizeof(interp_host),
+                         NULL, 0, 1) != 0 ||
+            load_elf_file(interp_host, &interp_elf) != 0) {
+            k_write_str(2, "vroot: failed to load ELF interpreter: ");
+            k_write_str(2, main_elf.interp);
+            k_write_str(2, "\n");
+            svc1(__NR_exit_group, 127);
+        }
+        interp_base = interp_elf.base;
+        start_entry = interp_elf.entry;
+    }
+
+    long stk = svc6(__NR_mmap, 0, GUEST_STACK_SZ, PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (stk < 0 && stk > -4096) svc1(__NR_exit_group, 126);
+    record_guest_map((void *)stk, GUEST_STACK_SZ);
+
+    uintptr_t sp = (uintptr_t)stk + GUEST_STACK_SZ - 16;
+
+    sp -= 16;
+    uint8_t *rand_ptr = (uint8_t *)sp;
+    svc3(__NR_getrandom, (long)rand_ptr, 16, 0);
+
+    size_t exlen = k_strlen(final_guest) + 1;
+    sp -= exlen;
+    char *execfn_ptr = (char *)sp;
+    k_memcpy(execfn_ptr, final_guest, exlen);
+
+    char *guest_envp[MAX_EXEC_ENVS];
+    for (int i = g_exec_envc - 1; i >= 0; i--) {
+        size_t l = k_strlen(g_exec_envp[i]) + 1;
+        sp -= l;
+        k_memcpy((void *)sp, g_exec_envp[i], l);
+        guest_envp[i] = (char *)sp;
+    }
+
+    char *guest_argv[MAX_EXEC_ARGS];
+    for (int i = g_exec_argc - 1; i >= 0; i--) {
+        size_t l = k_strlen(g_exec_argv[i]) + 1;
+        sp -= l;
+        k_memcpy((void *)sp, g_exec_argv[i], l);
+        guest_argv[i] = (char *)sp;
+    }
+
+    uint64_t auxv[] = {
+        AT_PHDR,   main_elf.phdr_vaddr,
+        AT_PHENT,  main_elf.phent,
+        AT_PHNUM,  main_elf.phnum,
+        AT_PAGESZ, 4096,
+        AT_BASE,   interp_base,
+        AT_FLAGS,  0,
+        AT_ENTRY,  main_elf.entry,
+        AT_UID,    g_virt_uid,
+        AT_EUID,   g_virt_euid,
+        AT_GID,    g_virt_gid,
+        AT_EGID,   g_virt_egid,
+        AT_SECURE, 0,
+        AT_RANDOM, (uint64_t)rand_ptr,
+        AT_EXECFN, (uint64_t)execfn_ptr,
+        AT_NULL,   0,
+    };
+    size_t auxv_words = sizeof(auxv) / sizeof(auxv[0]);
+    size_t total_words = 1 + (size_t)g_exec_argc + 1 + (size_t)g_exec_envc + 1 + auxv_words;
+
+    sp &= ~(uintptr_t)15;
+    sp -= total_words * sizeof(uint64_t);
+    sp &= ~(uintptr_t)15;
+
+    uint64_t *w = (uint64_t *)sp;
+    *w++ = (uint64_t)g_exec_argc;
+    for (int i = 0; i < g_exec_argc; i++) *w++ = (uint64_t)guest_argv[i];
+    *w++ = 0;
+    for (int i = 0; i < g_exec_envc; i++) *w++ = (uint64_t)guest_envp[i];
+    *w++ = 0;
+    for (size_t i = 0; i < auxv_words; i++) *w++ = auxv[i];
+
+    jump_to_guest(start_entry, sp);
+}
+
+int stage_execve(const char *guest_path, char *const argv[], char *const envp[]) {
+    if (guest_path && (k_strcmp(guest_path, "/proc/self/exe") == 0 || k_strcmp(guest_path, "/proc/thread-self/exe") == 0)) {
+        guest_path = g_current_exe;
+    }
+    char host_p[MAX_PATH], canon_g[MAX_PATH];
+    int rc = resolve_path(AT_FDCWD, guest_path, host_p, sizeof(host_p),
+                          canon_g, sizeof(canon_g), 1);
+    if (rc < 0) return rc;
+
+    struct stat st;
+    long sr = svc4(__NR_newfstatat, AT_FDCWD, (long)host_p, (long)&st, 0);
+    if (sr < 0) return (int)sr;
+    if (S_ISDIR(st.st_mode)) return -EACCES;
+    if (svc4(__NR_faccessat, AT_FDCWD, (long)host_p, R_OK, 0) < 0) return -EACCES;
+
+    k_strlcpy(g_exec_host_path, host_p, sizeof(g_exec_host_path));
+    k_strlcpy(g_exec_guest_path, canon_g, sizeof(g_exec_guest_path));
+
+    size_t off = 0;
+    g_exec_argc = 0;
+    if (argv) {
+        for (int i = 0; argv[i] && g_exec_argc < MAX_EXEC_ARGS - 1; i++) {
+            size_t l = k_strlen(argv[i]) + 1;
+            if (off + l >= EXEC_STRBUF_SZ) break;
+            k_memcpy(g_exec_strbuf + off, argv[i], l);
+            g_exec_argv[g_exec_argc++] = g_exec_strbuf + off;
+            off += l;
+        }
+    }
+    if (g_exec_argc == 0) {
+        size_t l = k_strlen(guest_path) + 1;
+        k_memcpy(g_exec_strbuf + off, guest_path, l);
+        g_exec_argv[g_exec_argc++] = g_exec_strbuf + off;
+        off += l;
+    }
+    g_exec_argv[g_exec_argc] = NULL;
+
+    g_exec_envc = 0;
+    if (envp) {
+        for (int i = 0; envp[i] && g_exec_envc < MAX_EXEC_ENVS - 1; i++) {
+            size_t l = k_strlen(envp[i]) + 1;
+            if (off + l >= EXEC_STRBUF_SZ) break;
+            k_memcpy(g_exec_strbuf + off, envp[i], l);
+            g_exec_envp[g_exec_envc++] = g_exec_strbuf + off;
+            off += l;
+        }
+    }
+    g_exec_envp[g_exec_envc] = NULL;
+    return 0;
+}
+

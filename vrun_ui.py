@@ -1,0 +1,757 @@
+#!/usr/bin/env python3
+"""
+vrun_ui.py - Zero-dependency Real-Time Web Control Panel for vroot/vrun!
+Works 100% offline (no external CDN), mobile & desktop responsive.
+"""
+import argparse
+import http.server
+import json
+import os
+import platform
+import shlex
+import socketserver
+import subprocess
+import sys
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+BASE_DIR = Path(__file__).resolve().parent
+VRUN_PY = BASE_DIR / "vrun.py"
+STORE_DIR = BASE_DIR / "oci-store"
+IMAGES_DIR = STORE_DIR / "images"
+CONTAINERS_DIR = STORE_DIR / "containers"
+SNAPSHOTS_DIR = STORE_DIR / "snapshots"
+SWARM_MGR_CFG = STORE_DIR / "swarm" / "manager.json"
+DEFAULT_STACK = BASE_DIR / "stack.json"
+
+
+def pid_alive(pid: int) -> bool:
+    if not pid or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def proc_group_stats(pgid: int):
+    """Return (proc_count, rss_mb) for all processes belonging to process group pgid."""
+    if not pgid or not pid_alive(pgid):
+        return 0, 0.0
+    count = 0
+    rss_kb = 0
+    try:
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            try:
+                stat_txt = Path(f"/proc/{entry}/stat").read_text()
+                # Fields after last ')' -> state(0) ppid(1) pgrp(2)
+                after = stat_txt[stat_txt.rfind(")") + 2:].split()
+                pgrp = int(after[2])
+                if pgrp != pgid:
+                    continue
+                count += 1
+                status_txt = Path(f"/proc/{entry}/status").read_text()
+                for ln in status_txt.splitlines():
+                    if ln.startswith("VmRSS:"):
+                        rss_kb += int(ln.split()[1])
+                        break
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return count, round(rss_kb / 1024.0, 1)
+
+
+def host_info():
+    mem_total = mem_avail = 0
+    try:
+        for ln in Path("/proc/meminfo").read_text().splitlines():
+            if ln.startswith("MemTotal:"):
+                mem_total = int(ln.split()[1])
+            elif ln.startswith("MemAvailable:"):
+                mem_avail = int(ln.split()[1])
+    except OSError:
+        pass
+    mem_used = max(0, mem_total - mem_avail)
+    model = ""
+    try:
+        model = subprocess.check_output(["getprop", "ro.product.model"], text=True, timeout=1).strip()
+    except Exception:
+        model = platform.machine()
+    android_ver = ""
+    try:
+        android_ver = subprocess.check_output(["getprop", "ro.build.version.release"], text=True, timeout=1).strip()
+    except Exception:
+        pass
+    return {
+        "model": model or "Android",
+        "android": android_ver,
+        "kernel": os.uname().release,
+        "arch": platform.machine(),
+        "uid": os.getuid(),
+        "mem_total_gb": round(mem_total / (1024 * 1024), 2),
+        "mem_used_gb": round(mem_used / (1024 * 1024), 2),
+        "mem_pct": round((mem_used / mem_total) * 100, 1) if mem_total else 0,
+        "has_stack": DEFAULT_STACK.exists(),
+    }
+
+
+def list_containers():
+    CONTAINERS_DIR.mkdir(parents=True, exist_ok=True)
+    out = []
+    for d in sorted(CONTAINERS_DIR.iterdir()):
+        sf = d / "state.json"
+        if not sf.exists():
+            continue
+        try:
+            st = json.loads(sf.read_text())
+        except Exception:
+            continue
+        pid = st.get("pid", 0)
+        alive = pid_alive(pid)
+        pcount, rss_mb = proc_group_stats(pid) if alive else (0, 0.0)
+        out.append({
+            "name": st.get("name", d.name),
+            "image": st.get("image", "-"),
+            "status": f"Up ({st['health']})" if (alive and st.get("health")) else ("Up" if alive else "Exited"),
+            "alive": alive,
+            "pid": pid,
+            "ip": st.get("ip", "-"),
+            "ports": st.get("ports") or [],
+            "volumes": st.get("volumes") or [],
+            "cmd": " ".join(st.get("cmd") or []),
+            "procs": pcount,
+            "rss_mb": rss_mb,
+        })
+    return out
+
+
+def list_snapshots():
+    SNAPSHOTS_DIR.mkdir(parents=True, exist_ok=True)
+    out = []
+    for d in sorted(SNAPSHOTS_DIR.iterdir()):
+        mf = d / "snap.json"
+        if not mf.exists():
+            continue
+        try:
+            m = json.loads(mf.read_text())
+        except Exception:
+            continue
+        out.append({
+            "id": m.get("id", d.name),
+            "container": m.get("container", "-"),
+            "image": m.get("image", "-"),
+            "size_kb": round(m.get("size_bytes", 0) / 1024.0, 1),
+            "volumes": len(m.get("volumes") or []),
+            "created_at": m.get("created_at", 0),
+            "note": m.get("note", ""),
+        })
+    return sorted(out, key=lambda x: x["created_at"], reverse=True)
+
+
+def get_swarm_state():
+    if not SWARM_MGR_CFG.exists():
+        return {"active": False, "nodes": [], "ingresses": {}}
+    try:
+        cfg = json.loads(SWARM_MGR_CFG.read_text())
+        if not pid_alive(cfg.get("pid", 0)):
+            return {"active": False, "nodes": [], "ingresses": {}}
+        req = urllib.request.Request(
+            cfg["local_url"].rstrip("/") + "/swarm/state",
+            headers={"X-Swarm-Token": cfg["token"]},
+        )
+        with urllib.request.urlopen(req, timeout=2) as resp:
+            st = json.loads(resp.read().decode("utf-8"))
+        lan_host = urllib.parse.urlparse(cfg["advertise_url"]).hostname
+        return {
+            "active": True,
+            "manager": cfg.get("name"),
+            "join_cmd": f"vrun swarm join {lan_host}:{cfg['port']} --token {cfg['token']} --name phone-2 -d",
+            "nodes": st.get("nodes") or [],
+            "ingresses": st.get("ingresses") or {},
+        }
+    except Exception:
+        return {"active": False, "nodes": [], "ingresses": {}}
+
+
+def list_images():
+    IMAGES_DIR.mkdir(parents=True, exist_ok=True)
+    out = []
+    for d in sorted(IMAGES_DIR.iterdir()):
+        mf = d / "meta.json"
+        if not mf.exists():
+            continue
+        try:
+            m = json.loads(mf.read_text())
+        except Exception:
+            continue
+        cfg = m.get("config", {})
+        out.append({
+            "ref": m.get("ref", d.name),
+            "built_locally": bool(m.get("built_locally")),
+            "entrypoint": cfg.get("Entrypoint") or [],
+            "cmd": cfg.get("Cmd") or [],
+        })
+    return out
+
+
+def run_vrun(argv, timeout=120):
+    proc = subprocess.run(
+        [sys.executable, str(VRUN_PY)] + argv,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        timeout=timeout,
+    )
+    return proc.returncode, proc.stdout
+
+
+HTML_PAGE = r"""<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>vroot Control Panel</title>
+<style>
+:root{--bg:#0b0f17;--card:#131a26;--card2:#192233;--border:#263248;--txt:#e6edf3;--muted:#8b9bb4;--blue:#58a6ff;--green:#3fb950;--red:#f85149;--yellow:#d29922;--purple:#a371f7}
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--txt);padding:16px;max-width:1100px;margin:0 auto}
+header{display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between;margin-bottom:18px;padding-bottom:14px;border-bottom:1px solid var(--border)}
+.brand{display:flex;align-items:center;gap:10px}
+.logo{width:38px;height:38px;border-radius:10px;background:linear-gradient(135deg,#2563eb,#9333ea);display:flex;align-items:center;justify-content:center;font-weight:800;font-size:18px;box-shadow:0 4px 16px rgba(88,166,255,.3)}
+h1{margin:0;font-size:1.25rem}
+.sub{font-size:.8rem;color:var(--muted)}
+.pills{display:flex;flex-wrap:wrap;gap:6px}
+.pill{background:var(--card);border:1px solid var(--border);padding:4px 10px;border-radius:999px;font-size:.75rem;color:var(--muted)}
+.pill b{color:var(--txt)}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;margin-bottom:18px}
+.stat{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:14px}
+.stat .k{font-size:.75rem;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}
+.stat .v{font-size:1.35rem;font-weight:700;margin-top:4px}
+.bar{height:6px;background:#222c3e;border-radius:4px;overflow:hidden;margin-top:8px}
+.bar>div{height:100%;background:linear-gradient(90deg,var(--blue),var(--purple))}
+.section{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:16px;margin-bottom:16px}
+.sec-head{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;margin-bottom:12px}
+h2{margin:0;font-size:1rem}
+.btn{background:var(--card2);color:var(--txt);border:1px solid var(--border);border-radius:8px;padding:6px 11px;font-size:.8rem;cursor:pointer;font-weight:600;transition:.15s}
+.btn:hover{border-color:var(--blue)}
+.btn.primary{background:#1f6feb;border-color:#388bfd;color:#fff}
+.btn.green{background:#238636;border-color:#2ea043;color:#fff}
+.btn.red{background:#b62324;border-color:#f85149;color:#fff}
+.btn.sm{padding:4px 8px;font-size:.74rem}
+.clist{display:flex;flex-direction:column;gap:10px}
+.citem{background:var(--card2);border:1px solid var(--border);border-radius:11px;padding:12px;display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between}
+.cinfo{min-width:220px;flex:1}
+.cname{font-weight:700;font-size:.98rem;display:flex;align-items:center;gap:8px}
+.dot{width:9px;height:9px;border-radius:50%;display:inline-block}
+.dot.up{background:var(--green);box-shadow:0 0 8px var(--green)}
+.dot.exited{background:#6e7681}
+.meta{font-size:.78rem;color:var(--muted);margin-top:4px;display:flex;flex-wrap:wrap;gap:10px}
+.meta a{color:var(--blue);text-decoration:none}
+.meta a:hover{text-decoration:underline}
+.actions{display:flex;flex-wrap:wrap;gap:6px}
+.row{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:8px}
+input,textarea,select{background:#0b0f17;color:var(--txt);border:1px solid var(--border);border-radius:8px;padding:7px 10px;font-size:.84rem;font-family:inherit}
+input{flex:1;min-width:140px}
+textarea{width:100%;font-family:ui-monospace,monospace;min-height:110px}
+pre{background:#070a10;border:1px solid var(--border);border-radius:10px;padding:12px;overflow:auto;max-height:300px;font-size:.78rem;line-height:1.45;margin:8px 0 0;white-space:pre-wrap;word-break:break-word}
+.modal-bg{position:fixed;inset:0;background:rgba(0,0,0,.7);display:none;align-items:center;justify-content:center;padding:16px;z-index:50}
+.modal-bg.open{display:flex}
+.modal{background:var(--card);border:1px solid var(--border);border-radius:14px;max-width:720px;width:100%;padding:16px;max-height:88vh;overflow:auto}
+.toast{position:fixed;bottom:16px;right:16px;background:#1f6feb;color:#fff;padding:9px 14px;border-radius:10px;font-size:.84rem;display:none;z-index:99;box-shadow:0 8px 24px rgba(0,0,0,.5)}
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <div class="logo">V</div>
+    <div>
+      <h1>vroot Control Panel</h1>
+      <div class="sub">Native Non-Root ARM64 Virtual Kernel &amp; OCI Engine</div>
+    </div>
+  </div>
+  <div class="pills" id="hostPills"></div>
+</header>
+
+<div class="grid">
+  <div class="stat"><div class="k">Containers Running</div><div class="v" id="stUp">-</div></div>
+  <div class="stat"><div class="k">Container RAM (RSS)</div><div class="v" id="stCRam">-</div></div>
+  <div class="stat">
+    <div class="k">Host RAM</div>
+    <div class="v" id="stRam">-</div>
+    <div class="bar"><div id="stRamBar" style="width:0%"></div></div>
+  </div>
+  <div class="stat"><div class="k">Local Images</div><div class="v" id="stImg">-</div></div>
+</div>
+
+<div class="section">
+  <div class="sec-head">
+    <h2>Containers</h2>
+    <div class="actions">
+      <button class="btn green" onclick="stackAction('up')">Stack Up (3-Tier)</button>
+      <button class="btn red" onclick="stackAction('down')">Stack Down</button>
+      <button class="btn primary" onclick="openDeploy()">+ Run Container</button>
+    </div>
+  </div>
+  <div class="clist" id="containerList"><div class="sub">Loading...</div></div>
+</div>
+
+<div class="section">
+  <div class="sec-head">
+    <h2>Phone Swarm Cluster</h2>
+    <div class="actions">
+      <button class="btn green" onclick="swarmInit()">Init Swarm</button>
+      <button class="btn primary" onclick="openSwarmDeploy()">+ Swarm Deploy</button>
+    </div>
+  </div>
+  <div id="swarmPanel"><div class="sub">Swarm belum aktif. Klik "Init Swarm" atau jalankan <code>vrun swarm init -d</code>.</div></div>
+</div>
+
+<div class="section">
+  <div class="sec-head">
+    <h2>Instant Snapshots &amp; Time-Travel</h2>
+  </div>
+  <div class="clist" id="snapshotList"><div class="sub">Belum ada snapshot. Klik "Snap" pada container mana saja!</div></div>
+</div>
+
+<div class="section">
+  <div class="sec-head">
+    <h2>Images &amp; Dockerfile Builder</h2>
+    <div class="actions">
+      <button class="btn primary" onclick="openBuild()">Build Dockerfile</button>
+    </div>
+  </div>
+  <div class="row">
+    <input id="pullRef" placeholder="Pull dari Docker Hub (contoh: alpine:latest, caddy:alpine, node:alpine)">
+    <button class="btn primary" onclick="pullImage()">Pull Image</button>
+  </div>
+  <div class="clist" id="imageList"></div>
+</div>
+
+<!-- Logs / Exec Modal -->
+<div class="modal-bg" id="modalBg" onclick="if(event.target===this)closeModal()">
+  <div class="modal">
+    <div class="sec-head">
+      <h2 id="modalTitle">Modal</h2>
+      <button class="btn sm" onclick="closeModal()">Close</button>
+    </div>
+    <div id="modalBody"></div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+const $ = id => document.getElementById(id);
+function toast(msg){ const t=$('toast'); t.textContent=msg; t.style.display='block'; clearTimeout(t._tm); t._tm=setTimeout(()=>t.style.display='none',3000); }
+async function api(path, body){
+  const opts = body ? {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)} : {};
+  const r = await fetch(path, opts);
+  return r.json();
+}
+function closeModal(){ $('modalBg').classList.remove('open'); }
+function openModal(title, html){ $('modalTitle').textContent=title; $('modalBody').innerHTML=html; $('modalBg').classList.add('open'); }
+
+async function refresh(){
+  try{
+    const d = await api('/api/state');
+    const h = d.host;
+    $('hostPills').innerHTML =
+      `<span class="pill">Device: <b>${h.model}</b> (Android ${h.android})</span>`+
+      `<span class="pill">Kernel: <b>${h.kernel.split('-')[0]}</b></span>`+
+      `<span class="pill">UID: <b>${h.uid} (non-root)</b></span>`;
+    const up = d.containers.filter(c=>c.alive || c.status.startsWith('Up'));
+    const cram = up.reduce((s,c)=>s+c.rss_mb,0);
+    $('stUp').textContent = `${up.length} / ${d.containers.length}`;
+    $('stCRam').textContent = `${cram.toFixed(1)} MB`;
+    $('stRam').textContent = `${h.mem_used_gb} / ${h.mem_total_gb} GB`;
+    $('stRamBar').style.width = `${h.mem_pct}%`;
+    $('stImg').textContent = d.images.length;
+
+    if(!d.containers.length){
+      $('containerList').innerHTML = '<div class="sub">Belum ada container. Klik "Stack Up (3-Tier)" atau "+ Run Container"!</div>';
+    } else {
+      $('containerList').innerHTML = d.containers.map(c=>{
+        const isUp = c.alive || c.status.startsWith('Up');
+        const portLinks = c.ports.map(p=>{
+          const hp = p.split(':')[0];
+          return `<a href="http://127.0.0.1:${hp}" target="_blank">${p}</a>`;
+        }).join(', ') || '-';
+        return `<div class="citem">
+          <div class="cinfo">
+            <div class="cname"><span class="dot ${isUp?'up':'exited'}"></span>${c.name} <span class="sub">(${c.image})</span></div>
+            <div class="meta">
+              <span>Status: <b>${c.status}</b></span>
+              <span>IP: <b>${c.ip}</b></span>
+              <span>Ports: ${portLinks}</span>
+              ${isUp ? `<span>RAM: <b>${c.rss_mb} MB</b> (${c.procs} proc)</span>` : ''}
+            </div>
+          </div>
+          <div class="actions">
+            ${isUp
+              ? `<button class="btn sm red" onclick="cAction('stop','${c.name}')">Stop</button>`
+              : `<button class="btn sm green" onclick="cAction('start','${c.name}')">Start</button>`}
+            <button class="btn sm" onclick="viewLogs('${c.name}')">Logs</button>
+            <button class="btn sm primary" onclick="openExec('${c.name}')">Exec</button>
+            <button class="btn sm" onclick="openSnap('${c.name}')">Snap</button>
+            <button class="btn sm" onclick="openClone('${c.name}')">Clone</button>
+            <button class="btn sm" onclick="openCommit('${c.name}')">Commit</button>
+            <button class="btn sm" onclick="cAction('rm','${c.name}')">Rm</button>
+          </div>
+        </div>`;
+      }).join('');
+    }
+
+    const sw = d.swarm || {active:false};
+    if(!sw.active){
+      $('swarmPanel').innerHTML = '<div class="sub">Swarm belum aktif. Klik "Init Swarm" atau jalankan <code>vrun swarm init -d</code> untuk gabungkan beberapa HP Android!</div>';
+    } else {
+      const nodesHtml = (sw.nodes||[]).map(n=>{
+        const upc = (n.containers||[]).filter(c=>c.alive).length;
+        return `<div class="citem">
+          <div class="cinfo">
+            <div class="cname"><span class="dot ${n.ready?'up':'exited'}"></span>${n.name} <span class="pill">${n.role.toUpperCase()}</span> <span class="sub">(${n.model})</span></div>
+            <div class="meta">
+              <span>Status: <b>${n.status}</b></span>
+              <span>Addr: <b>${n.advertise_url}</b></span>
+              <span>RAM Free: <b>${(n.mem_avail_mb/1024).toFixed(1)} / ${(n.mem_total_mb/1024).toFixed(1)} GB</b></span>
+              <span>Running: <b>${upc}</b></span>
+            </div>
+          </div>
+        </div>`;
+      }).join('');
+      const ingHtml = Object.keys(sw.ingresses||{}).length
+        ? `<div class="meta" style="margin-top:8px">Ingress LB: ${Object.entries(sw.ingresses).map(([k,p])=>`<a href="http://127.0.0.1:${p}" target="_blank"><b>${k}</b> (:${p})</a>`).join(' · ')}</div>`
+        : '';
+      $('swarmPanel').innerHTML = `<div class="clist">${nodesHtml}</div>${ingHtml}<pre style="margin-top:8px;font-size:.74rem">Join HP lain di Wi-Fi sama:\n${sw.join_cmd}</pre>`;
+    }
+
+    const snaps = d.snapshots || [];
+    if(!snaps.length){
+      $('snapshotList').innerHTML = '<div class="sub">Belum ada snapshot. Klik "Snap" pada container mana saja untuk save state instan!</div>';
+    } else {
+      $('snapshotList').innerHTML = snaps.map(s=>{
+        const dt = s.created_at ? new Date(s.created_at*1000).toLocaleString() : '-';
+        return `<div class="citem">
+          <div class="cinfo">
+            <div class="cname">${s.id} <span class="sub">(${s.container} · ${s.image})</span></div>
+            <div class="meta">
+              <span>Size: <b>${s.size_kb} KB</b></span>
+              <span>Vols: <b>${s.volumes}</b></span>
+              <span>Created: ${dt}</span>
+              ${s.note ? `<span>Note: <b>${s.note}</b></span>` : ''}
+            </div>
+          </div>
+          <div class="actions">
+            <button class="btn sm green" onclick="restoreSnap('${s.container}','${s.id}')">Restore</button>
+            <button class="btn sm red" onclick="rmSnap('${s.id}')">Delete</button>
+          </div>
+        </div>`;
+      }).join('');
+    }
+
+    $('imageList').innerHTML = d.images.map(im=>`
+      <div class="citem">
+        <div class="cinfo">
+          <div class="cname">${im.ref} ${im.built_locally?'<span class="pill" style="color:var(--green)">LOCAL BUILD</span>':''}</div>
+          <div class="meta"><span>Cmd: ${(im.entrypoint.concat(im.cmd)).join(' ') || '-'}</span></div>
+        </div>
+        <button class="btn sm primary" onclick="openDeploy('${im.ref}')">Run</button>
+      </div>`).join('') || '<div class="sub">Belum ada image.</div>';
+  }catch(e){}
+}
+
+async function cAction(act, name){
+  toast(`${act} ${name}...`);
+  const r = await api('/api/container/' + act, {name});
+  toast(r.ok ? `${act} ${name} OK` : (r.output || 'Error'));
+  refresh();
+}
+async function stackAction(act){
+  toast(`Stack ${act}...`);
+  const r = await api('/api/stack', {action: act});
+  toast(r.ok ? `Stack ${act} selesai!` : 'Stack error');
+  refresh();
+}
+async function viewLogs(name){
+  const r = await api('/api/logs?name=' + encodeURIComponent(name));
+  openModal(`Logs: ${name}`, `<button class="btn sm" onclick="viewLogs('${name}')">Refresh</button><pre>${(r.logs||'(kosong)').replace(/</g,'&lt;')}</pre>`);
+}
+function openExec(name){
+  const def = name==='db' ? 'psql -U postgres -d vrootdb -c "SELECT version();"' : 'id && uname -a && ls -la /';
+  openModal(`Exec in ${name}`,
+    `<div class="row"><input id="exCmd" value='${def}'><button class="btn primary" onclick="runExec('${name}')">Run</button></div><pre id="exOut">Siap menjalankan perintah di dalam ${name}...</pre>`);
+}
+async function runExec(name){
+  $('exOut').textContent = 'Running...';
+  const r = await api('/api/exec', {name, cmd: $('exCmd').value});
+  $('exOut').textContent = r.output || '(no output)';
+}
+async function pullImage(){
+  const ref = $('pullRef').value.trim();
+  if(!ref) return;
+  toast(`Pulling ${ref}...`);
+  const r = await api('/api/pull', {image: ref});
+  openModal(`Pull: ${ref}`, `<pre>${(r.output||'').replace(/</g,'&lt;')}</pre>`);
+  refresh();
+}
+function openDeploy(img='nginx:alpine'){
+  openModal('Run Container', `
+    <div class="row"><input id="dImg" value="${img}" placeholder="Image (e.g. nginx:alpine)"><input id="dName" placeholder="Name (optional)"></div>
+    <div class="row"><input id="dPort" placeholder="Port -p (e.g. 8081:80)"><input id="dVol" placeholder="Volume -v (e.g. ~/web:/usr/share/nginx/html)"></div>
+    <div class="row"><input id="dCmd" placeholder="Custom command (optional)"></div>
+    <button class="btn green" onclick="doDeploy()">Launch Container</button>
+    <pre id="dOut" style="display:none"></pre>`);
+}
+async function doDeploy(){
+  $('dOut').style.display='block'; $('dOut').textContent='Launching...';
+  const r = await api('/api/run', {image:$('dImg').value, name:$('dName').value, port:$('dPort').value, volume:$('dVol').value, cmd:$('dCmd').value});
+  $('dOut').textContent = r.output || 'Done';
+  refresh();
+}
+function openBuild(){
+  openModal('Build Dockerfile', `
+    <div class="row"><input id="bTag" value="my-custom:v1" placeholder="Tag (e.g. myapp:v1)"><input id="bCtx" value="./demo-app" placeholder="Context dir"></div>
+    <textarea id="bDf">FROM alpine:3.21
+RUN apk add --no-cache figlet
+CMD ["figlet", "VROOT BUILD!"]</textarea>
+    <div class="row" style="margin-top:8px"><button class="btn green" onclick="doBuild()">Build Image</button></div>
+    <pre id="bOut" style="display:none"></pre>`);
+}
+async function doBuild(){
+  $('bOut').style.display='block'; $('bOut').textContent='Building inside vroot...';
+  const r = await api('/api/build', {tag:$('bTag').value, context:$('bCtx').value, dockerfile:$('bDf').value});
+  $('bOut').textContent = r.output || 'Done';
+  refresh();
+}
+function openSnap(name){
+  openModal(`Snapshot: ${name}`, `
+    <div class="row"><input id="sName" placeholder="Snapshot name (opsional, auto timestamp)"><input id="sNote" placeholder="Catatan (opsional)"></div>
+    <button class="btn green" onclick="doSnap('${name}')">Create Instant Snapshot</button>
+    <pre id="sOut" style="display:none"></pre>`);
+}
+async function doSnap(name){
+  $('sOut').style.display='block'; $('sOut').textContent='Snapshotting...';
+  const r = await api('/api/snapshot/create', {container:name, name:$('sName').value.trim(), note:$('sNote').value.trim()});
+  $('sOut').textContent = r.output || 'Done';
+  toast(r.ok ? 'Snapshot created!' : 'Snapshot error');
+  refresh();
+}
+async function restoreSnap(container, snap){
+  toast(`Restoring ${container} <- ${snap}...`);
+  const r = await api('/api/snapshot/restore', {container, snap});
+  toast(r.ok ? `Restored ${container}!` : (r.output || 'Error'));
+  refresh();
+}
+async function rmSnap(snap){
+  const r = await api('/api/snapshot/rm', {snap});
+  toast(r.ok ? `Deleted ${snap}` : 'Error');
+  refresh();
+}
+function openClone(src){
+  openModal(`Clone Container: ${src}`, `
+    <div class="row"><input id="clDst" value="${src}-clone" placeholder="Nama container baru"><input id="clPort" placeholder="Port baru -p (opsional, e.g. 8082:80)"></div>
+    <button class="btn green" onclick="doClone('${src}')">Clone &amp; Start Now</button>
+    <pre id="clOut" style="display:none"></pre>`);
+}
+async function doClone(src){
+  $('clOut').style.display='block'; $('clOut').textContent='Cloning...';
+  const r = await api('/api/clone', {source:src, target:$('clDst').value.trim(), port:$('clPort').value.trim(), start:true});
+  $('clOut').textContent = r.output || 'Done';
+  toast(r.ok ? 'Cloned & started!' : 'Clone error');
+  refresh();
+}
+function openCommit(name){
+  openModal(`Commit Container -> Image: ${name}`, `
+    <div class="row"><input id="cmTag" value="${name}-img:v1" placeholder="Image tag baru (e.g. myapp:v2)"></div>
+    <button class="btn green" onclick="doCommit('${name}')">Commit to OCI Image</button>
+    <pre id="cmOut" style="display:none"></pre>`);
+}
+async function doCommit(name){
+  $('cmOut').style.display='block'; $('cmOut').textContent='Committing image...';
+  const r = await api('/api/commit', {container:name, image:$('cmTag').value.trim()});
+  $('cmOut').textContent = r.output || 'Done';
+  toast(r.ok ? 'Image committed!' : 'Commit error');
+  refresh();
+}
+async function swarmInit(){
+  toast('Starting Swarm Manager...');
+  const r = await api('/api/swarm/init', {});
+  toast(r.ok ? 'Swarm Manager UP!' : 'Swarm init error');
+  refresh();
+}
+function openSwarmDeploy(){
+  openModal('Swarm Replicated Deploy', `
+    <div class="row"><input id="swName" value="web" placeholder="Service name"><input id="swImg" value="nginx:alpine" placeholder="Image"></div>
+    <div class="row"><input id="swRep" value="2" placeholder="Replicas"><input id="swPort" value="8090:80" placeholder="Port -p (e.g. 8090:80)"><input id="swLb" value="8088" placeholder="Ingress LB port (optional)"></div>
+    <button class="btn green" onclick="doSwarmDeploy()">Deploy Across Cluster</button>
+    <pre id="swOut" style="display:none"></pre>`);
+}
+async function doSwarmDeploy(){
+  $('swOut').style.display='block'; $('swOut').textContent='Scheduling across nodes...';
+  const r = await api('/api/swarm/deploy', {name:$('swName').value.trim(), image:$('swImg').value.trim(), replicas:$('swRep').value.trim(), port:$('swPort').value.trim(), lb_port:$('swLb').value.trim()});
+  $('swOut').textContent = r.output || 'Done';
+  toast(r.ok ? 'Swarm deployed!' : 'Swarm deploy error');
+  refresh();
+}
+refresh();
+setInterval(refresh, 2500);
+</script>
+</body>
+</html>
+"""
+
+
+class UIHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+
+    def send_json(self, obj, code=200):
+        data = json.dumps(obj).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def read_json(self):
+        n = int(self.headers.get("Content-Length", "0"))
+        return json.loads(self.rfile.read(n).decode("utf-8")) if n > 0 else {}
+
+    def do_GET(self):
+        u = urllib.parse.urlparse(self.path)
+        if u.path == "/":
+            data = HTML_PAGE.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        elif u.path == "/api/state":
+            self.send_json({
+                "host": host_info(),
+                "containers": list_containers(),
+                "images": list_images(),
+                "snapshots": list_snapshots(),
+                "swarm": get_swarm_state(),
+            })
+        elif u.path == "/api/logs":
+            q = urllib.parse.parse_qs(u.query)
+            name = (q.get("name") or [""])[0]
+            lf = CONTAINERS_DIR / name / "container.log"
+            logs = lf.read_text(errors="replace")[-16000:] if lf.exists() else ""
+            self.send_json({"ok": True, "logs": logs})
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+    def do_POST(self):
+        body = self.read_json()
+        if self.path == "/api/container/stop":
+            rc, out = run_vrun(["stop", body["name"]])
+            self.send_json({"ok": rc == 0, "output": out})
+        elif self.path == "/api/container/start":
+            rc, out = run_vrun(["start", body["name"]])
+            self.send_json({"ok": rc == 0, "output": out})
+        elif self.path == "/api/container/rm":
+            rc, out = run_vrun(["rm", "-f", body["name"]])
+            self.send_json({"ok": rc == 0, "output": out})
+        elif self.path == "/api/stack":
+            act = body.get("action", "up")
+            rc, out = run_vrun(["stack", act, str(DEFAULT_STACK)])
+            self.send_json({"ok": rc == 0, "output": out})
+        elif self.path == "/api/exec":
+            name = body["name"]
+            cmd_str = body.get("cmd", "id")
+            rc, out = run_vrun(["exec", name, "/bin/sh", "-c", cmd_str], timeout=30)
+            self.send_json({"ok": rc == 0, "output": out})
+        elif self.path == "/api/pull":
+            rc, out = run_vrun(["pull", body["image"]], timeout=300)
+            self.send_json({"ok": rc == 0, "output": out})
+        elif self.path == "/api/run":
+            argv = ["run", "-d"]
+            if body.get("name"):
+                argv += ["--name", body["name"].strip()]
+            if body.get("port"):
+                argv += ["-p", body["port"].strip()]
+            if body.get("volume"):
+                argv += ["-v", body["volume"].strip()]
+            argv.append(body["image"].strip())
+            if body.get("cmd"):
+                argv += shlex.split(body["cmd"])
+            rc, out = run_vrun(argv, timeout=180)
+            self.send_json({"ok": rc == 0, "output": out})
+        elif self.path == "/api/build":
+            ctx = Path(os.path.expanduser(body.get("context") or str(BASE_DIR / "demo-app")))
+            ctx.mkdir(parents=True, exist_ok=True)
+            df = ctx / "Dockerfile"
+            if body.get("dockerfile"):
+                df.write_text(body["dockerfile"], encoding="utf-8")
+            rc, out = run_vrun(["build", "-t", body["tag"].strip(), str(ctx)], timeout=300)
+            self.send_json({"ok": rc == 0, "output": out})
+        elif self.path == "/api/snapshot/create":
+            argv = ["snapshot", "create", body["container"]]
+            if body.get("name"):
+                argv.append(body["name"])
+            if body.get("note"):
+                argv += ["-m", body["note"]]
+            rc, out = run_vrun(argv)
+            self.send_json({"ok": rc == 0, "output": out})
+        elif self.path == "/api/snapshot/restore":
+            rc, out = run_vrun(["snapshot", "restore", body["container"], body["snap"]])
+            self.send_json({"ok": rc == 0, "output": out})
+        elif self.path == "/api/snapshot/rm":
+            rc, out = run_vrun(["snapshot", "rm", body["snap"]])
+            self.send_json({"ok": rc == 0, "output": out})
+        elif self.path == "/api/clone":
+            argv = ["clone", body["source"], body["target"]]
+            if body.get("port"):
+                argv += ["-p", body["port"]]
+            if body.get("start"):
+                argv.append("--start")
+            rc, out = run_vrun(argv)
+            self.send_json({"ok": rc == 0, "output": out})
+        elif self.path == "/api/commit":
+            rc, out = run_vrun(["commit", body["container"], body["image"]], timeout=180)
+            self.send_json({"ok": rc == 0, "output": out})
+        elif self.path == "/api/swarm/init":
+            rc, out = run_vrun(["swarm", "init", "-d"])
+            self.send_json({"ok": rc == 0, "output": out})
+        elif self.path == "/api/swarm/deploy":
+            argv = ["swarm", "deploy", "--name", body["name"], "--replicas", str(body.get("replicas", 1))]
+            if body.get("port"):
+                argv += ["-p", body["port"]]
+            if body.get("lb_port"):
+                argv += ["--lb-port", str(body["lb_port"])]
+            argv.append(body["image"])
+            rc, out = run_vrun(argv, timeout=300)
+            self.send_json({"ok": rc == 0, "output": out})
+        else:
+            self.send_json({"ok": False, "error": "not found"}, 404)
+
+
+class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--port", type=int, default=9000)
+    args = p.parse_args()
+    srv = ThreadingHTTPServer((args.host, args.port), UIHandler)
+    print(f"[vrun ui] Control Panel live at http://{args.host}:{args.port} (Ctrl+C to stop)")
+    sys.stdout.flush()
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        print("\n[vrun ui] Stopped.")
+
+
+if __name__ == "__main__":
+    main()
