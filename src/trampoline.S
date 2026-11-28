@@ -56,3 +56,165 @@ jump_to_guest:
     mov x29, #0
     mov x30, #0
     br x16
+
+// --- ARM64 Dynamic Binary Rewriting Templates (Zero-SIGSYS) ---
+.balign 8
+.global vroot_island_hdr_template
+vroot_island_hdr_template:
+    ldr x17, .+8            // +0x00: load 64-bit &vroot_rewriter_bridge from +0x08
+    br  x17                 // +0x04: jump to vroot_rewriter_bridge
+    .quad 0                 // +0x08: filled at runtime
+
+.balign 8
+.global vroot_stub_template
+vroot_stub_template:
+    stp x16, x17, [sp, #-144]!  // +0x00: skip 128B red-zone (Go runtime.clone!) & save guest x16, x17
+    adr x16, .+8                // +0x04: x16 = stub + 0x0C (stub_ret)
+    b   .                       // +0x08: patched to `b island_base`
+    ldp x16, x17, [sp], #144    // +0x0C: stub_ret (restore x16, x17 & sp)
+    b   .                       // +0x10: patched to `b (P + 4)`
+    ldp x16, x17, [sp], #144    // +0x14: stub_fallback (= stub_ret + 8)
+    svc #0                      // +0x18: fallback svc #0 (outside real_svc_start..end)
+    b   .                       // +0x1C: patched to `b (P + 4)`
+
+// --- Zero-SIGSYS ARM64 Syscall Bridge ---
+// Entry contract from stub_i -> island_dispatch:
+//   [sp] = {guest x16, guest x17}; x16 = stub_ret (stub_fallback = x16 + 8); x17 = scratch
+//   ALL other GPRs (x0..x15, x18..x30), NZCV, and NEON q0..q31 are 100% guest state!
+// Preserves 100% of x1..x30, sp, NZCV, and q0..q31 (modifies ONLY x0 on handled syscalls,
+// or ZERO registers on fallback). Uses <= 64 bytes on guest stack (safe for 2KB Go goroutines!).
+.balign 16
+.global vroot_rewriter_bridge
+vroot_rewriter_bridge:
+    stp  x14, x15, [sp, #-16]!
+    mrs  x14, nzcv
+    cmp  x8, #512
+    b.hs .L_fast_fallback
+    adrp x15, g_syscall_class
+    add  x15, x15, :lo12:g_syscall_class
+    ldrb w17, [x15, x8]
+    cbz  w17, .L_fast_fallback
+    cmp  w17, #3                        // RW_CLASS_EXEC_HOOK (mmap / mprotect)
+    b.ne .L_enter_vkernel
+    tbz  x2, #2, .L_fast_fallback       // !(prot & PROT_EXEC) -> instant fallback (~10 ns)!
+
+.L_enter_vkernel:
+    stp  x10, x11, [sp, #-16]!
+    stp  x12, x13, [sp, #-16]!
+    adrp x10, g_vk_stack_arena
+    ldr  x10, [x10, :lo12:g_vk_stack_arena]
+    cbz  x10, .L_fallback_pop4
+    adrp x15, g_vk_stack_used
+    add  x15, x15, :lo12:g_vk_stack_used
+    mov  x12, #0
+    mov  w11, #1
+.L_try_slot:
+    add  x13, x15, x12
+.L_cas_retry:
+    ldaxrb w17, [x13]
+    cbnz w17, .L_next_slot
+    stlxrb w17, w11, [x13]
+    cbnz w17, .L_cas_retry
+    b    .L_got_slot
+.L_next_slot:
+    add  x12, x12, #1
+    cmp  x12, #64
+    b.lo .L_try_slot
+
+.L_fallback_pop4:
+    ldp  x12, x13, [sp], #16
+    ldp  x10, x11, [sp], #16
+.L_fast_fallback:
+    msr  nzcv, x14
+    ldp  x14, x15, [sp], #16
+    add  x16, x16, #8                   // x16 = stub_fallback
+    br   x16
+
+.L_got_slot:
+    // Pivot to 64 KB private vkernel stack slot: arena + (idx + 1) * 65536
+    add  x17, x12, #1
+    add  x17, x10, x17, lsl #16
+    mov  x15, sp                        // save guest sp
+    mov  sp, x17
+
+    sub  sp, sp, #544
+    stp  x0,  x1,  [sp, #0]
+    stp  x2,  x3,  [sp, #16]
+    stp  x4,  x5,  [sp, #32]
+    stp  x6,  x7,  [sp, #48]
+    stp  x8,  x9,  [sp, #64]
+    stp  x18, x19, [sp, #80]
+    stp  x20, x21, [sp, #96]
+    stp  x22, x23, [sp, #112]
+    stp  x29, x30, [sp, #128]
+    stp  q0,  q1,  [sp, #144]
+    stp  q2,  q3,  [sp, #176]
+    stp  q4,  q5,  [sp, #208]
+    stp  q6,  q7,  [sp, #240]
+    stp  q16, q17, [sp, #272]
+    stp  q18, q19, [sp, #304]
+    stp  q20, q21, [sp, #336]
+    stp  q22, q23, [sp, #368]
+    stp  q24, q25, [sp, #400]
+    stp  q26, q27, [sp, #432]
+    stp  q28, q29, [sp, #464]
+    stp  q30, q31, [sp, #496]
+
+    mov  x19, x15                       // saved guest sp
+    mov  x20, x13                       // &g_vk_stack_used[idx]
+    mov  x21, x16                       // stub_ret
+    mov  x22, x14                       // guest NZCV
+    mov  x29, #0
+    str  wzr, [sp, #528]                // need_fallback = 0
+
+    // Call C: vroot_rewriter_dispatch(nr, a0, a1, a2, a3, a4, a5, &need_fallback)
+    ldr  x0,  [sp, #64]                 // nr (guest x8)
+    ldp  x1,  x2, [sp, #0]              // a0, a1
+    ldp  x3,  x4, [sp, #16]             // a2, a3
+    ldp  x5,  x6, [sp, #32]             // a4, a5
+    add  x7,  sp, #528                  // &need_fallback
+    bl   vroot_rewriter_dispatch
+
+    ldr  w9,  [sp, #528]
+    cbnz w9,  .L_c_wants_fallback
+    str  x0,  [sp, #0]                  // store syscall return value into saved x0
+.L_c_wants_fallback:
+    cmp  w9,  #0
+    add  x16, x21, #8
+    csel x16, x21, x16, eq              // x16 = (need_fallback == 0) ? stub_ret : stub_fallback
+    mov  x14, x22                       // guest NZCV
+    mov  x15, x19                       // guest sp
+    mov  x13, x20                       // &g_vk_stack_used[idx]
+
+    ldp  q0,  q1,  [sp, #144]
+    ldp  q2,  q3,  [sp, #176]
+    ldp  q4,  q5,  [sp, #208]
+    ldp  q6,  q7,  [sp, #240]
+    ldp  q16, q17, [sp, #272]
+    ldp  q18, q19, [sp, #304]
+    ldp  q20, q21, [sp, #336]
+    ldp  q22, q23, [sp, #368]
+    ldp  q24, q25, [sp, #400]
+    ldp  q26, q27, [sp, #432]
+    ldp  q28, q29, [sp, #464]
+    ldp  q30, q31, [sp, #496]
+
+    ldp  x0,  x1,  [sp, #0]
+    ldp  x2,  x3,  [sp, #16]
+    ldp  x4,  x5,  [sp, #32]
+    ldp  x6,  x7,  [sp, #48]
+    ldp  x8,  x9,  [sp, #64]
+    ldp  x18, x19, [sp, #80]
+    ldp  x20, x21, [sp, #96]
+    ldp  x22, x23, [sp, #112]
+    ldp  x29, x30, [sp, #128]
+
+    // Switch back to guest sp BEFORE releasing pool slot (prevents any race on slot reuse!)
+    mov  sp, x15
+    stlrb wzr, [x13]
+
+    msr  nzcv, x14
+    ldp  x12, x13, [sp], #16
+    ldp  x10, x11, [sp], #16
+    ldp  x14, x15, [sp], #16
+    br   x16

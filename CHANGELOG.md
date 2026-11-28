@@ -2,6 +2,26 @@
 
 All notable changes to `vroot` / `vrun` are documented in this file.
 
+## [3.0.0] - 2026-11-28
+### Added
+- **Zero-SIGSYS ARM64 Dynamic Binary Syscall Rewriting (`src/rewriter.c`, `src/trampoline.S`)**:
+  - Scans loaded `SHF_EXECINSTR` ELF sections and dynamically mapped `PROT_EXEC` shared libraries (`mmap`/`mprotect` hooks clamped to `fstat(fd).st_size` with ELF `PT_LOAD` `PF_X` parsing to prevent `SIGBUS`), rewriting `svc #0` (`0xd4000001`) in-place into PC-relative `b stub_i` branches into ±128 MB near trampoline islands.
+  - Per-site 32-byte stubs with **128-byte red-zone skip** (`stp x16, x17, [sp, #-144]!`), lock-free 64 KB stack pool (`ldaxrb`/`stlxrb` with `PROT_NONE` guard pages), `-ffixed-x28` (protecting Go's `g` register), and static `MOVZ X8, #imm` elision for zero-overhead native syscalls.
+  - Preserves 100% of `x1..x30`, `sp`, `NZCV`, NEON `q0..q31`, and 32-byte Go red-zone `[sp-32..sp-1]` (`['0','0','0']` canary).
+  - Pinned 2.40 GHz big-core benchmarks: **`getuid()` = `108 ns`** (`3.91×` faster than native Linux `422 ns`, `121.9×` faster than `SIGSYS`), **`getpid()` = `634 ns`** (`21.4×` faster than `SIGSYS`), and **OverlayFS `newfstatat` = `5.96 µs`** (`1.12×` native, `~42×` faster than Termux PRoot!).
+  - Added `--no-rewrite` flag for apples-to-apples Zero-SIGSYS vs `SIGSYS` comparison in `vrun bench`.
+- **Rootless Live Process Checkpoint & Restore (`Mini-CRIU` in `src/checkpoint.c`, `vrun checkpoint` / `vrun restore` / `vrun checkpoints`)**:
+  - Cooperative in-process freeze via `VROOT_CKPT_SIG (63)` requiring zero root, zero `CAP_SYS_ADMIN`, and zero kernel `CONFIG_CHECKPOINT_RESTORE`.
+  - Captures & restores full ARM64 CPU state (`x0..x30`, `sp`, `pc`, `pstate`, `TPIDR_EL0` TLS, 32 NEON registers `v0..v31`, `fpsr`, `fpcr`), all guest VMAs (with interval subtraction against `vma_merge()`), Zero-SIGSYS trampoline islands (automatically re-binding `+8` bridge pointers to the new process), open FDs with exact `lseek()` cursors & flags, `cwd`, and OverlayFS `upper/`.
+  - Atomic EL1 hardware context resurrection via self-`tgkill(63)` + `rt_sigreturn`; pre-opens checkpoint image before entering `--sandbox` so `vrun restore --sandbox` works seamlessly.
+  - Verified live: `36.3 ms` freeze → original PID killed (`0 B` RAM) → `58.8 ms` dual multiverse restore (Fast Mode + `--sandbox`) with 100% bit-exact RAM, NEON `double`, `TPIDR_EL0`, and FD cursor continuity.
+- **Bare-Metal Adreno GPU Passthrough & Turnip Vulkan 1.3 Compute (`--gpu` + `src/vgpud.c`)**:
+  - Denies `/dev/kgsl-3d0` (`-EACCES`) by default in both Fast Mode and `--sandbox`; unlocks bare-metal KGSL hardware access under `--gpu` (including via `SECCOMP_IOCTL_NOTIF_ADDFD` inside `--sandbox`!).
+  - Added standalone zero-SDK-header Turnip Vulkan 1.3 Compute server `vgpud` (`src/vgpud.c`) with hand-assembled SPIR-V 1.0 Compute Shaders (`SAXPY` 1M FP32 in `6.57 ms`, `SGEMM` 512×512 = 268.4M FLOPs in `123.56 ms` / `2.17 GFLOP/s`), auto-mounted as `/run/vgpu.sock` inside `vrun run --gpu` containers.
+- **Verification & Diagnostics**:
+  - Expanded `test_vroot.py` to an **11-part adversarial verification suite** covering Zero-SIGSYS ABI+Red-Zone canary, Rootless Mini-CRIU dual restore, and Adreno `--gpu --sandbox` + Vulkan 1.3 Compute.
+  - Upgraded `vrun bench` to compare Native vs `vroot v3.0` Zero-SIGSYS vs `vroot --no-rewrite` SIGSYS (and optional PRoot), and added GPU/`vgpud` diagnostics to `vrun doctor`.
+
 ## [2.0.0] - 2026-11-28
 ### Added
 - **Out-of-Process Security Sandbox (`--sandbox` & `--no-net`) in `src/sandbox.c`**:

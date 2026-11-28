@@ -115,9 +115,16 @@ def main():
         # 1. Native baseline
         nat = json.loads(subprocess.check_output([str(bin_path), "bench", host_stat_target], text=True).strip())
 
-        # 2. vroot + True OverlayFS
+        # 2. vroot v3.0 (Zero-SIGSYS ARM64 Binary Rewriting + True OverlayFS)
         vr = json.loads(subprocess.check_output([
             str(VROOT_BIN), "--pid1", "--upper", str(up_dir),
+            "--bind", f"{run_tmp}:/tmp",
+            str(sample_rf), "/tmp/vbench_elf", "bench", "/etc/passwd"
+        ], text=True).strip())
+
+        # 2b. vroot SIGSYS-only baseline (--no-rewrite) for apples-to-apples Zero-SIGSYS speedup!
+        vr_sig = json.loads(subprocess.check_output([
+            str(VROOT_BIN), "--pid1", "--no-rewrite", "--upper", str(up_dir),
             "--bind", f"{run_tmp}:/tmp",
             str(sample_rf), "/tmp/vbench_elf", "bench", "/etc/passwd"
         ], text=True).strip())
@@ -144,7 +151,7 @@ def main():
             str(sample_rf), "/tmp/vbench_elf", "mt"
         ], text=True, timeout=60).strip())
 
-        payload = {"device": info, "native": nat, "vroot": vr, "proot": pr, "mt_torture": mt}
+        payload = {"device": info, "native": nat, "vroot_v3_zero_sigsys": vr, "vroot_sigsys": vr_sig, "proot": pr, "mt_torture": mt}
         if args.json:
             print(json.dumps(payload, indent=2))
             return
@@ -154,50 +161,52 @@ def main():
             ("Hot-Path pipe read+write (100k)", "pipe_rw_ns_per_op", "ns/op"),
             ("Hot-Path mmap+munmap (20k)", "mmap_unmap_ns_per_op", "ns/op"),
             ("Hot-Path futex wake (100k)", "futex_ns_per_op", "ns/op"),
-            ("Trapped getpid (SIGSYS, 50k)", "getpid_ns_per_op", "ns/op"),
-            ("Trapped newfstatat (OverlayFS, 20k)", "stat_ns_per_op", "ns/op"),
+            ("Virtualized getpid (PID 1 ns, 50k)", "getpid_ns_per_op", "ns/op"),
+            ("Virtualized newfstatat (OverlayFS, 20k)", "stat_ns_per_op", "ns/op"),
         ]
 
         if args.markdown:
-            print(f"### `vroot` Benchmark & Compatibility Report — `{info['model']}`")
+            print(f"### `vroot v3.0` Benchmark & Compatibility Report — `{info['model']}`")
             print(f"- **OS / Kernel**: Android {info['android']} | `{info['kernel']}` (`{info['arch']}`)")
             print(f"- **SoC / CPU**: `{info['soc']}` ({info['cpu_topo']}) | **RAM**: `{info['ram_mb']} MB`")
             print(f"- **Multithread Torture** (8 threads + 500Hz `SIGALRM` + 2,400 OverlayFS ops): "
                   f"**{'PASS' if mt['errors'] == 0 else 'FAIL'}** ({mt['errors']} errors, {mt['sigalrm_hits']} signal hits, {mt['elapsed_ms']} ms)")
             print("")
             if pr:
-                print("| Benchmark | Native Termux | `vroot` (OverlayFS) | PRoot (`ptrace`) | `vroot` vs Native | `vroot` vs PRoot |")
-                print("|---|---:|---:|---:|---:|---:|")
+                print("| Benchmark | Native Termux | `vroot v3.0` Zero-SIGSYS | `vroot` SIGSYS | PRoot (`ptrace`) | v3 vs Native | v3 vs PRoot |")
+                print("|---|---:|---:|---:|---:|---:|---:|")
                 for label, k, unit in rows:
-                    nv, vv, pv = nat[k], vr[k], pr[k]
+                    nv, vv, sv, pv = nat[k], vr[k], vr_sig[k], pr[k]
                     r_nat = f"{vv / nv:.2f}x" if nv else "-"
                     r_pr = f"{pv / vv:.2f}x faster" if vv and pv > vv else (f"{vv / pv:.2f}x slower" if pv else "-")
-                    print(f"| {label} | `{nv} {unit}` | **`{vv} {unit}`** | `{pv} {unit}` | `{r_nat}` | **{r_pr}** |")
+                    print(f"| {label} | `{nv} {unit}` | **`{vv} {unit}`** | `{sv} {unit}` | `{pv} {unit}` | `{r_nat}` | **{r_pr}** |")
             else:
-                print("| Benchmark | Native Termux | `vroot` (OverlayFS) | Ratio |")
-                print("|---|---:|---:|---:|")
+                print("| Benchmark | Native Termux | `vroot v3.0` Zero-SIGSYS | `vroot` SIGSYS (`--no-rewrite`) | v3 vs SIGSYS | v3 vs Native |")
+                print("|---|---:|---:|---:|---:|---:|")
                 for label, k, unit in rows:
-                    nv, vv = nat[k], vr[k]
+                    nv, vv, sv = nat[k], vr[k], vr_sig[k]
                     r_nat = f"{vv / nv:.2f}x" if nv else "-"
-                    print(f"| {label} | `{nv} {unit}` | **`{vv} {unit}`** | `{r_nat}` |")
-                print("\n> *Tip: install `proot` (`pkg install proot`) and re-run `vrun bench --markdown` for automatic 3-way Native vs `vroot` vs PRoot comparison.*")
+                    r_sig = f"{sv / vv:.2f}x faster" if vv and sv > vv else f"{vv / sv:.2f}x"
+                    print(f"| {label} | `{nv} {unit}` | **`{vv} {unit}`** | `{sv} {unit}` | **{r_sig}** | `{r_nat}` |")
+                print("\n> *Tip: install `proot` (`pkg install proot`) and re-run `vrun bench --markdown` for automatic 4-way comparison.*")
             return
 
-        print(f"=== vrun bench ({info['model']} | Android {info['android']} | {info['soc']} | {info['cpu_topo']}) ===")
+        print(f"=== vrun bench v3.0 ({info['model']} | Android {info['android']} | {info['soc']} | {info['cpu_topo']}) ===")
         if pr:
-            print(f"  {'Benchmark':35s} | {'Native':13s} | {'vroot':13s} | {'PRoot':13s} | {'vroot/Nat'}")
-            print("  " + "-" * 90)
+            print(f"  {'Benchmark':39s} | {'Native':12s} | {'v3 Zero-SIG':12s} | {'SIGSYS':12s} | {'PRoot':12s} | {'v3/Nat'}")
+            print("  " + "-" * 106)
             for label, k, unit in rows:
-                nv, vv, pv = nat[k], vr[k], pr[k]
+                nv, vv, sv, pv = nat[k], vr[k], vr_sig[k], pr[k]
                 r_nat = f"{vv / nv:.2f}x" if nv else "-"
-                print(f"  {label:35s} | {str(nv)+' '+unit:13s} | {str(vv)+' '+unit:13s} | {str(pv)+' '+unit:13s} | {r_nat}")
+                print(f"  {label:39s} | {str(nv)+' '+unit:12s} | {str(vv)+' '+unit:12s} | {str(sv)+' '+unit:12s} | {str(pv)+' '+unit:12s} | {r_nat}")
         else:
-            print(f"  {'Benchmark':35s} | {'Native':13s} | {'vroot':13s} | {'Ratio'}")
-            print("  " + "-" * 74)
+            print(f"  {'Benchmark':39s} | {'Native':12s} | {'v3 Zero-SIG':12s} | {'SIGSYS':12s} | {'v3 vs SIG':10s} | {'v3/Nat'}")
+            print("  " + "-" * 104)
             for label, k, unit in rows:
-                nv, vv = nat[k], vr[k]
+                nv, vv, sv = nat[k], vr[k], vr_sig[k]
                 r_nat = f"{vv / nv:.2f}x" if nv else "-"
-                print(f"  {label:35s} | {str(nv)+' '+unit:13s} | {str(vv)+' '+unit:13s} | {r_nat}")
+                r_sig = f"{sv / vv:.2f}x" if vv else "-"
+                print(f"  {label:39s} | {str(nv)+' '+unit:12s} | {str(vv)+' '+unit:12s} | {str(sv)+' '+unit:12s} | {r_sig:10s} | {r_nat}")
         print(f"  MT SIGSYS + 500Hz SIGALRM Torture   : {'PASS' if mt['errors']==0 else 'FAIL'} "
               f"({mt['threads']} thr, {mt['ops']} ops, {mt['sigalrm_hits']} hits, {mt['errors']} err, {mt['elapsed_ms']} ms)")
     finally:

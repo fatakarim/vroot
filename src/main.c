@@ -63,11 +63,15 @@ int main(int argc, char **argv) {
     const char *workdir = "/";
     const char *vnet_ip_str = NULL;
     const char *upper_arg = NULL;
+    const char *ckpt_ctl_arg = NULL;
+    const char *restore_arg = NULL;
     int inherit_env = 0;
     int enable_pid1 = 0;
     pid_t join_init_pid = 0;
     int debug = 0;
     int trace = 0;
+    int no_rewrite = 0;
+    int enable_gpu = 0;
     int enable_sandbox = 0;
     int no_net = 0;
     struct port_map pmaps[MAX_PORT_MAPS];
@@ -85,6 +89,10 @@ int main(int argc, char **argv) {
             vnet_ip_str = argv[++i];
         } else if (strcmp(argv[i], "--upper") == 0 && i + 1 < argc) {
             upper_arg = argv[++i];
+        } else if (strcmp(argv[i], "--ckpt-ctl") == 0 && i + 1 < argc) {
+            ckpt_ctl_arg = argv[++i];
+        } else if (strcmp(argv[i], "--restore") == 0 && i + 1 < argc) {
+            restore_arg = argv[++i];
         } else if (strcmp(argv[i], "--init-pid") == 0 && i + 1 < argc) {
             join_init_pid = (pid_t)atoi(argv[++i]);
         } else if (strcmp(argv[i], "--inherit-env") == 0) {
@@ -95,6 +103,10 @@ int main(int argc, char **argv) {
             debug = 1;
         } else if (strcmp(argv[i], "--trace") == 0) {
             trace = 1;
+        } else if (strcmp(argv[i], "--no-rewrite") == 0) {
+            no_rewrite = 1;
+        } else if (strcmp(argv[i], "--gpu") == 0) {
+            enable_gpu = 1;
         } else if (strcmp(argv[i], "--sandbox") == 0) {
             enable_sandbox = 1;
         } else if (strcmp(argv[i], "--no-net") == 0) {
@@ -226,6 +238,8 @@ int main(int argc, char **argv) {
     vproc_dir_reset();
     g_vstate->debug = debug;
     g_vstate->trace = trace;
+    g_vstate->no_rewrite = no_rewrite;
+    g_vstate->gpu = enable_gpu;
 
     // Keep sigaltstack disabled by default so every pthread runs SIGSYS on its own private stack (zero race!),
     // while Go runtime's per-M gsignal stacks and CLONE_VFORK children still benefit from SA_ONSTACK!
@@ -245,6 +259,28 @@ int main(int argc, char **argv) {
     sigdelset(&sa.sa_mask, SIGTRAP);
     sigdelset(&sa.sa_mask, SIGILL);
     if (sigaction(SIGSYS, &sa, NULL) != 0) { perror("sigaction(SIGSYS)"); return 1; }
+    {
+        struct sigaction csa;
+        memset(&csa, 0, sizeof(csa));
+        csa.sa_sigaction = vroot_ckpt_signal_handler;
+        csa.sa_flags = SA_SIGINFO | SA_RESTART;
+        sigfillset(&csa.sa_mask);
+        sigdelset(&csa.sa_mask, SIGSEGV);
+        sigdelset(&csa.sa_mask, SIGBUS);
+        sigdelset(&csa.sa_mask, SIGTRAP);
+        sigdelset(&csa.sa_mask, SIGILL);
+        sigaction(VROOT_CKPT_SIG, &csa, NULL);
+    }
+    if (ckpt_ctl_arg) snprintf(g_ckpt_ctl_path, sizeof(g_ckpt_ctl_path), "%s", ckpt_ctl_arg);
+    if (restore_arg) {
+        snprintf(g_restore_img_path, sizeof(g_restore_img_path), "%s", restore_arg);
+        g_restore_fd = open(restore_arg, O_RDONLY | O_CLOEXEC);
+        if (g_restore_fd < 0) {
+            perror("open(--restore)");
+            return 1;
+        }
+    }
+
     {
         struct sigaction ksa;
         memset(&ksa, 0, sizeof(ksa));
@@ -281,13 +317,18 @@ int main(int argc, char **argv) {
         (void)chdir(g_upper_len > 0 ? g_upper : g_rootfs);
     }
 
-    char resolved_cmd[MAX_PATH];
-    find_in_path(raw_cmd, resolved_cmd, sizeof(resolved_cmd));
+    if (!restore_arg) {
+        char resolved_cmd[MAX_PATH];
+        find_in_path(raw_cmd, resolved_cmd, sizeof(resolved_cmd));
 
-    if (stage_execve(resolved_cmd, guest_argv, guest_envp) != 0) {
-        fprintf(stderr, "vroot: cannot stage command: %s\n", resolved_cmd);
-        return 1;
+        if (stage_execve(resolved_cmd, guest_argv, guest_envp) != 0) {
+            fprintf(stderr, "vroot: cannot stage command: %s\n", resolved_cmd);
+            return 1;
+        }
     }
+
+    vroot_rewriter_init();
+    vroot_snapshot_host_vmas();
 
     if (enable_sandbox) {
         if (enter_sandbox_supervisor(no_net) != 0) {
@@ -299,6 +340,10 @@ int main(int argc, char **argv) {
     if (install_vroot_seccomp() != 0) {
         perror("install_vroot_seccomp");
         return 1;
+    }
+
+    if (restore_arg) {
+        in_process_restore_trampoline();
     }
 
     in_process_execve_trampoline();

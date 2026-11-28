@@ -636,6 +636,8 @@ def cmd_exec(args):
         vroot_cmd.append("--sandbox")
     if getattr(args, "no_net", False):
         vroot_cmd.append("--no-net")
+    if getattr(args, "gpu", False):
+        vroot_cmd.append("--gpu")
     for pm in st.get("ports") or []:
         if ":" in pm:
             hp, gp = pm.split(":", 1)
@@ -1497,9 +1499,9 @@ def cmd_strace(args):
 
 
 def cmd_doctor():
-    """Run comprehensive self-diagnostics on host kernel, vroot binary, OverlayFS, vrootd, DNS, RAM, and disk."""
+    """Run comprehensive self-diagnostics on host kernel, vroot binary, OverlayFS, vrootd, GPU, RAM, and disk."""
     import platform
-    print("=== vrun doctor (vroot v2.0 diagnostics) ===")
+    print("=== vrun doctor (vroot v3.0 diagnostics) ===")
     ok_cnt = 0
     warn_cnt = 0
 
@@ -1549,6 +1551,16 @@ def cmd_doctor():
     du = shutil.disk_usage(str(STORE_DIR if STORE_DIR.exists() else BASE_DIR))
     free_gb = du.free / (1024 ** 3)
     chk("ok" if free_gb >= 5.0 else "warn", "Storage free", f"{free_gb:.1f} GB free / {du.total / (1024 ** 3):.1f} GB total")
+
+    # Hardware GPU & vgpud check
+    kgsl_ok = os.path.exists("/dev/kgsl-3d0") and os.access("/dev/kgsl-3d0", os.R_OK | os.W_OK)
+    vgpud_ok = (BASE_DIR / "vgpud").exists() and os.access(BASE_DIR / "vgpud", os.X_OK)
+    if kgsl_ok and vgpud_ok:
+        chk("ok", "GPU (--gpu / vgpud)", "/dev/kgsl-3d0 (RW) + vgpud Vulkan 1.3 ready")
+    elif kgsl_ok:
+        chk("ok", "GPU (--gpu / KGSL)", "/dev/kgsl-3d0 (RW) ready (vgpud not built)")
+    else:
+        chk("warn", "GPU (--gpu)", "/dev/kgsl-3d0 unavailable on this device")
 
     # vrootd & vroot-dns
     sock_up = unix_sock_alive(BASE_DIR / "vroot.sock")
@@ -1648,12 +1660,14 @@ def cmd_run(args):
 
     workdir = args.workdir or cfg.get("WorkingDir") or "/"
 
+    ckpt_ctl = CONTAINERS_DIR / cname / "ckpt.ctl"
     vroot_cmd = [
         str(VROOT_BIN),
         "--hostname", cname,
         "--workdir", workdir,
         "--ip", vnet_ip,
         "--upper", str(upper_dir),
+        "--ckpt-ctl", str(ckpt_ctl),
         "--pid1",
         "--inherit-env",
     ]
@@ -1665,6 +1679,8 @@ def cmd_run(args):
         vroot_cmd.append("--sandbox")
     if getattr(args, "no_net", False):
         vroot_cmd.append("--no-net")
+    if getattr(args, "gpu", False):
+        vroot_cmd.append("--gpu")
     for pm in args.publish or []:
         if ":" in pm:
             hp, gp = pm.split(":", 1)
@@ -1714,6 +1730,28 @@ def cmd_run(args):
                 break
         if not pulse_bound:
             env.setdefault("PULSE_SERVER", "tcp:127.0.0.1:4713")
+
+    # Auto-wire Adreno KGSL + Turnip Vulkan 1.3 Compute bridge (/run/vgpu.sock) when --gpu is enabled!
+    if getattr(args, "gpu", False):
+        tmpdir = Path(os.environ.get("TMPDIR", "/data/data/com.termux/files/usr/tmp"))
+        vgpu_sock = tmpdir / "vroot-vgpu.sock"
+        vgpud_bin = BASE_DIR / "vgpud"
+        if not unix_sock_alive(vgpu_sock) and vgpud_bin.exists():
+            log_g = open(STORE_DIR / "vgpud.log", "wb")
+            subprocess.Popen(
+                [str(vgpud_bin), "--socket", str(vgpu_sock)],
+                stdin=subprocess.DEVNULL, stdout=log_g, stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+            log_g.close()
+            for _ in range(30):
+                if unix_sock_alive(vgpu_sock):
+                    break
+                time.sleep(0.05)
+        if unix_sock_alive(vgpu_sock):
+            all_volumes.append(f"{vgpu_sock}:/run/vgpu.sock")
+            env["VGPU_SOCK"] = "/run/vgpu.sock"
+        env["VROOT_GPU"] = "1"
 
     for vol in all_volumes:
         vroot_cmd.extend(["--bind", vol])
@@ -1774,6 +1812,7 @@ def cmd_run(args):
             "mem_limit_mb": int(getattr(args, "mem", 0) or 0),
             "stopped_by_user": False,
             "cmd": cmd_parts,
+            "ckpt_ctl": str(ckpt_ctl),
             "started_at": time.time(),
         }
         (cdir / "state.json").write_text(json.dumps(state, indent=2))
@@ -1802,6 +1841,229 @@ def cmd_run(args):
         except OSError:
             pass
     os.execve(str(VROOT_BIN), vroot_cmd, env)
+
+
+CHECKPOINTS_DIR = STORE_DIR / "checkpoints"
+VROOT_CKPT_SIG = 63
+
+
+def cmd_checkpoint(args):
+    """Freeze a live running container (ARM64 regs + NEON + TLS + full RAM + open FDs + OverlayFS) without root!"""
+    CHECKPOINTS_DIR.mkdir(parents=True, exist_ok=True)
+    cname = args.container
+    cdir = CONTAINERS_DIR / cname
+    sf = cdir / "state.json"
+    if not sf.exists():
+        print(f"vrun checkpoint: container '{cname}' not found", file=sys.stderr)
+        sys.exit(1)
+    st = json.loads(sf.read_text())
+    pid = st.get("pid", 0)
+    if not pid_alive(pid):
+        print(f"vrun checkpoint: container '{cname}' is not running (pid={pid})", file=sys.stderr)
+        sys.exit(1)
+
+    ckpt_ctl = Path(st.get("ckpt_ctl") or (cdir / "ckpt.ctl"))
+    ckpt_done = Path(str(ckpt_ctl) + ".done")
+    ckpt_id = args.name or f"{cname}-ckpt-{time.strftime('%Y%m%d-%H%M%S')}"
+    ckdir = CHECKPOINTS_DIR / ckpt_id
+    if ckdir.exists():
+        shutil.rmtree(ckdir, ignore_errors=True)
+    ckdir.mkdir(parents=True, exist_ok=True)
+
+    img_file = ckdir / "ckpt.img"
+    t0 = time.monotonic()
+
+    # Trigger cooperative in-process live dump via VROOT_CKPT_SIG (63)
+    status_line = ""
+    for attempt in range(25):
+        ckpt_done.unlink(missing_ok=True)
+        ckpt_ctl.write_text(str(img_file) + "\n")
+        try:
+            os.kill(pid, VROOT_CKPT_SIG)
+        except OSError as e:
+            print(f"vrun checkpoint: signal failed: {e}", file=sys.stderr)
+            sys.exit(1)
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            if ckpt_done.exists():
+                txt = ckpt_done.read_text().strip()
+                if txt:
+                    status_line = txt
+                    break
+            time.sleep(0.005)
+        if status_line.startswith("OK"):
+            break
+        if status_line.startswith("RETRY"):
+            time.sleep(0.005)
+            continue
+        break
+
+    ckpt_done.unlink(missing_ok=True)
+    if not status_line.startswith("OK") or not img_file.exists():
+        shutil.rmtree(ckdir, ignore_errors=True)
+        print(f"vrun checkpoint: dump failed (status='{status_line or 'TIMEOUT'}')", file=sys.stderr)
+        sys.exit(1)
+
+    # Snapshot OverlayFS upper/ and rw/ right alongside live RAM image
+    shutil.copy2(sf, ckdir / "state.json")
+    if (cdir / "upper").exists():
+        safe_copytree(cdir / "upper", ckdir / "upper")
+    if (cdir / "rw").exists():
+        safe_copytree(cdir / "rw", ckdir / "rw")
+
+    meta = {
+        "id": ckpt_id,
+        "container": cname,
+        "image": st.get("image", ""),
+        "created_at": time.time(),
+        "img_bytes": img_file.stat().st_size,
+        "total_bytes": dir_size_bytes(ckdir),
+        "status": status_line,
+    }
+    (ckdir / "ckpt.json").write_text(json.dumps(meta, indent=2))
+    dt_ms = (time.monotonic() - t0) * 1000
+
+    if not args.leave_running:
+        cmd_stop(argparse.Namespace(name=cname))
+
+    print(f"[vrun checkpoint] Frozen '{cname}' -> '{ckpt_id}' ({format_bytes(meta['img_bytes'])} RAM, {status_line}) in {dt_ms:.1f} ms!")
+
+
+def cmd_restore(args):
+    """Resurrect a live checkpointed container (exact RAM, ARM64 regs, NEON, TLS, FDs & OverlayFS)!"""
+    ckpt_id = args.checkpoint
+    ckdir = CHECKPOINTS_DIR / ckpt_id
+    mf = ckdir / "ckpt.json"
+    img_file = ckdir / "ckpt.img"
+    if not mf.exists() or not img_file.exists():
+        print(f"vrun restore: checkpoint '{ckpt_id}' not found", file=sys.stderr)
+        sys.exit(1)
+
+    meta = json.loads(mf.read_text())
+    orig_st = json.loads((ckdir / "state.json").read_text())
+    cname = args.name or f"{meta['container']}-r{int(time.time()) % 10000}"
+    cdir = CONTAINERS_DIR / cname
+    if (cdir / "state.json").exists():
+        cur_st = json.loads((cdir / "state.json").read_text())
+        if pid_alive(cur_st.get("pid", 0)):
+            cmd_stop(argparse.Namespace(name=cname))
+    cdir.mkdir(parents=True, exist_ok=True)
+
+    t0 = time.monotonic()
+    vnet_ip = args.ip or (orig_st.get("ip") if cname == meta["container"] else alloc_vnet_ip(cname))
+    upper_dir = cdir / "upper"
+    rw_dir = cdir / "rw"
+    if (ckdir / "upper").exists():
+        safe_copytree(ckdir / "upper", upper_dir)
+    else:
+        upper_dir.mkdir(parents=True, exist_ok=True)
+    if (ckdir / "rw").exists():
+        safe_copytree(ckdir / "rw", rw_dir)
+    else:
+        rw_dir.mkdir(parents=True, exist_ok=True)
+    (rw_dir / "tmp").mkdir(parents=True, exist_ok=True)
+    (rw_dir / "run").mkdir(parents=True, exist_ok=True)
+
+    # Rebuild binds (remapping old container rw/tmp & rw/run to this restored container's rw/)
+    binds = [f"{rw_dir / 'tmp'}:/tmp", f"{rw_dir / 'run'}:/run"]
+    for vol in orig_st.get("user_volumes") or []:
+        if ":" in vol:
+            hp, gp = vol.split(":", 1)
+            binds.append(f"{os.path.abspath(os.path.expanduser(hp))}:{gp}")
+
+    ckpt_ctl = cdir / "ckpt.ctl"
+    vroot_cmd = [
+        str(VROOT_BIN),
+        "--hostname", orig_st.get("name", cname),
+        "--ip", vnet_ip,
+        "--upper", str(upper_dir),
+        "--ckpt-ctl", str(ckpt_ctl),
+        "--restore", str(img_file),
+        "--pid1",
+        "--inherit-env",
+    ]
+    if getattr(args, "sandbox", False):
+        vroot_cmd.append("--sandbox")
+    if getattr(args, "no_net", False):
+        vroot_cmd.append("--no-net")
+    if getattr(args, "gpu", False):
+        vroot_cmd.append("--gpu")
+    if getattr(args, "debug", False):
+        vroot_cmd.append("--debug")
+    ports = args.publish if args.publish is not None else (orig_st.get("ports") or [])
+    for pm in ports:
+        if ":" in pm:
+            hp, gp = pm.split(":", 1)
+            vroot_cmd.extend(["--map-port", f"{gp}:{hp}"])
+    for b in binds:
+        vroot_cmd.extend(["--bind", b])
+    vroot_cmd.append(orig_st["rootfs"])
+
+    env = orig_st.get("env") or os.environ.copy()
+
+    if args.detach:
+        log_path = cdir / "container.log"
+        proc = None
+        for _retry in range(4):
+            log_f = open(log_path, "wb")
+            proc = subprocess.Popen(
+                vroot_cmd, env=env, stdin=subprocess.DEVNULL,
+                stdout=log_f, stderr=subprocess.STDOUT, start_new_session=True,
+            )
+            log_f.close()
+            time.sleep(0.05)
+            rc = proc.poll()
+            if rc == 75:  # EX_TEMPFAIL: rare host ASLR VA collision -> auto-retry!
+                continue
+            break
+        new_st = dict(orig_st)
+        new_st.update({
+            "name": cname,
+            "upper": str(upper_dir),
+            "pid": proc.pid,
+            "ip": vnet_ip,
+            "ports": ports,
+            "volumes": binds,
+            "ckpt_ctl": str(ckpt_ctl),
+            "stopped_by_user": False,
+            "restored_from": ckpt_id,
+            "started_at": time.time(),
+        })
+        (cdir / "state.json").write_text(json.dumps(new_st, indent=2))
+        dt_ms = (time.monotonic() - t0) * 1000
+        print(f"[vrun restore] Resurrected '{ckpt_id}' -> '{cname}' (pid={proc.pid}, ip={vnet_ip}) in {dt_ms:.1f} ms!")
+        return
+
+    print(f"[vrun restore] Resurrecting '{ckpt_id}' -> '{cname}' (foreground)...")
+    sys.stdout.flush()
+    os.execve(str(VROOT_BIN), vroot_cmd, env)
+
+
+def cmd_checkpoints(args):
+    CHECKPOINTS_DIR.mkdir(parents=True, exist_ok=True)
+    if args.rm:
+        ckdir = CHECKPOINTS_DIR / args.rm
+        if not ckdir.exists():
+            print(f"vrun checkpoints: '{args.rm}' not found", file=sys.stderr)
+            sys.exit(1)
+        shutil.rmtree(ckdir, ignore_errors=True)
+        print(f"[vrun checkpoints] Deleted '{args.rm}'")
+        return
+    items = []
+    for d in sorted(CHECKPOINTS_DIR.iterdir()):
+        mf = d / "ckpt.json"
+        if mf.exists():
+            try:
+                items.append(json.loads(mf.read_text()))
+            except Exception:
+                pass
+    if not items:
+        print("(no checkpoints)")
+        return
+    print(f"{'CHECKPOINT':24s} {'SOURCE':14s} {'IMAGE':20s} {'RAM IMG':10s} {'CREATED':19s} {'DETAILS'}")
+    for m in items:
+        ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(m.get("created_at", 0)))
+        print(f"{m['id']:24s} {m['container']:14s} {m.get('image','-'):20s} {format_bytes(m.get('img_bytes',0)):10s} {ts:19s} {m.get('status','')}")
 
 
 def main():
@@ -1908,6 +2170,24 @@ def main():
     sp_swarm = sub.add_parser("swarm", help="Multi-Node Phone Swarm cluster (init/join/nodes/ps/deploy/proxy/leave)")
     sp_swarm.add_argument("swarm_args", nargs=argparse.REMAINDER)
 
+    sp_ckpt = sub.add_parser("checkpoint", help="Live freeze a running container (RAM + ARM64 regs + NEON + TLS + FDs + OverlayFS)")
+    sp_ckpt.add_argument("container", help="Running container name")
+    sp_ckpt.add_argument("name", nargs="?", help="Checkpoint name")
+    sp_ckpt.add_argument("--leave-running", action="store_true", help="Keep original container running after freeze (live clone!)")
+
+    sp_rest = sub.add_parser("restore", help="Resurrect a live checkpointed container at its exact frozen instruction & RAM state")
+    sp_rest.add_argument("checkpoint", help="Checkpoint name")
+    sp_rest.add_argument("--name", help="New container name")
+    sp_rest.add_argument("--ip", help="Override VNET IP")
+    sp_rest.add_argument("-p", "--publish", action="append", help="Override port mapping HOST:CONTAINER")
+    sp_rest.add_argument("-d", "--detach", action="store_true", help="Run restored container in background")
+    sp_rest.add_argument("--sandbox", action="store_true", help="Resurrect inside out-of-process --sandbox supervisor")
+    sp_rest.add_argument("--no-net", action="store_true", help="Resurrect air-gapped (--no-net)")
+    sp_rest.add_argument("--debug", action="store_true")
+
+    sp_ckpts = sub.add_parser("checkpoints", help="List or delete saved live checkpoints")
+    sp_ckpts.add_argument("--rm", help="Delete checkpoint by name")
+
     sp_run = sub.add_parser("run", help="Run an OCI image natively via vroot")
     sp_run.add_argument("-d", "--detach", action="store_true", help="Run container in background")
     sp_run.add_argument("-p", "--publish", action="append", help="Map HOST:CONTAINER port")
@@ -1915,6 +2195,7 @@ def main():
     sp_run.add_argument("-e", "--env", action="append", help="Set env KEY=VAL")
     sp_run.add_argument("-l", "--label", action="append", help="Set container label KEY=VAL")
     sp_run.add_argument("--gui", action="store_true", help="Passthrough Termux-X11 (/tmp/.X11-unix) & PulseAudio")
+    sp_run.add_argument("--gpu", action="store_true", help="Passthrough bare-metal Adreno KGSL (/dev/kgsl-3d0) & Turnip Vulkan 1.3 Compute (/run/vgpu.sock)")
     sp_run.add_argument("--name", help="Container name & hostname")
     sp_run.add_argument("--ip", help="Virtual IP (default: auto 127.10.x.y)")
     sp_run.add_argument("--workdir", help="Working directory inside container")
@@ -1990,6 +2271,12 @@ def main():
         cmd_commit(args)
     elif args.action == "swarm":
         os.execv(sys.executable, [sys.executable, str(BASE_DIR / "vswarm.py")] + (args.swarm_args or ["-h"]))
+    elif args.action == "checkpoint":
+        cmd_checkpoint(args)
+    elif args.action == "restore":
+        cmd_restore(args)
+    elif args.action == "checkpoints":
+        cmd_checkpoints(args)
     elif args.action == "run":
         cmd_run(args)
 

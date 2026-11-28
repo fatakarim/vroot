@@ -111,6 +111,10 @@ static inline unsigned long k_atou(const char *s) {
     return v;
 }
 
+static inline int k_trylock(volatile int *lk) {
+    return __atomic_exchange_n(lk, 1, __ATOMIC_ACQUIRE) == 0;
+}
+
 static inline void k_lock(volatile int *lk) {
     while (__atomic_exchange_n(lk, 1, __ATOMIC_ACQUIRE) != 0) {
         __asm__ volatile("yield");
@@ -144,6 +148,7 @@ static inline void k_hex64(uint64_t v, char *buf) {
 #define ALTSTACK_SZ (128 * 1024)
 #define LOADER_STACK_SZ (256 * 1024)
 #define GUEST_STACK_SZ (4 * 1024 * 1024)
+#define VROOT_CKPT_SIG 63
 #define VROOT_KILL_THREAD_SIG 64
 
 struct port_map {
@@ -182,6 +187,8 @@ struct vkernel_state {
     struct vshm_entry shms[MAX_VSHM];
     int debug;
     int trace;
+    int no_rewrite;
+    int gpu;
 };
 
 struct vshm_attach {
@@ -301,7 +308,44 @@ void __attribute__((noreturn)) in_process_execve_trampoline(void);
 int stage_execve(const char *guest_path, char *const argv[], char *const envp[]);
 
 // --- src/vkernel.c ---
+long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, long a5,
+                         int is_fast_path, int *need_fallback, ucontext_t *uc);
 void vroot_sigsys_handler(int sig, siginfo_t *info, void *uctx);
 int install_vroot_seccomp(void);
+
+// --- src/rewriter.c (ARM64 Dynamic Binary Syscall Rewriting / Zero-SIGSYS) ---
+#define RW_CLASS_FALLBACK  0
+#define RW_CLASS_FAST      1
+#define RW_CLASS_EXEC_HOOK 3
+
+extern uint8_t g_syscall_class[512];
+extern uint8_t g_vk_stack_used[64];
+extern uintptr_t g_vk_stack_arena;
+extern uintptr_t g_self_lo;
+extern uintptr_t g_self_hi;
+extern volatile uint64_t g_rw_patched_sites;
+extern volatile uint64_t g_rw_fast_hits;
+
+extern uint32_t vroot_island_hdr_template[];
+extern uint32_t vroot_stub_template[];
+extern void vroot_rewriter_bridge(void);
+
+void vroot_rewriter_init(void);
+void vroot_rewriter_reset_on_exec(void);
+size_t vroot_rewrite_region(uintptr_t start, size_t len);
+long vroot_rewriter_dispatch(long nr, long a0, long a1, long a2, long a3, long a4, long a5,
+                             int *need_fallback);
+int vroot_rw_island_count(void);
+uintptr_t vroot_rw_island_base(int idx);
+uint32_t vroot_rw_island_size(void);
+void vroot_rw_register_restored_island(uintptr_t base);
+
+// --- src/checkpoint.c (Rootless Live Checkpoint & Restore / Mini-CRIU) ---
+extern char g_ckpt_ctl_path[MAX_PATH];
+extern char g_restore_img_path[MAX_PATH];
+extern int g_restore_fd;
+void vroot_snapshot_host_vmas(void);
+void vroot_ckpt_signal_handler(int sig, siginfo_t *info, void *uctx);
+void __attribute__((noreturn)) in_process_restore_trampoline(void);
 
 #endif // VROOT_H

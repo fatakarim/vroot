@@ -171,6 +171,35 @@ static int load_elf_file(const char *host_path, struct loaded_elf *out) {
         }
     }
 
+    // Dynamic Binary Syscall Rewriting (Zero-SIGSYS):
+    // Prefer exact SHF_EXECINSTR sections when section headers are present (never scanning .rodata!),
+    // otherwise fall back to PF_X PT_LOAD segments for fully stripped binaries.
+    if (!(g_vstate && g_vstate->no_rewrite)) {
+        int rewrote_via_shdr = 0;
+        if (eh.e_shoff > 0 && eh.e_shnum > 0 && eh.e_shnum <= 128 &&
+            eh.e_shentsize == sizeof(Elf64_Shdr)) {
+            Elf64_Shdr shdrs[128];
+            size_t sh_bytes = (size_t)eh.e_shnum * sizeof(Elf64_Shdr);
+            if (pread_all(fd, shdrs, sh_bytes, (off_t)eh.e_shoff) == (long)sh_bytes) {
+                rewrote_via_shdr = 1;
+                for (int s = 0; s < eh.e_shnum; s++) {
+                    if ((shdrs[s].sh_flags & SHF_EXECINSTR) &&
+                        (shdrs[s].sh_flags & SHF_ALLOC) &&
+                        shdrs[s].sh_size >= 4) {
+                        vroot_rewrite_region(load_bias + shdrs[s].sh_addr, (size_t)shdrs[s].sh_size);
+                    }
+                }
+            }
+        }
+        if (!rewrote_via_shdr) {
+            for (int i = 0; i < eh.e_phnum; i++) {
+                if (phdrs[i].p_type == PT_LOAD && (phdrs[i].p_flags & PF_X) && phdrs[i].p_filesz >= 4) {
+                    vroot_rewrite_region(load_bias + phdrs[i].p_vaddr, (size_t)phdrs[i].p_filesz);
+                }
+            }
+        }
+    }
+
     svc1(__NR_close, fd);
     out->base = load_bias;
     out->entry = load_bias + eh.e_entry;
@@ -289,7 +318,8 @@ static void reset_signals_on_exec(void) {
     dfl_sa.sa_handler_fn = (void *)SIG_DFL;
 
     for (int sig = 1; sig < 64; sig++) {
-        if (sig == SIGKILL || sig == SIGSTOP || sig == SIGSYS || sig == VROOT_KILL_THREAD_SIG) continue;
+        if (sig == SIGKILL || sig == SIGSTOP || sig == SIGSYS ||
+            sig == VROOT_CKPT_SIG || sig == VROOT_KILL_THREAD_SIG) continue;
         if (g_vstate && g_vstate->debug && (sig == SIGSEGV || sig == SIGTRAP)) continue;
         long r = svc4(__NR_rt_sigaction, sig, 0, (long)&old_sa, 8);
         if (r == 0 && old_sa.sa_handler_fn != (void *)SIG_IGN &&
@@ -301,6 +331,7 @@ static void reset_signals_on_exec(void) {
 
 void __attribute__((noreturn)) in_process_execve_trampoline(void) {
     terminate_sibling_threads();
+    vroot_rewriter_reset_on_exec();
     unmap_all_guest_maps();
     close_cloexec_fds();
     // Reset OverlayFS directory merge tracking table, vproc, path cache & locks after execve
@@ -320,7 +351,7 @@ void __attribute__((noreturn)) in_process_execve_trampoline(void) {
     {
         stack_t ss = { .ss_sp = NULL, .ss_flags = SS_DISABLE, .ss_size = 0 };
         svc2(__NR_sigaltstack, (long)&ss, 0);
-        uint64_t unblock = (1ULL << (SIGSYS - 1)) | (1ULL << (VROOT_KILL_THREAD_SIG - 1));
+        uint64_t unblock = (1ULL << (SIGSYS - 1)) | (1ULL << (VROOT_CKPT_SIG - 1)) | (1ULL << (VROOT_KILL_THREAD_SIG - 1));
         svc4(__NR_rt_sigprocmask, SIG_UNBLOCK, (long)&unblock, 0, 8);
     }
 

@@ -13,7 +13,7 @@ PREFIX_DIR="${PREFIX:-/usr/local}"
 BIN_DIR="$PREFIX_DIR/bin"
 
 echo "=========================================="
-echo "  vroot v2.0 Installer (Non-Root ARM64)"
+echo "  vroot v3.0 Installer (Non-Root ARM64)"
 echo "=========================================="
 
 # 1. Ensure build & runtime tools exist (Termux pkg auto-install if missing)
@@ -44,7 +44,7 @@ make -C "$SCRIPT_DIR" clean
 make -C "$SCRIPT_DIR"
 
 # 3. Install executable permissions & `vrun` CLI symlink
-chmod +x "$SCRIPT_DIR/vroot" "$SCRIPT_DIR/vrun.py" "$SCRIPT_DIR/vrootd.py" \
+chmod +x "$SCRIPT_DIR/vroot" "$SCRIPT_DIR/vgpud" "$SCRIPT_DIR/vrun.py" "$SCRIPT_DIR/vrootd.py" \
          "$SCRIPT_DIR/vcompose.py" "$SCRIPT_DIR/vswarm.py" "$SCRIPT_DIR/vrun_ui.py" \
          "$SCRIPT_DIR/vbench.py" "$SCRIPT_DIR/test_vroot.py"
 

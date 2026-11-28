@@ -125,14 +125,9 @@ static void vtrace_emit(long nr, const char *hint, long ret) {
     svc3(__NR_write, 2, (long)line, (long)pos);
 }
 
-// --- Virtual Kernel Syscall Handler ---
-void vroot_sigsys_handler(int sig, siginfo_t *info, void *uctx) {
-    (void)sig; (void)info;
-    ucontext_t *uc = (ucontext_t *)uctx;
-    unsigned long long *r = uc->uc_mcontext.regs;
-    long nr = (long)r[8];
-    long a0 = (long)r[0], a1 = (long)r[1], a2 = (long)r[2];
-    long a3 = (long)r[3], a4 = (long)r[4], a5 = (long)r[5];
+// --- Virtual Kernel Syscall Core (shared by Zero-SIGSYS Rewriter & SIGSYS Fallback) ---
+long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, long a5,
+                         int is_fast_path, int *need_fallback, ucontext_t *uc) {
     long ret = -ENOSYS;
 
     char p1[MAX_PATH], p2[MAX_PATH];
@@ -291,7 +286,8 @@ void vroot_sigsys_handler(int sig, siginfo_t *info, void *uctx) {
         break;
 
     case __NR_rt_sigaction:
-        if (a0 == SIGSYS || a0 == VROOT_KILL_THREAD_SIG || (g_vstate && g_vstate->debug && a0 == SIGTRAP)) {
+        if (a0 == SIGSYS || a0 == VROOT_CKPT_SIG || a0 == VROOT_KILL_THREAD_SIG ||
+            (g_vstate && g_vstate->debug && a0 == SIGTRAP)) {
             ret = 0;
         } else if (a1) {
             struct {
@@ -301,8 +297,9 @@ void vroot_sigsys_handler(int sig, siginfo_t *info, void *uctx) {
                 uint64_t mask;
             } ksa;
             k_memcpy(&ksa, (const void *)a1, sizeof(ksa));
-            // Never allow guest signal handlers to block SIGSYS or thread-reap signal!
+            // Never allow guest signal handlers to block SIGSYS, checkpoint, or thread-reap signals!
             ksa.mask &= ~(1ULL << (SIGSYS - 1));
+            ksa.mask &= ~(1ULL << (VROOT_CKPT_SIG - 1));
             ksa.mask &= ~(1ULL << (VROOT_KILL_THREAD_SIG - 1));
             ret = svc4(__NR_rt_sigaction, a0, (long)&ksa, a2, a3);
         } else {
@@ -313,6 +310,7 @@ void vroot_sigsys_handler(int sig, siginfo_t *info, void *uctx) {
         if (a1 && (a0 == SIG_BLOCK || a0 == SIG_SETMASK)) {
             uint64_t mask = *(uint64_t *)a1;
             mask &= ~(1ULL << (SIGSYS - 1));
+            mask &= ~(1ULL << (VROOT_CKPT_SIG - 1));
             mask &= ~(1ULL << (VROOT_KILL_THREAD_SIG - 1));
             ret = svc4(__NR_rt_sigprocmask, a0, (long)&mask, a2, a3);
         } else {
@@ -321,9 +319,11 @@ void vroot_sigsys_handler(int sig, siginfo_t *info, void *uctx) {
         break;
 
     case __NR_clone3:
+        if (is_fast_path) { if (need_fallback) *need_fallback = 1; return 0; }
         ret = -ENOSYS;
         break;
     case __NR_clone: {
+        if (is_fast_path || !uc) { if (need_fallback) *need_fallback = 1; return 0; }
         unsigned long flags = (unsigned long)a0;
         long orig_stack = a1;
         if ((flags & CLONE_VFORK) && !(flags & CLONE_THREAD)) {
@@ -341,6 +341,7 @@ void vroot_sigsys_handler(int sig, siginfo_t *info, void *uctx) {
         break;
     }
     case __NR_execve: {
+        if (is_fast_path || !uc) { if (need_fallback) *need_fallback = 1; return 0; }
         if (g_vstate && g_vstate->trace) vtrace_emit(nr, (const char *)a0, 0);
         int rc = stage_execve((const char *)a0, (char *const *)a1, (char *const *)a2);
         if (rc < 0) {
@@ -348,11 +349,12 @@ void vroot_sigsys_handler(int sig, siginfo_t *info, void *uctx) {
         } else {
             uc->uc_mcontext.pc = (uint64_t)(uintptr_t)in_process_execve_trampoline;
             uc->uc_mcontext.sp = (uint64_t)(uintptr_t)(g_loader_stack_mem + LOADER_STACK_SZ - 16);
-            return;
+            return 0;
         }
         break;
     }
     case __NR_execveat: {
+        if (is_fast_path || !uc) { if (need_fallback) *need_fallback = 1; return 0; }
         const char *path = (const char *)a1;
         char full[MAX_PATH];
         if (path && path[0] != '/') {
@@ -369,16 +371,30 @@ void vroot_sigsys_handler(int sig, siginfo_t *info, void *uctx) {
         } else {
             uc->uc_mcontext.pc = (uint64_t)(uintptr_t)in_process_execve_trampoline;
             uc->uc_mcontext.sp = (uint64_t)(uintptr_t)(g_loader_stack_mem + LOADER_STACK_SZ - 16);
-            return;
+            return 0;
         }
         break;
     }
 
     case __NR_openat: {
+        if (is_fast_path && (a2 & O_DIRECTORY)) {
+            if (need_fallback) *need_fallback = 1;
+            return 0;
+        }
         int follow = !((a2 & O_NOFOLLOW) != 0);
         char gpath[MAX_PATH];
         int rc = resolve_path((int)a0, (const char *)a1, p1, sizeof(p1), gpath, sizeof(gpath), follow);
         if (rc < 0) { ret = rc; break; }
+        // Hardware GPU device (/dev/kgsl-3d0) requires explicit --gpu opt-in!
+        if (k_strcmp(gpath, "/dev/kgsl-3d0") == 0 && !(g_vstate && g_vstate->gpu)) {
+            ret = -EACCES;
+            break;
+        }
+        if (is_fast_path && g_vstate && g_vstate->init_pid > 0 &&
+            (k_strcmp(gpath, "/proc") == 0 || k_strcmp(gpath, "/proc/") == 0)) {
+            if (need_fallback) *need_fallback = 1;
+            return 0;
+        }
         // Virtual /proc PID namespace access check & synthetic files (/proc/<pid>/stat, status, hostname)
         if (g_vstate && g_vstate->init_pid > 0 && k_strncmp(gpath, "/proc", 5) == 0) {
             int vprc = vproc_check_guest_path(gpath);
@@ -432,6 +448,11 @@ void vroot_sigsys_handler(int sig, siginfo_t *info, void *uctx) {
                 struct stat ost, ust;
                 if (svc2(__NR_fstat, ret, (long)&ost) == 0 && S_ISDIR(ost.st_mode) &&
                     ovl_lstat_exists(up, &ust) && S_ISDIR(ust.st_mode)) {
+                    if (is_fast_path) {
+                        svc1(__NR_close, ret);
+                        if (need_fallback) *need_fallback = 1;
+                        return 0;
+                    }
                     ovl_dir_track((int)ret, gpath);
                 }
             }
@@ -445,6 +466,7 @@ void vroot_sigsys_handler(int sig, siginfo_t *info, void *uctx) {
         break;
     }
     case __NR_getdents64: {
+        if (is_fast_path) { if (need_fallback) *need_fallback = 1; return 0; }
         if (vproc_dir_is_tracked((int)a0)) {
             ret = vproc_getdents64((int)a0, (void *)a1, (size_t)a2);
             break;
@@ -541,6 +563,7 @@ void vroot_sigsys_handler(int sig, siginfo_t *info, void *uctx) {
     }
     case __NR_lseek: {
         if (a1 == 0 && a2 == SEEK_SET && __atomic_load_n(&g_ovl_dir_active, __ATOMIC_ACQUIRE) > 0) {
+            if (is_fast_path) { if (need_fallback) *need_fallback = 1; return 0; }
             k_lock(&g_ovl_lock);
             for (int i = 0; i < MAX_OVL_DIRS; i++) {
                 if (g_ovl_dirs[i].in_use && g_ovl_dirs[i].fd == (int)a0) {
@@ -559,8 +582,14 @@ void vroot_sigsys_handler(int sig, siginfo_t *info, void *uctx) {
         break;
     }
     case __NR_close:
-        vproc_dir_close((int)a0);
-        ovl_dir_close_slot((int)a0);
+        if (is_fast_path && (__atomic_load_n(&g_ovl_dir_active, __ATOMIC_ACQUIRE) > 0 || vproc_dir_is_tracked((int)a0))) {
+            if (need_fallback) *need_fallback = 1;
+            return 0;
+        }
+        if (!is_fast_path) {
+            vproc_dir_close((int)a0);
+            ovl_dir_close_slot((int)a0);
+        }
         ret = svc1(__NR_close, a0);
         break;
     case __NR_faccessat:
@@ -1129,7 +1158,7 @@ void vroot_sigsys_handler(int sig, siginfo_t *info, void *uctx) {
                 }
             }
         }
-        ret = svc6(__NR_sendto, a0, a1, a2, a3, a4, (long)r[5]);
+        ret = svc6(__NR_sendto, a0, a1, a2, a3, a4, a5);
         break;
     }
     case __NR_recvfrom: {
@@ -1543,7 +1572,20 @@ void vroot_sigsys_handler(int sig, siginfo_t *info, void *uctx) {
         vtrace_emit(nr, g_hint, ret);
     }
 
-    r[0] = (uint64_t)ret;
+    return ret;
+}
+
+void vroot_sigsys_handler(int sig, siginfo_t *info, void *uctx) {
+    (void)sig; (void)info;
+    ucontext_t *uc = (ucontext_t *)uctx;
+    unsigned long long *r = uc->uc_mcontext.regs;
+    uint64_t orig_pc = uc->uc_mcontext.pc;
+    long ret = vroot_dispatch_core((long)r[8], (long)r[0], (long)r[1], (long)r[2],
+                                   (long)r[3], (long)r[4], (long)r[5], 0, NULL, uc);
+    // Do not clobber r[0] if execve/execveat redirected PC to in_process_execve_trampoline!
+    if (uc->uc_mcontext.pc == orig_pc) {
+        r[0] = (uint64_t)ret;
+    }
 }
 
 int install_vroot_seccomp(void) {

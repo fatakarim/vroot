@@ -35,6 +35,7 @@ struct sandbox_policy {
     int bind_count;
     pid_t root_child_pid;
     int debug;
+    int gpu;
 };
 
 static int send_fd_scm(int sock, int fd) {
@@ -245,11 +246,14 @@ static int sandbox_path_allowed(const struct sandbox_policy *pol, pid_t req_pid,
         strncmp(canon + pol->sock_dir_len, "/vr-", 4) == 0) {
         return 1;
     }
-    // 5. Safe pseudo-devices
+    // 5. Safe pseudo-devices (+ /dev/kgsl-3d0 ONLY when --gpu is explicitly enabled!)
     if (strcmp(canon, "/dev/null") == 0 || strcmp(canon, "/dev/zero") == 0 ||
         strcmp(canon, "/dev/random") == 0 || strcmp(canon, "/dev/urandom") == 0 ||
         strcmp(canon, "/dev/tty") == 0 || strcmp(canon, "/dev/ptmx") == 0 ||
         strncmp(canon, "/dev/pts/", 9) == 0) {
+        return 1;
+    }
+    if (pol->gpu && strcmp(canon, "/dev/kgsl-3d0") == 0) {
         return 1;
     }
     // 6. Safe read-only /proc & /sys
@@ -704,6 +708,7 @@ int enter_sandbox_supervisor(int no_net) {
         pol.bind_count = g_vstate->bind_count;
         for (int i = 0; i < pol.bind_count; i++) pol.binds[i] = g_vstate->binds[i];
         pol.debug = g_vstate->debug;
+        pol.gpu = g_vstate->gpu;
     }
 
     int sp[2];

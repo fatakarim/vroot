@@ -674,15 +674,16 @@ int resolve_path(int dirfd, const char *in_path, char *host_out, size_t host_sz,
         if (cache_gen > 0) {
             cache_hash = k_fnv1a(in_path);
             struct ovl_pcache_entry *e = &g_pcache[cache_hash & (OVL_PCACHE_SZ - 1)];
-            k_lock(&g_pcache_lock);
-            if (e->gen == cache_gen && e->follow == (uint8_t)follow_last &&
-                k_strcmp(e->in_path, in_path) == 0) {
-                k_strlcpy(host_out, e->host_path, host_sz);
-                if (guest_out) k_strlcpy(guest_out, e->guest_path, guest_sz);
+            if (k_trylock(&g_pcache_lock)) {
+                if (e->gen == cache_gen && e->follow == (uint8_t)follow_last &&
+                    k_strcmp(e->in_path, in_path) == 0) {
+                    k_strlcpy(host_out, e->host_path, host_sz);
+                    if (guest_out) k_strlcpy(guest_out, e->guest_path, guest_sz);
+                    k_unlock(&g_pcache_lock);
+                    return 0;
+                }
                 k_unlock(&g_pcache_lock);
-                return 0;
             }
-            k_unlock(&g_pcache_lock);
         }
     }
 
@@ -802,13 +803,14 @@ int resolve_path(int dirfd, const char *in_path, char *host_out, size_t host_sz,
         // Verify generation didn't change mid-resolution before caching!
         if (__atomic_load_n(&g_ovl_shm->gen, __ATOMIC_ACQUIRE) == cache_gen) {
             struct ovl_pcache_entry *e = &g_pcache[cache_hash & (OVL_PCACHE_SZ - 1)];
-            k_lock(&g_pcache_lock);
-            e->gen = cache_gen;
-            e->follow = (uint8_t)follow_last;
-            k_strlcpy(e->in_path, in_path, sizeof(e->in_path));
-            k_strlcpy(e->host_path, host_out, sizeof(e->host_path));
-            k_strlcpy(e->guest_path, cur, sizeof(e->guest_path));
-            k_unlock(&g_pcache_lock);
+            if (k_trylock(&g_pcache_lock)) {
+                e->gen = cache_gen;
+                e->follow = (uint8_t)follow_last;
+                k_strlcpy(e->in_path, in_path, sizeof(e->in_path));
+                k_strlcpy(e->host_path, host_out, sizeof(e->host_path));
+                k_strlcpy(e->guest_path, cur, sizeof(e->guest_path));
+                k_unlock(&g_pcache_lock);
+            }
         }
     }
     return 0;

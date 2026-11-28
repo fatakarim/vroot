@@ -1,0 +1,428 @@
+#include "vroot.h"
+
+// --- ARM64 Dynamic Binary Syscall Rewriter (Zero-SIGSYS Virtual Kernel) ---
+// Scans loaded guest ELF/shared-library executable pages for AArch64 `svc #0` (0xd4000001)
+// and rewrites each site in-place to a PC-relative `b stub_i` into a near trampoline island
+// (within +/-128 MB). Preserves 100% of guest registers (x0..x30, sp, NZCV, q0..q31) while
+// eliminating the ~10 us kernel SECCOMP_RET_TRAP -> SIGSYS round-trip on trapped syscalls.
+// SECCOMP_RET_TRAP remains armed as a 100% transparent safety net, and --sandbox's outer
+// SECCOMP_RET_USER_NOTIF supervisor still inspects every real host syscall via real_svc6().
+
+#define ARM64_INSN_SVC0       0xD4000001U
+#define RW_ISLAND_SZ          16384U
+#define RW_ISLAND_HDR_SZ      32U
+#define RW_STUB_SZ            32U
+#define RW_MAX_STUBS_PER_ISL  ((RW_ISLAND_SZ - RW_ISLAND_HDR_SZ) / RW_STUB_SZ) // 511 stubs
+#define RW_MAX_ISLANDS        64
+#define RW_VK_STACK_SLOTS     64
+#define RW_VK_STACK_SZ        65536U
+
+uint8_t g_syscall_class[512];
+uint8_t g_vk_stack_used[RW_VK_STACK_SLOTS];
+uintptr_t g_vk_stack_arena = 0;
+uintptr_t g_self_lo = 0;
+uintptr_t g_self_hi = 0;
+volatile uint64_t g_rw_patched_sites = 0;
+volatile uint64_t g_rw_fast_hits = 0;
+
+struct rw_island {
+    uintptr_t base;
+    uint32_t used_stubs;
+};
+
+static struct rw_island g_rw_islands[RW_MAX_ISLANDS];
+static int g_rw_island_count = 0;
+static volatile int g_rw_lock = 0;
+
+static inline uint32_t arm64_encode_b(uintptr_t pc, uintptr_t target) {
+    int64_t diff = (int64_t)target - (int64_t)pc;
+    if ((diff & 3) != 0) return 0;
+    if (diff < -(1LL << 27) || diff >= (1LL << 27)) return 0;
+    uint32_t imm26 = (uint32_t)((diff >> 2) & 0x03FFFFFFU);
+    return 0x14000000U | imm26;
+}
+
+static inline int is_in_b_range(uintptr_t a, uintptr_t b) {
+    int64_t diff = (int64_t)b - (int64_t)a;
+    if (diff < 0) diff = -diff;
+    return diff < (112LL * 1024 * 1024); // +/-112 MB safety margin inside +/-128 MB B range
+}
+
+static void init_self_bounds(void) {
+    // Find vroot's own text/mapping bounds from /proc/self/maps once at startup (before seccomp)
+    uintptr_t probe = (uintptr_t)vroot_rewriter_bridge;
+    g_self_lo = probe & ~(uintptr_t)0xfff;
+    g_self_hi = g_self_lo + 0x100000;
+    FILE *fp = fopen("/proc/self/maps", "r");
+    if (!fp) return;
+    char line[512];
+    while (fgets(line, sizeof(line), fp)) {
+        unsigned long long lo = 0, hi = 0;
+        if (sscanf(line, "%llx-%llx", &lo, &hi) == 2) {
+            if (probe >= (uintptr_t)lo && probe < (uintptr_t)hi) {
+                g_self_lo = (uintptr_t)lo;
+                g_self_hi = (uintptr_t)hi;
+                break;
+            }
+        }
+    }
+    fclose(fp);
+}
+
+void vroot_rewriter_init(void) {
+    k_memset(g_syscall_class, RW_CLASS_FALLBACK, sizeof(g_syscall_class));
+    k_memset(g_vk_stack_used, 0, sizeof(g_vk_stack_used));
+    g_rw_island_count = 0;
+    g_rw_lock = 0;
+    g_rw_patched_sites = 0;
+    g_rw_fast_hits = 0;
+
+    if (g_vstate && g_vstate->no_rewrite) return;
+
+    init_self_bounds();
+
+    // Reserve demand-paged 64 x 64 KB stack pool arena with 4KB PROT_NONE guard pages at both ends
+    // so Linux mm/mmap.c vma_merge() can NEVER merge guest stacks/heaps into g_vk_stack_arena!
+    if (!g_vk_stack_arena) {
+        size_t arena_sz = (size_t)RW_VK_STACK_SLOTS * (size_t)RW_VK_STACK_SZ;
+        uint8_t *m = mmap(NULL, arena_sz + 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (m == MAP_FAILED) return;
+        mprotect(m, 4096, PROT_NONE);
+        mprotect(m + 4096 + arena_sz, 4096, PROT_NONE);
+        g_vk_stack_arena = (uintptr_t)(m + 4096);
+    }
+
+    // Mark all 100% reentrant virtualized syscalls as RW_CLASS_FAST (Zero-SIGSYS!)
+    // Deliberately keep clone, clone3, execve, execveat, rt_sigreturn, rt_sigaction,
+    // rt_sigprocmask, getdents64, shmget/shmat/shmdt/shmctl as RW_CLASS_FALLBACK (0)
+    // so they run via kernel-masked SIGSYS with 100% untouched sp/ucontext.
+    static const uint32_t fast_syscalls[] = {
+        __NR_getpid, __NR_getppid, __NR_kill, __NR_tgkill,
+        __NR_getuid, __NR_geteuid, __NR_getgid, __NR_getegid,
+        __NR_getresuid, __NR_getresgid,
+        __NR_setuid, __NR_setgid, __NR_setreuid, __NR_setregid,
+        __NR_setresuid, __NR_setresgid, __NR_setfsuid, __NR_setfsgid,
+        __NR_getgroups, __NR_setgroups, __NR_capget, __NR_capset,
+        __NR_uname, __NR_sethostname,
+        __NR_mount, __NR_umount2, __NR_chroot,
+        __NR_brk,
+        __NR_openat, __NR_faccessat, __NR_faccessat2,
+        __NR_newfstatat, __NR_fstat, __NR_statx, __NR_readlinkat,
+        __NR_mkdirat, __NR_unlinkat, __NR_symlinkat, __NR_linkat,
+        __NR_renameat, __NR_renameat2, __NR_fchmodat, __NR_fchmod,
+        __NR_fchownat, __NR_fchown,
+        __NR_utimensat, __NR_truncate, __NR_statfs, __NR_chdir, __NR_getcwd,
+        __NR_bind, __NR_connect, __NR_getsockname, __NR_getpeername,
+        __NR_sendto, __NR_recvfrom, __NR_sendmsg, __NR_recvmsg, __NR_sendmmsg, __NR_recvmmsg,
+        __NR_prlimit64, __NR_seccomp,
+    };
+    for (size_t i = 0; i < sizeof(fast_syscalls) / sizeof(fast_syscalls[0]); i++) {
+        if (fast_syscalls[i] < 512) g_syscall_class[fast_syscalls[i]] = RW_CLASS_FAST;
+    }
+
+    int need_dir_traps = (g_upper_len > 0) || (g_vstate && g_vstate->init_pid > 0);
+    if (need_dir_traps) {
+        g_syscall_class[__NR_close] = RW_CLASS_FAST;
+    }
+    if (g_upper_len > 0) {
+        g_syscall_class[__NR_lseek] = RW_CLASS_FAST;
+    }
+
+    // Hook mmap & mprotect (only enters C if prot & PROT_EXEC!) to auto-rewrite shared libraries
+    g_syscall_class[__NR_mmap] = RW_CLASS_EXEC_HOOK;
+    g_syscall_class[__NR_mprotect] = RW_CLASS_EXEC_HOOK;
+}
+
+void vroot_rewriter_reset_on_exec(void) {
+    // Called inside in_process_execve_trampoline() after all sibling threads are terminated!
+    for (int i = 0; i < g_rw_island_count; i++) {
+        if (g_rw_islands[i].base) {
+            svc2(__NR_munmap, (long)g_rw_islands[i].base, (long)RW_ISLAND_SZ);
+            g_rw_islands[i].base = 0;
+            g_rw_islands[i].used_stubs = 0;
+        }
+    }
+    g_rw_island_count = 0;
+    g_rw_lock = 0;
+    k_memset(g_vk_stack_used, 0, sizeof(g_vk_stack_used));
+}
+
+int vroot_rw_island_count(void) { return g_rw_island_count; }
+uintptr_t vroot_rw_island_base(int idx) {
+    return (idx >= 0 && idx < g_rw_island_count) ? g_rw_islands[idx].base : 0;
+}
+uint32_t vroot_rw_island_size(void) { return RW_ISLAND_SZ; }
+void vroot_rw_register_restored_island(uintptr_t base) {
+    if (g_rw_island_count < RW_MAX_ISLANDS && base) {
+        g_rw_islands[g_rw_island_count].base = base;
+        g_rw_islands[g_rw_island_count].used_stubs = RW_MAX_STUBS_PER_ISL;
+        g_rw_island_count++;
+    }
+}
+
+static int find_or_alloc_island(uintptr_t near_addr) {
+    // First look for an existing island within +/-112 MB that still has free stub slots
+    for (int i = 0; i < g_rw_island_count; i++) {
+        if (g_rw_islands[i].base &&
+            g_rw_islands[i].used_stubs < RW_MAX_STUBS_PER_ISL &&
+            is_in_b_range(near_addr, g_rw_islands[i].base)) {
+            return i;
+        }
+    }
+    if (g_rw_island_count >= RW_MAX_ISLANDS) return -1;
+
+    static const int64_t deltas[] = {
+        +65536LL, -65536LL,
+        +262144LL, -262144LL,
+        +1048576LL, -1048576LL,
+        +4194304LL, -4194304LL,
+        +8388608LL, -8388608LL,
+        +16777216LL, -16777216LL,
+        +33554432LL, -33554432LL,
+        +50331648LL, -50331648LL,
+        +67108864LL, -67108864LL,
+        +83886080LL, -83886080LL,
+        +100663296LL, -100663296LL,
+    };
+
+    uintptr_t aligned = near_addr & ~(uintptr_t)0xfff;
+    uintptr_t chosen = 0;
+    for (size_t k = 0; k < sizeof(deltas) / sizeof(deltas[0]); k++) {
+        int64_t cand = (int64_t)aligned + deltas[k];
+        if (cand < 0x10000LL) continue;
+        long m = svc6(__NR_mmap, (long)cand, (long)RW_ISLAND_SZ,
+                      PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (m < 0 && m > -4096) continue;
+        if (is_in_b_range(near_addr, (uintptr_t)m)) {
+            chosen = (uintptr_t)m;
+            break;
+        }
+        svc2(__NR_munmap, m, (long)RW_ISLAND_SZ);
+    }
+    if (!chosen) return -1;
+
+    // Populate island dispatch header at offset +0x00..+0x0F
+    uint32_t *hdr = (uint32_t *)chosen;
+    hdr[0] = vroot_island_hdr_template[0]; // ldr x17, .+8
+    hdr[1] = vroot_island_hdr_template[1]; // br  x17
+    uint64_t bridge_addr = (uint64_t)(uintptr_t)vroot_rewriter_bridge;
+    k_memcpy((void *)(chosen + 8), &bridge_addr, sizeof(bridge_addr));
+    __builtin___clear_cache((char *)chosen, (char *)(chosen + RW_ISLAND_HDR_SZ));
+    svc3(__NR_mprotect, (long)chosen, (long)RW_ISLAND_SZ, PROT_READ | PROT_EXEC);
+
+    int idx = g_rw_island_count++;
+    g_rw_islands[idx].base = chosen;
+    g_rw_islands[idx].used_stubs = 0;
+    return idx;
+}
+
+static int overlaps_protected(uintptr_t start, uintptr_t end) {
+    if (g_self_lo && start < g_self_hi && end > g_self_lo) return 1;
+    for (int i = 0; i < g_rw_island_count; i++) {
+        uintptr_t ilo = g_rw_islands[i].base;
+        if (ilo && start < ilo + RW_ISLAND_SZ && end > ilo) return 1;
+    }
+    return 0;
+}
+
+size_t vroot_rewrite_region(uintptr_t start, size_t len) {
+    if (!g_vk_stack_arena || (g_vstate && g_vstate->no_rewrite) || len < 4) return 0;
+
+    uintptr_t scan_lo = (start + 3) & ~(uintptr_t)3;
+    uintptr_t scan_hi = (start + len) & ~(uintptr_t)3;
+    if (scan_hi <= scan_lo) return 0;
+
+    // Limit scan size to sane 64 MB per single region
+    if (scan_hi - scan_lo > (64UL * 1024 * 1024)) return 0;
+
+    // Never patch vroot's own text or trampoline islands!
+    if (overlaps_protected(scan_lo, scan_hi)) return 0;
+
+    // First quick read-only scan: collect all `svc #0` offsets without dirtying clean pages!
+    // Most .text pages have ZERO `svc #0` instructions -> zero CoW page faults!
+    if (!k_trylock(&g_rw_lock)) return 0;
+
+    size_t patched = 0;
+    uintptr_t cur_page = 0;
+    int cur_page_writable = 0;
+    int cur_isl = -1;
+    int cur_isl_writable = 0;
+
+    for (uintptr_t pc = scan_lo; pc < scan_hi; pc += 4) {
+        uint32_t insn = *(const uint32_t *)pc;
+        if (insn != ARM64_INSN_SVC0) continue;
+
+        // Static elision: if immediately preceded by `movz x8, #imm16` (0xD2800008 mask 0xFFE0001F)
+        // for a known native/fallback syscall (e.g., clone, gettid, read, write, futex, exit),
+        // leave `svc #0` unpatched -> 0.00 ns overhead & 100% untouched hot-path/Go runtime.clone!
+        if (pc >= scan_lo + 4) {
+            uint32_t prev = *(const uint32_t *)(pc - 4);
+            if ((prev & 0xFFE0001FU) == 0xD2800008U) {
+                uint32_t imm_nr = (prev >> 5) & 0xFFFFU;
+                if (imm_nr < 512 && g_syscall_class[imm_nr] == RW_CLASS_FALLBACK) {
+                    continue;
+                }
+            }
+        }
+
+        // Need an island within +/-112 MB of pc
+        if (cur_isl < 0 ||
+            g_rw_islands[cur_isl].used_stubs >= RW_MAX_STUBS_PER_ISL ||
+            !is_in_b_range(pc, g_rw_islands[cur_isl].base)) {
+            if (cur_isl_writable && cur_isl >= 0) {
+                uintptr_t ib = g_rw_islands[cur_isl].base;
+                __builtin___clear_cache((char *)ib, (char *)(ib + RW_ISLAND_SZ));
+                svc3(__NR_mprotect, (long)ib, (long)RW_ISLAND_SZ, PROT_READ | PROT_EXEC);
+                cur_isl_writable = 0;
+            }
+            cur_isl = find_or_alloc_island(pc);
+            if (cur_isl < 0) continue; // Gracefully leave this svc #0 to SECCOMP SIGSYS!
+        }
+
+        uintptr_t isl_base = g_rw_islands[cur_isl].base;
+        uintptr_t stub = isl_base + RW_ISLAND_HDR_SZ + (uintptr_t)g_rw_islands[cur_isl].used_stubs * RW_STUB_SZ;
+
+        uint32_t b_to_stub   = arm64_encode_b(pc, stub);
+        uint32_t b_to_disp   = arm64_encode_b(stub + 8, isl_base);
+        uint32_t b_ret_guest = arm64_encode_b(stub + 16, pc + 4);
+        uint32_t b_fb_guest  = arm64_encode_b(stub + 28, pc + 4);
+        if (!b_to_stub || !b_to_disp || !b_ret_guest || !b_fb_guest) continue;
+
+        // Make island temporarily RWX (never removing X while live threads may run!)
+        if (!cur_isl_writable) {
+            if (svc3(__NR_mprotect, (long)isl_base, (long)RW_ISLAND_SZ,
+                     PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+                cur_isl = -1;
+                continue;
+            }
+            cur_isl_writable = 1;
+        }
+
+        // Write the 32-byte stub before patching guest `svc #0`
+        uint32_t *st = (uint32_t *)stub;
+        st[0] = vroot_stub_template[0]; // stp x16, x17, [sp, #-16]!
+        st[1] = vroot_stub_template[1]; // adr x16, .+8
+        st[2] = b_to_disp;              // b   island_base
+        st[3] = vroot_stub_template[3]; // ldp x16, x17, [sp], #16  (stub_ret)
+        st[4] = b_ret_guest;            // b   (pc + 4)
+        st[5] = vroot_stub_template[5]; // ldp x16, x17, [sp], #16  (stub_fallback)
+        st[6] = vroot_stub_template[6]; // svc #0
+        st[7] = b_fb_guest;             // b   (pc + 4)
+        __builtin___clear_cache((char *)stub, (char *)(stub + RW_STUB_SZ));
+
+        // Switch guest page to RWX (only the specific 4KB page containing `svc #0`!)
+        uintptr_t page = pc & ~(uintptr_t)0xfff;
+        if (!cur_page_writable || page != cur_page) {
+            if (cur_page_writable) {
+                __builtin___clear_cache((char *)cur_page, (char *)(cur_page + 4096));
+                svc3(__NR_mprotect, (long)cur_page, 4096, PROT_READ | PROT_EXEC);
+                cur_page_writable = 0;
+            }
+            if (svc3(__NR_mprotect, (long)page, 4096, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+                continue;
+            }
+            cur_page = page;
+            cur_page_writable = 1;
+        }
+
+        // Atomically replace `svc #0` with `b stub_i`
+        __atomic_store_n((uint32_t *)pc, b_to_stub, __ATOMIC_RELEASE);
+        g_rw_islands[cur_isl].used_stubs++;
+        patched++;
+    }
+
+    if (cur_page_writable) {
+        __builtin___clear_cache((char *)cur_page, (char *)(cur_page + 4096));
+        svc3(__NR_mprotect, (long)cur_page, 4096, PROT_READ | PROT_EXEC);
+    }
+    if (cur_isl_writable && cur_isl >= 0) {
+        uintptr_t ib = g_rw_islands[cur_isl].base;
+        __builtin___clear_cache((char *)ib, (char *)(ib + RW_ISLAND_SZ));
+        svc3(__NR_mprotect, (long)ib, (long)RW_ISLAND_SZ, PROT_READ | PROT_EXEC);
+    }
+
+    if (patched > 0) {
+        __atomic_add_fetch(&g_rw_patched_sites, patched, __ATOMIC_RELAXED);
+    }
+    k_unlock(&g_rw_lock);
+    return patched;
+}
+
+static void rewrite_mapped_exec(uintptr_t addr, size_t map_len, long prot, long flags, long fd, long offset) {
+    if (!(prot & PROT_EXEC) || !(prot & PROT_READ) || map_len < 4) return;
+    size_t scan_len = map_len;
+    int is_file = !(flags & MAP_ANONYMOUS) && fd >= 0;
+    size_t file_sz = 0;
+
+    if (is_file) {
+        struct stat st;
+        if (svc2(__NR_fstat, fd, (long)&st) != 0 || st.st_size <= 0) return;
+        if (offset < 0 || (uint64_t)offset >= (uint64_t)st.st_size) return;
+        file_sz = (size_t)st.st_size;
+        size_t avail = file_sz - (size_t)offset;
+        if (avail < scan_len) scan_len = avail;
+        if (scan_len < 4) return;
+
+        // If this is an ELF mapping starting at file offset 0 (e.g. ld-musl map_library()),
+        // scan ONLY PF_X PT_LOAD p_filesz segments — never touching .rodata, gaps, or past EOF!
+        if (offset == 0 && scan_len >= sizeof(Elf64_Ehdr)) {
+            const uint8_t *base = (const uint8_t *)addr;
+            if (base[0] == ELFMAG0 && base[1] == ELFMAG1 && base[2] == ELFMAG2 && base[3] == ELFMAG3 &&
+                base[EI_CLASS] == ELFCLASS64) {
+                const Elf64_Ehdr *eh = (const Elf64_Ehdr *)base;
+                if (eh->e_machine == EM_AARCH64 && eh->e_phentsize == sizeof(Elf64_Phdr) &&
+                    eh->e_phnum > 0 && eh->e_phnum <= 256 &&
+                    eh->e_phoff + (uint64_t)eh->e_phnum * sizeof(Elf64_Phdr) <= scan_len) {
+                    const Elf64_Phdr *ph = (const Elf64_Phdr *)(base + eh->e_phoff);
+                    uintptr_t min_v = (uintptr_t)-1;
+                    for (int i = 0; i < eh->e_phnum; i++) {
+                        if (ph[i].p_type == PT_LOAD) {
+                            uintptr_t lo = ph[i].p_vaddr & ~(uintptr_t)0xfff;
+                            if (lo < min_v) min_v = lo;
+                        }
+                    }
+                    if (min_v != (uintptr_t)-1) {
+                        for (int i = 0; i < eh->e_phnum; i++) {
+                            if (ph[i].p_type != PT_LOAD || !(ph[i].p_flags & PF_X) || ph[i].p_filesz < 4) continue;
+                            // Only scan segments whose vaddr offset matches file offset inside this initial mapping
+                            uint64_t rel_v = ph[i].p_vaddr - min_v;
+                            if (rel_v == ph[i].p_offset && rel_v + ph[i].p_filesz <= scan_len) {
+                                vroot_rewrite_region(addr + (uintptr_t)rel_v, (size_t)ph[i].p_filesz);
+                            }
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    vroot_rewrite_region(addr, scan_len);
+}
+
+long vroot_rewriter_dispatch(long nr, long a0, long a1, long a2, long a3, long a4, long a5,
+                             int *need_fallback) {
+    // Handle dynamic shared-library loading hooks: mmap(PROT_EXEC) & mprotect(PROT_EXEC)
+    if (nr == __NR_mmap) {
+        long ret = svc6(__NR_mmap, a0, a1, a2, a3, a4, a5);
+        if (!(ret < 0 && ret > -4096) && (a2 & PROT_EXEC) && a1 > 0) {
+            rewrite_mapped_exec((uintptr_t)ret, (size_t)a1, a2, a3, a4, a5);
+        }
+        *need_fallback = 0;
+        return ret;
+    }
+    if (nr == __NR_mprotect) {
+        long ret = svc3(__NR_mprotect, a0, a1, a2);
+        if (ret == 0 && (a2 & (PROT_READ | PROT_EXEC)) == (PROT_READ | PROT_EXEC) && a0 != 0 && a1 > 0) {
+            vroot_rewrite_region((uintptr_t)a0, (size_t)a1);
+        }
+        *need_fallback = 0;
+        return ret;
+    }
+
+    long ret = vroot_dispatch_core(nr, a0, a1, a2, a3, a4, a5, 1, need_fallback, NULL);
+    if (!*need_fallback) {
+        __atomic_add_fetch(&g_rw_fast_hits, 1, __ATOMIC_RELAXED);
+    }
+    return ret;
+}

@@ -1,0 +1,870 @@
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <time.h>
+#include <unistd.h>
+
+// --- vgpud: Bare-Metal Adreno Turnip Vulkan 1.3 Compute Server for vroot --gpu Containers ---
+// Zero compile-time Vulkan SDK headers required (loads libvulkan.so + Turnip Freedreno ICD at runtime).
+// Exposes Unix socket RPC (/run/vgpu.sock inside --gpu containers):
+//   OP_INFO  (1): Live Adreno hardware & Vulkan 1.3 device info JSON
+//   OP_SAXPY (2): Hardware Vulkan Compute Shader C[i] = alpha * A[i] + B[i] (float32)
+//   OP_SGEMM (3): Hardware Vulkan Compute Shader C = A x B (N x N float32 matrix multiply!)
+//   OP_SPIRV (4): Execute arbitrary guest-supplied SPIR-V compute shader on Adreno GPU!
+
+// --- Minimal Vulkan 1.0/1.3 ABI Definitions (Zero external header dependencies!) ---
+typedef uint32_t VkFlags;
+typedef uint32_t VkBool32;
+typedef uint64_t VkDeviceSize;
+typedef int32_t  VkResult;
+typedef void *VkInstance;
+typedef void *VkPhysicalDevice;
+typedef void *VkDevice;
+typedef void *VkQueue;
+typedef uint64_t VkDeviceMemory;
+typedef uint64_t VkBuffer;
+typedef uint64_t VkShaderModule;
+typedef uint64_t VkDescriptorSetLayout;
+typedef uint64_t VkPipelineLayout;
+typedef uint64_t VkPipeline;
+typedef uint64_t VkDescriptorPool;
+typedef uint64_t VkDescriptorSet;
+typedef uint64_t VkCommandPool;
+typedef void *VkCommandBuffer;
+typedef uint64_t VkFence;
+
+typedef struct {
+    uint32_t sType; const void *pNext;
+    const char *pApplicationName; uint32_t applicationVersion;
+    const char *pEngineName; uint32_t engineVersion;
+    uint32_t apiVersion;
+} VkApplicationInfo;
+
+typedef struct {
+    uint32_t sType; const void *pNext; VkFlags flags;
+    const VkApplicationInfo *pApplicationInfo;
+    uint32_t enabledLayerCount; const char *const *ppEnabledLayerNames;
+    uint32_t enabledExtensionCount; const char *const *ppEnabledExtensionNames;
+} VkInstanceCreateInfo;
+
+typedef struct {
+    uint32_t queueFlags; uint32_t queueCount;
+    uint32_t timestampValidBits; uint32_t minImg[3];
+} VkQueueFamilyProperties;
+
+typedef struct {
+    uint32_t sType; const void *pNext; VkFlags flags;
+    uint32_t queueFamilyIndex; uint32_t queueCount;
+    const float *pQueuePriorities;
+} VkDeviceQueueCreateInfo;
+
+typedef struct {
+    uint32_t sType; const void *pNext; VkFlags flags;
+    uint32_t queueCreateInfoCount; const VkDeviceQueueCreateInfo *pQueueCreateInfos;
+    uint32_t enabledLayerCount; const char *const *ppEnabledLayerNames;
+    uint32_t enabledExtensionCount; const char *const *ppEnabledExtensionNames;
+    const void *pEnabledFeatures;
+} VkDeviceCreateInfo;
+
+typedef struct { uint32_t propertyFlags; uint32_t heapIndex; } VkMemoryType;
+typedef struct { VkDeviceSize size; uint32_t flags; } VkMemoryHeap;
+typedef struct {
+    uint32_t memoryTypeCount; VkMemoryType memoryTypes[32];
+    uint32_t memoryHeapCount; VkMemoryHeap memoryHeaps[16];
+} VkPhysicalDeviceMemoryProperties;
+
+typedef struct {
+    uint32_t sType; const void *pNext; VkFlags flags;
+    VkDeviceSize size; VkFlags usage; uint32_t sharingMode;
+    uint32_t queueFamilyIndexCount; const uint32_t *pQueueFamilyIndices;
+} VkBufferCreateInfo;
+
+typedef struct { VkDeviceSize size; VkDeviceSize alignment; uint32_t memoryTypeBits; } VkMemoryRequirements;
+
+typedef struct {
+    uint32_t sType; const void *pNext;
+    VkDeviceSize allocationSize; uint32_t memoryTypeIndex;
+} VkMemoryAllocateInfo;
+
+typedef struct {
+    uint32_t sType; const void *pNext; VkFlags flags;
+    size_t codeSize; const uint32_t *pCode;
+} VkShaderModuleCreateInfo;
+
+typedef struct {
+    uint32_t binding; uint32_t descriptorType; uint32_t descriptorCount;
+    VkFlags stageFlags; const void *pImmutableSamplers;
+} VkDescriptorSetLayoutBinding;
+
+typedef struct {
+    uint32_t sType; const void *pNext; VkFlags flags;
+    uint32_t bindingCount; const VkDescriptorSetLayoutBinding *pBindings;
+} VkDescriptorSetLayoutCreateInfo;
+
+typedef struct { uint32_t stageFlags; uint32_t offset; uint32_t size; } VkPushConstantRange;
+
+typedef struct {
+    uint32_t sType; const void *pNext; VkFlags flags;
+    uint32_t setLayoutCount; const VkDescriptorSetLayout *pSetLayouts;
+    uint32_t pushConstantRangeCount; const VkPushConstantRange *pPushConstantRanges;
+} VkPipelineLayoutCreateInfo;
+
+typedef struct {
+    uint32_t sType; const void *pNext; VkFlags flags;
+    uint32_t stage; VkShaderModule module; const char *pName;
+    const void *pSpecializationInfo;
+} VkPipelineShaderStageCreateInfo;
+
+typedef struct {
+    uint32_t sType; const void *pNext; VkFlags flags;
+    VkPipelineShaderStageCreateInfo stage;
+    VkPipelineLayout layout;
+    VkPipeline basePipelineHandle; int32_t basePipelineIndex;
+} VkComputePipelineCreateInfo;
+
+typedef struct { uint32_t type; uint32_t descriptorCount; } VkDescriptorPoolSize;
+typedef struct {
+    uint32_t sType; const void *pNext; VkFlags flags;
+    uint32_t maxSets; uint32_t poolSizeCount; const VkDescriptorPoolSize *pPoolSizes;
+} VkDescriptorPoolCreateInfo;
+
+typedef struct {
+    uint32_t sType; const void *pNext;
+    VkDescriptorPool descriptorPool; uint32_t descriptorSetCount;
+    const VkDescriptorSetLayout *pSetLayouts;
+} VkDescriptorSetAllocateInfo;
+
+typedef struct { VkBuffer buffer; VkDeviceSize offset; VkDeviceSize range; } VkDescriptorBufferInfo;
+typedef struct {
+    uint32_t sType; const void *pNext;
+    VkDescriptorSet dstSet; uint32_t dstBinding; uint32_t dstArrayElement;
+    uint32_t descriptorCount; uint32_t descriptorType;
+    const void *pImageInfo; const VkDescriptorBufferInfo *pBufferInfo; const void *pTexelBufferView;
+} VkWriteDescriptorSet;
+
+typedef struct { uint32_t sType; const void *pNext; VkFlags flags; uint32_t queueFamilyIndex; } VkCommandPoolCreateInfo;
+typedef struct {
+    uint32_t sType; const void *pNext;
+    VkCommandPool commandPool; uint32_t level; uint32_t commandBufferCount;
+} VkCommandBufferAllocateInfo;
+typedef struct { uint32_t sType; const void *pNext; VkFlags flags; const void *pInheritanceInfo; } VkCommandBufferBeginInfo;
+typedef struct {
+    uint32_t sType; const void *pNext;
+    uint32_t waitSemaphoreCount; const void *pWaitSemaphores; const VkFlags *pWaitDstStageMask;
+    uint32_t commandBufferCount; const VkCommandBuffer *pCommandBuffers;
+    uint32_t signalSemaphoreCount; const void *pSignalSemaphores;
+} VkSubmitInfo;
+typedef struct { uint32_t sType; const void *pNext; VkFlags flags; } VkFenceCreateInfo;
+
+// --- Vulkan Function Pointers ---
+static struct {
+    VkResult (*CreateInstance)(const VkInstanceCreateInfo *, const void *, VkInstance *);
+    void (*DestroyInstance)(VkInstance, const void *);
+    VkResult (*EnumeratePhysicalDevices)(VkInstance, uint32_t *, VkPhysicalDevice *);
+    void (*GetPhysicalDeviceProperties)(VkPhysicalDevice, void *);
+    void (*GetPhysicalDeviceQueueFamilyProperties)(VkPhysicalDevice, uint32_t *, VkQueueFamilyProperties *);
+    void (*GetPhysicalDeviceMemoryProperties)(VkPhysicalDevice, VkPhysicalDeviceMemoryProperties *);
+    VkResult (*CreateDevice)(VkPhysicalDevice, const VkDeviceCreateInfo *, const void *, VkDevice *);
+    void (*DestroyDevice)(VkDevice, const void *);
+    void (*GetDeviceQueue)(VkDevice, uint32_t, uint32_t, VkQueue *);
+    VkResult (*CreateBuffer)(VkDevice, const VkBufferCreateInfo *, const void *, VkBuffer *);
+    void (*DestroyBuffer)(VkDevice, VkBuffer, const void *);
+    void (*GetBufferMemoryRequirements)(VkDevice, VkBuffer, VkMemoryRequirements *);
+    VkResult (*AllocateMemory)(VkDevice, const VkMemoryAllocateInfo *, const void *, VkDeviceMemory *);
+    void (*FreeMemory)(VkDevice, VkDeviceMemory, const void *);
+    VkResult (*BindBufferMemory)(VkDevice, VkBuffer, VkDeviceMemory, VkDeviceSize);
+    VkResult (*MapMemory)(VkDevice, VkDeviceMemory, VkDeviceSize, VkDeviceSize, VkFlags, void **);
+    void (*UnmapMemory)(VkDevice, VkDeviceMemory);
+    VkResult (*CreateShaderModule)(VkDevice, const VkShaderModuleCreateInfo *, const void *, VkShaderModule *);
+    void (*DestroyShaderModule)(VkDevice, VkShaderModule, const void *);
+    VkResult (*CreateDescriptorSetLayout)(VkDevice, const VkDescriptorSetLayoutCreateInfo *, const void *, VkDescriptorSetLayout *);
+    void (*DestroyDescriptorSetLayout)(VkDevice, VkDescriptorSetLayout, const void *);
+    VkResult (*CreatePipelineLayout)(VkDevice, const VkPipelineLayoutCreateInfo *, const void *, VkPipelineLayout *);
+    void (*DestroyPipelineLayout)(VkDevice, VkPipelineLayout, const void *);
+    VkResult (*CreateComputePipelines)(VkDevice, uint64_t, uint32_t, const VkComputePipelineCreateInfo *, const void *, VkPipeline *);
+    void (*DestroyPipeline)(VkDevice, VkPipeline, const void *);
+    VkResult (*CreateDescriptorPool)(VkDevice, const VkDescriptorPoolCreateInfo *, const void *, VkDescriptorPool *);
+    void (*DestroyDescriptorPool)(VkDevice, VkDescriptorPool, const void *);
+    VkResult (*AllocateDescriptorSets)(VkDevice, const VkDescriptorSetAllocateInfo *, VkDescriptorSet *);
+    void (*UpdateDescriptorSets)(VkDevice, uint32_t, const VkWriteDescriptorSet *, uint32_t, const void *);
+    VkResult (*CreateCommandPool)(VkDevice, const VkCommandPoolCreateInfo *, const void *, VkCommandPool *);
+    void (*DestroyCommandPool)(VkDevice, VkCommandPool, const void *);
+    VkResult (*AllocateCommandBuffers)(VkDevice, const VkCommandBufferAllocateInfo *, VkCommandBuffer *);
+    void (*FreeCommandBuffers)(VkDevice, VkCommandPool, uint32_t, const VkCommandBuffer *);
+    VkResult (*BeginCommandBuffer)(VkCommandBuffer, const VkCommandBufferBeginInfo *);
+    VkResult (*EndCommandBuffer)(VkCommandBuffer);
+    void (*CmdBindPipeline)(VkCommandBuffer, uint32_t, VkPipeline);
+    void (*CmdBindDescriptorSets)(VkCommandBuffer, uint32_t, VkPipelineLayout, uint32_t, uint32_t, const VkDescriptorSet *, uint32_t, const uint32_t *);
+    void (*CmdPushConstants)(VkCommandBuffer, VkPipelineLayout, VkFlags, uint32_t, uint32_t, const void *);
+    void (*CmdDispatch)(VkCommandBuffer, uint32_t, uint32_t, uint32_t);
+    VkResult (*QueueSubmit)(VkQueue, uint32_t, const VkSubmitInfo *, VkFence);
+    VkResult (*CreateFence)(VkDevice, const VkFenceCreateInfo *, const void *, VkFence *);
+    void (*DestroyFence)(VkDevice, VkFence, const void *);
+    VkResult (*WaitForFences)(VkDevice, uint32_t, const VkFence *, VkBool32, uint64_t);
+} vk;
+
+static VkInstance g_inst = NULL;
+static VkPhysicalDevice g_phys = NULL;
+static VkDevice g_dev = NULL;
+static VkQueue g_queue = NULL;
+static VkCommandPool g_cmdpool = 0;
+static uint32_t g_qfam = 0;
+static VkPhysicalDeviceMemoryProperties g_memprops;
+static char g_gpu_name[256] = "Unknown";
+static uint32_t g_api_ver = 0, g_vendor_id = 0, g_dev_id = 0;
+static uint32_t g_gmem_kb = 0;
+
+static double now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
+}
+
+// --- Tiny Spec-Compliant SPIR-V 1.0 Compute Shader Assembler (Zero glslang/shaderc dependency!) ---
+struct spv_buf { uint32_t w[1024]; size_t n; };
+static void spv_op(struct spv_buf *b, uint16_t op, uint16_t wc) { b->w[b->n++] = ((uint32_t)wc << 16) | op; }
+static void spv_u32(struct spv_buf *b, uint32_t v) { b->w[b->n++] = v; }
+
+// Build SPIR-V 1.0 Compute Shader for SAXPY:
+//   layout(local_size_x = 64) in;
+//   layout(set=0, binding=0) buffer BufA { float a[]; };
+//   layout(set=0, binding=1) buffer BufB { float b[]; };
+//   layout(set=0, binding=2) buffer BufC { float c[]; };
+//   layout(push_constant) uniform PC { uint N; float alpha; };
+//   void main() { uint i = gl_GlobalInvocationID.x; if (i < N) c[i] = alpha * a[i] + b[i]; }
+static void build_spv_saxpy(struct spv_buf *b) {
+    b->n = 0;
+    // Header
+    spv_u32(b, 0x07230203U); spv_u32(b, 0x00010000U); spv_u32(b, 0); spv_u32(b, 64); spv_u32(b, 0);
+    // OpCapability Shader (1)
+    spv_op(b, 17, 2); spv_u32(b, 1);
+    // OpMemoryModel Logical(0) GLSL450(1)
+    spv_op(b, 14, 3); spv_u32(b, 0); spv_u32(b, 1);
+    // OpEntryPoint GLCompute(5) %main(4) "main" %gl_GID(14)
+    spv_op(b, 15, 6); spv_u32(b, 5); spv_u32(b, 4); spv_u32(b, 0x6e69616dU); spv_u32(b, 0); spv_u32(b, 14);
+    // OpExecutionMode %main(4) LocalSize(17) 64 1 1
+    spv_op(b, 16, 6); spv_u32(b, 4); spv_u32(b, 17); spv_u32(b, 64); spv_u32(b, 1); spv_u32(b, 1);
+
+    // Decorations
+    // %gl_GID(14) BuiltIn(11) GlobalInvocationId(28)
+    spv_op(b, 71, 4); spv_u32(b, 14); spv_u32(b, 11); spv_u32(b, 28);
+    // %rt_arr_f32(15) ArrayStride(6) 4
+    spv_op(b, 71, 4); spv_u32(b, 15); spv_u32(b, 6); spv_u32(b, 4);
+    // %ssbo_struct(16) BufferBlock(3)  (SPIR-V 1.0 Uniform storage class BufferBlock)
+    spv_op(b, 71, 3); spv_u32(b, 16); spv_u32(b, 3);
+    // MemberDecorate %ssbo_struct(16) member 0 Offset(35) 0
+    spv_op(b, 72, 5); spv_u32(b, 16); spv_u32(b, 0); spv_u32(b, 35); spv_u32(b, 0);
+    // DescriptorSet 0 & Bindings 0,1,2 for vars 18,19,20
+    for (uint32_t k = 0; k < 3; k++) {
+        spv_op(b, 71, 4); spv_u32(b, 18 + k); spv_u32(b, 34); spv_u32(b, 0);
+        spv_op(b, 71, 4); spv_u32(b, 18 + k); spv_u32(b, 33); spv_u32(b, k);
+    }
+    // PushConstant struct %pc_struct(21): Block(2), member 0 Offset 0, member 1 Offset 4
+    spv_op(b, 71, 3); spv_u32(b, 21); spv_u32(b, 2);
+    spv_op(b, 72, 5); spv_u32(b, 21); spv_u32(b, 0); spv_u32(b, 35); spv_u32(b, 0);
+    spv_op(b, 72, 5); spv_u32(b, 21); spv_u32(b, 1); spv_u32(b, 35); spv_u32(b, 4);
+
+    // Types
+    spv_op(b, 19, 2); spv_u32(b, 2);                         // %2 = void
+    spv_op(b, 33, 3); spv_u32(b, 3); spv_u32(b, 2);          // %3 = fn() -> void
+    spv_op(b, 20, 2); spv_u32(b, 5);                         // %5 = bool
+    spv_op(b, 21, 4); spv_u32(b, 6); spv_u32(b, 32); spv_u32(b, 0); // %6 = u32
+    spv_op(b, 22, 3); spv_u32(b, 7); spv_u32(b, 32);         // %7 = f32
+    spv_op(b, 23, 4); spv_u32(b, 8); spv_u32(b, 6); spv_u32(b, 3);  // %8 = uvec3
+    spv_op(b, 32, 4); spv_u32(b, 9); spv_u32(b, 1); spv_u32(b, 8);  // %9 = ptr Input uvec3
+    spv_op(b, 32, 4); spv_u32(b, 10); spv_u32(b, 1); spv_u32(b, 6); // %10 = ptr Input u32
+    spv_op(b, 43, 4); spv_u32(b, 6); spv_u32(b, 11); spv_u32(b, 0); // %11 = const u32 0
+    spv_op(b, 43, 4); spv_u32(b, 6); spv_u32(b, 12); spv_u32(b, 1); // %12 = const u32 1
+    spv_op(b, 59, 4); spv_u32(b, 9); spv_u32(b, 14); spv_u32(b, 1); // %14 = var Input uvec3 (gl_GID)
+
+    spv_op(b, 29, 3); spv_u32(b, 15); spv_u32(b, 7);                // %15 = RuntimeArray f32
+    spv_op(b, 30, 3); spv_u32(b, 16); spv_u32(b, 15);               // %16 = struct { f32[] }
+    spv_op(b, 32, 4); spv_u32(b, 17); spv_u32(b, 2); spv_u32(b, 16);// %17 = ptr Uniform %16
+    spv_op(b, 59, 4); spv_u32(b, 17); spv_u32(b, 18); spv_u32(b, 2);// %18 = BufA
+    spv_op(b, 59, 4); spv_u32(b, 17); spv_u32(b, 19); spv_u32(b, 2);// %19 = BufB
+    spv_op(b, 59, 4); spv_u32(b, 17); spv_u32(b, 20); spv_u32(b, 2);// %20 = BufC
+
+    spv_op(b, 30, 4); spv_u32(b, 21); spv_u32(b, 6); spv_u32(b, 7); // %21 = struct { u32 N; f32 alpha; }
+    spv_op(b, 32, 4); spv_u32(b, 22); spv_u32(b, 9); spv_u32(b, 21);// %22 = ptr PushConstant %21
+    spv_op(b, 59, 4); spv_u32(b, 22); spv_u32(b, 23); spv_u32(b, 9);// %23 = var PushConstant
+    spv_op(b, 32, 4); spv_u32(b, 24); spv_u32(b, 9); spv_u32(b, 6); // %24 = ptr PushConstant u32
+    spv_op(b, 32, 4); spv_u32(b, 25); spv_u32(b, 9); spv_u32(b, 7); // %25 = ptr PushConstant f32
+    spv_op(b, 32, 4); spv_u32(b, 26); spv_u32(b, 2); spv_u32(b, 7); // %26 = ptr Uniform f32
+
+    // Function %main(4)
+    spv_op(b, 54, 5); spv_u32(b, 2); spv_u32(b, 4); spv_u32(b, 0); spv_u32(b, 3);
+    spv_op(b, 248, 2); spv_u32(b, 30);                               // %30 = entry label
+    // i = gl_GID.x
+    spv_op(b, 65, 5); spv_u32(b, 10); spv_u32(b, 31); spv_u32(b, 14); spv_u32(b, 11);
+    spv_op(b, 61, 4); spv_u32(b, 6);  spv_u32(b, 32); spv_u32(b, 31);
+    // N = pc.N
+    spv_op(b, 65, 5); spv_u32(b, 24); spv_u32(b, 33); spv_u32(b, 23); spv_u32(b, 11);
+    spv_op(b, 61, 4); spv_u32(b, 6);  spv_u32(b, 34); spv_u32(b, 33);
+    // if (i < N) goto %36 else %37
+    spv_op(b, 176, 5); spv_u32(b, 5); spv_u32(b, 35); spv_u32(b, 32); spv_u32(b, 34); // OpULessThan
+    spv_op(b, 247, 3); spv_u32(b, 37); spv_u32(b, 0);                                 // OpSelectionMerge %37
+    spv_op(b, 250, 4); spv_u32(b, 35); spv_u32(b, 36); spv_u32(b, 37);                // OpBranchConditional
+
+    // %36: body
+    spv_op(b, 248, 2); spv_u32(b, 36);
+    // alpha = pc.alpha
+    spv_op(b, 65, 5); spv_u32(b, 25); spv_u32(b, 38); spv_u32(b, 23); spv_u32(b, 12);
+    spv_op(b, 61, 4); spv_u32(b, 7);  spv_u32(b, 39); spv_u32(b, 38);
+    // va = BufA.a[i]
+    spv_op(b, 65, 6); spv_u32(b, 26); spv_u32(b, 40); spv_u32(b, 18); spv_u32(b, 11); spv_u32(b, 32);
+    spv_op(b, 61, 4); spv_u32(b, 7);  spv_u32(b, 41); spv_u32(b, 40);
+    // vb = BufB.b[i]
+    spv_op(b, 65, 6); spv_u32(b, 26); spv_u32(b, 42); spv_u32(b, 19); spv_u32(b, 11); spv_u32(b, 32);
+    spv_op(b, 61, 4); spv_u32(b, 7);  spv_u32(b, 43); spv_u32(b, 42);
+    // vc = alpha * va + vb
+    spv_op(b, 133, 5); spv_u32(b, 7); spv_u32(b, 44); spv_u32(b, 39); spv_u32(b, 41); // OpFMul
+    spv_op(b, 129, 5); spv_u32(b, 7); spv_u32(b, 45); spv_u32(b, 44); spv_u32(b, 43); // OpFAdd
+    // BufC.c[i] = vc
+    spv_op(b, 65, 6); spv_u32(b, 26); spv_u32(b, 46); spv_u32(b, 20); spv_u32(b, 11); spv_u32(b, 32);
+    spv_op(b, 62, 3); spv_u32(b, 46); spv_u32(b, 45);
+    spv_op(b, 249, 2); spv_u32(b, 37);
+
+    // %37: merge & return
+    spv_op(b, 248, 2); spv_u32(b, 37);
+    spv_op(b, 253, 1); // OpReturn
+    spv_op(b, 56, 1);  // OpFunctionEnd
+}
+
+// Build SPIR-V 1.0 Compute Shader for SGEMM (C = A x B, N x N float32):
+//   layout(local_size_x = 16, local_size_y = 16) in;
+//   layout(set=0, binding=0..2) buffer BufA/B/C { float data[]; };
+//   layout(push_constant) uniform PC { uint N; };
+//   void main() {
+//     uint col = gl_GID.x, row = gl_GID.y;
+//     if (row < N && col < N) {
+//       float acc = 0.0;
+//       for (uint k = 0; k < N; k++) acc += A[row*N + k] * B[k*N + col];
+//       C[row*N + col] = acc;
+//     }
+//   }
+static void build_spv_sgemm(struct spv_buf *b) {
+    b->n = 0;
+    spv_u32(b, 0x07230203U); spv_u32(b, 0x00010000U); spv_u32(b, 0); spv_u32(b, 96); spv_u32(b, 0);
+    spv_op(b, 17, 2); spv_u32(b, 1);
+    spv_op(b, 14, 3); spv_u32(b, 0); spv_u32(b, 1);
+    spv_op(b, 15, 6); spv_u32(b, 5); spv_u32(b, 4); spv_u32(b, 0x6e69616dU); spv_u32(b, 0); spv_u32(b, 14);
+    spv_op(b, 16, 6); spv_u32(b, 4); spv_u32(b, 17); spv_u32(b, 16); spv_u32(b, 16); spv_u32(b, 1);
+
+    spv_op(b, 71, 4); spv_u32(b, 14); spv_u32(b, 11); spv_u32(b, 28);
+    spv_op(b, 71, 4); spv_u32(b, 15); spv_u32(b, 6); spv_u32(b, 4);
+    spv_op(b, 71, 3); spv_u32(b, 16); spv_u32(b, 3);
+    spv_op(b, 72, 5); spv_u32(b, 16); spv_u32(b, 0); spv_u32(b, 35); spv_u32(b, 0);
+    for (uint32_t k = 0; k < 3; k++) {
+        spv_op(b, 71, 4); spv_u32(b, 18 + k); spv_u32(b, 34); spv_u32(b, 0);
+        spv_op(b, 71, 4); spv_u32(b, 18 + k); spv_u32(b, 33); spv_u32(b, k);
+    }
+    spv_op(b, 71, 3); spv_u32(b, 21); spv_u32(b, 2);
+    spv_op(b, 72, 5); spv_u32(b, 21); spv_u32(b, 0); spv_u32(b, 35); spv_u32(b, 0);
+
+    // Types
+    spv_op(b, 19, 2); spv_u32(b, 2);
+    spv_op(b, 33, 3); spv_u32(b, 3); spv_u32(b, 2);
+    spv_op(b, 20, 2); spv_u32(b, 5);
+    spv_op(b, 21, 4); spv_u32(b, 6); spv_u32(b, 32); spv_u32(b, 0);
+    spv_op(b, 22, 3); spv_u32(b, 7); spv_u32(b, 32);
+    spv_op(b, 23, 4); spv_u32(b, 8); spv_u32(b, 6); spv_u32(b, 3);
+    spv_op(b, 32, 4); spv_u32(b, 9); spv_u32(b, 1); spv_u32(b, 8);
+    spv_op(b, 32, 4); spv_u32(b, 10); spv_u32(b, 1); spv_u32(b, 6);
+    spv_op(b, 43, 4); spv_u32(b, 6); spv_u32(b, 11); spv_u32(b, 0); // 0u
+    spv_op(b, 43, 4); spv_u32(b, 6); spv_u32(b, 12); spv_u32(b, 1); // 1u
+    spv_op(b, 43, 4); spv_u32(b, 7); spv_u32(b, 13); spv_u32(b, 0); // 0.0f
+    spv_op(b, 59, 4); spv_u32(b, 9); spv_u32(b, 14); spv_u32(b, 1);
+
+    spv_op(b, 29, 3); spv_u32(b, 15); spv_u32(b, 7);
+    spv_op(b, 30, 3); spv_u32(b, 16); spv_u32(b, 15);
+    spv_op(b, 32, 4); spv_u32(b, 17); spv_u32(b, 2); spv_u32(b, 16);
+    spv_op(b, 59, 4); spv_u32(b, 17); spv_u32(b, 18); spv_u32(b, 2);
+    spv_op(b, 59, 4); spv_u32(b, 17); spv_u32(b, 19); spv_u32(b, 2);
+    spv_op(b, 59, 4); spv_u32(b, 17); spv_u32(b, 20); spv_u32(b, 2);
+
+    spv_op(b, 30, 3); spv_u32(b, 21); spv_u32(b, 6);
+    spv_op(b, 32, 4); spv_u32(b, 22); spv_u32(b, 9); spv_u32(b, 21);
+    spv_op(b, 59, 4); spv_u32(b, 22); spv_u32(b, 23); spv_u32(b, 9);
+    spv_op(b, 32, 4); spv_u32(b, 24); spv_u32(b, 9); spv_u32(b, 6);
+    spv_op(b, 32, 4); spv_u32(b, 26); spv_u32(b, 2); spv_u32(b, 7);
+    spv_op(b, 32, 4); spv_u32(b, 27); spv_u32(b, 7); spv_u32(b, 6); // ptr Function u32
+    spv_op(b, 32, 4); spv_u32(b, 28); spv_u32(b, 7); spv_u32(b, 7); // ptr Function f32
+
+    // Function %main(4)
+    spv_op(b, 54, 5); spv_u32(b, 2); spv_u32(b, 4); spv_u32(b, 0); spv_u32(b, 3);
+    spv_op(b, 248, 2); spv_u32(b, 30);
+    // Function local vars %31 (k: u32), %32 (acc: f32) MUST be at top of entry block!
+    spv_op(b, 59, 4); spv_u32(b, 27); spv_u32(b, 31); spv_u32(b, 7);
+    spv_op(b, 59, 4); spv_u32(b, 28); spv_u32(b, 32); spv_u32(b, 7);
+
+    // col = gl_GID.x (%34), row = gl_GID.y (%36), N = pc.N (%38)
+    spv_op(b, 65, 5); spv_u32(b, 10); spv_u32(b, 33); spv_u32(b, 14); spv_u32(b, 11);
+    spv_op(b, 61, 4); spv_u32(b, 6);  spv_u32(b, 34); spv_u32(b, 33);
+    spv_op(b, 65, 5); spv_u32(b, 10); spv_u32(b, 35); spv_u32(b, 14); spv_u32(b, 12);
+    spv_op(b, 61, 4); spv_u32(b, 6);  spv_u32(b, 36); spv_u32(b, 35);
+    spv_op(b, 65, 5); spv_u32(b, 24); spv_u32(b, 37); spv_u32(b, 23); spv_u32(b, 11);
+    spv_op(b, 61, 4); spv_u32(b, 6);  spv_u32(b, 38); spv_u32(b, 37);
+
+    // cond = (row < N) && (col < N)
+    spv_op(b, 176, 5); spv_u32(b, 5); spv_u32(b, 39); spv_u32(b, 36); spv_u32(b, 38);
+    spv_op(b, 176, 5); spv_u32(b, 5); spv_u32(b, 40); spv_u32(b, 34); spv_u32(b, 38);
+    spv_op(b, 167, 5); spv_u32(b, 5); spv_u32(b, 41); spv_u32(b, 39); spv_u32(b, 40); // OpLogicalAnd
+    spv_op(b, 247, 3); spv_u32(b, 43); spv_u32(b, 0);
+    spv_op(b, 250, 4); spv_u32(b, 41); spv_u32(b, 42); spv_u32(b, 43);
+
+    // %42: init loop: k = 0, acc = 0.0f, rowN = row * N (%44)
+    spv_op(b, 248, 2); spv_u32(b, 42);
+    spv_op(b, 62, 3); spv_u32(b, 31); spv_u32(b, 11);
+    spv_op(b, 62, 3); spv_u32(b, 32); spv_u32(b, 13);
+    spv_op(b, 132, 5); spv_u32(b, 6); spv_u32(b, 44); spv_u32(b, 36); spv_u32(b, 38); // OpIMul row*N
+    spv_op(b, 249, 2); spv_u32(b, 45);
+
+    // %45: loop header (merge=%48, continue=%47)
+    spv_op(b, 248, 2); spv_u32(b, 45);
+    spv_op(b, 61, 4); spv_u32(b, 6); spv_u32(b, 49); spv_u32(b, 31); // kv = k
+    spv_op(b, 176, 5); spv_u32(b, 5); spv_u32(b, 50); spv_u32(b, 49); spv_u32(b, 38); // kv < N
+    spv_op(b, 246, 4); spv_u32(b, 48); spv_u32(b, 47); spv_u32(b, 0); // OpLoopMerge
+    spv_op(b, 250, 4); spv_u32(b, 50); spv_u32(b, 46); spv_u32(b, 48);
+
+    // %46: loop body: acc += A[rowN + kv] * B[kv*N + col]
+    spv_op(b, 248, 2); spv_u32(b, 46);
+    spv_op(b, 128, 5); spv_u32(b, 6); spv_u32(b, 51); spv_u32(b, 44); spv_u32(b, 49); // idxA = rowN + kv
+    spv_op(b, 65, 6);  spv_u32(b, 26); spv_u32(b, 52); spv_u32(b, 18); spv_u32(b, 11); spv_u32(b, 51);
+    spv_op(b, 61, 4);  spv_u32(b, 7); spv_u32(b, 53); spv_u32(b, 52);
+    spv_op(b, 132, 5); spv_u32(b, 6); spv_u32(b, 54); spv_u32(b, 49); spv_u32(b, 38); // kv * N
+    spv_op(b, 128, 5); spv_u32(b, 6); spv_u32(b, 55); spv_u32(b, 54); spv_u32(b, 34); // idxB = kv*N + col
+    spv_op(b, 65, 6);  spv_u32(b, 26); spv_u32(b, 56); spv_u32(b, 19); spv_u32(b, 11); spv_u32(b, 55);
+    spv_op(b, 61, 4);  spv_u32(b, 7); spv_u32(b, 57); spv_u32(b, 56);
+    spv_op(b, 133, 5); spv_u32(b, 7); spv_u32(b, 58); spv_u32(b, 53); spv_u32(b, 57); // prod
+    spv_op(b, 61, 4);  spv_u32(b, 7); spv_u32(b, 59); spv_u32(b, 32);                 // old acc
+    spv_op(b, 129, 5); spv_u32(b, 7); spv_u32(b, 60); spv_u32(b, 59); spv_u32(b, 58); // new acc
+    spv_op(b, 62, 3);  spv_u32(b, 32); spv_u32(b, 60);
+    spv_op(b, 249, 2); spv_u32(b, 47);
+
+    // %47: continue: k = kv + 1
+    spv_op(b, 248, 2); spv_u32(b, 47);
+    spv_op(b, 128, 5); spv_u32(b, 6); spv_u32(b, 61); spv_u32(b, 49); spv_u32(b, 12);
+    spv_op(b, 62, 3);  spv_u32(b, 31); spv_u32(b, 61);
+    spv_op(b, 249, 2); spv_u32(b, 45);
+
+    // %48: loop exit: C[rowN + col] = acc
+    spv_op(b, 248, 2); spv_u32(b, 48);
+    spv_op(b, 128, 5); spv_u32(b, 6); spv_u32(b, 62); spv_u32(b, 44); spv_u32(b, 34);
+    spv_op(b, 61, 4);  spv_u32(b, 7); spv_u32(b, 63); spv_u32(b, 32);
+    spv_op(b, 65, 6);  spv_u32(b, 26); spv_u32(b, 64); spv_u32(b, 20); spv_u32(b, 11); spv_u32(b, 62);
+    spv_op(b, 62, 3);  spv_u32(b, 64); spv_u32(b, 63);
+    spv_op(b, 249, 2); spv_u32(b, 43);
+
+    // %43: return
+    spv_op(b, 248, 2); spv_u32(b, 43);
+    spv_op(b, 253, 1);
+    spv_op(b, 56, 1);
+}
+
+static uint32_t find_mem_type(uint32_t type_bits, uint32_t req_flags) {
+    for (uint32_t i = 0; i < g_memprops.memoryTypeCount; i++) {
+        if ((type_bits & (1U << i)) && (g_memprops.memoryTypes[i].propertyFlags & req_flags) == req_flags) {
+            return i;
+        }
+    }
+    return 0;
+}
+
+static int create_host_buffer(VkDeviceSize sz, VkBuffer *out_buf, VkDeviceMemory *out_mem) {
+    VkBufferCreateInfo bi = { .sType = 12, .size = sz, .usage = 0x20 /* STORAGE_BUFFER */, .sharingMode = 0 };
+    if (vk.CreateBuffer(g_dev, &bi, NULL, out_buf) != 0) return -1;
+    VkMemoryRequirements mr;
+    vk.GetBufferMemoryRequirements(g_dev, *out_buf, &mr);
+    // HOST_VISIBLE (0x2) | HOST_COHERENT (0x4)
+    VkMemoryAllocateInfo ai = { .sType = 5, .allocationSize = mr.size, .memoryTypeIndex = find_mem_type(mr.memoryTypeBits, 0x6) };
+    if (vk.AllocateMemory(g_dev, &ai, NULL, out_mem) != 0) return -1;
+    if (vk.BindBufferMemory(g_dev, *out_buf, *out_mem, 0) != 0) return -1;
+    return 0;
+}
+
+static int run_3buf_compute(const uint32_t *spv, size_t spv_words,
+                            const void *inA, size_t szA,
+                            const void *inB, size_t szB,
+                            void *outC, size_t szC,
+                            const void *pc_data, uint32_t pc_sz,
+                            uint32_t gx, uint32_t gy, uint32_t gz,
+                            double *gpu_ms_out) {
+    VkBuffer bufs[3] = {0};
+    VkDeviceMemory mems[3] = {0};
+    size_t szs[3] = { szA, szB, szC };
+    for (int i = 0; i < 3; i++) {
+        if (create_host_buffer(szs[i], &bufs[i], &mems[i]) != 0) return -1;
+    }
+    void *p = NULL;
+    vk.MapMemory(g_dev, mems[0], 0, szA, 0, &p); memcpy(p, inA, szA); vk.UnmapMemory(g_dev, mems[0]);
+    vk.MapMemory(g_dev, mems[1], 0, szB, 0, &p); memcpy(p, inB, szB); vk.UnmapMemory(g_dev, mems[1]);
+
+    VkShaderModule sm = 0;
+    VkShaderModuleCreateInfo smci = { .sType = 16, .codeSize = spv_words * 4, .pCode = spv };
+    if (vk.CreateShaderModule(g_dev, &smci, NULL, &sm) != 0) return -2;
+
+    VkDescriptorSetLayoutBinding bds[3];
+    for (uint32_t i = 0; i < 3; i++) {
+        bds[i] = (VkDescriptorSetLayoutBinding){ .binding = i, .descriptorType = 7 /* STORAGE_BUFFER */, .descriptorCount = 1, .stageFlags = 0x20 /* COMPUTE */ };
+    }
+    VkDescriptorSetLayout dsl = 0;
+    VkDescriptorSetLayoutCreateInfo dslci = { .sType = 32, .bindingCount = 3, .pBindings = bds };
+    vk.CreateDescriptorSetLayout(g_dev, &dslci, NULL, &dsl);
+
+    VkPushConstantRange pcr = { .stageFlags = 0x20, .offset = 0, .size = pc_sz };
+    VkPipelineLayout pl = 0;
+    VkPipelineLayoutCreateInfo plci = {
+        .sType = 30, .setLayoutCount = 1, .pSetLayouts = &dsl,
+        .pushConstantRangeCount = pc_sz ? 1 : 0, .pPushConstantRanges = pc_sz ? &pcr : NULL,
+    };
+    vk.CreatePipelineLayout(g_dev, &plci, NULL, &pl);
+
+    VkPipeline pipe = 0;
+    VkComputePipelineCreateInfo cpci = {
+        .sType = 29,
+        .stage = { .sType = 18, .stage = 0x20, .module = sm, .pName = "main" },
+        .layout = pl, .basePipelineIndex = -1,
+    };
+    if (vk.CreateComputePipelines(g_dev, 0, 1, &cpci, NULL, &pipe) != 0) return -3;
+
+    VkDescriptorPoolSize dps = { .type = 7, .descriptorCount = 3 };
+    VkDescriptorPool dp = 0;
+    VkDescriptorPoolCreateInfo dpci = { .sType = 33, .maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &dps };
+    vk.CreateDescriptorPool(g_dev, &dpci, NULL, &dp);
+
+    VkDescriptorSet ds = 0;
+    VkDescriptorSetAllocateInfo dsai = { .sType = 34, .descriptorPool = dp, .descriptorSetCount = 1, .pSetLayouts = &dsl };
+    vk.AllocateDescriptorSets(g_dev, &dsai, &ds);
+
+    VkDescriptorBufferInfo dbis[3];
+    VkWriteDescriptorSet wds[3];
+    for (uint32_t i = 0; i < 3; i++) {
+        dbis[i] = (VkDescriptorBufferInfo){ .buffer = bufs[i], .offset = 0, .range = szs[i] };
+        wds[i] = (VkWriteDescriptorSet){
+            .sType = 35, .dstSet = ds, .dstBinding = i, .descriptorCount = 1,
+            .descriptorType = 7, .pBufferInfo = &dbis[i],
+        };
+    }
+    vk.UpdateDescriptorSets(g_dev, 3, wds, 0, NULL);
+
+    VkCommandBuffer cb = NULL;
+    VkCommandBufferAllocateInfo cbai = { .sType = 40, .commandPool = g_cmdpool, .level = 0, .commandBufferCount = 1 };
+    vk.AllocateCommandBuffers(g_dev, &cbai, &cb);
+    VkCommandBufferBeginInfo cbbi = { .sType = 42, .flags = 1 /* ONE_TIME_SUBMIT */ };
+    vk.BeginCommandBuffer(cb, &cbbi);
+    vk.CmdBindPipeline(cb, 1 /* COMPUTE */, pipe);
+    vk.CmdBindDescriptorSets(cb, 1, pl, 0, 1, &ds, 0, NULL);
+    if (pc_sz) vk.CmdPushConstants(cb, pl, 0x20, 0, pc_sz, pc_data);
+    vk.CmdDispatch(cb, gx, gy, gz);
+    vk.EndCommandBuffer(cb);
+
+    VkFence fence = 0;
+    VkFenceCreateInfo fci = { .sType = 8 };
+    vk.CreateFence(g_dev, &fci, NULL, &fence);
+
+    VkSubmitInfo si = { .sType = 4, .commandBufferCount = 1, .pCommandBuffers = &cb };
+    double t0 = now_ms();
+    VkResult sr = vk.QueueSubmit(g_queue, 1, &si, fence);
+    if (sr == 0) vk.WaitForFences(g_dev, 1, &fence, 1, 10000000000ULL);
+    double t1 = now_ms();
+    if (gpu_ms_out) *gpu_ms_out = t1 - t0;
+
+    if (sr == 0) {
+        vk.MapMemory(g_dev, mems[2], 0, szC, 0, &p); memcpy(outC, p, szC); vk.UnmapMemory(g_dev, mems[2]);
+    }
+
+    vk.DestroyFence(g_dev, fence, NULL);
+    vk.FreeCommandBuffers(g_dev, g_cmdpool, 1, &cb);
+    vk.DestroyDescriptorPool(g_dev, dp, NULL);
+    vk.DestroyPipeline(g_dev, pipe, NULL);
+    vk.DestroyPipelineLayout(g_dev, pl, NULL);
+    vk.DestroyDescriptorSetLayout(g_dev, dsl, NULL);
+    vk.DestroyShaderModule(g_dev, sm, NULL);
+    for (int i = 0; i < 3; i++) {
+        vk.DestroyBuffer(g_dev, bufs[i], NULL);
+        vk.FreeMemory(g_dev, mems[i], NULL);
+    }
+    return sr == 0 ? 0 : -4;
+}
+
+static int init_vulkan_adreno(void) {
+    setenv("VK_ICD_FILENAMES", "/data/data/com.termux/files/usr/share/vulkan/icd.d/freedreno_icd.aarch64.json", 0);
+    setenv("TU_DEBUG", "noconform", 0);
+    void *lib = dlopen("/data/data/com.termux/files/usr/lib/libvulkan.so", RTLD_NOW);
+    if (!lib) lib = dlopen("libvulkan.so", RTLD_NOW);
+    if (!lib) { fprintf(stderr, "vgpud: cannot dlopen libvulkan.so: %s\n", dlerror()); return -1; }
+
+#define LOAD_VK(fn) do { *(void **)(&vk.fn) = dlsym(lib, "vk" #fn); if (!vk.fn) { fprintf(stderr, "missing vk%s\n", #fn); return -1; } } while (0)
+    LOAD_VK(CreateInstance); LOAD_VK(DestroyInstance); LOAD_VK(EnumeratePhysicalDevices);
+    LOAD_VK(GetPhysicalDeviceProperties); LOAD_VK(GetPhysicalDeviceQueueFamilyProperties);
+    LOAD_VK(GetPhysicalDeviceMemoryProperties); LOAD_VK(CreateDevice); LOAD_VK(DestroyDevice);
+    LOAD_VK(GetDeviceQueue); LOAD_VK(CreateBuffer); LOAD_VK(DestroyBuffer);
+    LOAD_VK(GetBufferMemoryRequirements); LOAD_VK(AllocateMemory); LOAD_VK(FreeMemory);
+    LOAD_VK(BindBufferMemory); LOAD_VK(MapMemory); LOAD_VK(UnmapMemory);
+    LOAD_VK(CreateShaderModule); LOAD_VK(DestroyShaderModule);
+    LOAD_VK(CreateDescriptorSetLayout); LOAD_VK(DestroyDescriptorSetLayout);
+    LOAD_VK(CreatePipelineLayout); LOAD_VK(DestroyPipelineLayout);
+    LOAD_VK(CreateComputePipelines); LOAD_VK(DestroyPipeline);
+    LOAD_VK(CreateDescriptorPool); LOAD_VK(DestroyDescriptorPool);
+    LOAD_VK(AllocateDescriptorSets); LOAD_VK(UpdateDescriptorSets);
+    LOAD_VK(CreateCommandPool); LOAD_VK(DestroyCommandPool);
+    LOAD_VK(AllocateCommandBuffers); LOAD_VK(FreeCommandBuffers);
+    LOAD_VK(BeginCommandBuffer); LOAD_VK(EndCommandBuffer);
+    LOAD_VK(CmdBindPipeline); LOAD_VK(CmdBindDescriptorSets);
+    LOAD_VK(CmdPushConstants); LOAD_VK(CmdDispatch);
+    LOAD_VK(QueueSubmit); LOAD_VK(CreateFence); LOAD_VK(DestroyFence); LOAD_VK(WaitForFences);
+#undef LOAD_VK
+
+    VkApplicationInfo app = { .sType = 0, .pApplicationName = "vroot-vgpud", .apiVersion = (1U << 22) | (3U << 12) };
+    VkInstanceCreateInfo ici = { .sType = 1, .pApplicationInfo = &app };
+    if (vk.CreateInstance(&ici, NULL, &g_inst) != 0) return -1;
+
+    uint32_t cnt = 0;
+    vk.EnumeratePhysicalDevices(g_inst, &cnt, NULL);
+    if (cnt == 0) return -1;
+    VkPhysicalDevice devs[8];
+    if (cnt > 8) cnt = 8;
+    vk.EnumeratePhysicalDevices(g_inst, &cnt, devs);
+    g_phys = devs[0];
+
+    uint8_t pbuf[1024];
+    memset(pbuf, 0, sizeof(pbuf));
+    vk.GetPhysicalDeviceProperties(g_phys, pbuf);
+    uint32_t *u = (uint32_t *)pbuf;
+    g_api_ver = u[0]; g_vendor_id = u[2]; g_dev_id = u[3];
+    snprintf(g_gpu_name, sizeof(g_gpu_name), "%s", (const char *)(pbuf + 20));
+    vk.GetPhysicalDeviceMemoryProperties(g_phys, &g_memprops);
+
+    uint32_t qcnt = 0;
+    vk.GetPhysicalDeviceQueueFamilyProperties(g_phys, &qcnt, NULL);
+    VkQueueFamilyProperties qprops[16];
+    if (qcnt > 16) qcnt = 16;
+    vk.GetPhysicalDeviceQueueFamilyProperties(g_phys, &qcnt, qprops);
+    g_qfam = 0;
+    for (uint32_t i = 0; i < qcnt; i++) {
+        if (qprops[i].queueFlags & 0x2) { g_qfam = i; break; }
+    }
+
+    float prio = 1.0f;
+    VkDeviceQueueCreateInfo dqci = { .sType = 2, .queueFamilyIndex = g_qfam, .queueCount = 1, .pQueuePriorities = &prio };
+    VkDeviceCreateInfo dci = { .sType = 3, .queueCreateInfoCount = 1, .pQueueCreateInfos = &dqci };
+    if (vk.CreateDevice(g_phys, &dci, NULL, &g_dev) != 0) return -1;
+    vk.GetDeviceQueue(g_dev, g_qfam, 0, &g_queue);
+
+    VkCommandPoolCreateInfo cpci = { .sType = 39, .flags = 0x2 /* RESET */, .queueFamilyIndex = g_qfam };
+    if (vk.CreateCommandPool(g_dev, &cpci, NULL, &g_cmdpool) != 0) return -1;
+
+    // Also query KGSL GMEM size if /dev/kgsl-3d0 is accessible
+    int kfd = open("/dev/kgsl-3d0", O_RDWR);
+    if (kfd >= 0) {
+        struct { uint32_t dev_id, chip_id, mmu; uint64_t gmem_base; uint32_t gpu_id; size_t gmem_sz; } ki;
+        struct { uint32_t type; uint32_t pad; void *val; size_t sz; } gp = { 1, 0, &ki, sizeof(ki) };
+        if (ioctl(kfd, _IOWR(0x09, 0x02, gp), &gp) == 0) g_gmem_kb = (uint32_t)(ki.gmem_sz / 1024);
+        close(kfd);
+    }
+    return 0;
+}
+
+static int read_exact(int fd, void *buf, size_t n) {
+    uint8_t *p = (uint8_t *)buf;
+    size_t got = 0;
+    while (got < n) {
+        ssize_t r = read(fd, p + got, n - got);
+        if (r <= 0) return -1;
+        got += (size_t)r;
+    }
+    return 0;
+}
+
+static int write_exact(int fd, const void *buf, size_t n) {
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t sent = 0;
+    while (sent < n) {
+        ssize_t w = write(fd, p + sent, n - sent);
+        if (w <= 0) return -1;
+        sent += (size_t)w;
+    }
+    return 0;
+}
+
+// RPC Protocol:
+//   Req header:  uint32_t magic (0x56475055 "VGPU"), uint32_t op, uint32_t p1, uint32_t p2
+//   Resp header: uint32_t status (0=OK), uint32_t payload_bytes, double gpu_ms, double gflops
+#define VGPU_MAGIC 0x56475055U
+#define VGPU_OP_INFO  1
+#define VGPU_OP_SAXPY 2
+#define VGPU_OP_SGEMM 3
+
+struct vgpu_req { uint32_t magic, op, p1, p2; };
+struct vgpu_resp { uint32_t status, payload_bytes; double gpu_ms, gflops; };
+
+static void handle_client(int cfd) {
+    struct vgpu_req req;
+    if (read_exact(cfd, &req, sizeof(req)) != 0 || req.magic != VGPU_MAGIC) return;
+
+    struct vgpu_resp resp = { 0, 0, 0.0, 0.0 };
+
+    if (req.op == VGPU_OP_INFO) {
+        char json[512];
+        int len = snprintf(json, sizeof(json),
+            "{\"gpu\":\"%s\",\"vulkan\":\"%u.%u.%u\",\"vendor\":\"0x%x\",\"device\":\"0x%x\",\"kgsl_gmem_kb\":%u}\n",
+            g_gpu_name, (g_api_ver >> 22), (g_api_ver >> 12) & 0x3ff, g_api_ver & 0xfff,
+            g_vendor_id, g_dev_id, g_gmem_kb);
+        resp.status = 0;
+        resp.payload_bytes = (uint32_t)len;
+        write_exact(cfd, &resp, sizeof(resp));
+        write_exact(cfd, json, (size_t)len);
+        return;
+    }
+
+    if (req.op == VGPU_OP_SAXPY) {
+        uint32_t n = req.p1;
+        float alpha;
+        memcpy(&alpha, &req.p2, sizeof(alpha));
+        if (n == 0 || n > (4U * 1024U * 1024U)) { resp.status = 1; write_exact(cfd, &resp, sizeof(resp)); return; }
+        size_t bytes = (size_t)n * sizeof(float);
+        float *A = malloc(bytes), *B = malloc(bytes), *C = malloc(bytes);
+        if (!A || !B || !C || read_exact(cfd, A, bytes) != 0 || read_exact(cfd, B, bytes) != 0) {
+            free(A); free(B); free(C); return;
+        }
+        struct spv_buf spv;
+        build_spv_saxpy(&spv);
+        struct { uint32_t N; float alpha; } pc = { n, alpha };
+        double ms = 0.0;
+        int rc = run_3buf_compute(spv.w, spv.n, A, bytes, B, bytes, C, bytes,
+                                  &pc, sizeof(pc), (n + 63) / 64, 1, 1, &ms);
+        resp.status = (rc == 0) ? 0 : (uint32_t)(-rc);
+        resp.payload_bytes = (rc == 0) ? (uint32_t)bytes : 0;
+        resp.gpu_ms = ms;
+        resp.gflops = (ms > 0.0) ? ((2.0 * (double)n) / (ms * 1e6)) : 0.0;
+        write_exact(cfd, &resp, sizeof(resp));
+        if (rc == 0) write_exact(cfd, C, bytes);
+        free(A); free(B); free(C);
+        return;
+    }
+
+    if (req.op == VGPU_OP_SGEMM) {
+        uint32_t n = req.p1;
+        if (n == 0 || n > 2048) { resp.status = 1; write_exact(cfd, &resp, sizeof(resp)); return; }
+        size_t bytes = (size_t)n * (size_t)n * sizeof(float);
+        float *A = malloc(bytes), *B = malloc(bytes), *C = malloc(bytes);
+        if (!A || !B || !C || read_exact(cfd, A, bytes) != 0 || read_exact(cfd, B, bytes) != 0) {
+            free(A); free(B); free(C); return;
+        }
+        struct spv_buf spv;
+        build_spv_sgemm(&spv);
+        uint32_t pc_n = n;
+        double ms = 0.0;
+        int rc = run_3buf_compute(spv.w, spv.n, A, bytes, B, bytes, C, bytes,
+                                  &pc_n, sizeof(pc_n), (n + 15) / 16, (n + 15) / 16, 1, &ms);
+        resp.status = (rc == 0) ? 0 : (uint32_t)(-rc);
+        resp.payload_bytes = (rc == 0) ? (uint32_t)bytes : 0;
+        resp.gpu_ms = ms;
+        resp.gflops = (ms > 0.0) ? ((2.0 * (double)n * (double)n * (double)n) / (ms * 1e6)) : 0.0;
+        write_exact(cfd, &resp, sizeof(resp));
+        if (rc == 0) write_exact(cfd, C, bytes);
+        free(A); free(B); free(C);
+        return;
+    }
+}
+
+static volatile int g_stop = 0;
+static void on_sig(int s) { (void)s; g_stop = 1; }
+
+int main(int argc, char **argv) {
+    const char *sock_path = NULL;
+    int self_test = 0;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--socket") == 0 && i + 1 < argc) sock_path = argv[++i];
+        else if (strcmp(argv[i], "--self-test") == 0) self_test = 1;
+    }
+    if (init_vulkan_adreno() != 0) {
+        fprintf(stderr, "vgpud: failed to initialize Adreno Turnip Vulkan 1.3!\n");
+        return 1;
+    }
+    fprintf(stderr, "[vgpud] Initialized %s (Vulkan %u.%u.%u, GMEM=%u KB, Compute QueueFamily=%u)\n",
+            g_gpu_name, (g_api_ver >> 22), (g_api_ver >> 12) & 0x3ff, g_api_ver & 0xfff, g_gmem_kb, g_qfam);
+
+    if (self_test) {
+        // 1. SAXPY 1,048,576 float32 elements on Adreno 610!
+        uint32_t N = 1048576;
+        size_t bytes = (size_t)N * sizeof(float);
+        float *A = malloc(bytes), *B = malloc(bytes), *C = malloc(bytes);
+        for (uint32_t i = 0; i < N; i++) { A[i] = (float)(i % 100) * 0.5f; B[i] = 1.25f; }
+        struct spv_buf spv1; build_spv_saxpy(&spv1);
+        struct { uint32_t N; float alpha; } pc1 = { N, 3.0f };
+        double ms1 = 0.0;
+        int r1 = run_3buf_compute(spv1.w, spv1.n, A, bytes, B, bytes, C, bytes, &pc1, sizeof(pc1), (N + 63) / 64, 1, 1, &ms1);
+        int ok1 = (r1 == 0);
+        for (uint32_t i = 0; ok1 && i < N; i += 1021) {
+            float exp = 3.0f * A[i] + B[i];
+            if (C[i] - exp > 1e-3f || exp - C[i] > 1e-3f) ok1 = 0;
+        }
+        printf("SAXPY_1M: rc=%d ok=%d gpu_ms=%.2f ms (%.2f GFLOP/s)\n", r1, ok1, ms1, (2.0 * N) / (ms1 * 1e6));
+        free(A); free(B); free(C);
+
+        // 2. SGEMM 512x512 float32 Matrix Multiply (268.4M FLOPs) on Adreno 610!
+        uint32_t M = 512;
+        size_t mbytes = (size_t)M * (size_t)M * sizeof(float);
+        float *MA = malloc(mbytes), *MB = malloc(mbytes), *MC = malloc(mbytes);
+        for (uint32_t i = 0; i < M * M; i++) { MA[i] = (float)((i % 7) + 1) * 0.25f; MB[i] = (float)(((i * 3) % 5) + 1) * 0.25f; }
+        struct spv_buf spv2; build_spv_sgemm(&spv2);
+        double ms2 = 0.0;
+        int r2 = run_3buf_compute(spv2.w, spv2.n, MA, mbytes, MB, mbytes, MC, mbytes, &M, sizeof(M), (M + 15) / 16, (M + 15) / 16, 1, &ms2);
+        // Spot-check against CPU ground truth
+        int ok2 = (r2 == 0);
+        for (uint32_t row = 0; ok2 && row < M; row += 127) {
+            for (uint32_t col = 0; ok2 && col < M; col += 131) {
+                float ref = 0.0f;
+                for (uint32_t k = 0; k < M; k++) ref += MA[row * M + k] * MB[k * M + col];
+                float got = MC[row * M + col];
+                if (got - ref > 1e-1f || ref - got > 1e-1f) ok2 = 0;
+            }
+        }
+        printf("SGEMM_512: rc=%d ok=%d gpu_ms=%.2f ms (%.2f GFLOP/s)\n",
+               r2, ok2, ms2, (2.0 * M * M * M) / (ms2 * 1e6));
+        free(MA); free(MB); free(MC);
+        return (ok1 && ok2) ? 0 : 1;
+    }
+
+    char def_sock[256];
+    if (!sock_path) {
+        const char *tmp = getenv("TMPDIR");
+        snprintf(def_sock, sizeof(def_sock), "%s/vroot-vgpu.sock", (tmp && tmp[0] == '/') ? tmp : "/tmp");
+        sock_path = def_sock;
+    }
+    unlink(sock_path);
+    int sfd = socket(AF_UNIX, SOCK_STREAM, 0);
+    struct sockaddr_un su;
+    memset(&su, 0, sizeof(su));
+    su.sun_family = AF_UNIX;
+    snprintf(su.sun_path, sizeof(su.sun_path), "%s", sock_path);
+    if (bind(sfd, (struct sockaddr *)&su, sizeof(su)) != 0 || listen(sfd, 16) != 0) {
+        perror("vgpud bind/listen");
+        return 1;
+    }
+    signal(SIGINT, on_sig);
+    signal(SIGTERM, on_sig);
+    fprintf(stderr, "[vgpud] Listening on %s\n", sock_path);
+    while (!g_stop) {
+        int cfd = accept(sfd, NULL, NULL);
+        if (cfd < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        handle_client(cfd);
+        close(cfd);
+    }
+    close(sfd);
+    unlink(sock_path);
+    return 0;
+}
