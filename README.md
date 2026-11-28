@@ -2,7 +2,7 @@
 
 > **Run real ARM64 Linux OCI containers (`postgres`, `redis`, `nginx`, `traefik`) natively on non-root Android — zero root, zero PRoot (`ptrace`), zero QEMU, zero external `pip` dependencies.**
 
-`vroot` combines an **in-process ARM64 ELF loader** and **`SECCOMP_RET_TRAP` userspace virtual kernel** (written in modular C + ARM64 Assembly) with a **zero-dependency Python OCI engine** (`vrun`). Inspired by concepts like gVisor's `systrap`, `vroot` is designed specifically as a **faster, PRoot-free alternative for running trusted Linux developer stacks on non-root Android (Termux)**.
+`vroot` combines an **in-process ARM64 ELF loader** and **`SECCOMP_RET_TRAP` userspace virtual kernel** (written in modular C + ARM64 Assembly) with a **zero-dependency Python OCI engine** (`vrun`). Inspired by concepts like gVisor's `systrap`, `vroot` eliminates external `ptrace` process switches on path-virtualized syscalls (**`8.3×` faster than Termux PRoot on `newfstatat` in our single-device benchmark**), while adding True Userspace OverlayFS, Virtual PID 1, and Virtual SysV Shared Memory (`vshm`) for PostgreSQL on non-root Android (Termux).
 
 > **⚠️ Security Boundary Notice:** `vroot` runs inside the same address space as the guest process without Linux kernel namespaces. It is a **compatibility & developer-isolation runtime**, **NOT a security sandbox** for untrusted code. Read **[SECURITY.md](SECURITY.md)** before deploying.
 
@@ -22,11 +22,12 @@ vrun bench --markdown                                 # Reproducible Native vs v
 
 ## Why `vroot` Exists
 
-| Feature | Docker (Linux Native) | PRoot (`ptrace`) | QEMU | **`vroot` / `vrun` v1.4** |
+| Feature | Docker (Linux Native) | Termux PRoot (`ptrace` + seccomp) | QEMU | **`vroot` / `vrun` v1.4** |
 |---|---|---|---|---|
 | Root / Kernel Namespaces Required | Yes | No | No | **No** |
-| CPU Execution | Native | Native | Emulated / JIT | **Native ARM64 (`1.00×` CPU)** |
-| Syscall Interception | Kernel native | `ptrace` (2+ context switches *every* syscall) | Full translation | **In-process `SECCOMP_RET_TRAP` (hot-path passes straight through)** |
+| CPU Execution | Native | Native | Emulated / JIT | **Native ARM64** *(near-native; ~1× on single-device microbenchmark)* |
+| Path Syscall Interception | Kernel native | External `ptrace` tracer (~760 µs/stat) | Full translation | **In-process `SECCOMP_RET_TRAP` (~91 µs/stat, `8.3×` faster than PRoot)** |
+| Hot-Path Syscalls (`read`/`write`/`futex`) | Kernel native | Seccomp bypass (near-native) | Full translation | **Seccomp bypass (near-native)** |
 | Filesystem Isolation | Kernel OverlayFS | Path rewrite | Disk image | **True Userspace OverlayFS (CoW + `.wh.*` whiteouts + merged `getdents64`)** |
 | SysV Shared Memory (PostgreSQL) | Kernel native | Blocked on Android | Full | **Virtual `vshm` over `MAP_SHARED`** |
 | Container Writable Overhead | Delta layer | Copy / bind | Full image | **~90 B – 15 KB delta `upper/`** |
@@ -94,17 +95,19 @@ src/
 
 Run `vrun bench` or `python3 test_vroot.py` to reproduce on your own Android device.
 
-**Device:** `CPH2631` (Android 16, Snapdragon `bengal` `cpu0-3@1.90GHz` + `cpu4-7@2.40GHz`, Kernel `5.15.197`, 7.4 GiB RAM).  
-**Methodology:** Identical freestanding 9.5 KB ARM64 Linux ELF executed natively on Termux vs inside `vroot --pid1 --upper`.
+**Device (single-device microbenchmark):** `CPH2631` (Android 16, Snapdragon `bengal` `cpu0-3@1.90GHz` + `cpu4-7@2.40GHz`, Kernel `5.15.197`, 7.4 GiB RAM).  
+**Methodology:** Identical freestanding 9.5 KB ARM64 Linux ELF executed natively on Termux, inside `vroot --pid1 --upper`, and inside Termux `proot` (seccomp-accelerated `ptrace`). Unpinned big.LITTLE core scheduling (`1.90` vs `2.40 GHz`) introduces ~15–30% run-to-run variance on hot-path rows.
 
-| Benchmark | Native Termux | `vroot` + OverlayFS | Ratio | Notes |
-|---|---:|---:|---:|---|
-| Hot-Path Pure CPU (20M ops) | `84 ms` | **`82 ms`** | **`0.98×`** | 100% native ARM64 execution |
-| Hot-Path `pipe` `read`+`write` (100k) | `1,765 ns/op` | **`2,374 ns/op`** | **`1.35×`** | Un-trapped (`SECCOMP_RET_ALLOW`) |
-| Hot-Path `mmap`+`munmap` (20k) | `1,971 ns/op` | **`2,587 ns/op`** | **`1.31×`** | Un-trapped (`SECCOMP_RET_ALLOW`) |
-| Hot-Path `futex` wake (100k) | `441 ns/op` | **`652 ns/op`** | **`1.48×`** | Un-trapped (+~210 ns BPF pass) |
-| Trapped `getpid` (`SIGSYS`, 50k) | `308 ns/op` | `10,601 ns/op` | `34.42×` | Honest `SIGSYS` trap cost (~10 µs) |
-| Trapped `newfstatat` (OverlayFS, 20k) | `5,224 ns/op` | `78,668 ns/op` | `15.06×` | `SIGSYS` + path/whiteout lookup |
+| Benchmark | Native Termux | `vroot` + OverlayFS | Termux PRoot | `vroot` vs Native | `vroot` vs PRoot |
+|---|---:|---:|---:|---:|---:|
+| Hot-Path Pure CPU (20M ops) | `113 ms` | **`132 ms`** | `112 ms` | `1.17×` | `1.18× slower` *(big.LITTLE variance)* |
+| Hot-Path `pipe` `read`+`write` (100k) | `2,679 ns/op` | **`3,064 ns/op`** | `2,334 ns/op` | `1.14×` | `1.31× slower` *(both bypass via seccomp)* |
+| Hot-Path `mmap`+`munmap` (20k) | `4,548 ns/op` | **`3,486 ns/op`** | `2,580 ns/op` | `0.77×` | `1.35× slower` *(both bypass via seccomp)* |
+| Hot-Path `futex` wake (100k) | `1,105 ns/op` | **`1,503 ns/op`** | `612 ns/op` | `1.36×` | `2.46× slower` *(both bypass via seccomp)* |
+| Trapped `getpid` (`SIGSYS`, 50k) | `455 ns/op` | `14,302 ns/op` | `393 ns/op` | `31.43×` | `36.39× slower` *(PRoot does not virtualize PID 1)* |
+| **Trapped `newfstatat` (Path/OverlayFS, 20k)** | `10,265 ns/op` | **`91,143 ns/op`** | `759,534 ns/op` | `8.88×` | **`8.33× faster`** *(in-process `SIGSYS` vs `ptrace`)* |
+
+> **Honest Takeaway:** Modern Termux PRoot also uses seccomp acceleration to pass hot-path syscalls (`read`, `write`, `futex`, `getpid`) directly to the kernel. `vroot`'s major speed advantage appears on **path-virtualized filesystem syscalls** (`newfstatat`: **`91 µs` vs `760 µs` = `8.33× faster`** even with full OverlayFS lookup), while `vroot --pid1` incurs a `~14 µs` `SIGSYS` trap cost on `getpid` (which PRoot does not emulate).
 
 **Verified Workloads & Stress Tests (`test_vroot.py`):**
 - **Multithread `SIGSYS` + Async Signal Storm**: 8 concurrent OS threads × 300 OverlayFS ops (`2,400` ops) + **507** hits of 500 Hz `SIGALRM` calling `getpid()` inside the signal handler → **0 errors**.
@@ -156,7 +159,9 @@ vrun prune
 
 - **Not a Security Sandbox**: Shared in-process address space means untrusted guest code can bypass seccomp (see [SECURITY.md](SECURITY.md)).
 - **Subset of OCI Spec**: Supports practical Docker Hub v2 ARM64 pulls, `Entrypoint`/`Cmd`/`Env`/`WorkingDir`/`ExposedPorts`, whiteouts, and core Dockerfile instructions; does not yet implement full OCI Runtime `config.json`, `ARG`/`USER`/`HEALTHCHECK` in `vrun build`, or GHCR/private registry auth.
-- **ARM64 (aarch64) Only**: Tested on Android 16 / Linux 5.15+ in Termux; minimum expected requirement is ARM64 Linux kernel with `SECCOMP_MODE_FILTER` (`PR_SET_SECCOMP`).
+- **Platform & Kernel Requirements**:
+  - **Verified on**: Android 16 (`CPH2631`, Snapdragon `bengal`), Linux kernel `5.15.197` (`aarch64`), Termux.
+  - **Expected to work on**: ARM64 (`aarch64`) Android/Linux devices whose kernel enables `SECCOMP_MODE_FILTER` (`PR_SET_SECCOMP`) — untested on other devices yet (please run `vrun bench --markdown` and share your report!).
 - **Network & Kernel Syscall Gaps**: `sendmmsg`/`recvmmsg` and `getpeername` reverse-port mapping are not yet intercepted; cross-layer hardlinks fall back to copy due to Android SELinux restrictions.
 - **ELF Loader Bounds**: Rejects ELF binaries with `e_phnum > 64`; does not yet handle `PT_GNU_STACK` or vDSO `AT_SYSINFO_EHDR`.
 - **`vshm` on `SIGKILL`**: If an attached child is killed via `SIGKILL` before `shmdt`, backing files in `/tmp/.vshm-*` remain until container restart/removal.

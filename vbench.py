@@ -171,7 +171,7 @@ def main():
                 for label, k, unit in rows:
                     nv, vv, pv = nat[k], vr[k], pr[k]
                     r_nat = f"{vv / nv:.2f}x" if nv else "-"
-                    r_pr = f"{pv / vv:.2f}x faster" if vv and pv > vv else (f"{vv / pv:.2f}x" if pv else "-")
+                    r_pr = f"{pv / vv:.2f}x faster" if vv and pv > vv else (f"{vv / pv:.2f}x slower" if pv else "-")
                     print(f"| {label} | `{nv} {unit}` | **`{vv} {unit}`** | `{pv} {unit}` | `{r_nat}` | **{r_pr}** |")
             else:
                 print("| Benchmark | Native Termux | `vroot` (OverlayFS) | Ratio |")
