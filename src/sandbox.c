@@ -482,22 +482,25 @@ static int supervisor_loop(int nfd, const struct sandbox_policy *pol, int *reape
             break;
         }
         case __NR_newfstatat:
-        case __NR_faccessat: {
+        case __NR_faccessat:
+        case __NR_faccessat2: {
             char raw[MAX_PATH], canon[MAX_PATH];
-            if (nr == __NR_newfstatat && (a[3] & AT_EMPTY_PATH) && a[1] == 0) {
+            if ((nr == __NR_newfstatat || nr == __NR_faccessat2) && (a[3] & AT_EMPTY_PATH) && a[1] == 0) {
                 resp.flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
                 break;
             }
             if (read_guest_str(nfd, req.id, rpid, a[1], raw, sizeof(raw)) < 0) { resp.error = -EFAULT; break; }
-            if (nr == __NR_newfstatat && (a[3] & AT_EMPTY_PATH) && raw[0] == '\0') {
+            if ((nr == __NR_newfstatat || nr == __NR_faccessat2) && (a[3] & AT_EMPTY_PATH) && raw[0] == '\0') {
                 resp.flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
                 break;
             }
-            int follow = (nr == __NR_newfstatat) ? !((a[3] & AT_SYMLINK_NOFOLLOW) != 0) : 1;
+            int follow = (nr == __NR_faccessat) ? 1 : !((a[3] & AT_SYMLINK_NOFOLLOW) != 0);
             int crc = canonicalize_host_path(rpid, (int)a[0], raw, follow, canon, sizeof(canon));
             if (crc < 0) { resp.error = crc; break; }
             if (sandbox_path_allowed(pol, rpid, canon, 0) == 0) {
-                supervisor_log_block(pol, rpid, nr == __NR_newfstatat ? "newfstatat" : "faccessat", canon);
+                supervisor_log_block(pol, rpid,
+                                     nr == __NR_newfstatat ? "newfstatat" :
+                                     (nr == __NR_faccessat2 ? "faccessat2" : "faccessat"), canon);
                 resp.error = -EACCES;
                 break;
             }
@@ -633,6 +636,20 @@ static int supervisor_loop(int nfd, const struct sandbox_policy *pol, int *reape
             }
             break;
         }
+        case __NR_inotify_add_watch: {
+            // inotify_add_watch(fd, pathname, mask): watch = read-level access to the host path!
+            char raw[MAX_PATH], canon[MAX_PATH];
+            if (read_guest_str(nfd, req.id, rpid, a[1], raw, sizeof(raw)) < 0) { resp.error = -EFAULT; break; }
+            int crc = canonicalize_host_path(rpid, AT_FDCWD, raw, 1, canon, sizeof(canon));
+            if (crc < 0) { resp.error = crc; break; }
+            if (sandbox_path_allowed(pol, rpid, canon, 0) == 0) {
+                supervisor_log_block(pol, rpid, "inotify_add_watch", canon);
+                resp.error = -EACCES;
+                break;
+            }
+            resp.flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
+            break;
+        }
         default:
             resp.flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
             break;
@@ -651,20 +668,38 @@ static int install_sandbox_unotif_filter(int no_net) {
         __NR_ptrace, __NR_process_vm_readv, __NR_process_vm_writev,
         __NR_bpf, __NR_kexec_load, __NR_init_module, __NR_finit_module,
         __NR_delete_module, __NR_perf_event_open, __NR_open_by_handle_at,
-        282, // __NR_userfaultfd
-        437, // __NR_openat2
+        __NR_userfaultfd, __NR_openat2,
+        // Mount/namespace/chroot escapes (emulated as fake-success at the vkernel layer
+        // for rewritten sites; hard-deny the slipped-through sites here)!
+        __NR_mount, __NR_umount2, __NR_pivot_root, __NR_chroot,
+        __NR_setns, __NR_unshare,
+        // io_uring submits work on kernel worker threads that bypass per-syscall
+        // seccomp argument inspection on 5.15 — deny setup/enter/register!
+        __NR_io_uring_setup, __NR_io_uring_enter, __NR_io_uring_register,
+        // Newer mount-API + file-handle oracle syscalls!
+        __NR_open_tree, __NR_move_mount, __NR_mount_setattr,
+        __NR_fsopen, __NR_fsconfig, __NR_fsmount, __NR_fspick,
+        __NR_name_to_handle_at,
+        // Kernel keyring + cross-process object introspection!
+        __NR_keyctl, __NR_add_key, __NR_request_key, __NR_kcmp,
+        // Host-disruptive capability-gated syscalls (kernel would EPERM anyway)!
+        __NR_reboot, __NR_swapon, __NR_swapoff,
+        // pidfd-based fd-stealing / cross-process signaling / remote madvise
+        // (same-UID processes pass kernel ptrace checks on Android)!
+        __NR_pidfd_getfd, __NR_pidfd_send_signal, __NR_process_madvise,
     };
     // Enforce out-of-process supervisor policy (ZERO IP-range bypass!) on ALL path, exec, AF_UNIX & signal syscalls!
     static const uint32_t notif_syscalls[] = {
         __NR_openat, __NR_unlinkat, __NR_mkdirat, __NR_symlinkat, __NR_linkat,
         __NR_renameat, __NR_renameat2, __NR_truncate, __NR_fchmodat, __NR_utimensat,
-        __NR_newfstatat, __NR_statx, __NR_faccessat, __NR_readlinkat, __NR_chdir, __NR_statfs,
+        __NR_newfstatat, __NR_statx, __NR_faccessat, __NR_faccessat2, __NR_readlinkat, __NR_chdir, __NR_statfs,
         __NR_execve, __NR_execveat,
         __NR_connect, __NR_bind,
         __NR_kill, __NR_tgkill,
+        __NR_inotify_add_watch,
     };
 
-    struct sock_filter f[192];
+    struct sock_filter f[224];
     size_t idx = 0;
 
     f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));

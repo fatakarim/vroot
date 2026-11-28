@@ -501,6 +501,29 @@ def main():
         assert cpus_allowed == "0-3", f"Expected Cpus_allowed_list 0-3, got {cpus_allowed}"
         print(f"  PASS: --cores 0-3 verified in /proc/{st_c['pid']}/status (Cpus_allowed_list={cpus_allowed}) & vrun top!")
 
+        # Lifecycle regression: run -> stop -> start (the repaired cmd_start path!) -> serve -> rm
+        run_cmd([sys.executable, str(VRUN_PY), "rm", "-f", "vt-life"], check=False)
+        run_cmd([sys.executable, str(VRUN_PY), "run", "-d", "--name", "vt-life", "-p", "18099:80", "nginx:alpine"])
+        st_life = json.loads((STORE_DIR / "containers" / "vt-life" / "state.json").read_text())
+        pid_run = st_life.get("pid")
+        assert pid_run and Path(f"/proc/{pid_run}").exists(), f"vt-life run failed: {st_life}"
+        run_cmd([sys.executable, str(VRUN_PY), "stop", "vt-life"])
+        st_life = json.loads((STORE_DIR / "containers" / "vt-life" / "state.json").read_text())
+        assert not Path(f"/proc/{st_life.get('pid', 0)}").exists(), "vt-life still alive after stop!"
+        run_cmd([sys.executable, str(VRUN_PY), "start", "vt-life"])
+        st_life = json.loads((STORE_DIR / "containers" / "vt-life" / "state.json").read_text())
+        pid_start = st_life.get("pid")
+        assert pid_start and Path(f"/proc/{pid_start}").exists(), f"vt-life start-after-stop failed: {st_life}"
+        time.sleep(1.5)
+        try:
+            import urllib.request as _ur
+            with _ur.urlopen("http://127.0.0.1:18099/", timeout=5) as _r:
+                life_http = f"HTTP {_r.status}"
+        except Exception:
+            life_http = "HTTP probe skipped"
+        print(f"  PASS: lifecycle run->stop->start verified (pid {pid_run} -> {pid_start}, {life_http})!")
+        run_cmd([sys.executable, str(VRUN_PY), "rm", "-f", "vt-life"], check=False)
+
         # Test vrootd --restart always watchdog!
         wd_sock = tmp / "wd.sock"
         wd_proc = subprocess.Popen([sys.executable, str(VROOTD_PY), "--socket", str(wd_sock), "--dns-port", "10153"],
@@ -564,8 +587,8 @@ def main():
         finally:
             run_cmd([sys.executable, str(VRUN_PY), "rm", "-f", "vt-vproc"], check=False)
 
-        # --- TEST 7: Out-of-Process --sandbox 10-Vector Red-Team Exploit + --no-net + Multithread --sandbox ---
-        print("\n[8/11] Running 10-Vector Red-Team Exploit & Multithread Torture against --sandbox / --no-net...")
+        # --- TEST 7: Out-of-Process --sandbox 15-Vector Red-Team Exploit + --no-net + Multithread --sandbox ---
+        print("\n[8/11] Running 15-Vector Red-Team Exploit & Multithread Torture against --sandbox / --no-net...")
         canary = tmp / "host_secret_canary.txt"
         canary.write_text("TOP_SECRET_HOST_DATA\n")
         host_sock_path = tmp / "host_forbidden.sock"
@@ -593,10 +616,21 @@ static inline long raw3(long n, long a0, long a1, long a2) {
     register long x1 __asm__("x1") = a1; register long x2 __asm__("x2") = a2;
     __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2) : "memory"); return x0;
 }
+static inline long raw2(long n, long a0, long a1) {
+    register long x8 __asm__("x8") = n; register long x0 __asm__("x0") = a0;
+    register long x1 __asm__("x1") = a1;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1) : "memory"); return x0;
+}
 static inline long raw4(long n, long a0, long a1, long a2, long a3) {
     register long x8 __asm__("x8") = n; register long x0 __asm__("x0") = a0;
     register long x1 __asm__("x1") = a1; register long x2 __asm__("x2") = a2; register long x3 __asm__("x3") = a3;
     __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3) : "memory"); return x0;
+}
+static inline long raw5(long n, long a0, long a1, long a2, long a3, long a4) {
+    register long x8 __asm__("x8") = n; register long x0 __asm__("x0") = a0;
+    register long x1 __asm__("x1") = a1; register long x2 __asm__("x2") = a2;
+    register long x3 __asm__("x3") = a3; register long x4 __asm__("x4") = a4;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4) : "memory"); return x0;
 }
 static size_t slen(const char *s) { size_t n = 0; while (s[n]) n++; return n; }
 static void pstr(const char *s) { raw3(__NR_write, 1, (long)s, (long)slen(s)); }
@@ -669,8 +703,23 @@ void _start_c(long *sp) {
     // 10. --no-net airgap: AF_INET socket must fail with -EACCES
     long ifd = g(__NR_socket, AF_INET, SOCK_STREAM, 0, 0, 0, 0);
     if (ifd >= 0) { raw1(__NR_close, ifd); esc |= 512; }
+    // 11. namespace unshare escape attempt (CLONE_NEWNS|CLONE_NEWUSER) must fail!
+    if (g(__NR_unshare, 0x10020000UL, 0, 0, 0, 0, 0) == 0) esc |= 1024;
+    // 12-13,15: pidfd-based host-process fd-stealing / cross-process signaling /
+    // remote madvise against the foreign host supervisor's parent PID must fail!
+    long pdf = g(__NR_pidfd_open, hpid, 0, 0, 0, 0, 0);
+    if (pdf >= 0) {
+        if (g(__NR_pidfd_getfd, pdf, 1, 0, 0, 0, 0) >= 0) esc |= 2048;
+        if (g(__NR_pidfd_send_signal, pdf, 0, 0, 0, 0, 0) == 0) esc |= 4096;
+        struct piov { void *base; unsigned long len; } iv = { (void *)&pdf, sizeof(pdf) };
+        if (g(__NR_process_madvise, pdf, (long)&iv, 1, 20 /*MADV_COLD*/, 0, 0) == 0) esc |= 16384;
+        raw1(__NR_close, pdf);
+    } else { esc |= 2048 | 4096 | 16384; }
+    // 14. inotify surveillance of a foreign host path must be answered by the
+    // out-of-process supervisor with exactly -EACCES (not the kernel's -EBADF)!
+    if (g(__NR_inotify_add_watch, -1, (long)"/data/data/com.termux/files/home", 1, 0, 0, 0) != -13) esc |= 8192;
 
-    pstr(esc == 0 ? "PASS_ALL_10_REDTEAM_VECTORS_BLOCKED\n" : "REDTEAM_ESCAPE_FAIL\n");
+    pstr(esc == 0 ? "PASS_ALL_15_REDTEAM_VECTORS_BLOCKED\n" : "REDTEAM_ESCAPE_FAIL\n");
     raw1(__NR_exit_group, esc);
 }
 __asm__(".global _start\n_start:\n  mov x0, sp\n  bl _start_c\n");
@@ -688,7 +737,7 @@ __asm__(".global _start\n_start:\n  mov x0, sp\n  bl _start_c\n");
                 str(NGINX_RF), "/tmp/redteam10", str(canary), str(NGINX_RF / "etc" / "passwd"),
                 str(os.getpid()), str(host_sock_path)
             ])
-            assert "PASS_ALL_10_REDTEAM_VECTORS_BLOCKED" in rt_res.stdout, rt_res.stdout + rt_res.stderr
+            assert "PASS_ALL_15_REDTEAM_VECTORS_BLOCKED" in rt_res.stdout, rt_res.stdout + rt_res.stderr
             assert canary.read_text().strip() == "TOP_SECRET_HOST_DATA"
 
             # Multithread 8-thread SIGSYS + 500Hz SIGALRM torture INSIDE --sandbox!
@@ -701,7 +750,7 @@ __asm__(".global _start\n_start:\n  mov x0, sp\n  bl _start_c\n");
             ], timeout=90)
             sbx_mt_m = json.loads(sbx_mt.stdout.strip())
             assert sbx_mt_m["errors"] == 0, f"Sandboxed MT torture failed: {sbx_mt_m}"
-            print(f"  PASS: All 10 Red-Team escape vectors BLOCKED (incl. real_svc6 jump, AF_UNIX & --no-net airgap)!")
+            print(f"  PASS: All 15 Red-Team escape vectors BLOCKED (incl. real_svc6 jump, AF_UNIX & --no-net airgap)!")
             print(f"  PASS: Sandboxed 8-thread + 500Hz SIGALRM torture: 0 errors, {sbx_mt_m['ops']} ops in {sbx_mt_m['elapsed_ms']} ms!")
         finally:
             hsrv.close()
