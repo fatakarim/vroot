@@ -58,6 +58,15 @@ def download_blob(repo: str, digest: str, token: str, dest: Path):
     req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
     with urllib.request.urlopen(req, timeout=120) as resp, open(tmp, "wb") as f:
         shutil.copyfileobj(resp, f, length=256 * 1024)
+    # Content-addressed integrity: the registry digest is the blob's identity —
+    # a truncated or tampered layer must never reach the OCI store!
+    h = hashlib.sha256()
+    with open(tmp, "rb") as vf:
+        for chunk in iter(lambda: vf.read(256 * 1024), b""):
+            h.update(chunk)
+    if h.hexdigest() != digest.split(":", 1)[1]:
+        tmp.unlink(missing_ok=True)
+        raise RuntimeError(f"blob digest mismatch for {digest}: downloaded sha256:{h.hexdigest()}")
     tmp.replace(dest)
 
 
@@ -2024,6 +2033,27 @@ def cmd_restore(args):
             if rc == 75:  # EX_TEMPFAIL: rare host ASLR VA collision -> auto-retry!
                 continue
             break
+        if proc is not None:
+            # Bounded settle window: a restore that dies during startup (invalid
+            # header, CRC32 mismatch on a tampered/truncated image, ASLR retry
+            # exhaustion...) exits quietly into container.log. Never report
+            # "Resurrected" for a process that is already dead, and never write
+            # state.json for one — wait long enough for slow integrity gates on
+            # large images, then fail loudly with the child's own log tail!
+            settle_deadline = time.time() + 2.0
+            while time.time() < settle_deadline:
+                if proc.poll() is not None:
+                    break
+                time.sleep(0.05)
+            rc = proc.poll()
+            if rc is not None:
+                log_tail = ""
+                try:
+                    log_tail = (cdir / "container.log").read_text(errors="replace")[-500:].strip()
+                except OSError:
+                    pass
+                print(f"vrun restore: restored container '{cname}' exited immediately (rc={rc})\n{log_tail}", file=sys.stderr)
+                sys.exit(1)
         new_st = dict(orig_st)
         new_st.update({
             "name": cname,

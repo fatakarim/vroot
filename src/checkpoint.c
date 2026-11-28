@@ -10,7 +10,27 @@
 //   - Process metadata (cwd, /proc/self/exe, PR_SET_NAME, virtual UID/GID, hostname)
 
 #define VROOT_CKPT_MAGIC   0x3154504B435256ULL // "VRCKPT01"
-#define VROOT_CKPT_VERSION 1U
+#define VROOT_CKPT_VERSION 2U
+
+// Standard reflected CRC-32 (poly 0xEDB88320). 'crc' is the RUNNING value:
+// start each stream at 0xFFFFFFFF and finish with crc ^ 0xFFFFFFFF. Used as a
+// whole-file integrity stamp so truncated/tampered checkpoint images are
+// rejected before any memory is restored!
+static uint32_t ckpt_crc32_update(uint32_t crc, const uint8_t *buf, size_t n) {
+    static uint32_t tbl[256];
+    static int tbl_ready = 0;
+    if (!tbl_ready) {
+        for (uint32_t i = 0; i < 256; i++) {
+            uint32_t c = i;
+            for (int b = 0; b < 8; b++) c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1)));
+            tbl[i] = c;
+        }
+        tbl_ready = 1;
+    }
+    for (size_t i = 0; i < n; i++) crc = tbl[(crc ^ buf[i]) & 0xFFu] ^ (crc >> 8);
+    return crc;
+}
+#define VROOT_CKPT_CRC_OFF (__builtin_offsetof(struct ckpt_header, crc32))
 #define MAX_HOST_VMAS      256
 #define MAX_CKPT_VMAS      512
 #define MAX_CKPT_FDS       128
@@ -41,7 +61,8 @@ struct ckpt_header {
     char     current_exe[MAX_PATH];
     char     cwd_guest[MAX_PATH];
     char     hostname[65];
-    char     _pad2[7];
+    uint32_t crc32;
+    char     _pad2[3];
 };
 
 struct ckpt_vma_desc {
@@ -543,6 +564,44 @@ static void perform_live_checkpoint(ucontext_t *uc) {
         }
     }
 
+    // 8. Stamp whole-image CRC-32 (the crc32 header field itself is hashed as
+    // zero on both sides, so truncation/tampering is detected at restore) —
+    // written via pwrite64 into the already-serialized header!
+    if (ok) {
+        int rfd = (int)svc4(__NR_openat, AT_FDCWD, (long)out_path, O_RDONLY | O_CLOEXEC, 0);
+        if (rfd < 0) {
+            ok = 0;
+        } else {
+            uint32_t crc = 0xFFFFFFFFu;
+            static uint8_t cb[65536];
+            uint64_t foff = 0;
+            for (;;) {
+                long r = svc4(__NR_pread64, rfd, (long)cb, (long)sizeof(cb), (long)foff);
+                if (r < 0) { ok = 0; break; }
+                if (r == 0) break;
+                size_t zs = 0, zn = 0; // zero the crc32 field bytes wherever they land in this chunk!
+                if (foff <= (uint64_t)VROOT_CKPT_CRC_OFF) {
+                    if (foff + (uint64_t)r > (uint64_t)VROOT_CKPT_CRC_OFF) {
+                        zs = (size_t)((uint64_t)VROOT_CKPT_CRC_OFF - foff);
+                        uint64_t avail = (uint64_t)r - zs;
+                        zn = (avail < 4) ? (size_t)avail : 4;
+                    }
+                } else if (foff < (uint64_t)VROOT_CKPT_CRC_OFF + 4) {
+                    uint64_t avail = (uint64_t)(VROOT_CKPT_CRC_OFF + 4) - foff;
+                    zn = (avail < (uint64_t)r) ? (size_t)avail : (size_t)r;
+                }
+                for (size_t z = 0; z < zn; z++) cb[zs + z] = 0;
+                crc = ckpt_crc32_update(crc, cb, (size_t)r);
+                foff += (uint64_t)r;
+            }
+            svc1(__NR_close, rfd);
+            if (ok) {
+                hdr.crc32 = crc ^ 0xFFFFFFFFu;
+                if (svc4(__NR_pwrite64, out_fd, (long)&hdr.crc32, 4, (long)VROOT_CKPT_CRC_OFF) != 4) ok = 0;
+            }
+        }
+    }
+
     svc1(__NR_close, out_fd);
     if (ok) {
         char msg[128], nb[32];
@@ -604,6 +663,43 @@ static void __attribute__((noreturn)) restore_on_loader_stack(void) {
         k_write_str(2, "vroot-restore: invalid checkpoint header\n");
         svc1(__NR_close, fd);
         svc1(__NR_exit_group, 125);
+    }
+
+    // Whole-image CRC-32 integrity gate (crc32 field itself hashed as zero —
+    // identical to the save-side stamp): reject truncated or tampered images
+    // BEFORE any fd/vma table or memory page is trusted!
+    {
+        uint32_t crc = 0xFFFFFFFFu;
+        static uint8_t cb[65536];
+        uint64_t foff = 0;
+        for (;;) {
+            long r = svc4(__NR_pread64, fd, (long)cb, (long)sizeof(cb), (long)foff);
+            if (r < 0) {
+                k_write_str(2, "vroot-restore: CRC read error\n");
+                svc1(__NR_close, fd);
+                svc1(__NR_exit_group, 125);
+            }
+            if (r == 0) break;
+            size_t zs = 0, zn = 0;
+            if (foff <= (uint64_t)VROOT_CKPT_CRC_OFF) {
+                if (foff + (uint64_t)r > (uint64_t)VROOT_CKPT_CRC_OFF) {
+                    zs = (size_t)((uint64_t)VROOT_CKPT_CRC_OFF - foff);
+                    uint64_t avail = (uint64_t)r - zs;
+                    zn = (avail < 4) ? (size_t)avail : 4;
+                }
+            } else if (foff < (uint64_t)VROOT_CKPT_CRC_OFF + 4) {
+                uint64_t avail = (uint64_t)(VROOT_CKPT_CRC_OFF + 4) - foff;
+                zn = (avail < (uint64_t)r) ? (size_t)avail : (size_t)r;
+            }
+            for (size_t z = 0; z < zn; z++) cb[zs + z] = 0;
+            crc = ckpt_crc32_update(crc, cb, (size_t)r);
+            foff += (uint64_t)r;
+        }
+        if ((crc ^ 0xFFFFFFFFu) != g_restore_hdr.crc32) {
+            k_write_str(2, "vroot-restore: checkpoint image CRC32 mismatch (truncated or tampered)\n");
+            svc1(__NR_close, fd);
+            svc1(__NR_exit_group, 125);
+        }
     }
 
     static struct ckpt_fd_desc fds[MAX_CKPT_FDS];
