@@ -57,12 +57,12 @@ static int load_elf_file(const char *host_path, struct loaded_elf *out) {
         svc1(__NR_close, fd);
         return -ENOEXEC;
     }
-    if (eh.e_phnum > 64 || eh.e_phentsize != sizeof(Elf64_Phdr)) {
+    if (eh.e_phnum > 256 || eh.e_phentsize != sizeof(Elf64_Phdr)) {
         svc1(__NR_close, fd);
         return -ENOEXEC;
     }
 
-    Elf64_Phdr phdrs[64];
+    Elf64_Phdr phdrs[256];
     size_t ph_bytes = (size_t)eh.e_phnum * sizeof(Elf64_Phdr);
     if (pread_all(fd, phdrs, ph_bytes, (off_t)eh.e_phoff) != (long)ph_bytes) {
         svc1(__NR_close, fd);
@@ -303,9 +303,11 @@ void __attribute__((noreturn)) in_process_execve_trampoline(void) {
     terminate_sibling_threads();
     unmap_all_guest_maps();
     close_cloexec_fds();
-    // Reset OverlayFS directory merge tracking table & locks after execve
+    // Reset OverlayFS directory merge tracking table, vproc, path cache & locks after execve
     g_ovl_lock = 0;
     g_shm_att_lock = 0;
+    ovl_pcache_reset();
+    vproc_dir_reset();
     g_ovl_dir_active = 0;
     for (int i = 0; i < MAX_OVL_DIRS; i++) {
         g_ovl_dirs[i].in_use = 0;
@@ -395,6 +397,12 @@ void __attribute__((noreturn)) in_process_execve_trampoline(void) {
     }
 
     k_strlcpy(g_current_exe, final_guest, sizeof(g_current_exe));
+    // Update kernel task comm so `ps` & `/proc/<pid>/status` show `nginx`/`postgres`/`sh` instead of `vroot`!
+    {
+        const char *comm = final_guest;
+        for (const char *q = final_guest; *q; q++) if (*q == '/') comm = q + 1;
+        svc5(__NR_prctl, PR_SET_NAME, (long)comm, 0, 0, 0);
+    }
 
     struct loaded_elf main_elf, interp_elf;
     if (load_elf_file(final_host, &main_elf) != 0) {

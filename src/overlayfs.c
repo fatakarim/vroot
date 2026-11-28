@@ -1,5 +1,102 @@
 #include "vroot.h"
 
+// --- Cross-Process Coherent OverlayFS State + Resolved Path Cache ---
+#define OVL_PCACHE_SZ 64
+struct ovl_pcache_entry {
+    uint64_t gen;
+    uint8_t  follow;
+    char     in_path[MAX_PATH];
+    char     host_path[MAX_PATH];
+    char     guest_path[MAX_PATH];
+};
+static struct ovl_pcache_entry g_pcache[OVL_PCACHE_SZ];
+static volatile int g_pcache_lock = 0;
+
+void ovl_pcache_reset(void) {
+    g_pcache_lock = 0;
+    for (int i = 0; i < OVL_PCACHE_SZ; i++) g_pcache[i].gen = 0;
+}
+
+void ovl_bump_gen(void) {
+    if (g_ovl_shm) {
+        __atomic_add_fetch(&g_ovl_shm->gen, 1, __ATOMIC_RELEASE);
+    }
+}
+
+void ovl_mark_has_whiteouts(void) {
+    if (g_ovl_shm) {
+        __atomic_store_n(&g_ovl_shm->has_whiteouts, 1, __ATOMIC_RELEASE);
+        __atomic_add_fetch(&g_ovl_shm->gen, 1, __ATOMIC_RELEASE);
+    }
+}
+
+static int ovl_scan_for_whiteouts(const char *dir_path, int depth) {
+    if (depth > 16) return 0;
+    int fd = (int)svc4(__NR_openat, AT_FDCWD, (long)dir_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+    if (fd < 0) return 0;
+    char buf[2048];
+    int found = 0;
+    for (;;) {
+        long n = svc3(__NR_getdents64, fd, (long)buf, sizeof(buf));
+        if (n <= 0) break;
+        long pos = 0;
+        while (pos < n) {
+            struct v_dirent64 *d = (struct v_dirent64 *)(buf + pos);
+            if (k_strcmp(d->d_name, ".") != 0 && k_strcmp(d->d_name, "..") != 0 &&
+                k_strcmp(d->d_name, ".wh..wh..shm") != 0) {
+                if (k_strncmp(d->d_name, ".wh.", 4) == 0) {
+                    found = 1;
+                    break;
+                }
+                char sub[MAX_PATH];
+                k_strlcpy(sub, dir_path, sizeof(sub));
+                size_t l = k_strlen(sub);
+                if (l + 1 < sizeof(sub)) { sub[l++] = '/'; sub[l] = '\0'; }
+                k_strlcpy(sub + l, d->d_name, sizeof(sub) - l);
+                struct stat st;
+                if (ovl_lstat_exists(sub, &st) && S_ISDIR(st.st_mode)) {
+                    if (ovl_scan_for_whiteouts(sub, depth + 1)) {
+                        found = 1;
+                        break;
+                    }
+                }
+            }
+            pos += d->d_reclen;
+        }
+        if (found) break;
+    }
+    svc1(__NR_close, fd);
+    return found;
+}
+
+void ovl_init_shm(void) {
+    if (g_upper_len == 0) return;
+    char shm_path[MAX_PATH];
+    k_strlcpy(shm_path, g_upper, sizeof(shm_path));
+    size_t l = k_strlen(shm_path);
+    k_strlcpy(shm_path + l, "/.wh..wh..shm", sizeof(shm_path) - l);
+    int fd = open(shm_path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (fd < 0) return;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < 4096) {
+        if (ftruncate(fd, 4096) != 0) { close(fd); return; }
+    }
+    void *m = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (m == MAP_FAILED) return;
+    g_ovl_shm = (struct ovl_shm_state *)m;
+    if (g_ovl_shm->magic != OVL_SHM_MAGIC) {
+        g_ovl_shm->has_whiteouts = (uint32_t)ovl_scan_for_whiteouts(g_upper, 0);
+        g_ovl_shm->gen = 1;
+        __atomic_store_n(&g_ovl_shm->magic, OVL_SHM_MAGIC, __ATOMIC_RELEASE);
+    } else if (!g_ovl_shm->has_whiteouts) {
+        // Re-verify once on fresh vroot startup in case whiteouts were copied in via snapshot/clone!
+        if (ovl_scan_for_whiteouts(g_upper, 0)) {
+            __atomic_store_n(&g_ovl_shm->has_whiteouts, 1, __ATOMIC_RELEASE);
+        }
+    }
+}
+
 // --- Path Virtualization ---
 int is_host_passthrough(const char *guest_path) {
     if (k_strcmp(guest_path, "/dev") == 0 || k_strncmp(guest_path, "/dev/", 5) == 0) {
@@ -123,6 +220,7 @@ static void ovl_whiteout_path(const char *guest, char *wh_out, size_t osz) {
 }
 
 int ovl_is_opaque_dir(const char *guest_dir) {
+    if (g_ovl_shm && !__atomic_load_n(&g_ovl_shm->has_whiteouts, __ATOMIC_ACQUIRE)) return 0;
     char opq[MAX_PATH];
     ovl_join(g_upper, g_upper_len, guest_dir, opq, sizeof(opq));
     size_t l = k_strlen(opq);
@@ -131,6 +229,8 @@ int ovl_is_opaque_dir(const char *guest_dir) {
 }
 
 int ovl_is_hidden_lower(const char *guest) {
+    // Fast-path: zero whiteouts/opaque dirs exist in upper/ -> lower is NEVER hidden (0 syscalls!)
+    if (g_ovl_shm && !__atomic_load_n(&g_ovl_shm->has_whiteouts, __ATOMIC_ACQUIRE)) return 0;
     // Returns 1 if `guest` or any ancestor is whited-out (or lives under an opaque upper dir while absent in upper)
     if (k_strcmp(guest, "/") == 0) return 0;
     char prefix[MAX_PATH], wh[MAX_PATH], up[MAX_PATH];
@@ -170,9 +270,10 @@ void ovl_mkdir_parents(const char *upper_path) {
 
 void ovl_clear_whiteout(const char *guest) {
     if (k_strcmp(guest, "/") == 0) return;
+    if (g_ovl_shm && !__atomic_load_n(&g_ovl_shm->has_whiteouts, __ATOMIC_ACQUIRE)) return;
     char wh[MAX_PATH];
     ovl_whiteout_path(guest, wh, sizeof(wh));
-    svc3(__NR_unlinkat, AT_FDCWD, (long)wh, 0);
+    if (svc3(__NR_unlinkat, AT_FDCWD, (long)wh, 0) == 0) ovl_bump_gen();
 }
 
 void ovl_create_whiteout(const char *guest) {
@@ -182,6 +283,7 @@ void ovl_create_whiteout(const char *guest) {
     ovl_mkdir_parents(wh);
     int fd = (int)svc4(__NR_openat, AT_FDCWD, (long)wh, O_CREAT | O_WRONLY | O_TRUNC, 0600);
     if (fd >= 0) svc1(__NR_close, fd);
+    ovl_mark_has_whiteouts();
 }
 
 static int ovl_copy_up_file_data(const char *lower, const char *upper, mode_t mode) {
@@ -217,28 +319,29 @@ int ovl_copy_up(const char *guest, int skip_file_contents) {
 
     ovl_mkdir_parents(up);
     ovl_clear_whiteout(guest);
+    int r_cu = 0;
     if (S_ISDIR(st.st_mode)) {
         long r = svc3(__NR_mkdirat, AT_FDCWD, (long)up, (st.st_mode & 0777) | 0700);
-        return (r < 0 && r != -EEXIST) ? (int)r : 0;
-    }
-    if (S_ISLNK(st.st_mode)) {
+        r_cu = (r < 0 && r != -EEXIST) ? (int)r : 0;
+    } else if (S_ISLNK(st.st_mode)) {
         char tgt[MAX_PATH];
         long n = svc4(__NR_readlinkat, AT_FDCWD, (long)lo, (long)tgt, sizeof(tgt) - 1);
         if (n < 0) return (int)n;
         tgt[n] = '\0';
         long r = svc3(__NR_symlinkat, (long)tgt, AT_FDCWD, (long)up);
-        return (r < 0 && r != -EEXIST) ? (int)r : 0;
-    }
-    if (S_ISREG(st.st_mode)) {
+        r_cu = (r < 0 && r != -EEXIST) ? (int)r : 0;
+    } else if (S_ISREG(st.st_mode)) {
         if (skip_file_contents) {
             int fd = (int)svc4(__NR_openat, AT_FDCWD, (long)up, O_WRONLY | O_CREAT | O_TRUNC, (st.st_mode & 0777) | 0600);
             if (fd < 0) return fd;
             svc1(__NR_close, fd);
-            return 0;
+            r_cu = 0;
+        } else {
+            r_cu = ovl_copy_up_file_data(lo, up, st.st_mode);
         }
-        return ovl_copy_up_file_data(lo, up, st.st_mode);
     }
-    return 0;
+    if (r_cu == 0) ovl_bump_gen();
+    return r_cu;
 }
 
 static void ovl_dir_close_slot_locked(int fd) {
@@ -307,6 +410,7 @@ void ovl_mark_opaque(const char *guest_dir) {
     ovl_mkdir_parents(opq);
     int fd = (int)svc4(__NR_openat, AT_FDCWD, (long)opq, O_CREAT | O_WRONLY | O_TRUNC, 0600);
     if (fd >= 0) svc1(__NR_close, fd);
+    ovl_mark_has_whiteouts();
 }
 
 int ovl_parent_exists(const char *guest) {
@@ -560,6 +664,28 @@ int resolve_path(int dirfd, const char *in_path, char *host_out, size_t host_sz,
         return 0;
     }
 
+    // Fast-path: cross-process coherent OverlayFS resolved-path cache (~50 ns, 0 extra host syscalls!)
+    int cache_eligible = (in_path[0] == '/' && g_ovl_shm != NULL &&
+                          k_strncmp(in_path, "/dev/", 5) != 0);
+    uint64_t cache_gen = 0;
+    uint64_t cache_hash = 0;
+    if (cache_eligible) {
+        cache_gen = __atomic_load_n(&g_ovl_shm->gen, __ATOMIC_ACQUIRE);
+        if (cache_gen > 0) {
+            cache_hash = k_fnv1a(in_path);
+            struct ovl_pcache_entry *e = &g_pcache[cache_hash & (OVL_PCACHE_SZ - 1)];
+            k_lock(&g_pcache_lock);
+            if (e->gen == cache_gen && e->follow == (uint8_t)follow_last &&
+                k_strcmp(e->in_path, in_path) == 0) {
+                k_strlcpy(host_out, e->host_path, host_sz);
+                if (guest_out) k_strlcpy(guest_out, e->guest_path, guest_sz);
+                k_unlock(&g_pcache_lock);
+                return 0;
+            }
+            k_unlock(&g_pcache_lock);
+        }
+    }
+
     char cur[MAX_PATH];
     char rem[MAX_PATH];
 
@@ -576,6 +702,8 @@ int resolve_path(int dirfd, const char *in_path, char *host_out, size_t host_sz,
     }
 
     int symlinks = 0;
+    char last_host[MAX_PATH];
+    int have_last_host = 0;
     while (rem[0] != '\0') {
         size_t s = 0;
         while (rem[s] == '/') s++;
@@ -605,6 +733,7 @@ int resolve_path(int dirfd, const char *in_path, char *host_out, size_t host_sz,
                 if (cl > 1) cl--;
                 cur[cl] = '\0';
             }
+            have_last_host = 0;
             k_strlcpy(rem, next_rem, sizeof(rem));
             continue;
         }
@@ -619,6 +748,7 @@ int resolve_path(int dirfd, const char *in_path, char *host_out, size_t host_sz,
         k_strlcpy(candidate + cl, comp, sizeof(candidate) - cl);
 
         int should_follow = has_more || follow_last;
+        have_last_host = 0;
         if (should_follow && !is_host_passthrough(candidate) &&
             k_strcmp(candidate, "/dev/stdin") != 0 &&
             k_strcmp(candidate, "/dev/stdout") != 0 &&
@@ -626,27 +756,34 @@ int resolve_path(int dirfd, const char *in_path, char *host_out, size_t host_sz,
             k_strncmp(candidate, "/dev/fd/", 8) != 0) {
             char cand_host[MAX_PATH];
             guest_to_host(candidate, cand_host, sizeof(cand_host));
-            char linkbuf[MAX_PATH];
-            long n = svc4(__NR_readlinkat, AT_FDCWD, (long)cand_host, (long)linkbuf, sizeof(linkbuf) - 1);
-            if (n > 0) {
-                linkbuf[n] = '\0';
-                symlinks++;
-                if (symlinks > 40) return -ELOOP;
+            struct stat cst;
+            if (ovl_lstat_exists(cand_host, &cst) && S_ISLNK(cst.st_mode)) {
+                char linkbuf[MAX_PATH];
+                long n = svc4(__NR_readlinkat, AT_FDCWD, (long)cand_host, (long)linkbuf, sizeof(linkbuf) - 1);
+                if (n > 0) {
+                    linkbuf[n] = '\0';
+                    symlinks++;
+                    if (symlinks > 40) return -ELOOP;
 
-                char combined[MAX_PATH];
-                if (linkbuf[0] == '/') {
-                    cur[0] = '/'; cur[1] = '\0';
-                    k_strlcpy(combined, linkbuf + 1, sizeof(combined));
-                } else {
-                    k_strlcpy(combined, linkbuf, sizeof(combined));
+                    char combined[MAX_PATH];
+                    if (linkbuf[0] == '/') {
+                        cur[0] = '/'; cur[1] = '\0';
+                        k_strlcpy(combined, linkbuf + 1, sizeof(combined));
+                    } else {
+                        k_strlcpy(combined, linkbuf, sizeof(combined));
+                    }
+                    if (has_more) {
+                        size_t l = k_strlen(combined);
+                        if (l + 1 < sizeof(combined)) { combined[l++] = '/'; combined[l] = '\0'; }
+                        k_strlcpy(combined + l, next_rem, sizeof(combined) - l);
+                    }
+                    k_strlcpy(rem, combined, sizeof(rem));
+                    continue;
                 }
-                if (has_more) {
-                    size_t l = k_strlen(combined);
-                    if (l + 1 < sizeof(combined)) { combined[l++] = '/'; combined[l] = '\0'; }
-                    k_strlcpy(combined + l, next_rem, sizeof(combined) - l);
-                }
-                k_strlcpy(rem, combined, sizeof(rem));
-                continue;
+            }
+            if (!has_more) {
+                k_strlcpy(last_host, cand_host, sizeof(last_host));
+                have_last_host = 1;
             }
         }
 
@@ -654,8 +791,26 @@ int resolve_path(int dirfd, const char *in_path, char *host_out, size_t host_sz,
         k_strlcpy(rem, next_rem, sizeof(rem));
     }
 
-    guest_to_host(cur, host_out, host_sz);
+    if (have_last_host) {
+        k_strlcpy(host_out, last_host, host_sz);
+    } else {
+        guest_to_host(cur, host_out, host_sz);
+    }
     if (guest_out) k_strlcpy(guest_out, cur, guest_sz);
+
+    if (cache_eligible && cache_gen > 0 && is_overlay_path(cur)) {
+        // Verify generation didn't change mid-resolution before caching!
+        if (__atomic_load_n(&g_ovl_shm->gen, __ATOMIC_ACQUIRE) == cache_gen) {
+            struct ovl_pcache_entry *e = &g_pcache[cache_hash & (OVL_PCACHE_SZ - 1)];
+            k_lock(&g_pcache_lock);
+            e->gen = cache_gen;
+            e->follow = (uint8_t)follow_last;
+            k_strlcpy(e->in_path, in_path, sizeof(e->in_path));
+            k_strlcpy(e->host_path, host_out, sizeof(e->host_path));
+            k_strlcpy(e->guest_path, cur, sizeof(e->guest_path));
+            k_unlock(&g_pcache_lock);
+        }
+    }
     return 0;
 }
 

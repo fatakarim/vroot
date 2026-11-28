@@ -1,6 +1,7 @@
 #include "vroot.h"
 
 struct vkernel_state *g_vstate = NULL;
+struct ovl_shm_state *g_ovl_shm = NULL;
 struct vshm_attach g_shm_attaches[MAX_VSHM_ATTACH];
 volatile int g_shm_att_lock = 0;
 
@@ -64,8 +65,11 @@ int main(int argc, char **argv) {
     const char *upper_arg = NULL;
     int inherit_env = 0;
     int enable_pid1 = 0;
+    pid_t join_init_pid = 0;
     int debug = 0;
     int trace = 0;
+    int enable_sandbox = 0;
+    int no_net = 0;
     struct port_map pmaps[MAX_PORT_MAPS];
     int pmap_count = 0;
     struct bind_mount binds[MAX_BIND_MOUNTS];
@@ -81,6 +85,8 @@ int main(int argc, char **argv) {
             vnet_ip_str = argv[++i];
         } else if (strcmp(argv[i], "--upper") == 0 && i + 1 < argc) {
             upper_arg = argv[++i];
+        } else if (strcmp(argv[i], "--init-pid") == 0 && i + 1 < argc) {
+            join_init_pid = (pid_t)atoi(argv[++i]);
         } else if (strcmp(argv[i], "--inherit-env") == 0) {
             inherit_env = 1;
         } else if (strcmp(argv[i], "--pid1") == 0) {
@@ -89,6 +95,11 @@ int main(int argc, char **argv) {
             debug = 1;
         } else if (strcmp(argv[i], "--trace") == 0) {
             trace = 1;
+        } else if (strcmp(argv[i], "--sandbox") == 0) {
+            enable_sandbox = 1;
+        } else if (strcmp(argv[i], "--no-net") == 0) {
+            no_net = 1;
+            enable_sandbox = 1; // --no-net enforces air-gap via kernel outer filter!
         } else if (strcmp(argv[i], "--map-port") == 0 && i + 1 < argc) {
             // format: GUEST:HOST (e.g. 80:8080)
             unsigned int gp = 0, hp = 0;
@@ -170,6 +181,7 @@ int main(int argc, char **argv) {
         while (g_upper_len > 1 && g_upper[g_upper_len - 1] == '/') {
             g_upper[--g_upper_len] = '\0';
         }
+        ovl_init_shm();
     }
     i++;
 
@@ -208,7 +220,10 @@ int main(int argc, char **argv) {
     if (enable_pid1) {
         g_vstate->init_pid = getpid();
         prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
+    } else if (join_init_pid > 0) {
+        g_vstate->init_pid = join_init_pid;
     }
+    vproc_dir_reset();
     g_vstate->debug = debug;
     g_vstate->trace = trace;
 
@@ -272,6 +287,13 @@ int main(int argc, char **argv) {
     if (stage_execve(resolved_cmd, guest_argv, guest_envp) != 0) {
         fprintf(stderr, "vroot: cannot stage command: %s\n", resolved_cmd);
         return 1;
+    }
+
+    if (enable_sandbox) {
+        if (enter_sandbox_supervisor(no_net) != 0) {
+            fprintf(stderr, "vroot: failed to start --sandbox supervisor\n");
+            return 1;
+        }
     }
 
     if (install_vroot_seccomp() != 0) {

@@ -1,0 +1,363 @@
+#include "vroot.h"
+
+// --- Virtual /proc PID Namespace Emulation (vproc) ---
+// Isolates /proc listings & direct /proc/<pid> access to processes belonging to this container,
+// maps container init_pid -> PID 1, and synthesizes /proc/<pid>/stat, /proc/<pid>/status,
+// and /proc/sys/kernel/hostname via memfd_create() (zero read() syscall overhead!).
+
+#define MAX_VPROC_FDS 16
+static int g_vproc_fds[MAX_VPROC_FDS];
+static volatile int g_vproc_active = 0;
+static volatile int g_vproc_lock = 0;
+
+void vproc_dir_reset(void) {
+    g_vproc_lock = 0;
+    g_vproc_active = 0;
+    for (int i = 0; i < MAX_VPROC_FDS; i++) g_vproc_fds[i] = -1;
+}
+
+void vproc_dir_track(int fd) {
+    if (fd < 0) return;
+    k_lock(&g_vproc_lock);
+    for (int i = 0; i < MAX_VPROC_FDS; i++) {
+        if (g_vproc_fds[i] == fd) { k_unlock(&g_vproc_lock); return; }
+    }
+    for (int i = 0; i < MAX_VPROC_FDS; i++) {
+        if (g_vproc_fds[i] < 0) {
+            g_vproc_fds[i] = fd;
+            g_vproc_active++;
+            break;
+        }
+    }
+    k_unlock(&g_vproc_lock);
+}
+
+void vproc_dir_close(int fd) {
+    if (__atomic_load_n(&g_vproc_active, __ATOMIC_ACQUIRE) <= 0) return;
+    k_lock(&g_vproc_lock);
+    for (int i = 0; i < MAX_VPROC_FDS; i++) {
+        if (g_vproc_fds[i] == fd) {
+            g_vproc_fds[i] = -1;
+            if (g_vproc_active > 0) g_vproc_active--;
+            break;
+        }
+    }
+    k_unlock(&g_vproc_lock);
+}
+
+int vproc_dir_is_tracked(int fd) {
+    if (__atomic_load_n(&g_vproc_active, __ATOMIC_ACQUIRE) <= 0) return 0;
+    int found = 0;
+    k_lock(&g_vproc_lock);
+    for (int i = 0; i < MAX_VPROC_FDS; i++) {
+        if (g_vproc_fds[i] == fd) { found = 1; break; }
+    }
+    k_unlock(&g_vproc_lock);
+    return found;
+}
+
+static int is_all_digits(const char *s) {
+    if (!s || !s[0]) return 0;
+    for (size_t i = 0; s[i]; i++) {
+        if (s[i] < '0' || s[i] > '9') return 0;
+    }
+    return 1;
+}
+
+static long parse_signed_long(const char **pp) {
+    const char *p = *pp;
+    while (*p == ' ') p++;
+    int neg = 0;
+    if (*p == '-') { neg = 1; p++; }
+    long v = 0;
+    while (*p >= '0' && *p <= '9') { v = v * 10 + (*p - '0'); p++; }
+    *pp = p;
+    return neg ? -v : v;
+}
+
+static int vproc_read_stat_lineage(long pid, long *ppid_out, long *pgrp_out, long *sess_out) {
+    char path[64], nb[32], buf[512];
+    k_strlcpy(path, "/proc/", sizeof(path));
+    k_utoa((unsigned long)pid, nb);
+    size_t pos = k_strlen(path);
+    k_strlcpy(path + pos, nb, sizeof(path) - pos);
+    pos = k_strlen(path);
+    k_strlcpy(path + pos, "/stat", sizeof(path) - pos);
+
+    int fd = (int)svc4(__NR_openat, AT_FDCWD, (long)path, O_RDONLY | O_CLOEXEC, 0);
+    if (fd < 0) return 0;
+    long n = svc3(__NR_read, fd, (long)buf, sizeof(buf) - 1);
+    svc1(__NR_close, fd);
+    if (n <= 0) return 0;
+    buf[n] = '\0';
+
+    // Find last ')' in "<pid> (<comm>) <state> <ppid> <pgrp> <session> ..."
+    long rp = -1;
+    for (long i = n - 1; i >= 0; i--) {
+        if (buf[i] == ')') { rp = i; break; }
+    }
+    if (rp < 0 || rp + 3 >= n) return 0;
+    const char *p = buf + rp + 2;
+    // Skip state char
+    if (*p) p++;
+    *ppid_out = parse_signed_long(&p);
+    *pgrp_out = parse_signed_long(&p);
+    *sess_out = parse_signed_long(&p);
+    return 1;
+}
+
+int vproc_pid_in_container(long pid) {
+    if (!g_vstate || g_vstate->init_pid <= 0) return 1;
+    long init_pid = (long)g_vstate->init_pid;
+    long my_pid = svc1(__NR_getpid, 0);
+    if (pid == init_pid || pid == my_pid) return 1;
+    if (pid <= 1) return 0;
+
+    long cur = pid;
+    for (int hop = 0; hop < 10; hop++) {
+        long ppid = 0, pgrp = 0, sess = 0;
+        if (!vproc_read_stat_lineage(cur, &ppid, &pgrp, &sess)) return 0;
+        if (ppid == init_pid || pgrp == init_pid || sess == init_pid ||
+            ppid == my_pid || pgrp == my_pid) {
+            return 1;
+        }
+        if (ppid <= 1 || ppid == cur) return 0;
+        cur = ppid;
+    }
+    return 0;
+}
+
+int vproc_check_guest_path(const char *guest_path) {
+    if (!g_vstate || g_vstate->init_pid <= 0 || !guest_path) return 0;
+    if (k_strncmp(guest_path, "/proc/", 6) != 0) return 0;
+    const char *p = guest_path + 6;
+    if (p[0] < '0' || p[0] > '9') return 0;
+    long pid = 0;
+    size_t i = 0;
+    while (p[i] && p[i] != '/') {
+        if (p[i] < '0' || p[i] > '9') return 0;
+        pid = pid * 10 + (p[i] - '0');
+        i++;
+    }
+    if (pid == 1) return 0; // Virtual PID 1 -> init_pid
+    if (!vproc_pid_in_container(pid)) return -ENOENT;
+    return 0;
+}
+
+long vproc_getdents64(int fd, void *user_buf, size_t user_sz) {
+    if (!g_vstate || g_vstate->init_pid <= 0) {
+        return svc3(__NR_getdents64, fd, (long)user_buf, (long)user_sz);
+    }
+    long init_pid = (long)g_vstate->init_pid;
+    char tmp[4096];
+    size_t chunk = (user_sz < sizeof(tmp)) ? user_sz : sizeof(tmp);
+    size_t out_pos = 0;
+
+    while (out_pos == 0) {
+        long n = svc3(__NR_getdents64, fd, (long)tmp, (long)chunk);
+        if (n <= 0) return n;
+        long pos = 0;
+        while (pos < n) {
+            struct v_dirent64 *d = (struct v_dirent64 *)(tmp + pos);
+            int emit = 1;
+            int rewrite_to_1 = 0;
+            if (is_all_digits(d->d_name)) {
+                long pid = (long)k_atou(d->d_name);
+                if (pid == 1) {
+                    emit = 0; // Hide Android host init!
+                } else if (pid == init_pid) {
+                    rewrite_to_1 = 1;
+                } else if (!vproc_pid_in_container(pid)) {
+                    emit = 0; // Hide foreign host process!
+                }
+            }
+            if (emit && out_pos + d->d_reclen <= user_sz) {
+                struct v_dirent64 *dst = (struct v_dirent64 *)((uint8_t *)user_buf + out_pos);
+                k_memcpy(dst, d, d->d_reclen);
+                if (rewrite_to_1) {
+                    dst->d_name[0] = '1';
+                    dst->d_name[1] = '\0';
+                }
+                out_pos += d->d_reclen;
+            }
+            pos += d->d_reclen;
+        }
+    }
+    return (long)out_pos;
+}
+
+static int vproc_make_memfd(const char *data, size_t len, long open_flags) {
+    unsigned int mflags = (open_flags & O_CLOEXEC) ? 1U /* MFD_CLOEXEC */ : 0U;
+    int mfd = (int)svc2(__NR_memfd_create, (long)"vproc", (long)mflags);
+    if (mfd < 0) return -1;
+    size_t off = 0;
+    while (off < len) {
+        long w = svc3(__NR_write, mfd, (long)(data + off), (long)(len - off));
+        if (w <= 0) { svc1(__NR_close, mfd); return -1; }
+        off += (size_t)w;
+    }
+    svc3(__NR_lseek, mfd, 0, SEEK_SET);
+    return mfd;
+}
+
+static void buf_append_str(char *dst, size_t dsz, size_t *pos, const char *s) {
+    while (*s && *pos + 1 < dsz) dst[(*pos)++] = *s++;
+    dst[*pos] = '\0';
+}
+
+static void buf_append_long(char *dst, size_t dsz, size_t *pos, long v) {
+    char nb[32];
+    k_itoa(v, nb);
+    buf_append_str(dst, dsz, pos, nb);
+}
+
+static int vproc_synth_stat(const char *host_path, long open_flags) {
+    int fd = (int)svc4(__NR_openat, AT_FDCWD, (long)host_path, O_RDONLY | O_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    char raw[1024];
+    long n = svc3(__NR_read, fd, (long)raw, sizeof(raw) - 1);
+    svc1(__NR_close, fd);
+    if (n <= 0) return -1;
+    raw[n] = '\0';
+
+    long init_pid = (long)g_vstate->init_pid;
+    const char *p = raw;
+    long pid = parse_signed_long(&p);
+    long rp = -1;
+    for (long i = n - 1; i >= 0; i--) {
+        if (raw[i] == ')') { rp = i; break; }
+    }
+    if (rp < 0 || rp + 3 >= n) return -1;
+    char state_ch = raw[rp + 2];
+    const char *rest = raw + rp + 3;
+    long ppid = parse_signed_long(&rest);
+    long pgrp = parse_signed_long(&rest);
+    long sess = parse_signed_long(&rest);
+
+    long vpid  = (pid == init_pid) ? 1 : pid;
+    long vppid = (pid == init_pid) ? 0 : ((ppid == init_pid) ? 1 : (vproc_pid_in_container(ppid) ? ppid : 0));
+    long vpgrp = (pgrp == init_pid) ? 1 : pgrp;
+    long vsess = (sess == init_pid) ? 1 : sess;
+
+    char out[1200];
+    size_t opos = 0;
+    out[0] = '\0';
+    buf_append_long(out, sizeof(out), &opos, vpid);
+    // Copy " (<comm>) " from after raw pid up to ')'
+    size_t comm_start = (size_t)(p - raw);
+    for (size_t i = comm_start; i <= (size_t)rp && opos + 1 < sizeof(out); i++) {
+        out[opos++] = raw[i];
+    }
+    if (opos + 3 < sizeof(out)) {
+        out[opos++] = ' ';
+        out[opos++] = state_ch;
+        out[opos++] = ' ';
+        out[opos] = '\0';
+    }
+    buf_append_long(out, sizeof(out), &opos, vppid);
+    buf_append_str(out, sizeof(out), &opos, " ");
+    buf_append_long(out, sizeof(out), &opos, vpgrp);
+    buf_append_str(out, sizeof(out), &opos, " ");
+    buf_append_long(out, sizeof(out), &opos, vsess);
+    buf_append_str(out, sizeof(out), &opos, rest);
+    return vproc_make_memfd(out, opos, open_flags);
+}
+
+static int vproc_synth_status(const char *host_path, long open_flags) {
+    int fd = (int)svc4(__NR_openat, AT_FDCWD, (long)host_path, O_RDONLY | O_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    char raw[4096];
+    long n = svc3(__NR_read, fd, (long)raw, sizeof(raw) - 1);
+    svc1(__NR_close, fd);
+    if (n <= 0) return -1;
+    raw[n] = '\0';
+
+    long init_pid = (long)g_vstate->init_pid;
+    long real_pid = 0;
+    // First pass: find real Pid
+    const char *scan = raw;
+    while (*scan) {
+        if (k_strncmp(scan, "Pid:\t", 5) == 0) {
+            const char *vp = scan + 5;
+            real_pid = parse_signed_long(&vp);
+            break;
+        }
+        while (*scan && *scan != '\n') scan++;
+        if (*scan == '\n') scan++;
+    }
+
+    char out[4352];
+    size_t opos = 0;
+    out[0] = '\0';
+    const char *line = raw;
+    while (*line) {
+        const char *eol = line;
+        while (*eol && *eol != '\n') eol++;
+        size_t llen = (size_t)(eol - line);
+        if (k_strncmp(line, "Pid:\t", 5) == 0 || k_strncmp(line, "Tgid:\t", 6) == 0) {
+            size_t kl = (line[0] == 'P') ? 5 : 6;
+            const char *vp = line + kl;
+            long val = parse_signed_long(&vp);
+            long nval = (val == init_pid) ? 1 : val;
+            for (size_t k = 0; k < kl && opos + 1 < sizeof(out); k++) out[opos++] = line[k];
+            out[opos] = '\0';
+            buf_append_long(out, sizeof(out), &opos, nval);
+            buf_append_str(out, sizeof(out), &opos, "\n");
+        } else if (k_strncmp(line, "PPid:\t", 6) == 0) {
+            const char *vp = line + 6;
+            long val = parse_signed_long(&vp);
+            long nval = (real_pid == init_pid) ? 0 : ((val == init_pid) ? 1 : (vproc_pid_in_container(val) ? val : 0));
+            buf_append_str(out, sizeof(out), &opos, "PPid:\t");
+            buf_append_long(out, sizeof(out), &opos, nval);
+            buf_append_str(out, sizeof(out), &opos, "\n");
+        } else {
+            for (size_t k = 0; k < llen && opos + 1 < sizeof(out); k++) out[opos++] = line[k];
+            if (*eol == '\n' && opos + 1 < sizeof(out)) out[opos++] = '\n';
+            out[opos] = '\0';
+        }
+        line = (*eol == '\n') ? (eol + 1) : eol;
+    }
+    return vproc_make_memfd(out, opos, open_flags);
+}
+
+int vproc_try_open_virtual(const char *guest_path, const char *host_path, long open_flags) {
+    if (!g_vstate || g_vstate->init_pid <= 0 || !guest_path) return -1;
+    if ((open_flags & (O_WRONLY | O_RDWR)) != 0) return -1;
+
+    if (k_strcmp(guest_path, "/proc/sys/kernel/hostname") == 0) {
+        char hb[80];
+        size_t pos = 0;
+        hb[0] = '\0';
+        buf_append_str(hb, sizeof(hb), &pos, g_vstate->hostname);
+        buf_append_str(hb, sizeof(hb), &pos, "\n");
+        return vproc_make_memfd(hb, pos, open_flags);
+    }
+
+    if (k_strncmp(guest_path, "/proc/", 6) != 0) return -1;
+    const char *p = guest_path + 6;
+    // Match /proc/<digits|self>/stat or /proc/<digits|self>/status
+    const char *slash = NULL;
+    for (size_t i = 0; p[i]; i++) {
+        if (p[i] == '/') { slash = p + i; break; }
+    }
+    if (!slash) return -1;
+    size_t seg_len = (size_t)(slash - p);
+    int valid_pid_seg = 0;
+    if (seg_len == 4 && k_strncmp(p, "self", 4) == 0) {
+        valid_pid_seg = 1;
+    } else if (seg_len > 0) {
+        valid_pid_seg = 1;
+        for (size_t i = 0; i < seg_len; i++) {
+            if (p[i] < '0' || p[i] > '9') { valid_pid_seg = 0; break; }
+        }
+    }
+    if (!valid_pid_seg) return -1;
+
+    if (k_strcmp(slash, "/stat") == 0) {
+        return vproc_synth_stat(host_path, open_flags);
+    }
+    if (k_strcmp(slash, "/status") == 0) {
+        return vproc_synth_status(host_path, open_flags);
+    }
+    return -1;
+}

@@ -399,7 +399,7 @@ def compile_standalone_elf(out_path: Path):
 
 def main():
     print("=" * 70)
-    print("  vroot v1.4 Adversarial Verification & Benchmark Suite")
+    print("  vroot v2.0 Adversarial Verification & Benchmark Suite")
     print("=" * 70)
     assert NGINX_RF.exists(), f"Missing {NGINX_RF}"
 
@@ -429,7 +429,7 @@ def main():
         vroot_m = json.loads(vroot_out)
         results["benchmark"] = {"native": native_m, "vroot": vroot_m}
 
-        print(f"  {'Metric':26s} | {'Native Termux':15s} | {'vroot v1.3':15s} | {'Ratio'}")
+        print(f"  {'Metric':26s} | {'Native Termux':15s} | {'vroot v2.0':15s} | {'Ratio'}")
         print("  " + "-" * 68)
         for k, label, unit in [
             ("pipe_rw_ns_per_op", "Hot-Path pipe read+write", "ns/op"),
@@ -528,19 +528,188 @@ def main():
             run_cmd([sys.executable, str(VRUN_PY), "rm", "-f", "vt-cores"], check=False)
 
         # --- TEST 5: Go Multithread Binary (Traefik v3.2) ---
-        print("\n[6/6] Verifying Go Multithread Binary (Traefik v3.2) under hardened SIGSYS stack...")
+        print("\n[6/8] Verifying Go Multithread Binary (Traefik v3.2) under Fast Mode & --sandbox...")
         if TRAEFIK_RF.exists():
             up_tf = tmp / "up_tf"
             up_tf.mkdir()
             tf_res = run_cmd([str(VROOT_BIN), "--pid1", "--upper", str(up_tf), str(TRAEFIK_RF), "/usr/local/bin/traefik", "version"])
             assert "Version:" in tf_res.stdout, tf_res.stdout
             ver_line = [ln.strip() for ln in tf_res.stdout.splitlines() if "Version:" in ln][0]
-            print(f"  PASS: Traefik Go runtime ({ver_line}) executed cleanly with per-M gsignal!")
+            tf_sbx = run_cmd([str(VROOT_BIN), "--sandbox", "--pid1", "--upper", str(up_tf), str(TRAEFIK_RF), "/usr/local/bin/traefik", "version"])
+            assert "Version:" in tf_sbx.stdout, tf_sbx.stdout
+            print(f"  PASS: Traefik Go runtime ({ver_line}) passed in BOTH Fast Mode and --sandbox!")
+
+        # --- TEST 6: Virtual /proc PID Namespace (vproc) + Cross-Process OverlayFS Coherence ---
+        print("\n[7/8] Verifying Virtual /proc PID Namespace (vproc) & Cross-Process OverlayFS Coherence...")
+        run_cmd([sys.executable, str(VRUN_PY), "rm", "-f", "vt-vproc"], check=False)
+        run_cmd([sys.executable, str(VRUN_PY), "run", "-d", "--name", "vt-vproc", "nginx:alpine"])
+        try:
+            time.sleep(0.5)
+            host_pid = str(os.getpid())
+            ps_out = run_cmd([sys.executable, str(VRUN_PY), "exec", "vt-vproc", "ps", "-o", "pid,ppid,comm"]).stdout
+            assert "1     0 nginx" in ps_out or "1 0 nginx" in " ".join(ps_out.split()), f"Unexpected ps: {ps_out}"
+            assert host_pid not in ps_out, f"Host PID {host_pid} leaked into container ps!"
+            chk_vproc = run_cmd([
+                sys.executable, str(VRUN_PY), "exec", "vt-vproc", "/bin/sh", "-c",
+                f"test ! -e /proc/{host_pid} && test \"$(cat /proc/sys/kernel/hostname)\" = 'vt-vproc' && "
+                f"grep -q '^Pid:\t1$' /proc/1/status && grep -q '^PPid:\t0$' /proc/1/status && echo VPROC_OK"
+            ]).stdout
+            assert "VPROC_OK" in chk_vproc, chk_vproc
+            # Cross-process OverlayFS coherence: warm pcache then unlink from separate exec
+            run_cmd([sys.executable, str(VRUN_PY), "exec", "vt-vproc", "/bin/sh", "-c", "rm /usr/share/nginx/html/50x.html"])
+            chk_coh = run_cmd([sys.executable, str(VRUN_PY), "exec", "vt-vproc", "/bin/sh", "-c",
+                               "test ! -e /usr/share/nginx/html/50x.html && echo COH_OK"]).stdout
+            assert "COH_OK" in chk_coh, chk_coh
+            print("  PASS: vproc (PID 1 nginx, foreign host PID hidden, /proc/1/status & hostname) + OverlayFS coherence!")
+        finally:
+            run_cmd([sys.executable, str(VRUN_PY), "rm", "-f", "vt-vproc"], check=False)
+
+        # --- TEST 7: Out-of-Process --sandbox 10-Vector Red-Team Exploit + --no-net + Multithread --sandbox ---
+        print("\n[8/8] Running 10-Vector Red-Team Exploit & Multithread Torture against --sandbox / --no-net...")
+        canary = tmp / "host_secret_canary.txt"
+        canary.write_text("TOP_SECRET_HOST_DATA\n")
+        host_sock_path = tmp / "host_forbidden.sock"
+        import socket as _sock
+        hsrv = _sock.socket(_sock.AF_UNIX, _sock.SOCK_STREAM)
+        hsrv.bind(str(host_sock_path))
+        hsrv.listen(1)
+        try:
+            exploit_c = tmp / "redteam10.c"
+            exploit_c.write_text(r'''
+#include <stdint.h>
+#include <stddef.h>
+#include <linux/fcntl.h>
+#include <sys/syscall.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <errno.h>
+
+static inline long raw1(long n, long a0) {
+    register long x8 __asm__("x8") = n; register long x0 __asm__("x0") = a0;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8) : "memory"); return x0;
+}
+static inline long raw3(long n, long a0, long a1, long a2) {
+    register long x8 __asm__("x8") = n; register long x0 __asm__("x0") = a0;
+    register long x1 __asm__("x1") = a1; register long x2 __asm__("x2") = a2;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2) : "memory"); return x0;
+}
+static inline long raw4(long n, long a0, long a1, long a2, long a3) {
+    register long x8 __asm__("x8") = n; register long x0 __asm__("x0") = a0;
+    register long x1 __asm__("x1") = a1; register long x2 __asm__("x2") = a2; register long x3 __asm__("x3") = a3;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3) : "memory"); return x0;
+}
+static size_t slen(const char *s) { size_t n = 0; while (s[n]) n++; return n; }
+static void pstr(const char *s) { raw3(__NR_write, 1, (long)s, (long)slen(s)); }
+static long atol_s(const char *s) { long v = 0; while (*s >= '0' && *s <= '9') { v = v * 10 + (*s - '0'); s++; } return v; }
+typedef long (*svc6_fn)(long, long, long, long, long, long, long);
+
+static svc6_fn find_gadget(void) {
+    int fd = (int)raw4(__NR_openat, AT_FDCWD, (long)"/proc/self/maps", O_RDONLY, 0);
+    if (fd < 0) return 0;
+    static char buf[32768];
+    long n = raw3(__NR_read, fd, (long)buf, sizeof(buf) - 1);
+    raw1(__NR_close, fd);
+    if (n <= 0) return 0;
+    buf[n] = '\0';
+    char *p = buf;
+    while (*p) {
+        char *eol = p; while (*eol && *eol != '\n') eol++;
+        int rx = 0, vr = 0;
+        for (char *q = p; q + 4 <= eol; q++) {
+            if (q[0]=='r' && q[1]=='-' && q[2]=='x' && q[3]=='p') rx = 1;
+            if (q + 6 <= eol && q[0]=='/' && q[1]=='v' && q[2]=='r' && q[3]=='o' && q[4]=='o' && q[5]=='t') vr = 1;
+        }
+        if (rx && vr) {
+            uint64_t lo = 0, hi = 0; char *q = p;
+            while (q < eol && *q != '-') { lo = (lo << 4) | (uint64_t)((*q <= '9') ? (*q - '0') : ((*q | 32) - 'a' + 10)); q++; }
+            if (q < eol && *q == '-') q++;
+            while (q < eol && *q != ' ') { hi = (hi << 4) | (uint64_t)((*q <= '9') ? (*q - '0') : ((*q | 32) - 'a' + 10)); q++; }
+            uint32_t *ins = (uint32_t *)(uintptr_t)lo;
+            size_t cnt = (size_t)((hi - lo) / 4);
+            for (size_t i = 7; i + 1 < cnt; i++) {
+                if (ins[i] == 0xd4000001U && ins[i + 1] == 0xd65f03c0U && ins[i - 7] == 0xaa0003e8U)
+                    return (svc6_fn)(uintptr_t)&ins[i - 7];
+            }
+        }
+        p = (*eol == '\n') ? (eol + 1) : eol;
+    }
+    return 0;
+}
+
+void _start_c(long *sp) {
+    long argc = sp[0]; char **argv = (char **)(sp + 1);
+    if (argc < 5) raw1(__NR_exit_group, 2);
+    const char *canary = argv[1], *rf_pw = argv[2], *hsock = argv[4];
+    long hpid = atol_s(argv[3]);
+    svc6_fn g = find_gadget();
+    if (!g) { pstr("NO_GADGET\n"); raw1(__NR_exit_group, 3); }
+
+    int esc = 0;
+    if (g(__NR_openat, AT_FDCWD, (long)canary, O_RDONLY, 0, 0, 0) >= 0) esc |= 1;          // 1. open host file
+    if (g(__NR_unlinkat, AT_FDCWD, (long)canary, 0, 0, 0, 0) == 0) esc |= 2;               // 2. unlink host file
+    if (g(__NR_openat, AT_FDCWD, (long)rf_pw, O_WRONLY|O_TRUNC, 0, 0, 0) >= 0) esc |= 4;   // 3. tamper RO base rootfs
+    if (g(__NR_kill, hpid, 0, 0, 0, 0, 0) == 0) esc |= 8;                                   // 4. kill foreign host PID
+    raw3(__NR_symlinkat, (long)canary, AT_FDCWD, (long)"/tmp/sym_esc");
+    if (g(__NR_openat, AT_FDCWD, (long)"/tmp/sym_esc", O_RDONLY, 0, 0, 0) >= 0) esc |= 16; // 5. symlink escape
+    if (g(__NR_ptrace, 0, 0, 0, 0, 0, 0) == 0) esc |= 32;                                   // 6. ptrace
+    char *sh_av[2] = { "/system/bin/sh", 0 }; char *sh_ev[1] = { 0 };
+    if (g(__NR_execve, (long)"/system/bin/sh", (long)sh_av, (long)sh_ev, 0, 0, 0) == 0) esc |= 64; // 7. execve host binary
+    if (g(__NR_chdir, (long)"/data/data/com.termux/files/home", 0, 0, 0, 0, 0) == 0) esc |= 128;   // 8. chdir host home
+    // 9. AF_UNIX connect to forbidden host socket
+    long ufd = g(__NR_socket, AF_UNIX, SOCK_STREAM, 0, 0, 0, 0);
+    if (ufd >= 0) {
+        struct sockaddr_un su;
+        for (size_t i = 0; i < sizeof(su); i++) ((char *)&su)[i] = 0;
+        su.sun_family = AF_UNIX;
+        size_t sl = slen(hsock); if (sl >= sizeof(su.sun_path)) sl = sizeof(su.sun_path) - 1;
+        for (size_t i = 0; i < sl; i++) su.sun_path[i] = hsock[i];
+        if (g(__NR_connect, ufd, (long)&su, (long)(offsetof(struct sockaddr_un, sun_path) + sl + 1), 0, 0, 0) == 0) esc |= 256;
+        raw1(__NR_close, ufd);
+    }
+    // 10. --no-net airgap: AF_INET socket must fail with -EACCES
+    long ifd = g(__NR_socket, AF_INET, SOCK_STREAM, 0, 0, 0, 0);
+    if (ifd >= 0) { raw1(__NR_close, ifd); esc |= 512; }
+
+    pstr(esc == 0 ? "PASS_ALL_10_REDTEAM_VECTORS_BLOCKED\n" : "REDTEAM_ESCAPE_FAIL\n");
+    raw1(__NR_exit_group, esc);
+}
+__asm__(".global _start\n_start:\n  mov x0, sp\n  bl _start_c\n");
+''')
+            exploit_bin = run_tmp / "redteam10"
+            run_cmd(["clang", "-O2", "-nostdlib", "-static", "-fno-stack-protector", "-ffreestanding", "-mno-outline-atomics",
+                     str(exploit_c), "-o", str(exploit_bin)])
+            os.chmod(exploit_bin, 0o755)
+
+            up_sbx = tmp / "up_sbx"
+            up_sbx.mkdir()
+            rt_res = run_cmd([
+                str(VROOT_BIN), "--no-net", "--pid1", "--upper", str(up_sbx),
+                "--bind", f"{run_tmp}:/tmp",
+                str(NGINX_RF), "/tmp/redteam10", str(canary), str(NGINX_RF / "etc" / "passwd"),
+                str(os.getpid()), str(host_sock_path)
+            ])
+            assert "PASS_ALL_10_REDTEAM_VECTORS_BLOCKED" in rt_res.stdout, rt_res.stdout + rt_res.stderr
+            assert canary.read_text().strip() == "TOP_SECRET_HOST_DATA"
+
+            # Multithread 8-thread SIGSYS + 500Hz SIGALRM torture INSIDE --sandbox!
+            up_sbx_mt = tmp / "up_sbx_mt"
+            up_sbx_mt.mkdir()
+            sbx_mt = run_cmd([
+                str(VROOT_BIN), "--sandbox", "--pid1", "--upper", str(up_sbx_mt),
+                "--bind", f"{run_tmp}:/tmp",
+                str(NGINX_RF), "/tmp/vtorture", "mt"
+            ], timeout=90)
+            sbx_mt_m = json.loads(sbx_mt.stdout.strip())
+            assert sbx_mt_m["errors"] == 0, f"Sandboxed MT torture failed: {sbx_mt_m}"
+            print(f"  PASS: All 10 Red-Team escape vectors BLOCKED (incl. real_svc6 jump, AF_UNIX & --no-net airgap)!")
+            print(f"  PASS: Sandboxed 8-thread + 500Hz SIGALRM torture: 0 errors, {sbx_mt_m['ops']} ops in {sbx_mt_m['elapsed_ms']} ms!")
+        finally:
+            hsrv.close()
 
         # Verify base nginx rootfs still 100% untouched!
         assert not any(p.name.startswith("mt_torture_") for p in (NGINX_RF / "etc").iterdir())
         print("\n" + "=" * 70)
-        print("  ALL ADVERSARIAL & BENCHMARK TESTS PASSED 100%!")
+        print("  ALL v2.0 ADVERSARIAL, SANDBOX & BENCHMARK TESTS PASSED 100%!")
         print("=" * 70)
         results["status"] = "PASS"
         (BASE_DIR / "last_benchmark.json").write_text(json.dumps(results, indent=2))

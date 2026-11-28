@@ -626,10 +626,16 @@ def cmd_exec(args):
     upper = st.get("upper")
     if upper and os.path.isdir(upper):
         vroot_cmd.extend(["--upper", upper])
+    if pid_alive(st.get("pid", 0)):
+        vroot_cmd.extend(["--init-pid", str(st["pid"])])
     if args.debug:
         vroot_cmd.append("--debug")
     if getattr(args, "trace", False):
         vroot_cmd.append("--trace")
+    if getattr(args, "sandbox", False):
+        vroot_cmd.append("--sandbox")
+    if getattr(args, "no_net", False):
+        vroot_cmd.append("--no-net")
     for pm in st.get("ports") or []:
         if ":" in pm:
             hp, gp = pm.split(":", 1)
@@ -1001,7 +1007,8 @@ def _is_special_file(path: Path) -> bool:
     if _stat.S_ISSOCK(mode) or _stat.S_ISFIFO(mode) or _stat.S_ISCHR(mode) or _stat.S_ISBLK(mode):
         return True
     name = path.name
-    if name.startswith(".vshm-") or name.startswith(".s.PGSQL.") or name.endswith(".pid") or name == "postmaster.pid":
+    if (name.startswith(".vshm-") or name.startswith(".s.PGSQL.") or
+            name.endswith(".pid") or name == "postmaster.pid" or name == ".wh..wh..shm"):
         return True
     return False
 
@@ -1049,6 +1056,8 @@ def dir_size_bytes(path: Path) -> int:
         return 0
     for root, _dirs, files in os.walk(path, followlinks=False):
         for f in files:
+            if f == ".wh..wh..shm":
+                continue
             try:
                 total += os.lstat(Path(root) / f).st_size
             except OSError:
@@ -1490,7 +1499,7 @@ def cmd_strace(args):
 def cmd_doctor():
     """Run comprehensive self-diagnostics on host kernel, vroot binary, OverlayFS, vrootd, DNS, RAM, and disk."""
     import platform
-    print("=== vrun doctor (vroot v1.4 diagnostics) ===")
+    print("=== vrun doctor (vroot v2.0 diagnostics) ===")
     ok_cnt = 0
     warn_cnt = 0
 
@@ -1652,6 +1661,10 @@ def cmd_run(args):
         vroot_cmd.append("--debug")
     if getattr(args, "trace", False):
         vroot_cmd.append("--trace")
+    if getattr(args, "sandbox", False):
+        vroot_cmd.append("--sandbox")
+    if getattr(args, "no_net", False):
+        vroot_cmd.append("--no-net")
     for pm in args.publish or []:
         if ":" in pm:
             hp, gp = pm.split(":", 1)
@@ -1911,6 +1924,8 @@ def main():
     sp_run.add_argument("--mem", type=int, default=0, help="Memory RSS watchdog limit in MB (enforced by vrootd)")
     sp_run.add_argument("--debug", action="store_true", help="Log unhandled syscalls / crash info")
     sp_run.add_argument("--trace", action="store_true", help="Trace trapped syscalls to stderr")
+    sp_run.add_argument("--sandbox", action="store_true", help="Out-of-process SECCOMP_RET_USER_NOTIF security supervisor (blocks in-process bypass!)")
+    sp_run.add_argument("--no-net", action="store_true", help="Air-gap container (blocks AF_INET/AF_INET6 sockets in kernel BPF; implies --sandbox)")
     sp_run.add_argument("image")
     sp_run.add_argument("cmd", nargs=argparse.REMAINDER)
 

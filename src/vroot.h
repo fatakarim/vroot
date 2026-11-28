@@ -209,6 +209,14 @@ struct ovl_dir_slot {
     uint64_t seen_hashes[MAX_OVL_SEEN];
 };
 
+struct ovl_shm_state {
+    uint64_t magic;
+    volatile uint64_t gen;           // Incremented atomically on ANY OverlayFS mutation across ALL processes
+    volatile uint32_t has_whiteouts; // 0 = zero .wh.* whiteout/opaque files exist in upper/
+    uint32_t _pad;
+};
+#define OVL_SHM_MAGIC 0x56524F544F564C31ULL
+
 struct guest_map {
     void *addr;
     size_t len;
@@ -216,6 +224,7 @@ struct guest_map {
 
 // --- Shared Globals (defined in src/main.c) ---
 extern struct vkernel_state *g_vstate;
+extern struct ovl_shm_state *g_ovl_shm;
 extern struct vshm_attach g_shm_attaches[MAX_VSHM_ATTACH];
 extern volatile int g_shm_att_lock;
 extern char g_rootfs[MAX_PATH];
@@ -242,6 +251,10 @@ extern int g_exec_argc;
 extern int g_exec_envc;
 
 // --- src/overlayfs.c ---
+void ovl_init_shm(void);
+void ovl_bump_gen(void);
+void ovl_mark_has_whiteouts(void);
+void ovl_pcache_reset(void);
 int is_host_passthrough(const char *guest_path);
 int host_to_guest(const char *host, char *guest, size_t gsz);
 int is_overlay_path(const char *guest);
@@ -267,6 +280,19 @@ int get_dirfd_guest_path(int dirfd, char *guest_dir, size_t gsz);
 int resolve_path(int dirfd, const char *in_path, char *host_out, size_t host_sz,
                  char *guest_out, size_t guest_sz, int follow_last);
 void remap_unix_path(const char *guest_path, char *out, size_t outsz);
+
+// --- src/vproc.c ---
+void vproc_dir_reset(void);
+void vproc_dir_track(int fd);
+void vproc_dir_close(int fd);
+int vproc_dir_is_tracked(int fd);
+int vproc_pid_in_container(long pid);
+int vproc_check_guest_path(const char *guest_path);
+long vproc_getdents64(int fd, void *user_buf, size_t user_sz);
+int vproc_try_open_virtual(const char *guest_path, const char *host_path, long open_flags);
+
+// --- src/sandbox.c ---
+int enter_sandbox_supervisor(int no_net);
 
 // --- src/elf_loader.c ---
 void debug_segv_handler(int sig, siginfo_t *info, void *uctx);
