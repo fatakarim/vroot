@@ -38,6 +38,7 @@ BENCH_AND_TORTURE_C = r'''
 #include <sys/syscall.h>
 #include <sys/mman.h>
 #include <sched.h>
+#include <linux/sched.h> // CLONE_* flags: absent from glibc <sched.h> but exported on Bionic!
 #include <signal.h>
 #include <errno.h>
 
