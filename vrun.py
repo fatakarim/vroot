@@ -1684,7 +1684,7 @@ def cmd_run(args):
         vroot_cmd.append("--no-net")
     if getattr(args, "gpu", False):
         vroot_cmd.append("--gpu")
-    if getattr(args, "no_rewrite", False) or st.get("no_rewrite", False):
+    if getattr(args, "no_rewrite", False):
         vroot_cmd.append("--no-rewrite")
     for pm in args.publish or []:
         if ":" in pm:
@@ -1994,7 +1994,7 @@ def cmd_restore(args):
         vroot_cmd.append("--no-net")
     if getattr(args, "gpu", False):
         vroot_cmd.append("--gpu")
-    if getattr(args, "no_rewrite", False) or st.get("no_rewrite", False):
+    if getattr(args, "no_rewrite", False) or orig_st.get("no_rewrite", False):
         vroot_cmd.append("--no-rewrite")
     if getattr(args, "debug", False):
         vroot_cmd.append("--debug")
