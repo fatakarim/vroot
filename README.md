@@ -2,12 +2,13 @@
 
 > **Run ARM64 Linux OCI containers (`postgres`, `redis`, `nginx`, `traefik`) on non-root Android without PRoot (`ptrace`), QEMU, or external Python `pip` dependencies.**
 
-`vroot` is an experimental, modular C + ARM64 assembly userspace ELF loader and virtual kernel paired with a zero-dependency Python OCI runner (`vrun`).
+`vroot` is a modular C + ARM64 assembly userspace ELF loader and virtual kernel paired with a zero-dependency Python OCI runner (`vrun`).
 
-In addition to core container virtualization (Userspace OverlayFS, virtual `/proc` PID 1 namespace, SysV `vshm`, VNET, Docker Engine API v1.47, Compose, Swarm), `v3.0` adds three **experimental** systems components:
-1. **ARM64 `svc #0` Binary Rewriting (`src/rewriter.c`, opt-out via `--no-rewrite`)**: Rewrites guest `svc #0` instructions at load time into PC-relative branches (`b stub_i`) to bypass the `~10–13 µs` kernel `SECCOMP_RET_TRAP` → `SIGSYS` round-trip.
-2. **Rootless Live Process Checkpoint & Restore (`Mini-CRIU` in `src/checkpoint.c`)**: Single-threaded cooperative freeze (`VROOT_CKPT_SIG`) and `rt_sigreturn`-based restore of ARM64 GPRs, NEON `v0..v31`, `TPIDR_EL0` TLS, guest VMAs, open regular/dir FDs with `lseek()` offsets, and OverlayFS `upper/` without root or `CONFIG_CHECKPOINT_RESTORE`.
-3. **Opt-In Bare-Metal Adreno GPU Passthrough & Turnip Vulkan 1.3 Compute (`--gpu` + `src/vgpud.c`)**: Blocks `/dev/kgsl-3d0` by default (`-EACCES`), enables opt-in KGSL access under `--gpu`, and provides a standalone Turnip Vulkan 1.3 compute RPC bridge (`/run/vgpu.sock`).
+- **Stable Core**: In-process ARM64 ELF loader, `SECCOMP_RET_TRAP` virtual kernel (`--no-rewrite`), Userspace OverlayFS, virtual `/proc` PID 1 namespace (`vproc`), SysV `vshm`, VNET, Docker Engine API v1.47 (`vrootd`), Compose (`vcompose`), Swarm (`vswarm`), and best-effort out-of-process `SECCOMP_RET_USER_NOTIF` hardening (`--sandbox` / `--no-net`).
+- **Experimental Preview (`v3.0.0-experimental` Pre-release)**:
+  1. **ARM64 `svc #0` Binary Rewriting (`src/rewriter.c`, opt-out via `--no-rewrite`)**: Rewrites guest `svc #0` instructions at load time into PC-relative branches (`b stub_i`) to bypass the `~13–25 µs` kernel `SECCOMP_RET_TRAP` → `SIGSYS` round-trip.
+  2. **Rootless Live Process Checkpoint & Restore (`Mini-CRIU` in `src/checkpoint.c`)**: Single-threaded cooperative freeze (`VROOT_CKPT_SIG`) and `rt_sigreturn`-based restore of ARM64 GPRs, NEON `v0..v31`, `TPIDR_EL0` TLS, guest VMAs, open regular/dir FDs with `lseek()` offsets, and OverlayFS `upper/` without root or `CONFIG_CHECKPOINT_RESTORE`.
+  3. **Opt-In Bare-Metal Adreno GPU Passthrough & Turnip Vulkan 1.3 Compute (`--gpu` + `src/vgpud.c`)**: Blocks `/dev/kgsl-3d0` by default (`-EACCES`), enables opt-in KGSL access under `--gpu`, and provides a standalone Turnip Vulkan 1.3 compute RPC bridge (`/run/vgpu.sock`).
 
 > **Security Boundary (Read [SECURITY.md](SECURITY.md) First):**
 > - **Default Fast Mode (`vrun run`)**: In-process virtualizer for **trusted developer workloads only** — **NOT** a security sandbox.
@@ -18,13 +19,28 @@ In addition to core container virtualization (Userspace OverlayFS, virtual `/pro
 
 ## Quickstart (Termux on ARM64 Android)
 
+### 1. Stable Core (Start Here)
+
 ```bash
 git clone https://github.com/fatakarim/vroot.git && cd vroot && ./install.sh
-vrun doctor                                               # Check kernel, seccomp, OverlayFS & GPU
-vrun run -d --sandbox --name web -p 8080:80 nginx:alpine  # Run Docker Hub ARM64 image
-vrun checkpoint web web-frozen                            # Experimental live freeze (single-threaded)
-vrun restore web-frozen --name web-clone -d               # Restore into a new container
-vrun bench --markdown                                     # Reproduce Native vs vroot benchmark locally
+vrun doctor                                                            # Check kernel, seccomp & OverlayFS
+vrun run -d --sandbox --no-rewrite --name web -p 8080:80 nginx:alpine  # Run Docker Hub image (stable SIGSYS path)
+vrun exec web ps -o pid,ppid,comm                                      # Virtual /proc PID 1 namespace
+vrun bench --markdown                                                  # Reproduce Native vs vroot benchmark locally
+```
+
+### 2. Experimental Features (`v3.0.0-experimental` Pre-release)
+
+```bash
+# Experimental Zero-SIGSYS binary rewriting (omit --no-rewrite)
+vrun run -d --sandbox --name web-fast -p 8081:80 nginx:alpine
+
+# Experimental rootless live freeze & restore (single-threaded processes only)
+vrun checkpoint web-fast web-frozen
+vrun restore web-frozen --name web-clone -d
+
+# Experimental opt-in Adreno GPU passthrough & Vulkan 1.3 compute (NOT for untrusted code)
+vrun run --gpu --name gpu-job nginx:alpine /bin/sh -c 'ls -l /dev/kgsl-3d0 /run/vgpu.sock'
 ```
 
 ---
@@ -33,7 +49,7 @@ vrun bench --markdown                                     # Reproduce Native vs 
 
 ```text
 Guest ARM64 ELF (musl / glibc / Go / Python)
-   │  svc #0 ──▶ [Binary Rewriter, optional] patched in-place to `b stub_i` (128B red-zone skip)
+   │  svc #0 ──▶ [Binary Rewriter, opt-out via --no-rewrite] patched to `b stub_i` (128B red-zone skip)
    │               ├── Native/Fallback (`read`/`write`/`clone`/`execve`) ──▶ `svc #0; b P+4`
    │               └── Virtualized (`getuid`/`getpid`/`stat`/`openat`)   ──▶ 64KB lock-free stack pool
    │                                                                        ──▶ C virtual kernel (no SIGSYS)
@@ -64,24 +80,39 @@ src/
 
 ---
 
-## Reproducible Benchmarks & Why `newfstatat` Dropped from `91 µs` → `5.96 µs`
+## Reproducible Benchmarks (5-Run Medians & Ranges)
 
-Every number below is reproducible locally via `taskset -c 4-7 vrun bench --markdown` or `python3 test_vroot.py`.
+Run `taskset -c 4-7 vrun bench --markdown` or `python3 test_vroot.py` to reproduce on your own device.
 
-**Single-Device Testbed:** `CPH2631` (Android 16, Snapdragon `bengal` + Adreno 610, pinned to `cpu4-7@2.40GHz`, Kernel `5.15.197`, 7.4 GiB RAM).  
-**Methodology:** Identical freestanding static ARM64 Linux ELF executed natively on Termux, inside `vroot v3.0` (Binary Rewriting + OverlayFS), and inside `vroot --no-rewrite` (`SIGSYS` + OverlayFS).
+**Single-Device Testbed:** `CPH2631` (Android 16, Snapdragon `bengal` + Adreno 610, `cpu0-3@1.90GHz` + `cpu4-7@2.40GHz`, Kernel `5.15.197`, 7.4 GiB RAM).  
+**Methodology:** Same-session **5 runs** executing an identical freestanding static ARM64 ELF (`50k` iterations for `getuid`/`getpid`, `5k` iterations for `newfstatat`/`pipe` against `/etc/hostname`) across Native Termux, `vroot v3.0` (Rewritten + OverlayFS), `vroot --no-rewrite` (`SIGSYS` + OverlayFS), and Termux `proot 5.1.107.102` (`proot -0`), tested both **pinned to big cores (`taskset -c 4-7`)** and **unpinned**. Values show **median `[min–max]`**.
 
-| Benchmark | Native Termux | `vroot v3.0` (Rewritten) | `vroot --no-rewrite` (`SIGSYS`) | Notes |
-|---|---:|---:|---:|---|
-| **`getuid()`** | `422 ns` | **`108 ns`** | `13,162 ns` | **Answered purely in userspace without a kernel syscall** (`121.9×` faster than `SIGSYS`; not directly comparable to a kernel `getuid()` syscall) |
-| **`getpid()`** | `392 ns` | **`634 ns`** | `13,570 ns` | Real host `getpid()` + PID 1 remap (`1.62×` native, `21.4×` faster than `SIGSYS`) |
-| **`newfstatat` (OverlayFS)** | `5,306 ns` | **`5,962 ns`** | `19,428 ns` | Real host `newfstatat` + cached OverlayFS resolution (`1.12×` native; `3.26×` faster than `SIGSYS`; `~42×` faster than Termux PRoot `250.6 µs` measured on the same device) |
-| **`pipe r+w` (hot-path)** | `2,266 ns` | **`2,811 ns`** | `2,730 ns` | Native pass-through (`1.24×` native) |
+### Pinned Big Cores (`taskset -c 4-7` @ 2.40 GHz — 5 Runs)
 
-### Why OverlayFS `newfstatat` Latencies Changed Across Versions
-- **`v1.2–v1.4` (`~62–91 µs`)**: `SIGSYS` trap (`~10–13 µs`) + per-path-component `lstat()`/`readlinkat()` + `.wh.*` whiteout checks (~8–14 host syscalls per `stat`).
-- **`v2.0` (`~15–19 µs`)**: Added `MAP_SHARED` `<upper>/.wh..wh..shm` generation counter + 64-slot path cache, collapsing repeated lookups to `SIGSYS` (`~10–13 µs`) + `1` host `stat` (`~5 µs`).
-- **`v3.0` (`~5.96 µs`)**: Added ARM64 `svc #0` binary rewriting, removing the `~10–13 µs` `SIGSYS` kernel signal-frame round-trip and leaving `~0.6 µs` userspace dispatch + `~5.3 µs` real host `newfstatat`.
+| Syscall | Native Termux | `vroot v3.0` (Rewritten) | `vroot --no-rewrite` (`SIGSYS`) | Termux PRoot (`ptrace -0`) | Notes |
+|---|---:|---:|---:|---:|---|
+| **`getuid()`** | `513 ns` `[504–521]` | **`143 ns`** `[141–146]` | `13,427 ns` `[13,060–17,151]` | `292.4 µs` `[223.0–321.8]` | Answered in userspace without a kernel syscall (`93.9×` faster than `SIGSYS`; not comparable to a kernel `getuid()`) |
+| **`getpid()`** | `519 ns` `[513–521]` | **`841 ns`** `[827–867]` | `15,465 ns` `[13,911–21,651]` | `658 ns` `[651–740]` | Real host `getpid()` + PID 1 remap (`1.62×` native, `18.4×` faster than `SIGSYS`; PRoot does not virtualize PID 1) |
+| **`newfstatat`** | `6.86 µs` `[6.61–6.99]` | **`7.79 µs`** `[7.70–7.92]` | `19.57 µs` `[19.11–30.63]` | `384.1 µs` `[367.2–402.6]` | Real host `newfstatat` + cached OverlayFS (`1.13×` native, `2.51×` faster than `SIGSYS`, `49.3×` faster than PRoot on `cpu4-7`) |
+| **`pipe r+w`** | `2.96 µs` `[2.92–2.99]` | **`3.72 µs`** `[3.71–3.79]` | `2.79 µs` `[2.73–3.63]` | `3.69 µs` `[3.21–3.72]` | Native pass-through (`1.26×` native under rewriter) |
+
+### Why Earlier Single-Run PRoot Figures Varied (`250.6 µs` vs `384.1 µs` vs `759.5 µs`)
+
+Running the same 5-run harness **unpinned** on the same phone immediately demonstrates why external `ptrace` benchmarks vary widely without core pinning:
+
+| Runner (`newfstatat`, 5-run median `[min–max]`) | Pinned `cpu4-7` (2.40 GHz) | Unpinned (Default Android Scheduler) | Unpinned Slowdown |
+|---|---:|---:|---:|
+| Native Termux | `6.86 µs` `[6.61–6.99]` | `8.76 µs` `[8.54–8.91]` | `1.28×` |
+| `vroot v3.0` (Rewritten + OverlayFS) | `7.79 µs` `[7.70–7.92]` | `9.69 µs` `[9.61–9.78]` | `1.24×` |
+| `vroot --no-rewrite` (`SIGSYS` + OverlayFS) | `19.57 µs` `[19.11–30.63]` | `25.22 µs` `[25.21–27.16]` | `1.29×` |
+| **Termux PRoot (`ptrace`)** | **`384.1 µs`** `[367.2–402.6]` | **`673.6 µs`** `[600.3–691.0]` | **`1.75×` (+`290 µs` variance)** |
+
+Cross-process `ptrace` context switches bounce both tracer and tracee across big (`2.40 GHz`) and LITTLE (`1.90 GHz`) cores, whereas `vroot` executes in-process. Combined with differences in thermal/DVFS state and target path/bind counts across earlier single runs (`/etc/passwd` `250.6 µs` pinned vs unpinned `759.5 µs`), earlier single-run ratios (such as `8.3×` or `16.75×`) are replaced here by controlled 5-run medians and ranges.
+
+### Why `vroot` `newfstatat` Dropped Across Versions
+- **`v1.2–v1.4` (`~62–91 µs`)**: `SIGSYS` trap (`~13–20 µs`) + per-component `lstat()`/`readlinkat()` + `.wh.*` whiteout checks (~8–14 host syscalls per `stat`).
+- **`v2.0` (`~15–20 µs`)**: Added `MAP_SHARED` `<upper>/.wh..wh..shm` generation counter + 64-slot path cache, collapsing repeated lookups to `SIGSYS` + `1` host `stat`.
+- **`v3.0` (`~6–8 µs` pinned, `7.79 µs` median)**: Added ARM64 `svc #0` binary rewriting, removing the `SIGSYS` signal round-trip and leaving `~0.9 µs` userspace dispatch + `~6.86 µs` real host `newfstatat`.
 
 ---
 
@@ -106,22 +137,22 @@ Every number below is reproducible locally via `taskset -c 4-7 vrun bench --mark
 ## CLI Cheat Sheet
 
 ```bash
-# Container lifecycle, hardening, GPU & resource control
+# Stable container lifecycle, hardening & resource control
 vrun pull postgres:16-alpine
-vrun run -d --sandbox --name web -p 8080:80 --cores 0-3 --restart always --mem 128 nginx:alpine
-vrun run --gpu --name gpu-job nginx:alpine /bin/sh -c 'ls -l /dev/kgsl-3d0 /run/vgpu.sock'
+vrun run -d --sandbox --no-rewrite --name web -p 8080:80 --cores 0-3 --restart always --mem 128 nginx:alpine
 vrun ps && vrun top && vrun exec web ps -o pid,ppid,comm
-
-# Experimental rootless live checkpoint & restore (single-threaded)
-vrun checkpoint web web-ckpt-1 [--leave-running]
-vrun checkpoints
-vrun restore web-ckpt-1 --name web-clone -d
 
 # Snapshots, clone, commit, Compose, Swarm, tracing & benchmark
 vrun snapshot create web before-change && vrun clone web web-staging -s && vrun commit web my-nginx:v1
 vrun daemon & && vrun compose -f docker-compose.yml up -d
 vrun strace nginx:alpine /bin/sh -c 'cat /etc/hosts >/dev/null'
 vrun doctor && vrun bench --markdown
+
+# Experimental v3.0 features (live Mini-CRIU & Adreno --gpu)
+vrun checkpoint web web-ckpt-1 [--leave-running]
+vrun checkpoints
+vrun restore web-ckpt-1 --name web-clone -d
+vrun run --gpu --name gpu-job nginx:alpine /bin/sh -c 'ls -l /dev/kgsl-3d0 /run/vgpu.sock'
 ```
 
 ---
@@ -131,7 +162,7 @@ vrun doctor && vrun bench --markdown
 - **Single-Device Verification**: Tested only on Android 16 (`CPH2631`, Snapdragon `bengal` + Adreno 610, Linux `5.15.197`, Termux). Expected to run on other ARM64 Android/Linux kernels supporting `SECCOMP_MODE_FILTER` (`SECCOMP_FILTER_FLAG_NEW_LISTENER` + `ADDFD` for `--sandbox`; Qualcomm `/dev/kgsl-3d0` + Turnip for `--gpu`), but untested elsewhere yet.
 - **Experimental Binary Rewriting (`src/rewriter.c`)**:
   - May not intercept `svc #0` emitted dynamically by **self-modifying code or runtime JITs** that write into already-executable pages without a fresh `mmap`/`mprotect(PROT_EXEC)` (those instructions still fall back transparently to `SECCOMP_RET_TRAP` `SIGSYS`).
-  - Binaries that verify cryptographic checksums of their own `.text` pages will observe modified bytes; pass **`--no-rewrite`** to disable binary rewriting cleanly.
+  - Binaries that verify cryptographic checksums of their own `.text` pages will observe modified bytes; pass **`--no-rewrite`** (`vrun run --no-rewrite ...`) to disable binary rewriting cleanly.
 - **Security & TOCTOU Boundaries**:
   - Default Fast Mode is NOT a sandbox.
   - `--sandbox` is best-effort hardening, not a formally audited security boundary; `CONTINUE`-based syscalls (`execve`, `chdir`, `statx`, `readlinkat`, `connect`, `bind`) remain vulnerable to multithreaded memory-modification TOCTOU races (see [SECURITY.md](SECURITY.md)).

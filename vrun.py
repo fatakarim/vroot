@@ -394,6 +394,7 @@ def cmd_start(args):
         detach=True,
         debug=False,
         trace=False,
+        no_rewrite=bool(st.get("no_rewrite", False)),
         cores=st.get("cores"),
         restart=st.get("restart") or "no",
         mem=st.get("mem_limit_mb") or 0,
@@ -638,6 +639,8 @@ def cmd_exec(args):
         vroot_cmd.append("--no-net")
     if getattr(args, "gpu", False):
         vroot_cmd.append("--gpu")
+    if getattr(args, "no_rewrite", False) or st.get("no_rewrite", False):
+        vroot_cmd.append("--no-rewrite")
     for pm in st.get("ports") or []:
         if ":" in pm:
             hp, gp = pm.split(":", 1)
@@ -1681,6 +1684,8 @@ def cmd_run(args):
         vroot_cmd.append("--no-net")
     if getattr(args, "gpu", False):
         vroot_cmd.append("--gpu")
+    if getattr(args, "no_rewrite", False) or st.get("no_rewrite", False):
+        vroot_cmd.append("--no-rewrite")
     for pm in args.publish or []:
         if ":" in pm:
             hp, gp = pm.split(":", 1)
@@ -1813,6 +1818,7 @@ def cmd_run(args):
             "stopped_by_user": False,
             "cmd": cmd_parts,
             "ckpt_ctl": str(ckpt_ctl),
+            "no_rewrite": bool(getattr(args, "no_rewrite", False)),
             "started_at": time.time(),
         }
         (cdir / "state.json").write_text(json.dumps(state, indent=2))
@@ -1988,6 +1994,8 @@ def cmd_restore(args):
         vroot_cmd.append("--no-net")
     if getattr(args, "gpu", False):
         vroot_cmd.append("--gpu")
+    if getattr(args, "no_rewrite", False) or st.get("no_rewrite", False):
+        vroot_cmd.append("--no-rewrite")
     if getattr(args, "debug", False):
         vroot_cmd.append("--debug")
     ports = args.publish if args.publish is not None else (orig_st.get("ports") or [])
@@ -2132,6 +2140,7 @@ def main():
     sp_exec.add_argument("--workdir", help="Override working directory")
     sp_exec.add_argument("--debug", action="store_true")
     sp_exec.add_argument("--trace", action="store_true", help="Enable non-root syscall trace")
+    sp_exec.add_argument("--no-rewrite", action="store_true", help="Disable experimental Zero-SIGSYS binary rewriting (use stable SIGSYS mode)")
     sp_exec.add_argument("name")
     sp_exec.add_argument("cmd", nargs=argparse.REMAINDER)
 
@@ -2207,6 +2216,7 @@ def main():
     sp_run.add_argument("--trace", action="store_true", help="Trace trapped syscalls to stderr")
     sp_run.add_argument("--sandbox", action="store_true", help="Out-of-process SECCOMP_RET_USER_NOTIF security supervisor (blocks in-process bypass!)")
     sp_run.add_argument("--no-net", action="store_true", help="Air-gap container (blocks AF_INET/AF_INET6 sockets in kernel BPF; implies --sandbox)")
+    sp_run.add_argument("--no-rewrite", action="store_true", help="Disable experimental Zero-SIGSYS binary rewriting (run in stable SIGSYS-only mode)")
     sp_run.add_argument("image")
     sp_run.add_argument("cmd", nargs=argparse.REMAINDER)
 

@@ -2,14 +2,14 @@
 
 All notable changes to `vroot` / `vrun` are documented in this file.
 
-## [3.0.0] - 2026-11-28
+## [3.0.0-experimental] - 2026-11-28 (Pre-release)
 ### Added
 - **Zero-SIGSYS ARM64 Dynamic Binary Syscall Rewriting (`src/rewriter.c`, `src/trampoline.S`)**:
   - Scans loaded `SHF_EXECINSTR` ELF sections and dynamically mapped `PROT_EXEC` shared libraries (`mmap`/`mprotect` hooks clamped to `fstat(fd).st_size` with ELF `PT_LOAD` `PF_X` parsing to prevent `SIGBUS`), rewriting `svc #0` (`0xd4000001`) in-place into PC-relative `b stub_i` branches into ±128 MB near trampoline islands.
   - Per-site 32-byte stubs with **128-byte red-zone skip** (`stp x16, x17, [sp, #-144]!`), lock-free 64 KB stack pool (`ldaxrb`/`stlxrb` with `PROT_NONE` guard pages), `-ffixed-x28` (protecting Go's `g` register), and static `MOVZ X8, #imm` elision for zero-overhead native syscalls.
   - Preserves 100% of `x1..x30`, `sp`, `NZCV`, NEON `q0..q31`, and 32-byte Go red-zone `[sp-32..sp-1]` (`['0','0','0']` canary).
-  - Pinned 2.40 GHz big-core benchmarks: **`getuid()` = `108 ns`** (answered in userspace without a kernel syscall; `121.9×` faster than `SIGSYS`), **`getpid()` = `634 ns`** (`21.4×` faster than `SIGSYS`), and **OverlayFS `newfstatat` = `5.96 µs`** (`1.12×` native, `3.26×` faster than `SIGSYS`, `~42×` faster than Termux PRoot!).
-  - Added `--no-rewrite` flag for apples-to-apples Zero-SIGSYS vs `SIGSYS` comparison in `vrun bench`.
+  - Controlled 5-run pinned `cpu4-7@2.40GHz` medians (`[min–max]`): **`getuid()` = `143 ns`** `[141–146]` (answered in userspace without a kernel syscall; `93.9×` faster than `SIGSYS`), **`getpid()` = `841 ns`** `[827–867]` (`18.4×` faster than `SIGSYS`), and **OverlayFS `newfstatat` = `7.79 µs`** `[7.70–7.92]` (`1.13×` native, `2.51×` faster than `SIGSYS`, `49.3×` faster than pinned PRoot `384.1 µs` `[367.2–402.6]`).
+  - Added `--no-rewrite` flag to both `vroot` and `vrun run`/`exec` (for stable `SIGSYS`-only mode and apples-to-apples comparisons in `vrun bench`).
 - **Rootless Live Process Checkpoint & Restore (`Mini-CRIU` in `src/checkpoint.c`, `vrun checkpoint` / `vrun restore` / `vrun checkpoints`)**:
   - Cooperative in-process freeze via `VROOT_CKPT_SIG (63)` requiring zero root, zero `CAP_SYS_ADMIN`, and zero kernel `CONFIG_CHECKPOINT_RESTORE`.
   - Captures & restores full ARM64 CPU state (`x0..x30`, `sp`, `pc`, `pstate`, `TPIDR_EL0` TLS, 32 NEON registers `v0..v31`, `fpsr`, `fpcr`), all guest VMAs (with interval subtraction against `vma_merge()`), Zero-SIGSYS trampoline islands (automatically re-binding `+8` bridge pointers to the new process), open FDs with exact `lseek()` cursors & flags, `cwd`, and OverlayFS `upper/`.
