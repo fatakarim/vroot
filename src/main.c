@@ -331,6 +331,9 @@ int main(int argc, char **argv) {
     vroot_snapshot_host_vmas();
 
     if (enable_sandbox) {
+        if (enable_gpu) {
+            fprintf(stderr, "[vroot warning] --gpu exposes /dev/kgsl-3d0 kernel GPU driver IOCTLs to guest code, significantly weakening --sandbox isolation!\n");
+        }
         if (enter_sandbox_supervisor(no_net) != 0) {
             fprintf(stderr, "vroot: failed to start --sandbox supervisor\n");
             return 1;

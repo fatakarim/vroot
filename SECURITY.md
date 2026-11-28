@@ -1,43 +1,55 @@
 # Security Policy & Threat Model (`v3.0`)
 
-`vroot` provides **two explicit execution modes** with distinct security boundaries. Choose the mode that matches your workload's threat model.
+`vroot` provides two execution modes with distinct trust boundaries. Because non-root Android does not grant Linux user/mount/network namespaces or cgroups v2, **neither mode should be treated as a formally audited, VM-grade sandbox for hostile untrusted binaries.**
 
 ---
 
 ## Mode 1: Default Fast Mode (`vrun run ...`)
 
-- **Architecture**: In-process **Zero-SIGSYS ARM64 Dynamic Binary Rewriter** (`src/rewriter.c`) + `SECCOMP_RET_TRAP` safety-net virtual kernel sharing an address space with the guest process.
-- **Security Boundary**: **NOT a security sandbox for untrusted code.** Because `vroot` and guest code share one address space, a malicious guest can inspect `/proc/self/maps`, locate `[real_svc_start..real_svc_end]` in `src/trampoline.S`, and bypass the in-process filter.
-- **Intended Use**: Trusted local developer workloads (`postgres`, `redis`, `nginx`, `traefik`, Dockerfile builds) where maximum speed (`108 ns` `getuid`, `~6 µs` OverlayFS `stat`) is desired.
+- **Architecture**: In-process ARM64 `svc #0` binary rewriter (`src/rewriter.c`) + `SECCOMP_RET_TRAP` virtual kernel sharing an address space with the guest process.
+- **Security Boundary**: **NOT a security sandbox.** Because `vroot` and guest code share one address space, a malicious guest can locate `[real_svc_start..real_svc_end]` in `src/trampoline.S` or corrupt in-process `vroot` state to bypass virtualization.
+- **Intended Use**: Trusted local developer workloads (`postgres`, `redis`, `nginx`, `traefik`, Dockerfile builds).
 
 ---
 
-## Mode 2: Hardened Out-of-Process Sandbox (`vrun run --sandbox` / `--no-net`)
+## Mode 2: Out-of-Process Hardened Mode (`vrun run --sandbox` / `--no-net`)
 
-- **Architecture**: Forks an **isolated Out-of-Process Supervisor** (`src/sandbox.c`, separate OS address space untouchable by the guest) and installs a **kernel-enforced outer `SECCOMP_RET_USER_NOTIF` filter with ZERO IP-range bypass**. Zero-SIGSYS rewriting remains orthogonal and safe because every real host syscall still goes through `real_svc6()`, which is intercepted by the outer kernel `USER_NOTIF` filter.
-- **What `--sandbox` Genuinely Enforces in the Linux Kernel**:
-  1. **Eliminates In-Process Seccomp Bypass**: Even if a malicious guest finds and jumps directly to `real_svc6` in `src/trampoline.S` (or tampers with trampoline islands / in-process `vroot` globals), the outer `SECCOMP_RET_USER_NOTIF` filter traps the syscall in the kernel and routes it to the separate Supervisor process.
-  2. **Zero-TOCTOU Filesystem Boundary**: For `openat`, the Supervisor canonicalizes paths (`realpath()`), verifies they reside strictly within allowed roots (`upper/`, writable binds, or read-only `rootfs`), opens the file itself, and injects the FD atomically via `SECCOMP_IOCTL_NOTIF_ADDFD`. For `unlinkat`, `mkdirat`, `symlinkat`, `linkat`, `renameat`, `renameat2`, `truncate`, and `fchmodat`, the Supervisor executes the operation directly on the canonical path — preventing read-only base image tampering, symlink escapes, and path-buffer TOCTOU races.
-  3. **Opt-In Hardware GPU Gate (`--gpu`)**: Hardware GPU device `/dev/kgsl-3d0` is **DENIED (`-EACCES`) by default** in both Fast Mode and `--sandbox`. Only containers explicitly launched with `--gpu` are authorized to open `/dev/kgsl-3d0` or connect to the bind-mounted `/run/vgpu.sock` compute bridge.
-  4. **Host Process & Execution Isolation**: Blocks `kill`/`tgkill` to foreign host PIDs (`-EPERM`), blocks `execve`/`execveat` of host binaries outside the container, blocks `chdir`/`statx`/`readlinkat` host enumeration, and hard-denies `ptrace`, `process_vm_readv/writev`, `bpf`, `userfaultfd`, `openat2`, `kexec_load`, and module syscalls directly in kernel BPF.
-  5. **AF_UNIX Socket Firewall**: Blocks `connect`/`bind` to host Unix sockets outside explicitly mounted binds or container `vr-*.sock` paths.
-  6. **Optional Kernel Air-Gap (`--no-net`)**: Hard-blocks `socket(AF_INET)` and `socket(AF_INET6)` in kernel BPF (`-EACCES`), cutting off all TCP/UDP networking.
-  7. **Sandboxed Mini-CRIU Restore (`vrun restore --sandbox`)**: Checkpoint images are pre-opened before entering the sandbox supervisor so resurrected containers immediately run under full out-of-process supervision.
+- **Status**: **Best-effort defense-in-depth hardening — NOT formally audited and NOT guaranteed immune to sandbox escape.**
+- **Architecture**: Forks a separate Supervisor OS process (`src/sandbox.c`, separate address space) and installs an outer kernel `SECCOMP_RET_USER_NOTIF` filter with **zero IP-range bypass**. Even if guest code jumps directly to `real_svc6` or tampers with trampoline islands, the outer kernel filter intercepts the host syscall.
 
-### Honest Remaining Limits of `--sandbox` (Non-Root Android)
+### Exact TOCTOU & Enforcement Breakdown (`seccomp_unotify(2)`)
 
-Even with `--sandbox`, non-root Android does not grant Linux kernel namespaces (`CLONE_NEWNET`, `CLONE_NEWUSER`) or cgroups v2:
-- **Shared Loopback Network (unless `--no-net` is used)**: Without `--no-net`, TCP/UDP traffic shares the host network stack (meaning a guest could still attempt TCP connections to localhost host services listening on `127.0.0.1`). Use `--no-net` for offline/air-gapped isolation.
-- **No Kernel Hard-OOM Cgroups**: Memory limits (`--mem`) are enforced asynchronously by the `vrootd` RSS watchdog (~1s polling), not synchronously by kernel cgroups v2.
-- **Shared Host Kernel**: Like all container runtimes (including Docker), a host Linux kernel vulnerability is outside the container threat model.
+Linux `seccomp_unotify(2)` warns that inspecting guest memory and replying with `SECCOMP_USER_NOTIF_FLAG_CONTINUE` is vulnerable to multithreaded Time-Of-Check-to-Time-Of-Use (TOCTOU) races, where a sibling thread mutates a path/sockaddr buffer after validation and before kernel execution. `src/sandbox.c` splits syscalls into two categories:
+
+1. **Supervisor-Executed / `ADDFD` Syscalls (Path-Buffer TOCTOU Closed)**:
+   - `openat`: Supervisor copies the path into its own memory, canonicalizes via `realpath()`, checks allowed roots (`upper/`, writable binds, read-only `rootfs`), opens the file itself, and injects the FD atomically via `SECCOMP_IOCTL_NOTIF_ADDFD`.
+   - `unlinkat`, `mkdirat`, `symlinkat`, `linkat`, `renameat`, `renameat2`, `truncate`, `fchmodat`: Supervisor executes the operation directly on the canonicalized host path inside its own memory rather than returning `CONTINUE`.
+   - Hard-denied directly in kernel BPF (zero userspace race): `ptrace`, `process_vm_readv`, `process_vm_writev`, `bpf`, `userfaultfd`, `openat2`, `kexec_load`, `init_module`, `finit_module`, and (under `--no-net`) `socket(AF_INET)` / `socket(AF_INET6)`.
+
+2. **`SECCOMP_USER_NOTIF_FLAG_CONTINUE` Syscalls (Known Multithread TOCTOU Residual Risk)**:
+   - `execve`, `execveat`, `chdir`, `statx`, `readlinkat`, `statfs`, `connect`, `bind`, and `/proc/self/*` `openat` currently validate guest memory via `process_vm_readv()` and reply with `SECCOMP_USER_NOTIF_FLAG_CONTINUE`.
+   - A sophisticated multithreaded malicious guest **could attempt to race-modify these buffers in memory** between supervisor validation and kernel execution.
+
+### Hardware GPU Warning (`--gpu`)
+
+- By default, `/dev/kgsl-3d0` is **denied (`-EACCES`)** in both Fast Mode and `--sandbox`.
+- Passing **`--gpu` explicitly weakens `--sandbox` isolation**: granting direct `O_RDWR` access to `/dev/kgsl-3d0` exposes the entire Qualcomm KGSL kernel GPU driver IOCTL attack surface directly to guest code (and prints a warning to `stderr` when combined with `--sandbox`). Do **not** pass `--gpu` to untrusted workloads.
+
+### Other Non-Root Android Limitations
+
+- **Shared Host Network Stack (unless `--no-net` is used)**: Without `--no-net`, TCP/UDP traffic shares the Android host loopback/network stack.
+- **No Synchronous Kernel Cgroups**: `--mem` is enforced asynchronously via `vrootd` RSS polling (~1s), not synchronously by kernel cgroups v2.
+- **Shared Host Kernel**: Host kernel vulnerabilities are outside the container threat model.
 
 ---
 
-## Reporting Vulnerabilities & Bugs
+## Regression Testing vs Security Guarantees
 
-We take sandbox escapes in `--sandbox` / `--no-net` mode, OverlayFS writes leaking to read-only base images, and multithread `SIGSYS` races seriously!
+The 10-vector Red-Team test in `test_vroot.py` is a **self-authored regression suite** used to prevent accidental regressions in `src/sandbox.c`. Passing those 10 tests does **not** prove the absence of undiscovered bypasses or TOCTOU bugs.
 
-When reporting an issue, please include:
+## Reporting Vulnerabilities
+
+Reports of `--sandbox` escapes, OverlayFS leaks to read-only base images, or memory-safety bugs are very welcome. Please include:
 1. Output of `vrun doctor`
 2. Output of `vrun bench --markdown`
-3. Minimal reproduction or `vrun strace` log (and whether `--sandbox` / `--no-net` was enabled).
+3. Minimal reproduction or `vrun strace` log (and exact flags used).
