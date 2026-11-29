@@ -9,7 +9,6 @@ Tests:
      vrootd --restart always & --mem OOM watchdog, vrun doctor)
   5. Production Multi-Libc & Go Stack (Traefik v3.2 Go multithread + Postgres 16 + Redis + Nginx docker-compose)
 """
-import hashlib
 import json
 import os
 import shutil
@@ -562,6 +561,8 @@ def main():
             tf_sbx = run_cmd([str(VROOT_BIN), "--sandbox", "--pid1", "--upper", str(up_tf), str(TRAEFIK_RF), "/usr/local/bin/traefik", "version"])
             assert "Version:" in tf_sbx.stdout, tf_sbx.stdout
             print(f"  PASS: Traefik Go runtime ({ver_line}) passed in BOTH Fast Mode and --sandbox!")
+        else:
+            print("  SKIP: traefik:v3.2 image not pulled (run `vrun pull traefik:v3.2`).")
 
         # --- TEST 6: Virtual /proc PID Namespace (vproc) + Cross-Process OverlayFS Coherence ---
         print("\n[7/11] Verifying Virtual /proc PID Namespace (vproc) & Cross-Process OverlayFS Coherence...")
@@ -751,7 +752,7 @@ __asm__(".global _start\n_start:\n  mov x0, sp\n  bl _start_c\n");
             ], timeout=90)
             sbx_mt_m = json.loads(sbx_mt.stdout.strip())
             assert sbx_mt_m["errors"] == 0, f"Sandboxed MT torture failed: {sbx_mt_m}"
-            print(f"  PASS: All 15 Red-Team escape vectors BLOCKED (incl. real_svc6 jump, AF_UNIX & --no-net airgap)!")
+            print("  PASS: All 15 Red-Team escape vectors BLOCKED (incl. real_svc6 jump, AF_UNIX & --no-net airgap)!")
             print(f"  PASS: Sandboxed 8-thread + 500Hz SIGALRM torture: 0 errors, {sbx_mt_m['ops']} ops in {sbx_mt_m['elapsed_ms']} ms!")
         finally:
             hsrv.close()
@@ -827,8 +828,8 @@ void _start(void) {
                     break
                 time.sleep(0.08)
             ck_out = run_cmd([sys.executable, str(VRUN_PY), "checkpoint", "vt-ckpt-src", "vt-ckpt-img"]).stdout.strip()
-            r1_out = run_cmd([sys.executable, str(VRUN_PY), "restore", "vt-ckpt-img", "--name", "vt-ckpt-r1", "-d"]).stdout.strip()
-            r2_out = run_cmd([sys.executable, str(VRUN_PY), "restore", "vt-ckpt-img", "--name", "vt-ckpt-r2", "-d", "--sandbox"]).stdout.strip()
+            run_cmd([sys.executable, str(VRUN_PY), "restore", "vt-ckpt-img", "--name", "vt-ckpt-r1", "-d"])
+            run_cmd([sys.executable, str(VRUN_PY), "restore", "vt-ckpt-img", "--name", "vt-ckpt-r2", "-d", "--sandbox"])
             time.sleep(0.8)
             lg1 = run_cmd([sys.executable, str(VRUN_PY), "logs", "vt-ckpt-r1"]).stdout.strip().splitlines()
             lg2 = run_cmd([sys.executable, str(VRUN_PY), "logs", "vt-ckpt-r2"]).stdout.strip().splitlines()
@@ -859,7 +860,7 @@ void _start(void) {
             vk_r = run_cmd([str(vgpud_bin), "--self-test"], timeout=30)
             assert "SAXPY_1M: rc=0 ok=1" in vk_r.stdout and "SGEMM_512: rc=0 ok=1" in vk_r.stdout, vk_r.stdout + vk_r.stderr
             sg_line = [ln for ln in vk_r.stdout.splitlines() if "SGEMM_512:" in ln][0]
-            print(f"  PASS: /dev/kgsl-3d0 blocked by default, authorized under --gpu --sandbox!")
+            print("  PASS: /dev/kgsl-3d0 blocked by default, authorized under --gpu --sandbox!")
             print(f"  PASS: Adreno Vulkan 1.3 Compute verified ({sg_line})!")
         else:
             print("  SKIP: /dev/kgsl-3d0 or vgpud not available on this device.")

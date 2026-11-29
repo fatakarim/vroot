@@ -1,0 +1,77 @@
+# vroot Architecture & Design Notes
+
+This document explains *why* `vroot` is built the way it is. Everything here is grounded in the source under `src/`. Claims about security are deliberately conservative; read [SECURITY.md](../SECURITY.md) alongside this file.
+
+## 0. The Problem
+
+Non-root Android gives an app no user/mount/PID namespaces, no `chroot`, no cgroups v2, and no `ptrace` of arbitrary processes beyond its own children. PRoot works around this with `ptrace`, paying a cross-process context switch on *every* syscall. `vroot` instead loads the guest ELF **inside its own process** and virtualizes syscalls in-process.
+
+```text
+vrun (Python) ──▶ vroot (C, in-process ELF loader + virtual kernel) ──▶ guest ARM64 ELF
+                        │
+                        ├── inner seccomp-BPF: SECCOMP_RET_TRAP (SIGSYS) safety net
+                        └── optional outer seccomp-BPF: SECCOMP_RET_USER_NOTIF (--sandbox)
+                                 └── separate supervisor process (src/sandbox.c)
+```
+
+## 1. Syscall Interception: SIGSYS vs Binary Rewriting
+
+**Baseline (`--no-rewrite`, stable):** an inner seccomp filter returns `SECCOMP_RET_TRAP` for guest syscalls. The kernel delivers `SIGSYS`; `vroot_sigsys_handler()` (`src/vkernel.c`) emulates the syscall. This costs a kernel signal round-trip (~13–25 µs measured on the reference phone) and the handler must be **freestanding** (no libc, no `errno`) because it can interrupt arbitrary guest code.
+
+**Experimental rewriter (`src/rewriter.c`, `src/trampoline.S`):** at load time, executable sections and later `PROT_EXEC` mappings are scanned for the AArch64 `svc #0` encoding (`0xD4000001`). Each hit is overwritten in place with a PC-relative `b stub_i` into a nearby trampoline *island* (branch range is ±128 MB; the code keeps a ±112 MB safety margin).
+
+Key design points (see `src/trampoline.S`):
+
+- **32-byte per-site stub.** It saves `x16/x17` with `stp x16, x17, [sp, #-144]!`. The 144-byte drop deliberately skips the **128-byte AArch64 red zone**, because Go's `runtime.clone` keeps live data below `sp`.
+- **Fast fallback.** The shared bridge (`vroot_rewriter_bridge`) indexes a 512-entry `g_syscall_class` table by syscall number. Syscalls not marked as virtualized (and `mmap`/`mprotect` without `PROT_EXEC`) jump straight back to a real `svc #0` placed *outside* `real_svc_start..real_svc_end`, so the inner BPF still sees them as guest syscalls.
+- **Private vkernel stacks.** Virtualized syscalls pivot onto one of 64 × 64 KB slots claimed lock-free with `ldaxrb/stlxrb`, so the C dispatcher never runs on a (possibly tiny) goroutine stack. Slots are released with `stlrb` *after* switching back to the guest `sp`.
+- **State preservation.** The bridge saves/restores `x0–x9, x18–x23, x29, x30`, `NZCV`, and NEON `q0–q7, q16–q31`. The test suite (`[9/11]`) checks `x1–x30`, `NZCV`, `q0–q31`, and the red zone bit-exactly across the rewritten call.
+- **`-ffixed-x28`.** `vroot` is compiled so C code never clobbers `x28`, which Go uses for its `g` register.
+- **Deliberate fallbacks.** `clone`, `clone3`, `execve`, `execveat`, `rt_sigreturn`, `rt_sigaction`, `rt_sigprocmask`, `getdents64` and SysV shm calls stay on the SIGSYS path, which keeps their `sp`/`ucontext` semantics untouched.
+- **Guard pages.** The stack arena is bracketed by `PROT_NONE` pages so Linux `vma_merge()` can never fuse a guest stack/heap into it (this matters for checkpointing, §3).
+
+**Known limits.** Self-modifying code and JITs that write `svc #0` into already-executable pages are not patched (they transparently use SIGSYS). Programs that checksum their own `.text` see the rewritten bytes; use `--no-rewrite`.
+
+**What the benchmark numbers mean.** `getuid()` is answered entirely in userspace, so its ~143 ns figure is *not* a claim that `vroot` beats the kernel. The fairer comparison is `newfstatat` (real host syscall + overlay lookup): ~1.13× native on the reference phone.
+
+## 2. Userspace OverlayFS (`src/overlayfs.c`)
+
+Copy-on-write layering without kernel overlayfs: read-only image `rootfs/` plus a per-container `upper/`. Features include copy-up, `.wh.*` whiteouts, opaque directories, and a merged `getdents64`.
+
+Cross-process coherence (e.g. `vrun exec` into a running container) uses a `MAP_SHARED` generation counter file in `upper/` plus a 64-slot path cache: a writer bumps the counter, readers invalidate their cache when it changes. This is what collapsed `newfstatat` from tens of µs to a single host `stat` in v2.0.
+
+## 3. Rootless Checkpoint/Restore ("Mini-CRIU", `src/checkpoint.c`, experimental)
+
+Real CRIU needs `CAP_SYS_ADMIN`/`CONFIG_CHECKPOINT_RESTORE`. `vroot` can instead cooperate with itself because it owns the guest's address space:
+
+1. **Freeze:** a control path signals the guest with `VROOT_CKPT_SIG` (63); the handler captures `ucontext` (GPRs, `sp`, `pc`, `pstate`, `TPIDR_EL0`, FP/NEON state) and dumps guest VMAs, open regular/dir/chrdev FDs with their `lseek` offsets, `cwd`, and virtual IDs.
+2. **VMA hygiene:** vroot's own mappings (e.g. the stack arena) can be merged by the kernel with neighbouring guest VMAs; the dumper subtracts vroot-owned intervals so only guest memory is saved.
+3. **Integrity (format v2):** a whole-image reflected CRC-32 (poly `0xEDB88320`) is verified before any table or page is trusted. This catches truncation/corruption; it is *not* authentication against a malicious writer.
+4. **Restore:** a fresh `vroot` maps the VMAs, re-binds the rewriter island bridge pointers to the new process, then self-signals and returns through `rt_sigreturn` with the saved context.
+5. **Resume PC subtlety:** with `SA_RESTART`, the saved `pc` of an interrupted syscall can point at the `svc #0` itself or at its stub; `resolve_dump_pc()` decodes the branch target from both offsets.
+
+**Limits:** single-threaded guests only; no sockets, pipes, or pending kernel timers (a guest blocked in `nanosleep(30s)` resumes immediately).
+
+## 4. `--sandbox`: Out-of-Process `SECCOMP_RET_USER_NOTIF` (`src/sandbox.c`)
+
+In Fast Mode the guest shares an address space with the virtual kernel, so a malicious guest can bypass it — Fast Mode is **not** a sandbox. `--sandbox` forks a supervisor process (separate address space) and installs an outer kernel filter *before* the inner one, with no IP-range exemption:
+
+| Class | Mechanism | Race exposure |
+|---|---|---|
+| 39 hard-denied syscalls (`ptrace`, `io_uring_*`, `mount`-family, `unshare`, `pidfd_getfd`, …) | `SECCOMP_RET_ERRNO` in BPF | none |
+| `openat`, `unlinkat`, `mkdirat`, `symlinkat`, `linkat`, `renameat(2)`, `truncate`, `fchmodat` | supervisor canonicalizes the path from its own copy and performs the op (`openat` returns the fd via `SECCOMP_IOCTL_NOTIF_ADDFD`) | path-buffer TOCTOU closed |
+| `execve(at)`, `chdir`, `newfstatat`, `statx`, `faccessat(2)`, `readlinkat`, `statfs`, `utimensat`, `connect`, `bind`, `inotify_add_watch` | supervisor validates via `process_vm_readv`, then replies `CONTINUE` | **multithreaded TOCTOU remains** |
+
+`read_guest_str()` re-checks `SECCOMP_IOCTL_NOTIF_ID_VALID` to avoid PID-reuse confusion, but that does not close the `CONTINUE` race (see `seccomp_unotify(2)`). The 15-vector test in `test_vroot.py` is a regression suite, not an audit.
+
+## 5. Adreno GPU (`--gpu`, `src/vgpud.c`, experimental)
+
+`/dev/kgsl-3d0` is denied by default. `--gpu` allows it, which exposes the vendor KGSL ioctl surface to the guest and weakens `--sandbox`. `vgpud` is a standalone Turnip/Vulkan 1.3 compute server (SAXPY/SGEMM self-tests) reachable at `/run/vgpu.sock`.
+
+## 6. Supply Chain
+
+`vrun pull` recomputes the SHA-256 of every layer blob and rejects mismatches before extraction.
+
+## 7. Testing & CI
+
+`python3 test_vroot.py` runs 11 parts (microbench, 8-thread + 500 Hz `SIGALRM` torture, FS/IPC hardening, lifecycle, Go/Traefik, vproc, 15-vector sandbox regression, rewriter ABI canary, Mini-CRIU dual restore, GPU gate, compose stack). CI runs the build, a `pyflakes` gate, and the suite on `ubuntu-24.04-arm`; the GPU part self-skips without `/dev/kgsl-3d0`.

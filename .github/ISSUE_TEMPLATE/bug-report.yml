@@ -1,0 +1,29 @@
+name: Bug report
+description: Something broke
+labels: ["bug"]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Exact command and flags (e.g. --sandbox, --no-rewrite, --gpu)
+      render: bash
+    validations:
+      required: true
+  - type: textarea
+    id: env
+    attributes:
+      label: "`vrun doctor` output"
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: trace
+    attributes:
+      label: "`vrun strace` log (if relevant)"
+      render: text

@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security issue (sandbox escape)
+    url: https://github.com/fatakarim/vroot/blob/main/SECURITY.md
+    about: Please read SECURITY.md for what to include when reporting.

@@ -13,7 +13,6 @@ import json
 import os
 import platform
 import secrets
-import shlex
 import signal
 import socket
 import socketserver
@@ -546,7 +545,7 @@ def start_manager_daemon(args):
     }
     MANAGER_CFG.write_text(json.dumps(cfg, indent=2))
     print(f"[vswarm] Manager '{args.name}' listening on {args.host}:{args.port} (LAN: {adv_url})")
-    print(f"[vswarm] Join other Android phones on the same Wi-Fi with:")
+    print("[vswarm] Join other Android phones on the same Wi-Fi with:")
     print(f"    vrun swarm join {lan_ip}:{args.port} --token {token} --name phone-2")
     sys.stdout.flush()
 
@@ -880,7 +879,7 @@ def main():
                     if pid_alive(cfg.get("pid", 0)):
                         lan_ip = urllib.parse.urlparse(cfg["advertise_url"]).hostname
                         print(f"[vswarm] Manager '{cfg['name']}' UP in background (pid={cfg['pid']}, {cfg['advertise_url']})")
-                        print(f"[vswarm] Join command for other phones:")
+                        print("[vswarm] Join command for other phones:")
                         print(f"    vrun swarm join {lan_ip}:{cfg['port']} --token {cfg['token']} --name phone-2 -d")
                         return
                 time.sleep(0.1)

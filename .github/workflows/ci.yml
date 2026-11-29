@@ -2,14 +2,12 @@ name: CI
 
 # vroot — Rootless ARM64 container engine
 #
-# Job "build" is a hard gate: native aarch64 GitHub-hosted runner (free for
-# public repos), compiles with the exact Makefile flags and lints the Python CLI.
-#
-# Job "adversarial-suite" runs the full 11-part suite on a fresh non-Termux
-# Ubuntu ARM host. It is NON-BLOCKING (continue-on-error) on purpose: the suite
-# was developed against Termux and its non-Termux portability (paths, /proc
-# layout, kernel config) is still being proven. Flip continue-on-error to false
-# once the suite is green on the runner for a few consecutive builds.
+# Both jobs run on native aarch64 GitHub-hosted runners (ubuntu-24.04-arm):
+# - "build": compiles vroot & vgpud with -Wall -Wextra (0 warnings) and enforces
+#   zero pyflakes findings across all Python CLI modules.
+# - "adversarial-suite": pulls real ARM64 OCI images (nginx:alpine + traefik:v3.2)
+#   and runs the full 11-part adversarial verification suite (15 red-team vectors,
+#   8-thread SIGALRM torture, Go runtime ABI, and Mini-CRIU freeze/dual-restore).
 
 on:
   push:
@@ -39,18 +37,15 @@ jobs:
           file vroot | grep -qi aarch64
           file vgpud | grep -qi aarch64
 
-      # Informational only for now: pyflakes currently reports a handful of
-      # pre-existing cosmetic findings (unused imports, f-strings without
-      # placeholders). Tighten to a hard gate after those are cleaned up.
-      - name: Lint Python (informational)
+      - name: Lint Python (hard gate)
         run: |
           python3 -m pip install --quiet --break-system-packages pyflakes
-          python3 -m pyflakes *.py || true
+          python3 -m pyflakes *.py
+          python3 -m py_compile *.py
 
   adversarial-suite:
-    name: Adversarial suite (experimental portability)
+    name: Adversarial suite (ubuntu-24.04-arm)
     runs-on: ubuntu-24.04-arm
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
 
@@ -62,10 +57,10 @@ jobs:
       - name: Build
         run: make
 
-      # The suite does NOT pull images itself; it expects
-      # oci-store/images/library_nginx__alpine/rootfs to exist (gitignored).
-      - name: Pull nginx:alpine OCI image
-        run: python3 vrun.py pull nginx:alpine
+      - name: Pull ARM64 OCI images (nginx:alpine & traefik:v3.2)
+        run: |
+          python3 vrun.py pull nginx:alpine
+          python3 vrun.py pull traefik:v3.2
 
       - name: Run full adversarial suite (11 parts, 15 red-team vectors)
         run: python3 test_vroot.py
