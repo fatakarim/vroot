@@ -297,6 +297,8 @@ int main(int argc, char **argv) {
         sigemptyset(&ssa.sa_mask);
         sigaction(SIGSEGV, &ssa, NULL);
         sigaction(SIGTRAP, &ssa, NULL);
+        sigaction(SIGILL, &ssa, NULL);
+        sigaction(SIGBUS, &ssa, NULL);
     }
 
     // Set initial working directory inside rootfs (never mutating read-only lower when --upper is set!)

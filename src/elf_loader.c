@@ -255,6 +255,10 @@ void debug_segv_handler(int sig, siginfo_t *info, void *uctx) {
     k_write_str(2, " sp="); k_hex64(uc->uc_mcontext.sp, b); k_write_str(2, b);
     k_write_str(2, " base0="); k_hex64(g_guest_map_count > 0 ? (uint64_t)(uintptr_t)g_guest_maps[0].addr : 0, b); k_write_str(2, b);
     k_write_str(2, " si_code="); k_utoa((unsigned long)info->si_code, b); k_write_str(2, b);
+    if (sig == SIGILL) {
+        // The faulting instruction word is readable for SIGILL (the page is executable)!
+        k_write_str(2, " insn="); k_hex64((uint64_t)*(volatile uint32_t *)(uintptr_t)uc->uc_mcontext.pc, b); k_write_str(2, b);
+    }
     k_write_str(2, "\n");
     svc1(__NR_exit_group, 139);
 }
@@ -320,7 +324,7 @@ static void reset_signals_on_exec(void) {
     for (int sig = 1; sig < 64; sig++) {
         if (sig == SIGKILL || sig == SIGSTOP || sig == SIGSYS ||
             sig == VROOT_CKPT_SIG || sig == VROOT_KILL_THREAD_SIG) continue;
-        if (g_vstate && g_vstate->debug && (sig == SIGSEGV || sig == SIGTRAP)) continue;
+        if (g_vstate && g_vstate->debug && (sig == SIGSEGV || sig == SIGTRAP || sig == SIGILL || sig == SIGBUS)) continue;
         long r = svc4(__NR_rt_sigaction, sig, 0, (long)&old_sa, 8);
         if (r == 0 && old_sa.sa_handler_fn != (void *)SIG_IGN &&
             old_sa.sa_handler_fn != (void *)SIG_DFL) {

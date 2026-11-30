@@ -307,7 +307,69 @@ static int run_mt_torture(void) {
     return g_errors == 0 ? 0 : 1;
 }
 
-// --- Mode 3: Hardening checks (O_CLOEXEC FD >= 300, OverlayFS EEXIST/ENOENT/rewinddir, vshm, PID1 subreaper) ---
+// --- Mode 3: Hardening checks (O_CLOEXEC FD >= 300, OverlayFS EEXIST/ENOENT/rewinddir, vshm, rt_sigprocmask+SIGILL, PID1 subreaper) ---
+static uint64_t g_ill_jb[22];
+static uint64_t g_ill_saved_mask;
+static volatile int g_ill_caught = 0;
+
+extern int vt_setjmp(uint64_t *buf);
+extern void __attribute__((noreturn)) vt_longjmp(uint64_t *buf, int val);
+__asm__(
+    ".global vt_setjmp\n"
+    "vt_setjmp:\n"
+    "  stp x19, x20, [x0, #0]\n"
+    "  stp x21, x22, [x0, #16]\n"
+    "  stp x23, x24, [x0, #32]\n"
+    "  stp x25, x26, [x0, #48]\n"
+    "  stp x27, x28, [x0, #64]\n"
+    "  stp x29, x30, [x0, #80]\n"
+    "  mov x2, sp\n"
+    "  str x2,       [x0, #104]\n"
+    "  stp d8,  d9,  [x0, #112]\n"
+    "  stp d10, d11, [x0, #128]\n"
+    "  stp d12, d13, [x0, #144]\n"
+    "  stp d14, d15, [x0, #160]\n"
+    "  mov w0, #0\n"
+    "  ret\n"
+    ".global vt_longjmp\n"
+    "vt_longjmp:\n"
+    "  ldp x19, x20, [x0, #0]\n"
+    "  ldp x21, x22, [x0, #16]\n"
+    "  ldp x23, x24, [x0, #32]\n"
+    "  ldp x25, x26, [x0, #48]\n"
+    "  ldp x27, x28, [x0, #64]\n"
+    "  ldp x29, x30, [x0, #80]\n"
+    "  ldr x2,       [x0, #104]\n"
+    "  mov sp, x2\n"
+    "  ldp d8,  d9,  [x0, #112]\n"
+    "  ldp d10, d11, [x0, #128]\n"
+    "  ldp d12, d13, [x0, #144]\n"
+    "  ldp d14, d15, [x0, #160]\n"
+    "  cmp w1, #0\n"
+    "  csinc w0, w1, wzr, ne\n"
+    "  br x30\n"
+);
+
+__asm__(".global vt_restore_rt\nvt_restore_rt:\n mov x8, #139\n svc #0\n");
+extern void vt_restore_rt(void);
+
+static void ill_probe_handler(int sig) {
+    (void)sig;
+    g_ill_caught++;
+    // Replicate OpenSSL/musl siglongjmp: restore mask via rt_sigprocmask (skipping rt_sigreturn!)
+    sys4(__NR_rt_sigprocmask, SIG_SETMASK, (long)&g_ill_saved_mask, 0, 8);
+    vt_longjmp(g_ill_jb, 1);
+}
+
+static __attribute__((noinline)) int probe_reserved_ill(void) {
+    sys4(__NR_rt_sigprocmask, SIG_SETMASK, 0, (long)&g_ill_saved_mask, 8);
+    if (vt_setjmp(g_ill_jb) == 0) {
+        __asm__ volatile(".inst 0x00000000" ::: "memory"); // Architectural UDF #0 -> SIGILL on all ARM64 CPUs
+        return 1;
+    }
+    return 0;
+}
+
 static int run_hardening(void) {
     int fails = 0;
     // 1. O_CREAT|O_EXCL on existing lower file must return -EEXIST
@@ -335,7 +397,31 @@ static int run_hardening(void) {
         }
     }
 
-    // 4. FD 320 O_CLOEXEC across execve check (phase A: open fd 320 with O_CLOEXEC & execve self with "checkfd")
+    // 4. rt_sigprocmask uc_sigmask persistence + multi-SIGILL siglongjmp recovery (OpenSSL CPU probe pattern)
+    uint64_t bmask = (1ULL << (SIGUSR1 - 1)), rmask = 0, omask = 0;
+    if (sys4(__NR_rt_sigprocmask, SIG_SETMASK, (long)&bmask, (long)&omask, 8) != 0) { pstr("FAIL_SIGMASK_SET\n"); fails++; }
+    if (sys4(__NR_rt_sigprocmask, SIG_BLOCK, 0, (long)&rmask, 8) != 0 || (rmask & bmask) == 0) {
+        pstr("FAIL_SIGMASK_PERSIST\n"); fails++;
+    }
+    if (sys4(__NR_rt_sigprocmask, SIG_UNBLOCK, (long)&bmask, (long)&rmask, 8) != 0 || (rmask & bmask) == 0) {
+        pstr("FAIL_SIGMASK_UNBLOCK_OLD\n"); fails++;
+    }
+    if (sys4(__NR_rt_sigprocmask, SIG_BLOCK, 0, (long)&rmask, 8) != 0 || (rmask & bmask) != 0) {
+        pstr("FAIL_SIGMASK_UNBLOCK_CUR\n"); fails++;
+    }
+    struct k_sa_ill { void *h; unsigned long fl; void *rest; uint64_t mask; };
+    struct k_sa_ill ill_sa = { .h = (void *)ill_probe_handler, .fl = 0x04000000UL /* SA_RESTORER (no SA_NODEFER!) */, .rest = (void *)vt_restore_rt, .mask = 0 };
+    struct k_sa_ill old_ill_sa = {0};
+    sys4(__NR_rt_sigaction, SIGILL, (long)&ill_sa, (long)&old_ill_sa, 8);
+    g_ill_caught = 0;
+    int p1 = probe_reserved_ill();
+    int p2 = probe_reserved_ill();
+    sys4(__NR_rt_sigaction, SIGILL, (long)&old_ill_sa, 0, 8);
+    sys4(__NR_rt_sigprocmask, SIG_SETMASK, (long)&omask, 0, 8);
+    if (p1 != 0 || p2 != 0 || g_ill_caught != 2) { pstr("FAIL_DUAL_SIGILL_LONGJMP\n"); fails++; }
+    if (fails > 0) return fails;
+
+    // 5. FD 320 O_CLOEXEC across execve check (phase A: open fd 320 with O_CLOEXEC & execve self with "checkfd")
     int f = (int)sys4(__NR_openat, AT_FDCWD, (long)"/dev/null", O_RDONLY | O_CLOEXEC, 0);
     if (f >= 0) {
         long d320 = sys3(__NR_dup3, f, 320, O_CLOEXEC);
@@ -459,8 +545,8 @@ def main():
         print(f"  PASS: {mt_m['threads']} threads, {mt_m['ops']} concurrent OverlayFS ops, "
               f"{mt_m['sigalrm_hits']} async SIGALRM hits, 0 errors in {mt_m['elapsed_ms']} ms!")
 
-        # --- TEST 3: Hardening Checks (O_CREAT|O_EXCL, ENOENT parent, vshm, FD 320 O_CLOEXEC, PID1 subreaper) ---
-        print("\n[4/11] Running Hardening Checks (O_EXCL, ENOENT parent, vshm, FD 320 O_CLOEXEC, PID1 subreaper)...")
+        # --- TEST 3: Hardening Checks (O_CREAT|O_EXCL, ENOENT parent, vshm, rt_sigprocmask+SIGILL, FD 320 O_CLOEXEC, PID1 subreaper) ---
+        print("\n[4/11] Running Hardening Checks (O_EXCL, ENOENT parent, vshm, sigmask+SIGILL, FD 320, PID1)...")
         up_hard = tmp / "up_hard"
         up_hard.mkdir()
         h_res = run_cmd([
@@ -475,7 +561,7 @@ def main():
             str(NGINX_RF), "/bin/sh", "-c",
             "(/bin/sh -c 'sleep 0.15; echo GRANDCHILD_PPID=$PPID' &); wait"
         ])
-        print(f"  PASS: O_EXCL + ENOENT-parent + vshm + FD320-CLOEXEC verified! ({sub_res.stdout.strip()})")
+        print(f"  PASS: O_EXCL + ENOENT-parent + vshm + sigmask/dual-SIGILL + FD320-CLOEXEC verified! ({sub_res.stdout.strip()})")
 
         # --- TEST 4: vrun strace, vrun doctor, vrun top, --cores, vrootd --restart & --mem OOM watchdog ---
         print("\n[5/11] Verifying vrun doctor, vrun strace, vrun top, --cores 0-3, and vrootd watchdog...")

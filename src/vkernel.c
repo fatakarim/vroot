@@ -306,17 +306,36 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
             ret = svc4(__NR_rt_sigaction, a0, a1, a2, a3);
         }
         break;
-    case __NR_rt_sigprocmask:
-        if (a1 && (a0 == SIG_BLOCK || a0 == SIG_SETMASK)) {
-            uint64_t mask = *(uint64_t *)a1;
-            mask &= ~(1ULL << (SIGSYS - 1));
-            mask &= ~(1ULL << (VROOT_CKPT_SIG - 1));
-            mask &= ~(1ULL << (VROOT_KILL_THREAD_SIG - 1));
-            ret = svc4(__NR_rt_sigprocmask, a0, (long)&mask, a2, a3);
-        } else {
-            ret = svc4(__NR_rt_sigprocmask, a0, a1, a2, a3);
+    case __NR_rt_sigprocmask: {
+        if (is_fast_path || !uc) { if (need_fallback) *need_fallback = 1; return 0; }
+        if ((size_t)a3 != 8) { ret = -EINVAL; break; }
+        // Kernel saves the guest thread's real mask in uc->uc_sigmask across SIGSYS and
+        // restores it on rt_sigreturn; syscall edits inside the handler would be lost.
+        uint64_t old_mask = 0;
+        k_memcpy(&old_mask, &uc->uc_sigmask, 8);
+        if (a1) {
+            uint64_t in_mask = *(const uint64_t *)a1;
+            uint64_t new_mask = old_mask;
+            if (a0 == SIG_BLOCK) {
+                new_mask = old_mask | in_mask;
+            } else if (a0 == SIG_UNBLOCK) {
+                new_mask = old_mask & ~in_mask;
+            } else if (a0 == SIG_SETMASK) {
+                new_mask = in_mask;
+            } else {
+                ret = -EINVAL;
+                break;
+            }
+            new_mask &= ~((1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)));
+            new_mask &= ~(1ULL << (SIGSYS - 1));
+            new_mask &= ~(1ULL << (VROOT_CKPT_SIG - 1));
+            new_mask &= ~(1ULL << (VROOT_KILL_THREAD_SIG - 1));
+            k_memcpy(&uc->uc_sigmask, &new_mask, 8);
         }
+        if (a2) k_memcpy((void *)a2, &old_mask, 8);
+        ret = 0;
         break;
+    }
 
     case __NR_clone3:
         if (is_fast_path) { if (need_fallback) *need_fallback = 1; return 0; }
