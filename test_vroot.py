@@ -573,19 +573,21 @@ def main():
         tr_lines = [ln for ln in tr.stderr.splitlines() if ln.startswith("[vtrace ")]
         print(f"  PASS: vrun strace captured {len(tr_lines)} trapped syscalls (sample: {tr_lines[0]})")
 
-        # Verify --cores 0-3 & vrun top
+        # Verify --cores affinity & vrun top (use 0-3 on >=4-core hosts, or first online core on smaller CI runners)
+        online_cpus = sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else list(range(os.cpu_count() or 2))
+        cores_spec = "0-3" if all(c in online_cpus for c in range(4)) else str(online_cpus[0])
         run_cmd([sys.executable, str(VRUN_PY), "rm", "-f", "vt-cores"], check=False)
-        run_cmd([sys.executable, str(VRUN_PY), "run", "-d", "--name", "vt-cores", "--cores", "0-3", "--mem", "64", "--restart", "always", "nginx:alpine", "/bin/sleep", "60"])
+        run_cmd([sys.executable, str(VRUN_PY), "run", "-d", "--name", "vt-cores", "--cores", cores_spec, "--mem", "64", "--restart", "always", "nginx:alpine", "/bin/sleep", "60"])
         top_out = run_cmd([sys.executable, str(VRUN_PY), "top"]).stdout
-        assert "vt-cores" in top_out and "0-3" in top_out, top_out
-        # Verify kernel Cpus_allowed_list actually equals 0-3!
+        assert "vt-cores" in top_out and cores_spec in top_out, top_out
+        # Verify kernel Cpus_allowed_list actually equals requested affinity!
         st_c = json.loads((STORE_DIR / "containers" / "vt-cores" / "state.json").read_text())
         cpus_allowed = ""
         for ln in Path(f"/proc/{st_c['pid']}/status").read_text().splitlines():
             if ln.startswith("Cpus_allowed_list:"):
                 cpus_allowed = ln.split(":", 1)[1].strip()
-        assert cpus_allowed == "0-3", f"Expected Cpus_allowed_list 0-3, got {cpus_allowed}"
-        print(f"  PASS: --cores 0-3 verified in /proc/{st_c['pid']}/status (Cpus_allowed_list={cpus_allowed}) & vrun top!")
+        assert cpus_allowed == cores_spec, f"Expected Cpus_allowed_list {cores_spec}, got {cpus_allowed}"
+        print(f"  PASS: --cores {cores_spec} verified in /proc/{st_c['pid']}/status (Cpus_allowed_list={cpus_allowed}) & vrun top!")
 
         # Lifecycle regression: run -> stop -> start (the repaired cmd_start path!) -> serve -> rm
         run_cmd([sys.executable, str(VRUN_PY), "rm", "-f", "vt-life"], check=False)
