@@ -2392,7 +2392,8 @@ def cmd_migrate(args):
 
 def main():
     p = argparse.ArgumentParser(prog="vrun", description="Rootless OCI container runner on vroot")
-    sub = p.add_subparsers(dest="action", required=True)
+    p.add_argument("-V", "--version", action="store_true", help="Print vroot/vrun version and exit")
+    sub = p.add_subparsers(dest="action")
 
     sp_pull = sub.add_parser("pull", help="Pull an ARM64 OCI image from Docker Hub")
     sp_pull.add_argument("image")
@@ -2565,6 +2566,14 @@ def main():
     sp_run.add_argument("cmd", nargs=argparse.REMAINDER)
 
     args = p.parse_args()
+    if args.version:
+        if VROOT_BIN.exists():
+            os.execv(str(VROOT_BIN), [str(VROOT_BIN), "--version"])
+        print("vrun 3.1.0-rc1")
+        return
+    if not args.action:
+        p.print_help()
+        sys.exit(2)
     if args.action == "pull":
         pull_image(args.image)
     elif args.action == "images":

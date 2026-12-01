@@ -159,7 +159,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
                          int is_fast_path, int *need_fallback, ucontext_t *uc) {
     if (__builtin_expect(vseccomp_active(), 0)) {
         long sc_ret = 0;
-        if (vseccomp_check(nr, a0, a1, a2, a3, a4, a5, uc ? uc->uc_mcontext.pc : 0, &sc_ret)) {
+        if (vseccomp_check(nr, a0, a1, a2, a3, a4, a5, uc ? uc->uc_mcontext.pc : 0, uc, &sc_ret)) {
             if (need_fallback) *need_fallback = 0;
             return sc_ret;
         }
@@ -323,7 +323,9 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         break;
 
     case __NR_rt_sigaction:
-        if (a0 == SIGSYS || a0 == VROOT_CKPT_SIG || a0 == VROOT_KILL_THREAD_SIG ||
+        if (a0 == SIGSYS) {
+            ret = vseccomp_rt_sigaction((const void *)a1, (void *)a2, (size_t)a3);
+        } else if (a0 == VROOT_CKPT_SIG || a0 == VROOT_KILL_THREAD_SIG ||
             (g_vstate && g_vstate->debug && a0 == SIGTRAP)) {
             ret = 0;
         } else if (a1) {

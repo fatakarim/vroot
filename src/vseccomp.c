@@ -70,11 +70,37 @@ struct guest_bpf_prog {
     struct sock_filter insns[MAX_GUEST_BPF_INSNS];
 };
 
+struct guest_sigaction {
+    void *handler;
+    unsigned long flags;
+    void *restorer;
+    uint64_t mask;
+};
+
 static volatile int g_guest_bpf_lock = 0;
 static volatile int g_guest_nnp = 0;
 static volatile int g_guest_sc_mode = 0; // 0=disabled, 1=strict, 2=filter
 static volatile int g_guest_bpf_count = 0;
 static struct guest_bpf_prog g_guest_bpf_chain[MAX_GUEST_BPF_FILTERS];
+static struct guest_sigaction g_guest_sigsys_act;
+
+long vseccomp_rt_sigaction(const void *act, void *oldact, size_t sigsetsize) {
+    if (sigsetsize != 8) return -EINVAL;
+    uint64_t sm = k_async_sig_shield_enter();
+    k_lock(&g_guest_bpf_lock);
+    if (oldact) k_memcpy(oldact, &g_guest_sigsys_act, sizeof(g_guest_sigsys_act));
+    if (act) k_memcpy(&g_guest_sigsys_act, act, sizeof(g_guest_sigsys_act));
+    k_unlock(&g_guest_bpf_lock);
+    k_async_sig_shield_exit(sm);
+    return 0;
+}
+
+void vseccomp_reset_sigsys_on_exec(void) {
+    // POSIX: caught signal handlers reset to SIG_DFL on execve; SIG_IGN is preserved
+    if (g_guest_sigsys_act.handler != NULL && g_guest_sigsys_act.handler != (void *)1) {
+        k_memset(&g_guest_sigsys_act, 0, sizeof(g_guest_sigsys_act));
+    }
+}
 
 int vseccomp_active(void) {
     return __atomic_load_n(&g_guest_sc_mode, __ATOMIC_ACQUIRE) != 0;
@@ -136,9 +162,10 @@ static int validate_cbpf(const struct sock_filter *f, uint16_t len) {
         case BPF_JMP: {
             uint16_t op = code & 0xf0U;
             if (op == BPF_JA) {
-                if (pc + 1U + k >= len) return -EINVAL;
+                if ((uint64_t)pc + 1ULL + (uint64_t)k >= (uint64_t)len) return -EINVAL;
             } else {
-                if (pc + 1U + f[pc].jt >= len || pc + 1U + f[pc].jf >= len) return -EINVAL;
+                if ((uint64_t)pc + 1ULL + (uint64_t)f[pc].jt >= (uint64_t)len ||
+                    (uint64_t)pc + 1ULL + (uint64_t)f[pc].jf >= (uint64_t)len) return -EINVAL;
             }
             break;
         }
@@ -325,7 +352,7 @@ long vseccomp_prctl_set(long mode, void *uargs) {
 
 // Returns 0 if syscall is ALLOWED, or 1 if intercepted (result placed in *out_ret).
 int vseccomp_check(long nr, long a0, long a1, long a2, long a3, long a4, long a5,
-                   uint64_t ip, long *out_ret) {
+                   uint64_t ip, ucontext_t *uc, long *out_ret) {
     int mode = __atomic_load_n(&g_guest_sc_mode, __ATOMIC_ACQUIRE);
     if (mode == 0) return 0;
 
@@ -372,11 +399,69 @@ int vseccomp_check(long nr, long a0, long a1, long a2, long a3, long a4, long a5
         *out_ret = err ? -(long)err : 0;
         return 1;
     }
+    if (action == SECCOMP_RET_TRAP) {
+        struct guest_sigaction ga;
+        uint64_t sm = k_async_sig_shield_enter();
+        k_lock(&g_guest_bpf_lock);
+        ga = g_guest_sigsys_act;
+        if ((ga.flags & SA_RESETHAND) && ga.handler != NULL && ga.handler != (void *)1) {
+            g_guest_sigsys_act.handler = NULL;
+        }
+        k_unlock(&g_guest_bpf_lock);
+        k_async_sig_shield_exit(sm);
+
+        if (ga.handler != NULL && ga.handler != (void *)1) {
+            siginfo_t si;
+            k_memset(&si, 0, sizeof(si));
+            si.si_signo = SIGSYS;
+            si.si_errno = (int)(best & SECCOMP_RET_DATA);
+            si.si_code  = 1; // SYS_SECCOMP
+#ifdef si_syscall
+            si.si_call_addr = (void *)(uintptr_t)ip;
+            si.si_syscall   = (int)nr;
+            si.si_arch      = AUDIT_ARCH_AARCH64;
+#else
+            {
+                uint8_t *raw = (uint8_t *)&si;
+                uint64_t ca = ip;
+                int32_t snr = (int32_t)nr;
+                uint32_t sarch = AUDIT_ARCH_AARCH64;
+                k_memcpy(raw + 16, &ca, 8);
+                k_memcpy(raw + 24, &snr, 4);
+                k_memcpy(raw + 28, &sarch, 4);
+            }
+#endif
+            ucontext_t uc_local;
+            ucontext_t *ucp = uc;
+            if (!ucp) {
+                k_memset(&uc_local, 0, sizeof(uc_local));
+                uc_local.uc_mcontext.regs[0] = (uint64_t)a0;
+                uc_local.uc_mcontext.regs[1] = (uint64_t)a1;
+                uc_local.uc_mcontext.regs[2] = (uint64_t)a2;
+                uc_local.uc_mcontext.regs[3] = (uint64_t)a3;
+                uc_local.uc_mcontext.regs[4] = (uint64_t)a4;
+                uc_local.uc_mcontext.regs[5] = (uint64_t)a5;
+                uc_local.uc_mcontext.regs[8] = (uint64_t)nr;
+                uc_local.uc_mcontext.pc = ip;
+                ucp = &uc_local;
+            }
+            if (ga.flags & SA_SIGINFO) {
+                void (*fn)(int, siginfo_t *, void *) = (void (*)(int, siginfo_t *, void *))ga.handler;
+                fn(SIGSYS, &si, ucp);
+            } else {
+                void (*fn)(int) = (void (*)(int))ga.handler;
+                fn(SIGSYS);
+            }
+            *out_ret = (long)ucp->uc_mcontext.regs[0];
+            return 1;
+        }
+        svc1(__NR_exit_group, 128 + SIGSYS);
+        for (;;) {}
+    }
     if (action == SECCOMP_RET_KILL_THREAD) {
         svc1(__NR_exit, 128 + SIGSYS);
         for (;;) {}
     }
-    // SECCOMP_RET_KILL_PROCESS / SECCOMP_RET_TRAP / unknown
     svc1(__NR_exit_group, 128 + SIGSYS);
     for (;;) {}
 }

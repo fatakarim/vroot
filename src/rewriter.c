@@ -457,7 +457,7 @@ long vroot_rewriter_dispatch(long nr, long a0, long a1, long a2, long a3, long a
     if (nr >= 0 && nr < 512 &&
         __atomic_load_n(&g_syscall_class[nr], __ATOMIC_ACQUIRE) == RW_CLASS_SECCOMP_GATE) {
         long sc_ret = 0;
-        if (vseccomp_check(nr, a0, a1, a2, a3, a4, a5, 0, &sc_ret)) {
+        if (vseccomp_check(nr, a0, a1, a2, a3, a4, a5, 0, NULL, &sc_ret)) {
             *need_fallback = 0;
             return sc_ret;
         }
@@ -469,7 +469,7 @@ long vroot_rewriter_dispatch(long nr, long a0, long a1, long a2, long a3, long a
     if (nr == __NR_mmap) {
         if (__builtin_expect(vseccomp_active(), 0)) {
             long sc_ret = 0;
-            if (vseccomp_check(nr, a0, a1, a2, a3, a4, a5, 0, &sc_ret)) {
+            if (vseccomp_check(nr, a0, a1, a2, a3, a4, a5, 0, NULL, &sc_ret)) {
                 *need_fallback = 0;
                 return sc_ret;
             }
@@ -484,7 +484,7 @@ long vroot_rewriter_dispatch(long nr, long a0, long a1, long a2, long a3, long a
     if (nr == __NR_mprotect) {
         if (__builtin_expect(vseccomp_active(), 0)) {
             long sc_ret = 0;
-            if (vseccomp_check(nr, a0, a1, a2, a3, a4, a5, 0, &sc_ret)) {
+            if (vseccomp_check(nr, a0, a1, a2, a3, a4, a5, 0, NULL, &sc_ret)) {
                 *need_fallback = 0;
                 return sc_ret;
             }

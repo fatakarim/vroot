@@ -306,14 +306,7 @@ static int is_host_or_internal_vma(uintptr_t start, uintptr_t end, const char *p
         uintptr_t lo = (uintptr_t)g_ovl_shm;
         if (start < lo + g_page_size && end > lo) return 1;
     }
-    {
-        size_t mlen = 0;
-        void *mb = vmeta_mapping_base(&mlen);
-        if (mb && mlen > 0) {
-            uintptr_t lo = (uintptr_t)mb;
-            if (start < lo + mlen && end > lo) return 1;
-        }
-    }
+    if (vmeta_is_internal_vma(start, end)) return 1;
     // Check baseline host VMAs snapshotted before guest ELF load
     for (int i = 0; i < g_host_vma_count; i++) {
         if (start < g_host_vmas[i].end && end > g_host_vmas[i].start) return 1;
@@ -810,7 +803,7 @@ static void perform_live_checkpoint_coord(ucontext_t *uc) {
                 struct v_dirent64 *d = (struct v_dirent64 *)(dbuf + pos);
                 if (d->d_name[0] >= '0' && d->d_name[0] <= '9') {
                     int gfd = (int)k_atou(d->d_name);
-                    if (gfd >= 3 && gfd != dfd && gfd != out_fd) {
+                    if (gfd >= 3 && gfd != dfd && gfd != out_fd && gfd != vmeta_internal_fd()) {
                         char lpath[64], htarget[MAX_PATH];
                         k_strlcpy(lpath, "/proc/self/fd/", sizeof(lpath));
                         k_strlcpy(lpath + 14, d->d_name, sizeof(lpath) - 14);

@@ -60,11 +60,13 @@ static int load_elf_file(const char *host_path, struct loaded_elf *out) {
     }
     if (eh.e_ident[EI_MAG0] != ELFMAG0 || eh.e_ident[EI_MAG1] != ELFMAG1 ||
         eh.e_ident[EI_MAG2] != ELFMAG2 || eh.e_ident[EI_MAG3] != ELFMAG3 ||
-        eh.e_ident[EI_CLASS] != ELFCLASS64 || eh.e_machine != EM_AARCH64) {
+        eh.e_ident[EI_CLASS] != ELFCLASS64 || eh.e_machine != EM_AARCH64 ||
+        (eh.e_type != ET_EXEC && eh.e_type != ET_DYN)) {
         svc1(__NR_close, fd);
         return -ENOEXEC;
     }
-    if (eh.e_phnum > 256 || eh.e_phentsize != sizeof(Elf64_Phdr)) {
+    if (eh.e_phnum == 0 || eh.e_phnum > 256 || eh.e_phentsize != sizeof(Elf64_Phdr) ||
+        eh.e_phoff > (uint64_t)0x7fffffffULL) {
         svc1(__NR_close, fd);
         return -ENOEXEC;
     }
@@ -80,18 +82,43 @@ static int load_elf_file(const char *host_path, struct loaded_elf *out) {
     uintptr_t max_v = 0;
     for (int i = 0; i < eh.e_phnum; i++) {
         if (phdrs[i].p_type == PT_LOAD) {
+            if (phdrs[i].p_filesz > phdrs[i].p_memsz || phdrs[i].p_offset > (uint64_t)0x7fffffffULL) {
+                svc1(__NR_close, fd);
+                return -ENOEXEC;
+            }
+            if (phdrs[i].p_memsz == 0) continue;
+            // Guard against 64-bit address wraparound in vaddr + memsz or page-up rounding
+            if (phdrs[i].p_vaddr > (uint64_t)0x00007ffffffff000ULL ||
+                phdrs[i].p_memsz > (uint64_t)0x80000000ULL ||
+                phdrs[i].p_vaddr + phdrs[i].p_memsz < phdrs[i].p_vaddr) {
+                svc1(__NR_close, fd);
+                return -ENOEXEC;
+            }
             uintptr_t lo = k_page_down(phdrs[i].p_vaddr);
             uintptr_t hi = k_page_up(phdrs[i].p_vaddr + phdrs[i].p_memsz);
+            if (hi <= lo) {
+                svc1(__NR_close, fd);
+                return -ENOEXEC;
+            }
             if (lo < min_v) min_v = lo;
             if (hi > max_v) max_v = hi;
-        } else if (phdrs[i].p_type == PT_INTERP && phdrs[i].p_filesz < sizeof(out->interp)) {
-            if (pread_all(fd, out->interp, phdrs[i].p_filesz, (off_t)phdrs[i].p_offset) > 0) {
-                out->interp[phdrs[i].p_filesz] = '\0';
-                out->has_interp = 1;
+        } else if (phdrs[i].p_type == PT_INTERP) {
+            if (phdrs[i].p_filesz == 0 || phdrs[i].p_filesz >= sizeof(out->interp) ||
+                phdrs[i].p_offset > (uint64_t)0x7fffffffULL) {
+                svc1(__NR_close, fd);
+                return -ENOEXEC;
             }
+            if (pread_all(fd, out->interp, phdrs[i].p_filesz, (off_t)phdrs[i].p_offset) !=
+                (long)phdrs[i].p_filesz) {
+                svc1(__NR_close, fd);
+                return -ENOEXEC;
+            }
+            out->interp[phdrs[i].p_filesz] = '\0';
+            out->has_interp = 1;
         }
     }
-    if (min_v >= max_v) {
+    if (min_v >= max_v || (max_v - min_v) > (size_t)0x80000000UL ||
+        (eh.e_type == ET_EXEC && min_v < g_page_size)) {
         svc1(__NR_close, fd);
         return -ENOEXEC;
     }
@@ -242,9 +269,11 @@ static int load_elf_file(const char *host_path, struct loaded_elf *out) {
 
 static void close_cloexec_fds(void) {
     // Enumerate /proc/self/fd so FDs >= 256 with FD_CLOEXEC are closed reliably!
+    int keep_vmeta = vmeta_internal_fd();
     int dfd = (int)svc4(__NR_openat, AT_FDCWD, (long)"/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
     if (dfd < 0) {
         for (int fd = 3; fd < 1024; fd++) {
+            if (fd == keep_vmeta) continue;
             long fl = svc2(__NR_fcntl, fd, F_GETFD);
             if (fl >= 0 && (fl & FD_CLOEXEC)) svc1(__NR_close, fd);
         }
@@ -261,7 +290,7 @@ static void close_cloexec_fds(void) {
             struct v_dirent64 *d = (struct v_dirent64 *)(buf + pos);
             if (d->d_name[0] >= '0' && d->d_name[0] <= '9') {
                 int fd = (int)k_atou(d->d_name);
-                if (fd >= 3 && fd != dfd) {
+                if (fd >= 3 && fd != dfd && fd != keep_vmeta) {
                     long fl = svc2(__NR_fcntl, fd, F_GETFD);
                     if (fl >= 0 && (fl & FD_CLOEXEC) && nclose < 512) {
                         to_close[nclose++] = fd;
@@ -463,6 +492,7 @@ void __attribute__((noreturn)) in_process_execve_trampoline(void) {
     }
 
     k_strlcpy(g_current_exe, final_guest, sizeof(g_current_exe));
+    vseccomp_reset_sigsys_on_exec();
     // Update kernel task comm so `ps` & `/proc/<pid>/status` show `nginx`/`postgres`/`sh` instead of `vroot`!
     {
         const char *comm = final_guest;

@@ -12,7 +12,12 @@ vroot: $(SRCS) $(HDRS)
 vgpud: src/vgpud.c
 	$(CC) -O2 -Wall -Wextra src/vgpud.c -ldl -o vgpud
 
-clean:
-	rm -f vroot vgpud
+fuzz: tests/fuzz_vroot.c src/vseccomp.c $(HDRS)
+	$(CC) -O2 -Wall -Wextra -Isrc tests/fuzz_vroot.c -o build_fuzz_vroot
+	./build_fuzz_vroot
+	rm -f build_fuzz_vroot
 
-.PHONY: all clean
+clean:
+	rm -f vroot vgpud build_fuzz_vroot
+
+.PHONY: all fuzz clean

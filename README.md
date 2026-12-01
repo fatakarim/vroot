@@ -7,7 +7,7 @@
 
 > **Run ARM64 Linux OCI containers (`postgres`, `redis`, `nginx`, `traefik`) without root, Linux user/mount namespaces, PRoot (`ptrace`), QEMU, or external Python `pip` dependencies.**
 
-`vroot` is a ~6.7k LOC C + ARM64 assembly userspace ELF loader and virtual kernel paired with a zero-dependency Python OCI runner (`vrun`). Optional companion tools (`vrootd`, `vcompose`, `vswarm`, `vrun_ui`) live alongside the core runtime for Docker-compatible workflows.
+`vroot` is a ~8k LOC C + ARM64 assembly userspace ELF loader and virtual kernel paired with a zero-dependency Python OCI runner (`vrun`). Optional companion tools (`vrootd`, `vcompose`, `vswarm`, `vrun_ui`) live alongside the core runtime for Docker-compatible workflows.
 
 - **Stable Core**: In-process ARM64 ELF loader (dynamic `4 KiB` / `16 KiB` / `64 KiB` page-size support incl. shared-page 16K `PT_LOAD` merging), `SECCOMP_RET_TRAP` virtual kernel (`--no-rewrite`), Userspace OverlayFS + zero-SQLite persistent virtual ownership/mode store (`vmeta` in `upper/.vroot_meta`), userspace cBPF VM for guest `seccomp()` + `PR_SET_NO_NEW_PRIVS` (`vseccomp`), virtual `/proc` PID 1 namespace (`vproc`), SysV `vshm`, VNET, SHA-256 verified OCI layer pulls, and best-effort out-of-process `SECCOMP_RET_USER_NOTIF` hardening (`--sandbox` / `--no-net` with 42 kernel hard-denied syscalls and supervisor-executed path/Unix handling).
 - **Experimental Preview (`v3.0.0-experimental` Pre-release)**:

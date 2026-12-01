@@ -67,14 +67,17 @@ static char *find_in_path(const char *cmd, char *buf, size_t bufsz) {
 }
 
 int main(int argc, char **argv) {
-    if (argc >= 2 && strcmp(argv[1], "--probe-kernel") == 0) {
-        long ps = sysconf(_SC_PAGESIZE);
-        if (ps >= 4096 && (ps & (ps - 1)) == 0 && ps <= 65536) g_page_size = (size_t)ps;
-        return vroot_probe_kernel();
-    }
     {
         long ps = sysconf(_SC_PAGESIZE);
         if (ps >= 4096 && (ps & (ps - 1)) == 0 && ps <= 65536) g_page_size = (size_t)ps;
+    }
+    if (argc >= 2 && (strcmp(argv[1], "--version") == 0 || strcmp(argv[1], "-V") == 0)) {
+        printf("vroot %s (aarch64, page_size=%zu, ckpt=v4, vmeta=v2, cbpf=1)\n",
+               VROOT_VERSION, g_page_size);
+        return 0;
+    }
+    if (argc >= 2 && strcmp(argv[1], "--probe-kernel") == 0) {
+        return vroot_probe_kernel();
     }
     const char *hostname = "vroot-android";
     const char *workdir = "/";

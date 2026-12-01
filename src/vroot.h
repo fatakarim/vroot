@@ -172,6 +172,7 @@ static inline void k_hex64(uint64_t v, char *buf) {
 }
 
 // --- Virtual Kernel Constants & State ---
+#define VROOT_VERSION "3.1.0-rc1"
 #define MAX_PATH 1024
 #define MAX_GUEST_MAPS 64
 #define MAX_EXEC_ARGS 256
@@ -363,12 +364,13 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
 void vroot_sigsys_handler(int sig, siginfo_t *info, void *uctx);
 int install_vroot_seccomp(void);
 
-// --- src/vmeta.c (Persistent Virtual Ownership & Mode Sidecar) ---
+// --- src/vmeta.c (Dynamic Auto-Growing Persistent Virtual Ownership & Mode Sidecar) ---
 #define VMETA_HAS_UID  1U
 #define VMETA_HAS_GID  2U
 #define VMETA_HAS_MODE 4U
 void vmeta_init(void);
-void *vmeta_mapping_base(size_t *out_len);
+int vmeta_internal_fd(void);
+int vmeta_is_internal_vma(uintptr_t start, uintptr_t end);
 int vmeta_has_entries(void);
 void vmeta_set_owner(const char *gpath, uid_t uid, gid_t gid);
 void vmeta_set_mode(const char *gpath, uint32_t mode_bits);
@@ -383,8 +385,10 @@ int vseccomp_get_mode(void);
 long vseccomp_prctl_nnp(int is_set, long a1, long a2, long a3, long a4);
 long vseccomp_prctl_set(long mode, void *uargs);
 long vseccomp_syscall(unsigned int op, unsigned int flags, void *uargs);
+long vseccomp_rt_sigaction(const void *act, void *oldact, size_t sigsetsize);
+void vseccomp_reset_sigsys_on_exec(void);
 int vseccomp_check(long nr, long a0, long a1, long a2, long a3, long a4, long a5,
-                   uint64_t ip, long *out_ret);
+                   uint64_t ip, ucontext_t *uc, long *out_ret);
 
 // --- src/rewriter.c (ARM64 Dynamic Binary Syscall Rewriting / Zero-SIGSYS) ---
 #define RW_CLASS_FALLBACK     0

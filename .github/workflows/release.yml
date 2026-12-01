@@ -1,0 +1,64 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v3.1.0-rc1)'
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release-aarch64:
+    name: Build, verify & publish ARM64 release
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang make file python3 python3-pip
+
+      - name: Build & verify binaries + cBPF fuzz + Python lint
+        run: |
+          make clean && make
+          make fuzz
+          ./vroot --version
+          ./vroot --probe-kernel
+          python3 -m pip install --quiet --break-system-packages pyflakes
+          python3 -m pyflakes *.py
+          python3 -m py_compile *.py
+
+      - name: Package linux-aarch64 tarball & SHA256SUMS
+        env:
+          REL_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          mkdir -p dist "staging/vroot-${REL_TAG}"
+          cp vroot vgpud vrun.py vrootd.py vcompose.py vswarm.py vrun_ui.py vbench.py install.sh \
+             README.md LICENSE SECURITY.md CHANGELOG.md "staging/vroot-${REL_TAG}/"
+          mkdir -p "staging/vroot-${REL_TAG}/docs"
+          cp docs/ARCHITECTURE.md "staging/vroot-${REL_TAG}/docs/"
+          tar -C staging -czf "dist/vroot-${REL_TAG}-linux-aarch64.tar.gz" "vroot-${REL_TAG}"
+          (cd dist && sha256sum "vroot-${REL_TAG}-linux-aarch64.tar.gz" > SHA256SUMS && sha256sum -c SHA256SUMS)
+          # Smoke-test extracted release archive
+          mkdir -p smoke
+          tar -C smoke -xzf "dist/vroot-${REL_TAG}-linux-aarch64.tar.gz"
+          "smoke/vroot-${REL_TAG}/vroot" --version
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REL_TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "${REL_TAG}" \
+            "dist/vroot-${REL_TAG}-linux-aarch64.tar.gz" \
+            "dist/SHA256SUMS" \
+            --title "vroot ${REL_TAG}" \
+            --generate-notes

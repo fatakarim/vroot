@@ -624,12 +624,93 @@ def main():
             "rm /etc/vmeta_moved && echo new > /etc/vmeta_moved && stat -c '%u:%g' /etc/vmeta_moved"
         ]).stdout.strip().splitlines()
         assert vm_mv == ["1001:2002:4755", "0:0"], f"vmeta rename/unlink failed: {vm_mv}"
-        print("  PASS: vmeta persistent chown/chmod (1001:2002:4755, 70:70:1777), rename/unlink & hidden sidecar verified in Fast + --sandbox!")
+
+        # Dynamic vmeta auto-grow torture (2600 files -> forces 2048 -> 4096 rehash + disk persistence!)
+        vscale_c = tmp / "vmeta_scale.c"
+        vscale_c.write_text(r'''
+#include <stdint.h>
+#include <sys/syscall.h>
+#include <sys/stat.h>
+#define AT_FDCWD (-100)
+#define O_CREAT 0100
+#define O_WRONLY 01
+static inline long s1(long n, long a0) {
+    register long x8 __asm__("x8") = n; register long x0 __asm__("x0") = a0;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8) : "memory"); return x0;
+}
+static inline long s3(long n, long a0, long a1, long a2) {
+    register long x8 __asm__("x8") = n; register long x0 __asm__("x0") = a0;
+    register long x1 __asm__("x1") = a1; register long x2 __asm__("x2") = a2;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2) : "memory"); return x0;
+}
+static inline long s4(long n, long a0, long a1, long a2, long a3) {
+    register long x8 __asm__("x8") = n; register long x0 __asm__("x0") = a0;
+    register long x1 __asm__("x1") = a1; register long x2 __asm__("x2") = a2;
+    register long x3 __asm__("x3") = a3;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3) : "memory"); return x0;
+}
+static inline long s5(long n, long a0, long a1, long a2, long a3, long a4) {
+    register long x8 __asm__("x8") = n; register long x0 __asm__("x0") = a0;
+    register long x1 __asm__("x1") = a1; register long x2 __asm__("x2") = a2;
+    register long x3 __asm__("x3") = a3; register long x4 __asm__("x4") = a4;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4) : "memory"); return x0;
+}
+static void mkp(char *out, int idx) {
+    const char *p = "/etc/vsc/f_"; int k = 0;
+    while (p[k]) { out[k] = p[k]; k++; }
+    char t[16]; int m = 0; int v = idx;
+    if (!v) t[m++] = '0';
+    while (v > 0) { t[m++] = (char)('0' + (v % 10)); v /= 10; }
+    while (m > 0) out[k++] = t[--m];
+    out[k] = '\0';
+}
+void _start_c(uint64_t *sp) {
+    int mode_verify = (sp[0] >= 2 && ((const char *)sp[2])[0] == 'v');
+    char path[64];
+    int errs = 0;
+    if (!mode_verify) {
+        s3(__NR_mkdirat, AT_FDCWD, (long)"/etc/vsc", 0755);
+        for (int i = 0; i < 2600; i++) {
+            mkp(path, i);
+            long fd = s4(__NR_openat, AT_FDCWD, (long)path, O_CREAT | O_WRONLY, 0644);
+            if (fd >= 0) s1(__NR_close, fd);
+            else { errs++; continue; }
+            if (s5(__NR_fchownat, AT_FDCWD, (long)path, 1000 + i, 2000 + i, 0) != 0) errs++;
+            if (s4(__NR_fchmodat, AT_FDCWD, (long)path, (i & 1) ? 02755 : 04750, 0) != 0) errs++;
+        }
+    } else {
+        struct stat st;
+        for (int i = 0; i < 2600; i++) {
+            mkp(path, i);
+            if (s4(__NR_newfstatat, AT_FDCWD, (long)path, (long)&st, 0) != 0) { errs++; continue; }
+            uint32_t exp_m = (i & 1) ? 02755U : 04750U;
+            if (st.st_uid != (uid_t)(1000 + i) || st.st_gid != (gid_t)(2000 + i) ||
+                ((uint32_t)st.st_mode & 07777U) != exp_m) errs++;
+        }
+    }
+    s3(__NR_write, 1, (long)(errs == 0 ? "VMETA_SCALE_OK\n" : "VMETA_SCALE_FAIL\n"), errs == 0 ? 15 : 17);
+    s1(__NR_exit_group, errs ? 1 : 0);
+}
+__asm__(".global _start\n_start:\n  mov x0, sp\n  bl _start_c\n");
+''')
+        vscale_bin = run_tmp / "vmeta_scale"
+        run_cmd(["clang", "-O2", "-nostdlib", "-static", "-fno-stack-protector", "-ffreestanding", "-mno-outline-atomics",
+                 str(vscale_c), "-o", str(vscale_bin)])
+        os.chmod(vscale_bin, 0o755)
+        vs1 = run_cmd([str(VROOT_BIN), "--pid1", "--upper", str(up_meta), "--bind", f"{run_tmp}:/tmp",
+                       str(NGINX_RF), "/tmp/vmeta_scale", "w"])
+        assert "VMETA_SCALE_OK" in vs1.stdout, vs1.stdout + vs1.stderr
+        vs2 = run_cmd([str(VROOT_BIN), "--sandbox", "--pid1", "--upper", str(up_meta), "--bind", f"{run_tmp}:/tmp",
+                       str(NGINX_RF), "/tmp/vmeta_scale", "v"])
+        assert "VMETA_SCALE_OK" in vs2.stdout, vs2.stdout + vs2.stderr
+        print("  PASS: vmeta v2 persistent chown/chmod + 2600-entry dynamic auto-grow (2048->4096) & cross-restart verify in Fast + --sandbox!")
 
         # Verify userspace cBPF guest seccomp() + PR_SET_NO_NEW_PRIVS + dynamic AT_PAGESZ!
         gsc_c = tmp / "guest_seccomp.c"
         gsc_c.write_text(r'''
 #include <stdint.h>
+#include <signal.h>
+#include <ucontext.h>
 #include <sys/syscall.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
@@ -639,6 +720,17 @@ def main():
 #define PR_GET_NO_NEW_PRIVS 39
 #define AT_FDCWD (-100)
 #define AT_PAGESZ 6
+static volatile int g_trap_hits = 0;
+static volatile int g_trap_ok = 0;
+static void guest_sigsys_fn(int sig, siginfo_t *si, void *uctx) {
+    g_trap_hits++;
+    ucontext_t *uc = (ucontext_t *)uctx;
+    if (sig == SIGSYS && si && si->si_code == 1 && si->si_errno == 42 &&
+        si->si_syscall == __NR_umask && si->si_arch == AUDIT_ARCH_AARCH64) {
+        g_trap_ok = 1;
+        uc->uc_mcontext.regs[0] = 0x1337ULL;
+    }
+}
 static inline long sc1(long n, long a0) {
     register long x8 __asm__("x8") = n; register long x0 __asm__("x0") = a0;
     __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8) : "memory"); return x0;
@@ -647,6 +739,12 @@ static inline long sc3(long n, long a0, long a1, long a2) {
     register long x8 __asm__("x8") = n; register long x0 __asm__("x0") = a0;
     register long x1 __asm__("x1") = a1; register long x2 __asm__("x2") = a2;
     __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2) : "memory"); return x0;
+}
+static inline long sc4(long n, long a0, long a1, long a2, long a3) {
+    register long x8 __asm__("x8") = n; register long x0 __asm__("x0") = a0;
+    register long x1 __asm__("x1") = a1; register long x2 __asm__("x2") = a2;
+    register long x3 __asm__("x3") = a3;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3) : "memory"); return x0;
 }
 static inline long sc5(long n, long a0, long a1, long a2, long a3, long a4) {
     register long x8 __asm__("x8") = n; register long x0 __asm__("x0") = a0;
@@ -708,6 +806,19 @@ void _start_c(uint64_t *sp) {
     if (sc3(__NR_getrandom, (long)rbuf, 8, 0) != -1) fail |= 4096; // filter 1 still enforced!
     if (sc1(__NR_getpid, 0) != 1) fail |= 8192;
 
+    // Filter 3: SECCOMP_RET_TRAP | 42 on umask -> delivers SIGSYS to guest handler & spoofs return 0x1337!
+    struct { void *h; unsigned long fl; void *r; uint64_t m; } sa = { (void *)guest_sigsys_fn, SA_SIGINFO, 0, 0 };
+    if (sc4(__NR_rt_sigaction, SIGSYS, (long)&sa, 0, 8) != 0) fail |= 16384;
+    struct sock_filter f3[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 0),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_umask, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP | 42),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog p3 = { .len = (unsigned short)(sizeof(f3) / sizeof(f3[0])), .filter = f3 };
+    if (sc3(__NR_seccomp, SECCOMP_SET_MODE_FILTER, 0, (long)&p3) != 0) fail |= 32768;
+    if (sc1(__NR_umask, 022) != 0x1337 || g_trap_hits != 1 || g_trap_ok != 1) fail |= 65536;
+
     sc3(__NR_write, 1, (long)(fail == 0 ? "PASS_GUEST_SECCOMP_CBPF\n" : "FAIL_GUEST_SECCOMP\n"), fail == 0 ? 24 : 19);
     sc1(__NR_exit_group, fail);
 }
@@ -723,10 +834,68 @@ __asm__(".global _start\n_start:\n  mov x0, sp\n  bl _start_c\n");
                 "--bind", f"{run_tmp}:/tmp", str(NGINX_RF), "/tmp/guest_seccomp"
             ])
             assert "PASS_GUEST_SECCOMP_CBPF" in gsc_r.stdout, f"{mode_lbl} guest seccomp failed: {gsc_r.stdout} {gsc_r.stderr}"
-        print("  PASS: Guest userspace cBPF seccomp() + PR_SET_NO_NEW_PRIVS + stacked filters + AT_PAGESZ verified in Fast + --sandbox!")
+        print("  PASS: Guest userspace cBPF seccomp() + SECCOMP_RET_TRAP SIGSYS delivery + stacked filters + AT_PAGESZ verified in Fast + --sandbox!")
+
+        # Adversarial Parser Fuzz Gate: 50,000 cBPF programs + malformed ELFs + corrupted/forged-CRC checkpoints!
+        fuzz_bin = tmp / "fuzz_vroot"
+        run_cmd(["clang", "-O2", "-Wall", "-Wextra", "-I", str(BASE_DIR / "src"),
+                 str(BASE_DIR / "tests" / "fuzz_vroot.c"), "-o", str(fuzz_bin)])
+        fz_out = run_cmd([str(fuzz_bin)]).stdout.strip()
+        assert "FUZZ_CBPF_OK total=50000" in fz_out, fz_out
+
+        # Malformed ELF vectors -> must exit cleanly (never SIGSEGV/SIGBUS/SIGABRT!)
+        import struct, zlib
+        bad_elf_cases = [
+            b"",                                                                    # empty
+            b"\x7fELF" + b"\x00" * 20,                                              # truncated ehdr
+            b"NOT_AN_ELF" + b"\x00" * 100,                                          # bad magic
+            struct.pack("<16sHHIQQQIHHHHHH", b"\x7fELF\x02\x01\x01" + b"\x00" * 9, 2, 62, 1, 0, 64, 0, 0, 64, 56, 1, 0, 0, 0),  # x86_64
+            struct.pack("<16sHHIQQQIHHHHHH", b"\x7fELF\x02\x01\x01" + b"\x00" * 9, 2, 183, 1, 0, 64, 0, 0, 64, 56, 0, 0, 0, 0), # phnum=0
+            struct.pack("<16sHHIQQQIHHHHHH", b"\x7fELF\x02\x01\x01" + b"\x00" * 9, 2, 183, 1, 0, 64, 0, 0, 64, 56, 300, 0, 0, 0), # phnum>256
+            # PT_LOAD with p_filesz > p_memsz
+            struct.pack("<16sHHIQQQIHHHHHH", b"\x7fELF\x02\x01\x01" + b"\x00" * 9, 3, 183, 1, 0, 64, 0, 0, 64, 56, 1, 0, 0, 0) +
+            struct.pack("<IIQQQQQQ", 1, 5, 0, 0x10000, 0x10000, 0x2000, 0x1000, 0x1000),
+            # PT_LOAD with 64-bit vaddr + memsz overflow
+            struct.pack("<16sHHIQQQIHHHHHH", b"\x7fELF\x02\x01\x01" + b"\x00" * 9, 3, 183, 1, 0, 64, 0, 0, 64, 56, 1, 0, 0, 0) +
+            struct.pack("<IIQQQQQQ", 1, 5, 0, 0xfffffffffffff000, 0, 0, 0x4000, 0x1000),
+            # ET_EXEC null-page mapping
+            struct.pack("<16sHHIQQQIHHHHHH", b"\x7fELF\x02\x01\x01" + b"\x00" * 9, 2, 183, 1, 0, 64, 0, 0, 64, 56, 1, 0, 0, 0) +
+            struct.pack("<IIQQQQQQ", 1, 5, 0, 0, 0, 0, 0x1000, 0x1000),
+        ]
+        for idx, payload in enumerate(bad_elf_cases):
+            ep = run_tmp / f"bad_elf_{idx}"
+            ep.write_bytes(payload)
+            os.chmod(ep, 0o755)
+            pr = subprocess.run([str(VROOT_BIN), "--pid1", "--upper", str(up_meta), "--bind", f"{run_tmp}:/tmp",
+                                 str(NGINX_RF), f"/tmp/bad_elf_{idx}"], capture_output=True, timeout=15)
+            assert pr.returncode > 0, f"Malformed ELF #{idx} crashed or succeeded! rc={pr.returncode}"
+
+        # Corrupted & Forged-CRC Mini-CRIU v4 checkpoint images -> must cleanly exit 125 (never crash!)
+        def _stamp_ckpt_crc(buf: bytearray, crc_off: int) -> bytes:
+            buf[crc_off:crc_off + 4] = b"\x00\x00\x00\x00"
+            c = zlib.crc32(buf) & 0xFFFFFFFF
+            buf[crc_off:crc_off + 4] = struct.pack("<I", c)
+            return bytes(buf)
+
+        # Header size: magic(8)+ver(4)+thr(4)+vma(4)+isl(4)+fd(4)+pipe(4)+6*id(24)+exe(1024)+cwd(1024)+host(65)+pad(3)+crc(4)+pad(4) = 2176, crc at 2172
+        bad_ckpts = [b"", b"VRCKPT01" + b"\x00" * 16]
+        for ver, thr, vma, fd_c, pip_c in [(99, 1, 0, 0, 0), (4, 0, 0, 0, 0), (4, 999, 0, 0, 0), (4, 1, 0, 0, 999)]:
+            hb = bytearray(2176)
+            struct.pack_into("<QIIIIII", hb, 0, 0x3154504B435256, ver, thr, vma, 0, fd_c, pip_c)
+            bad_ckpts.append(_stamp_ckpt_crc(hb, 2172))
+        for idx, cbuf in enumerate(bad_ckpts):
+            cp = tmp / f"bad_ckpt_{idx}.img"
+            cp.write_bytes(cbuf)
+            pr = subprocess.run([str(VROOT_BIN), "--pid1", "--upper", str(up_meta), "--restore", str(cp), str(NGINX_RF)],
+                                capture_output=True, timeout=15)
+            assert pr.returncode == 125, f"Malformed checkpoint #{idx} unexpected rc={pr.returncode}: {pr.stderr}"
+        print(f"  PASS: Adversarial Fuzz Gate ({fz_out}; {len(bad_elf_cases)} malformed ELFs & {len(bad_ckpts)} corrupt/forged-CRC checkpoints rejected cleanly)!")
 
         # --- TEST 4: vrun strace, vrun doctor, vrun top, --cores, vrootd --restart & --mem OOM watchdog ---
-        print("\n[5/11] Verifying vrun doctor, vroot --probe-kernel, vrun strace, vrun top, --cores 0-3, and vrootd watchdog...")
+        print("\n[5/11] Verifying vroot --version, vrun doctor, vroot --probe-kernel, vrun strace, vrun top, --cores 0-3, and vrootd watchdog...")
+        ver_r = run_cmd([str(VROOT_BIN), "--version"]).stdout.strip()
+        vrun_ver = run_cmd([sys.executable, str(VRUN_PY), "--version"]).stdout.strip()
+        assert "vroot " in ver_r and "ckpt=v4" in ver_r and "vmeta=v2" in ver_r and ver_r == vrun_ver, (ver_r, vrun_ver)
         probe = run_cmd([str(VROOT_BIN), "--probe-kernel"])
         kp = json.loads(probe.stdout.strip())
         for k_req in ("trap", "memfd", "user_notif", "pidfd_open", "pidfd_getfd", "addfd", "addfd_send", "statx", "faccessat2", "page_size"):

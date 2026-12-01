@@ -37,6 +37,9 @@ jobs:
           file vroot | grep -qi aarch64
           file vgpud | grep -qi aarch64
 
+      - name: Run cBPF fuzz harness (50,000 mutated programs)
+        run: make fuzz
+
       - name: Lint Python (hard gate)
         run: |
           python3 -m pip install --quiet --break-system-packages pyflakes
