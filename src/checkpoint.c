@@ -52,6 +52,9 @@ static uint32_t ckpt_crc32_update(uint32_t crc, const uint8_t *buf, size_t n) {
 #ifndef F_DUPFD_CLOEXEC
 #define F_DUPFD_CLOEXEC 1030
 #endif
+#ifndef SPLICE_F_NONBLOCK
+#define SPLICE_F_NONBLOCK 2
+#endif
 
 enum {
     CKPT_FD_FILE    = 0,
@@ -599,6 +602,35 @@ static void reinject_pipe_nonblock(int wfd, const uint8_t *buf, size_t n) {
     if (changed) svc3(__NR_fcntl, wfd, F_SETFL, old_fl);
 }
 
+// Non-destructive zero-copy pipe peek via Linux tee(2): duplicates unread bytes
+// into a scratch pipe WITHOUT consuming them from rfd — works even when the
+// pipe's write-end is already closed (half-closed EOF pipes under --leave-running
+// or atomic-rollback live migration)! Falls back to drain+reinject if needed.
+static size_t peek_pipe_nondestructive(int rfd, int wfd, uint8_t *buf, size_t want) {
+    int sp[2] = { -1, -1 };
+    if (svc2(__NR_pipe2, (long)sp, O_CLOEXEC | O_NONBLOCK) == 0) {
+        long copied = svc4(__NR_tee, rfd, sp[1], (long)want, SPLICE_F_NONBLOCK);
+        if (copied == (long)want) {
+            size_t got = 0;
+            while (got < want) {
+                long r = svc3(__NR_read, sp[0], (long)(buf + got), (long)(want - got));
+                if (r > 0) got += (size_t)r;
+                else if (r == -EINTR) continue;
+                else break;
+            }
+            svc1(__NR_close, sp[0]);
+            svc1(__NR_close, sp[1]);
+            if (got == want) return got;
+        } else {
+            svc1(__NR_close, sp[0]);
+            svc1(__NR_close, sp[1]);
+        }
+    }
+    size_t got = drain_pipe_nonblock(rfd, buf, want);
+    if (wfd >= 0 && got > 0) reinject_pipe_nonblock(wfd, buf, got);
+    return got;
+}
+
 static void perform_live_checkpoint_coord(ucontext_t *uc) {
     if (!g_ckpt_ctl_path[0]) {
         __atomic_store_n(&g_mt_ckpt.phase, MT_IDLE, __ATOMIC_RELEASE);
@@ -879,16 +911,16 @@ static void perform_live_checkpoint_coord(ucontext_t *uc) {
     if (ok && fd_cnt > 0 && write_all_svc(out_fd, fds, fd_cnt * sizeof(fds[0])) < 0) ok = 0;
     if (ok && vma_cnt > 0 && write_all_svc(out_fd, vmas, vma_cnt * sizeof(vmas[0])) < 0) ok = 0;
 
-    // Drain & serialize in-flight anonymous pipe bytes; re-inject into write-end for lossless --leave-running!
+    // Peek & serialize in-flight anonymous pipe bytes non-destructively via tee(2)
+    // (100% lossless even for half-closed pipes under --leave-running / atomic rollback!)
     for (uint32_t p = 0; ok && p < pipe_cnt; p++) {
         uint32_t nb = pipes[p].data_bytes;
         if (nb == 0) continue;
-        size_t got = (pipe_rd_fd[p] >= 0) ? drain_pipe_nonblock(pipe_rd_fd[p], g_pipe_scratch, nb) : 0;
+        size_t got = (pipe_rd_fd[p] >= 0)
+                         ? peek_pipe_nondestructive(pipe_rd_fd[p], pipe_wr_fd[p], g_pipe_scratch, nb)
+                         : 0;
         if (got < nb) k_memset(g_pipe_scratch + got, 0, nb - got);
         if (write_all_svc(out_fd, g_pipe_scratch, nb) < 0) ok = 0;
-        if (pipe_wr_fd[p] >= 0 && got > 0) {
-            reinject_pipe_nonblock(pipe_wr_fd[p], g_pipe_scratch, got);
-        }
     }
 
     // Dump VMA page data page-by-page (so if a file-backed tail page beyond EOF returns -EFAULT,

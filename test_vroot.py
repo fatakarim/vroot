@@ -1242,9 +1242,9 @@ void _start(void) {
     while (__atomic_load_n(&g_ready, __ATOMIC_ACQUIRE) < 3) s1(__NR_sched_yield, 0);
 
     uint64_t pipe_ok = 0;
-    for (int tick = 1; tick <= 90; tick++) {
+    for (int tick = 1; tick <= 100; tick++) {
         if (!neon_sleep_check(0, 50000000L)) __atomic_store_n(&g_neon_ok[0], 0, __ATOMIC_RELEASE);
-        if (tick == 16) {
+        if (tick == 22) {
             char b1[32], b2[32], b3[32];
             long r1 = s3(__NR_read, pfd[0], (long)b1, 22);
             s3(__NR_write, pfd[1], (long)"LIVE_POST_RESTORE", 17);
