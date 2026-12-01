@@ -367,13 +367,16 @@ static void ovl_dir_close_slot_locked(int fd) {
 
 void ovl_dir_close_slot(int fd) {
     if (__atomic_load_n(&g_ovl_dir_active, __ATOMIC_ACQUIRE) <= 0) return;
+    uint64_t sm = k_async_sig_shield_enter();
     k_lock(&g_ovl_lock);
     ovl_dir_close_slot_locked(fd);
     k_unlock(&g_ovl_lock);
+    k_async_sig_shield_exit(sm);
 }
 
 void ovl_dir_track(int fd, const char *guest) {
     int opaque = ovl_is_opaque_dir(guest);
+    uint64_t sm = k_async_sig_shield_enter();
     k_lock(&g_ovl_lock);
     ovl_dir_close_slot_locked(fd);
     for (int i = 0; i < MAX_OVL_DIRS; i++) {
@@ -390,6 +393,7 @@ void ovl_dir_track(int fd, const char *guest) {
         }
     }
     k_unlock(&g_ovl_lock);
+    k_async_sig_shield_exit(sm);
 }
 
 int ovl_seen_has(struct ovl_dir_slot *s, const char *name) {

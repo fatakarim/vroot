@@ -584,6 +584,7 @@ static int supervisor_loop(int nfd, const struct sandbox_policy *pol, int *reape
                 break;
             }
             // TOCTOU-FREE: Supervisor ALWAYS opens canonical path itself & injects FD atomically via ADDFD!
+            if (check_notif_valid(nfd, req.id) != 0) { resp.error = -ENOENT; break; }
             int sfd = open(canon, flags | O_CLOEXEC, mode);
             if (sfd < 0) {
                 resp.error = -errno;
@@ -613,6 +614,7 @@ static int supervisor_loop(int nfd, const struct sandbox_policy *pol, int *reape
                 resp.error = -EACCES;
                 break;
             }
+            if (check_notif_valid(nfd, req.id) != 0) { resp.error = -ENOENT; break; }
             if (unlinkat(AT_FDCWD, canon, (int)a[2]) != 0) resp.error = -errno;
             break;
         }
@@ -627,6 +629,7 @@ static int supervisor_loop(int nfd, const struct sandbox_policy *pol, int *reape
                 resp.error = -EACCES;
                 break;
             }
+            if (check_notif_valid(nfd, req.id) != 0) { resp.error = -ENOENT; break; }
             if (mkdirat(AT_FDCWD, canon, (mode_t)a[2]) != 0) resp.error = -errno;
             break;
         }
@@ -644,6 +647,7 @@ static int supervisor_loop(int nfd, const struct sandbox_policy *pol, int *reape
                 resp.error = -EACCES;
                 break;
             }
+            if (check_notif_valid(nfd, req.id) != 0) { resp.error = -ENOENT; break; }
             if (symlinkat(target, AT_FDCWD, canon) != 0) resp.error = -errno;
             break;
         }
@@ -665,6 +669,7 @@ static int supervisor_loop(int nfd, const struct sandbox_policy *pol, int *reape
                 resp.error = -EACCES;
                 break;
             }
+            if (check_notif_valid(nfd, req.id) != 0) { resp.error = -ENOENT; break; }
             long r = syscall(nr, AT_FDCWD, c1, AT_FDCWD, c2, (unsigned int)a[4]);
             if (r != 0) resp.error = -errno;
             break;
@@ -679,6 +684,7 @@ static int supervisor_loop(int nfd, const struct sandbox_policy *pol, int *reape
                 resp.error = -EACCES;
                 break;
             }
+            if (check_notif_valid(nfd, req.id) != 0) { resp.error = -ENOENT; break; }
             if (truncate(canon, (off_t)a[1]) != 0) resp.error = -errno;
             break;
         }
@@ -692,6 +698,7 @@ static int supervisor_loop(int nfd, const struct sandbox_policy *pol, int *reape
                 resp.error = -EACCES;
                 break;
             }
+            if (check_notif_valid(nfd, req.id) != 0) { resp.error = -ENOENT; break; }
             if (fchmodat(AT_FDCWD, canon, (mode_t)a[2], (int)a[3]) != 0) resp.error = -errno;
             break;
         }
@@ -893,6 +900,7 @@ static int supervisor_loop(int nfd, const struct sandbox_policy *pol, int *reape
                 resp.error = -EACCES;
                 break;
             }
+            if (check_notif_valid(nfd, req.id) != 0) { resp.error = -ENOENT; break; }
             if (linkat(AT_FDCWD, c1, AT_FDCWD, c2, (int)a[4]) != 0) resp.error = -errno;
             break;
         }
@@ -922,6 +930,7 @@ static int supervisor_loop(int nfd, const struct sandbox_policy *pol, int *reape
                 resp.error = -EACCES;
                 break;
             }
+            if (check_notif_valid(nfd, req.id) != 0) { resp.error = -ENOENT; break; }
             if (syscall(__NR_utimensat, AT_FDCWD, canon, tsp, (int)a[3]) != 0) resp.error = -errno;
             break;
         }

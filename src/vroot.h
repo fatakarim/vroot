@@ -146,6 +146,24 @@ static inline void k_unlock(volatile int *lk) {
     __atomic_store_n(lk, 0, __ATOMIC_RELEASE);
 }
 
+// Lightweight native async-signal shield (~300ns, never trapped by vroot/sandbox).
+// Prevents async signals (e.g. SIGALRM with SA_RESTART) from interrupting SECCOMP_RET_USER_NOTIF
+// mid-mutation (causing double unlinkat/mkdirat/openat) or re-entering g_ovl_lock.
+static inline uint64_t k_async_sig_shield_enter(void) {
+    uint64_t block = ~0ULL;
+    block &= ~((1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)) |
+               (1ULL << (SIGSEGV - 1)) | (1ULL << (SIGBUS - 1))  |
+               (1ULL << (SIGTRAP - 1)) | (1ULL << (SIGILL - 1))  |
+               (1ULL << (SIGFPE - 1))  | (1ULL << (SIGSYS - 1)));
+    uint64_t old = 0;
+    svc4(__NR_rt_sigprocmask, SIG_BLOCK, (long)&block, (long)&old, 8);
+    return old;
+}
+
+static inline void k_async_sig_shield_exit(uint64_t old) {
+    svc4(__NR_rt_sigprocmask, SIG_SETMASK, (long)&old, 0, 8);
+}
+
 static inline void k_hex64(uint64_t v, char *buf) {
     static const char hex[] = "0123456789abcdef";
     buf[0] = '0'; buf[1] = 'x';
@@ -210,6 +228,7 @@ struct vkernel_state {
     int trace;
     int no_rewrite;
     int gpu;
+    int sandbox;
 };
 
 struct vshm_attach {

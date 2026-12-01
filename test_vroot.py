@@ -187,6 +187,22 @@ static volatile int g_done_count = 0;
 static volatile int g_errors = 0;
 static volatile int g_sigalrm_hits = 0;
 static uint8_t g_tstacks[NTHREADS][256 * 1024] __attribute__((aligned(16)));
+// First-error forensics: (site, raw return value, aux, tid, iter) — plain writes into slots claimed atomically!
+#define MAX_ERR_SLOTS 16
+static int g_err_n = 0;
+static struct { int site; long ret; long aux; int tid; int it; } g_errs[MAX_ERR_SLOTS];
+static void rec_err(int site, long ret, long aux, int tid, int it) {
+    __atomic_add_fetch(&g_errors, 1, __ATOMIC_RELAXED);
+    int s = __atomic_fetch_add(&g_err_n, 1, __ATOMIC_RELAXED);
+    if (s < MAX_ERR_SLOTS) { g_errs[s].site = site; g_errs[s].ret = ret; g_errs[s].aux = aux; g_errs[s].tid = tid; g_errs[s].it = it; }
+}
+static void pi(long v) {
+    char b[24]; int k = 0; unsigned long u = (v < 0) ? (unsigned long)(-(v + 1)) + 1UL : (unsigned long)v;
+    if (!u) b[k++] = '0';
+    while (u) { b[k++] = (char)('0' + (int)(u % 10)); u /= 10; }
+    if (v < 0) b[k++] = '-';
+    while (k > 0) { char c = b[--k]; sys3(__NR_write, 1, (long)&c, 1); }
+}
 
 static void sigalrm_handler(int sig) {
     (void)sig;
@@ -215,37 +231,41 @@ static void __attribute__((noreturn)) worker_entry(int tid) {
     char dbuf[2048];
     for (int it = 0; it < ITERS_PER_THREAD; it++) {
         mk_tpath(path, tid, it);
-        int fd = (int)sys4(__NR_openat, AT_FDCWD, (long)path, O_CREAT | O_WRONLY | O_TRUNC, 0644);
-        if (fd < 0) { __atomic_add_fetch(&g_errors, 1, __ATOMIC_RELAXED); continue; }
+        long ofd = sys4(__NR_openat, AT_FDCWD, (long)path, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+        int fd = (int)ofd;
+        if (fd < 0) { rec_err(1, ofd, 0, tid, it); continue; }
         char msg[16] = "OK_T0_DATA";
         msg[4] = (char)('0' + tid);
         sys3(__NR_write, fd, (long)msg, 10);
         sys1(__NR_close, fd);
 
-        int rfd = (int)sys4(__NR_openat, AT_FDCWD, (long)path, O_RDONLY, 0);
-        if (rfd < 0) { __atomic_add_fetch(&g_errors, 1, __ATOMIC_RELAXED); continue; }
+        long rfdl = sys4(__NR_openat, AT_FDCWD, (long)path, O_RDONLY, 0);
+        int rfd = (int)rfdl;
+        if (rfd < 0) { rec_err(2, rfdl, 0, tid, it); continue; }
         long nr = sys3(__NR_read, rfd, (long)rbuf, sizeof(rbuf));
         sys1(__NR_close, rfd);
         if (nr != 10 || rbuf[4] != (char)('0' + tid)) {
-            __atomic_add_fetch(&g_errors, 1, __ATOMIC_RELAXED);
+            rec_err(3, nr, (long)rbuf[4], tid, it);
         }
 
         // Concurrent merged getdents64 + rewinddir (lseek 0, SEEK_SET) on /etc!
         if ((it & 15) == 0) {
-            int dfd = (int)sys4(__NR_openat, AT_FDCWD, (long)"/etc", O_RDONLY | O_DIRECTORY, 0);
+            long dfdl = sys4(__NR_openat, AT_FDCWD, (long)"/etc", O_RDONLY | O_DIRECTORY, 0);
+            int dfd = (int)dfdl;
             if (dfd >= 0) {
                 long n1 = sys3(__NR_getdents64, dfd, (long)dbuf, sizeof(dbuf));
                 sys3(__NR_lseek, dfd, 0, 0 /* SEEK_SET */);
                 long n2 = sys3(__NR_getdents64, dfd, (long)dbuf, sizeof(dbuf));
                 sys1(__NR_close, dfd);
-                if (n1 <= 0 || n2 <= 0) __atomic_add_fetch(&g_errors, 1, __ATOMIC_RELAXED);
+                if (n1 <= 0 || n2 <= 0) rec_err(4, n1, n2, tid, it);
             } else {
-                __atomic_add_fetch(&g_errors, 1, __ATOMIC_RELAXED);
+                rec_err(6, dfdl, 0, tid, it);
             }
         }
 
-        if (sys3(__NR_unlinkat, AT_FDCWD, (long)path, 0) != 0) {
-            __atomic_add_fetch(&g_errors, 1, __ATOMIC_RELAXED);
+        long unl = sys3(__NR_unlinkat, AT_FDCWD, (long)path, 0);
+        if (unl != 0) {
+            rec_err(5, unl, 0, tid, it);
         }
     }
     __atomic_add_fetch(&g_done_count, 1, __ATOMIC_RELEASE);
@@ -307,6 +327,17 @@ static int run_mt_torture(void) {
     pstr("{\"threads\":"); pu64(NTHREADS);
     pstr(",\"ops\":"); pu64(NTHREADS * ITERS_PER_THREAD);
     pstr(",\"errors\":"); pu64((uint64_t)g_errors);
+    pstr(",\"err_detail\":[");
+    for (int i = 0; i < g_err_n && i < MAX_ERR_SLOTS; i++) {
+        if (i) pstr(",");
+        pstr("{\"site\":"); pi(g_errs[i].site);
+        pstr(",\"ret\":"); pi(g_errs[i].ret);
+        pstr(",\"aux\":"); pi(g_errs[i].aux);
+        pstr(",\"tid\":"); pi(g_errs[i].tid);
+        pstr(",\"it\":"); pi(g_errs[i].it);
+        pstr("}");
+    }
+    pstr("]");
     pstr(",\"sigalrm_hits\":"); pu64((uint64_t)g_sigalrm_hits);
     pstr(",\"elapsed_ms\":"); pu64(dt_ms);
     pstr("}\n");

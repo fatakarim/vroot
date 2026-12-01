@@ -19,6 +19,8 @@ All notable changes to `vroot` / `vrun` are documented in this file.
   - Expanded Part `[8/11]` in `test_vroot.py` to **21 Red-Team exploit vectors** including live multithread pointer-flip TOCTOU races (`openat(O_NOCTTY)`, `newfstatat`, `AT_EMPTY_PATH`, `statx`, `faccessat2`, `statfs`, `inotify_add_watch`, `AF_UNIX connect`) and `/proc/self/root` escape checks.
 
 ### Fixed
+- **Zero-SIGSYS `--sandbox` `USER_NOTIF` + `SA_RESTART` Double-Execution Race**: Added lightweight native `rt_sigprocmask` async-signal shielding (`k_async_sig_shield_enter`/`exit` in `src/vroot.h`, `src/rewriter.c`, `src/overlayfs.c`, `src/main.c`) around sandboxed `USER_NOTIF` calls and `g_ovl_lock` directory tracking, plus `check_notif_valid()` pre-mutation guards in `src/sandbox.c`, preventing async signals (e.g. 500 Hz `SIGALRM` with `SA_RESTART`) from aborting a completed supervisor `unlinkat`/`mkdirat`/`openat`/`renameat` and replaying it into spurious `-ENOENT`/`-EEXIST`; kept per-error `err_detail` forensics in `test_vroot.py` (`vtorture`).
+- **`vrun restore` ASLR Retry Window (`rc=75`)**: Moved `EX_TEMPFAIL` (`75`) host ASLR collision retries inside the settle window (`0.8 s`, up to 8 retries) in `vrun.py` so whole-image CRC-32 validation taking `> 50 ms` no longer skips automatic retry.
 - **`vkernel.c` `rt_sigprocmask` Mask Persistence (`node:alpine` `SIGILL` crash)**: Read and update 8-byte kernel signal mask directly in `uc->uc_sigmask` across `SIGSYS` so `rt_sigreturn` preserves `SIG_BLOCK`/`SIG_UNBLOCK`/`SIG_SETMASK` edits and OpenSSL `sigsetjmp`/`siglongjmp` CPU feature probing (`SM3`/`SM4` probes); added `--debug` crash inspection (`insn=`) for unhandled `SIGILL`/`SIGBUS` and a dual-`SIGILL` `UDF #0` regression check in `test_vroot.py`.
 
 ### Changed

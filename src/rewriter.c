@@ -407,6 +407,31 @@ static void rewrite_mapped_exec(uintptr_t addr, size_t map_len, long prot, long 
     vroot_rewrite_region(addr, scan_len);
 }
 
+static inline int rw_needs_sandbox_sigshield(long nr) {
+    switch (nr) {
+    case __NR_openat:
+    case __NR_unlinkat:
+    case __NR_mkdirat:
+    case __NR_symlinkat:
+    case __NR_linkat:
+    case __NR_renameat:
+    case __NR_renameat2:
+    case __NR_truncate:
+    case __NR_fchmodat:
+    case __NR_utimensat:
+    case __NR_newfstatat:
+    case __NR_statx:
+    case __NR_faccessat:
+    case __NR_faccessat2:
+    case __NR_readlinkat:
+    case __NR_statfs:
+    case __NR_chdir:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
 long vroot_rewriter_dispatch(long nr, long a0, long a1, long a2, long a3, long a4, long a5,
                              int *need_fallback) {
     // Handle dynamic shared-library loading hooks: mmap(PROT_EXEC) & mprotect(PROT_EXEC)
@@ -427,7 +452,10 @@ long vroot_rewriter_dispatch(long nr, long a0, long a1, long a2, long a3, long a
         return ret;
     }
 
+    int shielded = (g_vstate && g_vstate->sandbox && rw_needs_sandbox_sigshield(nr));
+    uint64_t saved_mask = shielded ? k_async_sig_shield_enter() : 0;
     long ret = vroot_dispatch_core(nr, a0, a1, a2, a3, a4, a5, 1, need_fallback, NULL);
+    if (shielded) k_async_sig_shield_exit(saved_mask);
     if (!*need_fallback) {
         __atomic_add_fetch(&g_rw_fast_hits, 1, __ATOMIC_RELAXED);
     }

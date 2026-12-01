@@ -250,6 +250,7 @@ int main(int argc, char **argv) {
     g_vstate->trace = trace;
     g_vstate->no_rewrite = no_rewrite;
     g_vstate->gpu = enable_gpu;
+    g_vstate->sandbox = enable_sandbox;
 
     // Keep sigaltstack disabled by default so every pthread runs SIGSYS on its own private stack (zero race!),
     // while Go runtime's per-M gsignal stacks and CLONE_VFORK children still benefit from SA_ONSTACK!

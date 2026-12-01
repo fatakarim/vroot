@@ -2044,39 +2044,35 @@ def cmd_restore(args):
     if args.detach:
         log_path = cdir / "container.log"
         proc = None
-        for _retry in range(4):
+        rc = None
+        for _retry in range(8):
             log_f = open(log_path, "wb")
             proc = subprocess.Popen(
                 vroot_cmd, env=env, stdin=subprocess.DEVNULL,
                 stdout=log_f, stderr=subprocess.STDOUT, start_new_session=True,
             )
             log_f.close()
-            time.sleep(0.05)
-            rc = proc.poll()
-            if rc == 75:  # EX_TEMPFAIL: rare host ASLR VA collision -> auto-retry!
-                continue
-            break
-        if proc is not None:
-            # Bounded settle window: a restore that dies during startup (invalid
-            # header, CRC32 mismatch on a tampered/truncated image, ASLR retry
-            # exhaustion...) exits quietly into container.log. Never report
-            # "Resurrected" for a process that is already dead, and never write
-            # state.json for one — wait long enough for slow integrity gates on
-            # large images, then fail loudly with the child's own log tail!
-            settle_deadline = time.time() + 2.0
+            # Bounded settle window: wait long enough for whole-image CRC32 + VMA mapping.
+            # Retry immediately on EX_TEMPFAIL (75 = rare host ASLR VA collision), and fail
+            # loudly on any other immediate exit (invalid header, CRC32 mismatch, etc.).
+            settle_deadline = time.time() + 0.8
+            rc = None
             while time.time() < settle_deadline:
-                if proc.poll() is not None:
+                rc = proc.poll()
+                if rc is not None:
                     break
                 time.sleep(0.05)
-            rc = proc.poll()
-            if rc is not None:
-                log_tail = ""
-                try:
-                    log_tail = (cdir / "container.log").read_text(errors="replace")[-500:].strip()
-                except OSError:
-                    pass
-                print(f"vrun restore: restored container '{cname}' exited immediately (rc={rc})\n{log_tail}", file=sys.stderr)
-                sys.exit(1)
+            if rc == 75:
+                continue
+            break
+        if proc is not None and rc is not None:
+            log_tail = ""
+            try:
+                log_tail = (cdir / "container.log").read_text(errors="replace")[-500:].strip()
+            except OSError:
+                pass
+            print(f"vrun restore: restored container '{cname}' exited immediately (rc={rc})\n{log_tail}", file=sys.stderr)
+            sys.exit(1)
         new_st = dict(orig_st)
         new_st.update({
             "name": cname,
