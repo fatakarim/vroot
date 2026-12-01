@@ -1964,13 +1964,94 @@ def cmd_checkpoint(args):
     if not args.leave_running:
         cmd_stop(argparse.Namespace(name=cname))
 
-    print(f"[vrun checkpoint] Frozen '{cname}' -> '{ckpt_id}' ({format_bytes(meta['img_bytes'])} RAM, {status_line}) in {dt_ms:.1f} ms!")
+    export_path = getattr(args, "export", None)
+    if export_path:
+        bpath = Path(export_path).resolve()
+        bsha = pack_checkpoint_bundle(ckdir, bpath)
+        print(f"[vrun checkpoint] Frozen '{cname}' -> '{ckpt_id}' ({format_bytes(meta['img_bytes'])} RAM, {status_line}) in {dt_ms:.1f} ms!")
+        print(f"[vrun checkpoint] Exported portable bundle '{bpath}' ({format_bytes(bpath.stat().st_size)}, sha256={bsha[:16]}...)")
+    else:
+        print(f"[vrun checkpoint] Frozen '{cname}' -> '{ckpt_id}' ({format_bytes(meta['img_bytes'])} RAM, {status_line}) in {dt_ms:.1f} ms!")
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def pack_checkpoint_bundle(ckdir: Path, out_bundle: Path) -> str:
+    """Pack a Mini-CRIU v4 checkpoint dir (ckpt.img + metadata + upper/ + rw/) into a portable .vckpt.tar.gz bundle."""
+    out_bundle.parent.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(out_bundle, "w:gz", compresslevel=3) as tf:
+        for rel in ("ckpt.json", "state.json", "ckpt.img", "upper", "rw"):
+            src = ckdir / rel
+            if src.exists():
+                tf.add(src, arcname=rel, recursive=True)
+    return sha256_file(out_bundle)
+
+
+def unpack_checkpoint_bundle(bundle_path: Path, ckpt_id: str, expected_sha256: str = "") -> Path:
+    """Verify and safely extract a portable .vckpt.tar.gz bundle, resolving local OCI rootfs automatically."""
+    if not bundle_path.exists():
+        raise FileNotFoundError(f"Checkpoint bundle not found: {bundle_path}")
+    actual_sha = sha256_file(bundle_path)
+    if expected_sha256 and actual_sha.lower() != expected_sha256.lower():
+        raise RuntimeError(f"Bundle SHA-256 mismatch: expected {expected_sha256}, got {actual_sha}")
+
+    ckdir = CHECKPOINTS_DIR / ckpt_id
+    if ckdir.exists():
+        shutil.rmtree(ckdir, ignore_errors=True)
+    ckdir.mkdir(parents=True, exist_ok=True)
+    ckroot = ckdir.resolve()
+    with tarfile.open(bundle_path, "r:gz") as tf:
+        for m in tf.getmembers():
+            if m.name.startswith("/") or ".." in Path(m.name).parts:
+                raise RuntimeError(f"Unsafe path in checkpoint bundle: {m.name}")
+            dest = (ckroot / m.name).resolve()
+            if dest != ckroot and ckroot not in dest.parents:
+                raise RuntimeError(f"Escaping path in checkpoint bundle: {m.name}")
+        tf.extractall(ckroot)
+
+    sf = ckdir / "state.json"
+    if sf.exists():
+        st = json.loads(sf.read_text())
+        rf = st.get("rootfs", "")
+        if not rf or not Path(rf).exists():
+            img = st.get("image", "")
+            if img:
+                repo, tag = parse_image_ref(img)
+                local_rf = IMAGES_DIR / image_key(repo, tag) / "rootfs"
+                if not local_rf.exists():
+                    pull_image(img)
+                st["rootfs"] = str(local_rf)
+                sf.write_text(json.dumps(st, indent=2))
+    return ckdir
 
 
 def cmd_restore(args):
-    """Resurrect a live checkpointed container (exact RAM, ARM64 regs, NEON, TLS, FDs & OverlayFS)!"""
-    ckpt_id = args.checkpoint
-    ckdir = CHECKPOINTS_DIR / ckpt_id
+    """Resurrect a live checkpointed container (exact RAM, ARM64 regs, NEON, TLS, pipes, FDs & OverlayFS)!"""
+    from_bundle = getattr(args, "from_bundle", None)
+    temp_ckpt = False
+    if from_bundle:
+        ckpt_id = args.checkpoint or f"bundle-{int(time.time() * 1000) % 1000000}"
+        try:
+            ckdir = unpack_checkpoint_bundle(Path(from_bundle), ckpt_id, getattr(args, "sha256", "") or "")
+        except Exception as e:
+            print(f"vrun restore: failed to unpack bundle '{from_bundle}': {e}", file=sys.stderr)
+            sys.exit(1)
+        temp_ckpt = not bool(args.checkpoint)
+    else:
+        ckpt_id = args.checkpoint
+        if not ckpt_id:
+            print("vrun restore: specify a checkpoint name or --from-bundle <file>", file=sys.stderr)
+            sys.exit(1)
+        ckdir = CHECKPOINTS_DIR / ckpt_id
     mf = ckdir / "ckpt.json"
     img_file = ckdir / "ckpt.img"
     if not mf.exists() or not img_file.exists():
@@ -2053,15 +2134,23 @@ def cmd_restore(args):
             )
             log_f.close()
             # Bounded settle window: wait long enough for whole-image CRC32 + VMA mapping.
-            # Retry immediately on EX_TEMPFAIL (75 = rare host ASLR VA collision), and fail
-            # loudly on any other immediate exit (invalid header, CRC32 mismatch, etc.).
-            settle_deadline = time.time() + 0.8
+            # Retry immediately on EX_TEMPFAIL (75 = rare host ASLR VA collision), return early
+            # once live guest stdout appears (fast warm-boot!), and fail loudly on startup errors.
+            attempt_t0 = time.monotonic()
+            settle_deadline = attempt_t0 + 0.6
             rc = None
-            while time.time() < settle_deadline:
+            while time.monotonic() < settle_deadline:
                 rc = proc.poll()
                 if rc is not None:
                     break
-                time.sleep(0.05)
+                if (time.monotonic() - attempt_t0) >= 0.08 and log_path.exists() and log_path.stat().st_size > 0:
+                    try:
+                        head = log_path.read_bytes()[:24]
+                        if not head.startswith(b"vroot-restore:"):
+                            break
+                    except OSError:
+                        pass
+                time.sleep(0.02)
             if rc == 75:
                 continue
             break
@@ -2071,6 +2160,8 @@ def cmd_restore(args):
                 log_tail = (cdir / "container.log").read_text(errors="replace")[-500:].strip()
             except OSError:
                 pass
+            if temp_ckpt:
+                shutil.rmtree(ckdir, ignore_errors=True)
             print(f"vrun restore: restored container '{cname}' exited immediately (rc={rc})\n{log_tail}", file=sys.stderr)
             sys.exit(1)
         new_st = dict(orig_st)
@@ -2087,6 +2178,8 @@ def cmd_restore(args):
             "started_at": time.time(),
         })
         (cdir / "state.json").write_text(json.dumps(new_st, indent=2))
+        if temp_ckpt:
+            shutil.rmtree(ckdir, ignore_errors=True)
         dt_ms = (time.monotonic() - t0) * 1000
         print(f"[vrun restore] Resurrected '{ckpt_id}' -> '{cname}' (pid={proc.pid}, ip={vnet_ip}) in {dt_ms:.1f} ms!")
         return
@@ -2121,6 +2214,179 @@ def cmd_checkpoints(args):
     for m in items:
         ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(m.get("created_at", 0)))
         print(f"{m['id']:24s} {m['container']:14s} {m.get('image','-'):20s} {format_bytes(m.get('img_bytes',0)):10s} {ts:19s} {m.get('status','')}")
+
+
+def cmd_warm(args):
+    """Boot an image once until warm, freeze into a reusable Mini-CRIU v4 snapshot, and clean up temp container."""
+    t0 = time.monotonic()
+    tmp_name = f"__warm-{args.ckpt_name}-{os.getpid()}"
+    cmd_args = list(args.cmd or [])
+    if cmd_args and cmd_args[0] == "--":
+        cmd_args = cmd_args[1:]
+
+    run_argv = [sys.executable, str(BASE_DIR / "vrun.py"), "run", "-d", "--name", tmp_name]
+    for v in (args.volume or []):
+        run_argv += ["-v", v]
+    for e in (args.env or []):
+        run_argv += ["-e", e]
+    for pm in (args.publish or []):
+        run_argv += ["-p", pm]
+    if args.sandbox:
+        run_argv.append("--sandbox")
+    if args.no_rewrite:
+        run_argv.append("--no-rewrite")
+    run_argv.append(args.image)
+    run_argv.extend(cmd_args)
+
+    try:
+        p = subprocess.run(run_argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if p.returncode != 0:
+            print(f"vrun warm: failed to start warm-up container:\n{p.stdout}", file=sys.stderr)
+            sys.exit(1)
+
+        cdir = CONTAINERS_DIR / tmp_name
+        log_path = cdir / "container.log"
+        sf = cdir / "state.json"
+        st = json.loads(sf.read_text()) if sf.exists() else {}
+        pid = st.get("pid", 0)
+
+        if args.ready_log:
+            deadline = time.monotonic() + float(args.timeout)
+            matched = False
+            while time.monotonic() < deadline:
+                if log_path.exists():
+                    txt = log_path.read_text(errors="replace")
+                    if args.ready_log in txt:
+                        matched = True
+                        break
+                if pid and not pid_alive(pid):
+                    break
+                time.sleep(0.03)
+            if not matched:
+                tail = log_path.read_text(errors="replace")[-400:] if log_path.exists() else ""
+                print(f"vrun warm: timed out waiting for '{args.ready_log}' in logs\n{tail}", file=sys.stderr)
+                sys.exit(1)
+        else:
+            time.sleep(max(0.05, float(args.ready_wait)))
+
+        cmd_checkpoint(argparse.Namespace(
+            container=tmp_name,
+            name=args.ckpt_name,
+            leave_running=False,
+            export=None,
+        ))
+        dt_ms = (time.monotonic() - t0) * 1000
+        print(f"[vrun warm] Snapshot '{args.ckpt_name}' ready in {dt_ms:.1f} ms (clone via: vrun restore {args.ckpt_name} --name <c> -d)")
+    finally:
+        if (CONTAINERS_DIR / tmp_name).exists():
+            try:
+                cmd_rm(argparse.Namespace(name=tmp_name, force=True))
+            except SystemExit:
+                pass
+
+
+def cmd_migrate(args):
+    """Live-migrate a running container (RAM + threads + pipes + OverlayFS) with atomic rollback on transfer failure."""
+    cname = args.container
+    cdir = CONTAINERS_DIR / cname
+    sf = cdir / "state.json"
+    if not sf.exists():
+        print(f"vrun migrate: container '{cname}' not found", file=sys.stderr)
+        sys.exit(1)
+    st = json.loads(sf.read_text())
+    if not pid_alive(st.get("pid", 0)):
+        print(f"vrun migrate: container '{cname}' is not running", file=sys.stderr)
+        sys.exit(1)
+
+    t0 = time.monotonic()
+    mig_ckpt = f"__mig-{cname}-{int(time.time() * 1000) % 100000}"
+    target = args.target
+    is_file = target.endswith(".tar.gz") or target.endswith(".vckpt")
+
+    # Freeze non-destructively first (--leave-running) so transfer failures never kill the live source!
+    t_frz = time.monotonic()
+    cmd_checkpoint(argparse.Namespace(container=cname, name=mig_ckpt, leave_running=True, export=None))
+    freeze_ms = (time.monotonic() - t_frz) * 1000
+    ckdir = CHECKPOINTS_DIR / mig_ckpt
+
+    tmp_bundle = None
+    try:
+        t_pk = time.monotonic()
+        if is_file:
+            bpath = Path(target).resolve()
+        else:
+            fd_b, bname = tempfile.mkstemp(prefix="vroot-mig-", suffix=".vckpt.tar.gz")
+            os.close(fd_b)
+            bpath = Path(bname)
+            tmp_bundle = bpath
+        bsha = pack_checkpoint_bundle(ckdir, bpath)
+        pack_ms = (time.monotonic() - t_pk) * 1000
+        bsz = bpath.stat().st_size
+
+        if is_file:
+            if not args.leave_running:
+                cmd_stop(argparse.Namespace(name=cname))
+            total_ms = (time.monotonic() - t0) * 1000
+            print(f"[vrun migrate] Exported live container '{cname}' -> '{bpath}' ({format_bytes(bsz)}, sha256={bsha[:12]}, freeze={freeze_ms:.1f}ms, pack={pack_ms:.1f}ms, total={total_ms:.1f}ms)")
+            return
+
+        token = args.token
+        if not token:
+            mcfg = STORE_DIR / "swarm" / "manager.json"
+            if mcfg.exists():
+                try:
+                    token = json.loads(mcfg.read_text()).get("token", "")
+                except Exception:
+                    pass
+        if not token:
+            print("vrun migrate: missing --token (and no local swarm/manager.json found)", file=sys.stderr)
+            sys.exit(1)
+
+        base_url = target if target.startswith("http://") or target.startswith("https://") else f"http://{target}"
+        dest_name = args.name or cname
+        headers = {
+            "Content-Type": "application/octet-stream",
+            "X-Swarm-Token": token,
+            "X-Migrate-Name": dest_name,
+            "X-Migrate-Sha256": bsha,
+            "X-Migrate-Sandbox": "1" if args.sandbox else "0",
+            "X-Migrate-NoNet": "1" if args.no_net else "0",
+        }
+        if args.publish:
+            headers["X-Migrate-Ports"] = ",".join(args.publish)
+
+        t_tx = time.monotonic()
+        raw_bytes = bpath.read_bytes()
+        req = urllib.request.Request(
+            base_url.rstrip("/") + "/agent/migrate-receive",
+            data=raw_bytes,
+            headers=headers,
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=180) as resp:
+                res = json.loads(resp.read().decode("utf-8"))
+        except Exception as e:
+            print(f"vrun migrate: transfer to {base_url} failed ({e}); source '{cname}' left running (atomic rollback)!", file=sys.stderr)
+            sys.exit(1)
+        tx_ms = (time.monotonic() - t_tx) * 1000
+
+        if not res.get("ok"):
+            print(f"vrun migrate: remote resurrect failed: {res.get('output') or res.get('error')}; source '{cname}' left running!", file=sys.stderr)
+            sys.exit(1)
+
+        if not args.leave_running:
+            cmd_stop(argparse.Namespace(name=cname))
+        total_ms = (time.monotonic() - t0) * 1000
+        print(
+            f"[vrun migrate] Live-migrated '{cname}' -> '{dest_name}' on {res.get('node', base_url)} "
+            f"({format_bytes(bsz)}, sha256={bsha[:12]}, freeze={freeze_ms:.1f}ms, pack={pack_ms:.1f}ms, "
+            f"tx+resurrect={tx_ms:.1f}ms, total={total_ms:.1f}ms)!"
+        )
+    finally:
+        shutil.rmtree(ckdir, ignore_errors=True)
+        if tmp_bundle is not None:
+            tmp_bundle.unlink(missing_ok=True)
 
 
 def main():
@@ -2228,23 +2494,51 @@ def main():
     sp_swarm = sub.add_parser("swarm", help="Multi-Node Phone Swarm cluster (init/join/nodes/ps/deploy/proxy/leave)")
     sp_swarm.add_argument("swarm_args", nargs=argparse.REMAINDER)
 
-    sp_ckpt = sub.add_parser("checkpoint", help="Live freeze a running container (RAM + ARM64 regs + NEON + TLS + FDs + OverlayFS)")
+    sp_ckpt = sub.add_parser("checkpoint", help="Live freeze a running container (RAM + ARM64 regs + NEON + TLS + pipes + FDs + OverlayFS)")
     sp_ckpt.add_argument("container", help="Running container name")
     sp_ckpt.add_argument("name", nargs="?", help="Checkpoint name")
     sp_ckpt.add_argument("--leave-running", action="store_true", help="Keep original container running after freeze (live clone!)")
+    sp_ckpt.add_argument("--export", help="Also export a portable compressed bundle (.vckpt.tar.gz) with SHA-256")
 
     sp_rest = sub.add_parser("restore", help="Resurrect a live checkpointed container at its exact frozen instruction & RAM state")
-    sp_rest.add_argument("checkpoint", help="Checkpoint name")
+    sp_rest.add_argument("checkpoint", nargs="?", help="Checkpoint name (optional when --from-bundle is used)")
+    sp_rest.add_argument("--from-bundle", help="Import & restore directly from a portable .vckpt.tar.gz bundle")
+    sp_rest.add_argument("--sha256", help="Verify bundle SHA-256 digest before restoring")
     sp_rest.add_argument("--name", help="New container name")
     sp_rest.add_argument("--ip", help="Override VNET IP")
     sp_rest.add_argument("-p", "--publish", action="append", help="Override port mapping HOST:CONTAINER")
     sp_rest.add_argument("-d", "--detach", action="store_true", help="Run restored container in background")
     sp_rest.add_argument("--sandbox", action="store_true", help="Resurrect inside out-of-process --sandbox supervisor")
     sp_rest.add_argument("--no-net", action="store_true", help="Resurrect air-gapped (--no-net)")
+    sp_rest.add_argument("--gpu", action="store_true", help="Resurrect with Adreno --gpu enabled")
+    sp_rest.add_argument("--no-rewrite", action="store_true", help="Disable binary rewriting on restored container")
     sp_rest.add_argument("--debug", action="store_true")
 
     sp_ckpts = sub.add_parser("checkpoints", help="List or delete saved live checkpoints")
     sp_ckpts.add_argument("--rm", help="Delete checkpoint by name")
+
+    sp_warm = sub.add_parser("warm", help="Boot an image once until warm and freeze a reusable instant-clone snapshot")
+    sp_warm.add_argument("image", help="OCI image (e.g. nginx:alpine)")
+    sp_warm.add_argument("--as", dest="ckpt_name", required=True, help="Target warm checkpoint name")
+    sp_warm.add_argument("--ready-log", default="", help="Wait until container log contains this substring before freezing")
+    sp_warm.add_argument("--ready-wait", type=float, default=0.35, help="Seconds to wait before freezing when --ready-log is omitted")
+    sp_warm.add_argument("--timeout", type=float, default=15.0, help="Max seconds to wait for --ready-log")
+    sp_warm.add_argument("-v", "--volume", action="append", help="Bind mount HOST_DIR:CONTAINER_DIR")
+    sp_warm.add_argument("-e", "--env", action="append", help="Set env KEY=VAL")
+    sp_warm.add_argument("-p", "--publish", action="append", help="Port mapping HOST:CONTAINER")
+    sp_warm.add_argument("--sandbox", action="store_true")
+    sp_warm.add_argument("--no-rewrite", action="store_true")
+    sp_warm.add_argument("cmd", nargs=argparse.REMAINDER)
+
+    sp_mig = sub.add_parser("migrate", help="Live-migrate a running container (RAM + threads + pipes + OverlayFS) to another host or bundle")
+    sp_mig.add_argument("container", help="Running container name")
+    sp_mig.add_argument("target", help="Remote vswarm node URL (http://IP:PORT or IP:PORT) or output bundle path (.vckpt.tar.gz)")
+    sp_mig.add_argument("--token", default="", help="Swarm auth token (auto-reads oci-store/swarm/manager.json if omitted)")
+    sp_mig.add_argument("--name", help="Container name on destination node (default: same name)")
+    sp_mig.add_argument("-p", "--publish", action="append", help="Override port mapping on destination")
+    sp_mig.add_argument("--sandbox", action="store_true", help="Resurrect inside --sandbox on destination")
+    sp_mig.add_argument("--no-net", action="store_true", help="Resurrect air-gapped on destination")
+    sp_mig.add_argument("--leave-running", action="store_true", help="Keep source container running after successful live migration")
 
     sp_run = sub.add_parser("run", help="Run an OCI image natively via vroot")
     sp_run.add_argument("-d", "--detach", action="store_true", help="Run container in background")
@@ -2336,6 +2630,10 @@ def main():
         cmd_restore(args)
     elif args.action == "checkpoints":
         cmd_checkpoints(args)
+    elif args.action == "warm":
+        cmd_warm(args)
+    elif args.action == "migrate":
+        cmd_migrate(args)
     elif args.action == "run":
         cmd_run(args)
 

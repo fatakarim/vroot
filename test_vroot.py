@@ -19,15 +19,18 @@ import json
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.request
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
 VROOT_BIN = BASE_DIR / "vroot"
 VRUN_PY = BASE_DIR / "vrun.py"
+VSWARM_PY = BASE_DIR / "vswarm.py"
 VROOTD_PY = BASE_DIR / "vrootd.py"
 STORE_DIR = BASE_DIR / "oci-store"
 NGINX_RF = STORE_DIR / "images" / "library_nginx__alpine" / "rootfs"
@@ -1132,6 +1135,13 @@ static inline long s3(long n, long a0, long a1, long a2) {
     __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2) : "memory");
     return x0;
 }
+static inline long s2(long n, long a0, long a1) {
+    register long x8 __asm__("x8") = n;
+    register long x0 __asm__("x0") = a0;
+    register long x1 __asm__("x1") = a1;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1) : "memory");
+    return x0;
+}
 static inline long s4(long n, long a0, long a1, long a2, long a3) {
     register long x8 __asm__("x8") = n;
     register long x0 __asm__("x0") = a0;
@@ -1209,7 +1219,19 @@ static long spawn_worker(int id, void *sp_top) {
     );
     return x0;
 }
+static int memeq(const char *a, const char *b, int n) {
+    for (int i = 0; i < n; i++) if (a[i] != b[i]) return 0;
+    return 1;
+}
 void _start(void) {
+    int pfd[2] = {-1, -1};
+    int pfd_eof[2] = {-1, -1};
+    s2(__NR_pipe2, (long)pfd, 0);
+    s2(__NR_pipe2, (long)pfd_eof, 0);
+    s3(__NR_write, pfd[1], (long)"PIPE_INFLIGHT_V4_DATA\n", 22);
+    s3(__NR_write, pfd_eof[1], (long)"HALF_CLOSED_EOF", 15);
+    s1(__NR_close, pfd_eof[1]);
+
     spawn_worker(1, &g_wstack[0][16384]);
     spawn_worker(2, &g_wstack[1][16384]);
     uint64_t exp_tp = 0x1111000000000001ULL;
@@ -1219,8 +1241,22 @@ void _start(void) {
     __atomic_fetch_add(&g_ready, 1, __ATOMIC_ACQ_REL);
     while (__atomic_load_n(&g_ready, __ATOMIC_ACQUIRE) < 3) s1(__NR_sched_yield, 0);
 
-    for (int tick = 1; tick <= 60; tick++) {
-        if (!neon_sleep_check(0, 60000000L)) __atomic_store_n(&g_neon_ok[0], 0, __ATOMIC_RELEASE);
+    uint64_t pipe_ok = 0;
+    for (int tick = 1; tick <= 90; tick++) {
+        if (!neon_sleep_check(0, 50000000L)) __atomic_store_n(&g_neon_ok[0], 0, __ATOMIC_RELEASE);
+        if (tick == 16) {
+            char b1[32], b2[32], b3[32];
+            long r1 = s3(__NR_read, pfd[0], (long)b1, 22);
+            s3(__NR_write, pfd[1], (long)"LIVE_POST_RESTORE", 17);
+            long r2 = s3(__NR_read, pfd[0], (long)b2, 17);
+            long r3 = s3(__NR_read, pfd_eof[0], (long)b3, 15);
+            long r4 = s3(__NR_read, pfd_eof[0], (long)b3, 4);
+            if (r1 == 22 && memeq(b1, "PIPE_INFLIGHT_V4_DATA\n", 22) &&
+                r2 == 17 && memeq(b2, "LIVE_POST_RESTORE", 17) &&
+                r3 == 15 && memeq(b3, "HALF_CLOSED_EOF", 15) && r4 == 0) {
+                pipe_ok = 1;
+            }
+        }
         uint64_t tp = 0; __asm__ volatile("mrs %0, tpidr_el0" : "=r"(tp));
         if (tp != exp_tp) __atomic_store_n(&g_tp_ok[0], 0, __ATOMIC_RELEASE);
         uint64_t km = 0; s4(__NR_rt_sigprocmask, SIG_SETMASK, 0, (long)&km, 8);
@@ -1237,13 +1273,14 @@ void _start(void) {
                          __atomic_load_n(&g_mask_ok[1], __ATOMIC_ACQUIRE) &
                          __atomic_load_n(&g_mask_ok[2], __ATOMIC_ACQUIRE);
         long pid = s1(__NR_getpid, 0);
-        char line[160]; int p = 0;
+        char line[192]; int p = 0;
         pstr("MT_TICK=", line, &p); pnum((uint64_t)tick, line, &p);
         pstr(" W1=", line, &p); pnum(w1, line, &p);
         pstr(" W2=", line, &p); pnum(w2, line, &p);
         pstr(" TP=", line, &p); pnum(tp_ok, line, &p);
         pstr(" NEON=", line, &p); pnum(ne_ok, line, &p);
         pstr(" MASK=", line, &p); pnum(mk_ok, line, &p);
+        pstr(" PIPE_V4=", line, &p); pnum(pipe_ok, line, &p);
         pstr(" PID=", line, &p); pnum((uint64_t)pid, line, &p);
         line[p++] = '\n';
         s3(__NR_write, 1, (long)line, p);
@@ -1256,9 +1293,10 @@ void _start(void) {
         run_cmd(["clang", "-O2", "-nostdlib", "-static", "-fno-stack-protector", "-ffreestanding", "-mno-outline-atomics",
                  str(mt_ckpt_c), "-o", str(mt_ckpt_bin)])
         os.chmod(mt_ckpt_bin, 0o755)
-        for cn in ("vt-mt-src", "vt-mt-r1", "vt-mt-r2"):
+        for cn in ("vt-mt-src", "vt-mt-r1", "vt-mt-r2", "vt-warm-c1", "vt-mig-src", "vt-mig-dst"):
             run_cmd([sys.executable, str(VRUN_PY), "rm", "-f", cn], check=False)
-        run_cmd([sys.executable, str(VRUN_PY), "checkpoints", "--rm", "vt-mt-img"], check=False)
+        for ck in ("vt-mt-img", "vt-warm-snap"):
+            run_cmd([sys.executable, str(VRUN_PY), "checkpoints", "--rm", ck], check=False)
         try:
             run_cmd([
                 sys.executable, str(VRUN_PY), "run", "-d", "--name", "vt-mt-src",
@@ -1273,16 +1311,21 @@ void _start(void) {
                     snap_w2 = int(last_ln.split("W2=")[1].split()[0])
                     if snap_w1 > 0 and snap_w2 > 0:
                         break
-                time.sleep(0.06)
+                time.sleep(0.05)
             assert snap_w1 > 0 and snap_w2 > 0, "MT checkpoint source workers did not start cleanly"
             mt_ck = run_cmd([sys.executable, str(VRUN_PY), "checkpoint", "vt-mt-src", "vt-mt-img"]).stdout.strip()
-            assert "threads=3" in mt_ck, f"Expected 3 captured threads in checkpoint output, got: {mt_ck}"
+            assert "threads=3" in mt_ck and "pipes=2" in mt_ck, f"Expected threads=3 & pipes=2, got: {mt_ck}"
 
             run_cmd([sys.executable, str(VRUN_PY), "restore", "vt-mt-img", "--name", "vt-mt-r1", "-d"])
             run_cmd([sys.executable, str(VRUN_PY), "restore", "vt-mt-img", "--name", "vt-mt-r2", "-d", "--sandbox"])
-            time.sleep(0.6)
-            for label, cname in (("Zero-SIGSYS", "vt-mt-r1"), ("--sandbox", "vt-mt-r2")):
-                rlgs = run_cmd([sys.executable, str(VRUN_PY), "logs", cname]).stdout.strip().splitlines()
+
+            def _wait_mt_pipe_ok(label, cname):
+                rlgs = []
+                for _ in range(60):
+                    rlgs = run_cmd([sys.executable, str(VRUN_PY), "logs", cname]).stdout.strip().splitlines()
+                    if any("PIPE_V4=1" in ln for ln in rlgs):
+                        break
+                    time.sleep(0.06)
                 assert len(rlgs) >= 2, f"{label} MT restore produced too few ticks: {rlgs}"
                 first_t = int(rlgs[0].split("MT_TICK=")[1].split()[0])
                 last_r = rlgs[-1]
@@ -1292,12 +1335,85 @@ void _start(void) {
                 w2_beg = int(rlgs[0].split("W2=")[1].split()[0])
                 assert first_t > 1, f"{label} MT restore started from tick 1 instead of resuming: {rlgs[0]}"
                 assert w1_end > w1_beg and w2_end > w2_beg, f"{label} restored workers stopped advancing: {rlgs}"
-                assert "TP=1 NEON=1 MASK=1 PID=1" in last_r, f"{label} lost TPIDR_EL0/NEON/sigmask/PID1: {last_r}"
-            print(f"  PASS: MT Mini-CRIU v3 ({mt_ck.splitlines()[-1]}) — 3 live threads dual-resurrected with TPIDR_EL0, NEON q20, sigmask & worker progress!")
+                assert "TP=1 NEON=1 MASK=1 PIPE_V4=1 PID=1" in last_r, f"{label} lost TPIDR_EL0/NEON/sigmask/PIPE_V4/PID1: {last_r}"
+
+            _wait_mt_pipe_ok("Zero-SIGSYS", "vt-mt-r1")
+            _wait_mt_pipe_ok("--sandbox", "vt-mt-r2")
+            print(f"  PASS: MT Mini-CRIU v4 ({mt_ck.splitlines()[-1]}) — 3 threads + 2 in-flight/EOF pipes dual-resurrected with TPIDR_EL0, NEON q20 & sigmask!")
+
+            # Warm-Boot Snapshot (vrun warm -> instant vrun restore)
+            warm_out = run_cmd([
+                sys.executable, str(VRUN_PY), "warm", "--as", "vt-warm-snap",
+                "--ready-log", "WARM_READY", "nginx:alpine",
+                "/bin/sh", "-c", "echo WARM_READY; i=0; while [ $i -lt 50 ]; do i=$((i+1)); echo WARM_TICK=$i; sleep 0.08; done"
+            ]).stdout.strip()
+            wr = run_cmd([sys.executable, str(VRUN_PY), "restore", "vt-warm-snap", "--name", "vt-warm-c1", "-d"]).stdout.strip()
+            time.sleep(0.25)
+            wlgs = run_cmd([sys.executable, str(VRUN_PY), "logs", "vt-warm-c1"]).stdout.strip().splitlines()
+            assert any("WARM_TICK=" in ln for ln in wlgs), f"Warm-boot clone missing ticks: {wlgs}"
+            print(f"  PASS: Warm-Boot ({warm_out.splitlines()[-1]} -> {wr.splitlines()[-1]})!")
+
+            # Live Cross-Host Container Migration over HTTP (/agent/migrate-receive + SHA-256 + atomic rollback)
+            s_probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s_probe.bind(("127.0.0.1", 0))
+            mig_port = s_probe.getsockname()[1]
+            s_probe.close()
+            mig_tok = "vt-mig-secret-tok"
+            mgr_p = subprocess.Popen(
+                [sys.executable, str(VSWARM_PY), "init", "--name", "vt-mig-peer",
+                 "--host", "127.0.0.1", "--advertise-ip", "127.0.0.1",
+                 "--port", str(mig_port), "--token", mig_tok],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            try:
+                peer_url = f"http://127.0.0.1:{mig_port}"
+                for _ in range(40):
+                    try:
+                        req = urllib.request.Request(f"{peer_url}/swarm/state", headers={"X-Swarm-Token": mig_tok})
+                        with urllib.request.urlopen(req, timeout=1) as resp:
+                            if resp.status == 200:
+                                break
+                    except Exception:
+                        time.sleep(0.05)
+
+                run_cmd([
+                    sys.executable, str(VRUN_PY), "run", "-d", "--name", "vt-mig-src",
+                    "-v", f"{run_tmp}:/mtbin", "nginx:alpine", "/mtbin/mt_ckpt"
+                ])
+                for _ in range(50):
+                    if any("MT_TICK=3 " in ln for ln in run_cmd([sys.executable, str(VRUN_PY), "logs", "vt-mig-src"]).stdout.splitlines()):
+                        break
+                    time.sleep(0.05)
+
+                # Atomic rollback check: bad token must FAIL and leave source container alive!
+                bad_mig = subprocess.run(
+                    [sys.executable, str(VRUN_PY), "migrate", "vt-mig-src", peer_url,
+                     "--token", "WRONG_TOKEN", "--name", "vt-mig-dst"],
+                    capture_output=True, text=True, timeout=60,
+                )
+                assert bad_mig.returncode != 0, "Expected migration with wrong token to fail!"
+                src_st = json.loads((STORE_DIR / "containers" / "vt-mig-src" / "state.json").read_text())
+                os.kill(src_st["pid"], 0)  # Must still be alive!
+
+                # Live migration into --sandbox on destination peer!
+                mig_out = run_cmd([
+                    sys.executable, str(VRUN_PY), "migrate", "vt-mig-src", peer_url,
+                    "--token", mig_tok, "--name", "vt-mig-dst", "--sandbox"
+                ], timeout=90).stdout.strip()
+                assert "Live-migrated 'vt-mig-src' -> 'vt-mig-dst'" in mig_out, mig_out
+                _wait_mt_pipe_ok("Migrated --sandbox", "vt-mig-dst")
+                print(f"  PASS: {mig_out.splitlines()[-1]} (atomic rollback + 3 threads + 2 pipes + --sandbox verified!)")
+            finally:
+                mgr_p.terminate()
+                try:
+                    mgr_p.wait(timeout=5)
+                except Exception:
+                    mgr_p.kill()
         finally:
-            for cn in ("vt-mt-src", "vt-mt-r1", "vt-mt-r2"):
+            for cn in ("vt-mt-src", "vt-mt-r1", "vt-mt-r2", "vt-warm-c1", "vt-mig-src", "vt-mig-dst"):
                 run_cmd([sys.executable, str(VRUN_PY), "rm", "-f", cn], check=False)
-            run_cmd([sys.executable, str(VRUN_PY), "checkpoints", "--rm", "vt-mt-img"], check=False)
+            for ck in ("vt-mt-img", "vt-warm-snap"):
+                run_cmd([sys.executable, str(VRUN_PY), "checkpoints", "--rm", ck], check=False)
 
         # --- TEST 10: Bare-Metal Adreno GPU (--gpu) Sandbox Gate + Turnip Vulkan 1.3 Compute ---
         print("\n[11/11] Verifying --gpu Sandbox Gate & Adreno Turnip Vulkan 1.3 Compute (vgpud)...")

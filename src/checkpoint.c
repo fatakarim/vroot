@@ -17,7 +17,7 @@
 //   - Process metadata (cwd, /proc/self/exe, PR_SET_NAME, virtual UID/GID, hostname)
 
 #define VROOT_CKPT_MAGIC   0x3154504B435256ULL // "VRCKPT01"
-#define VROOT_CKPT_VERSION 3U
+#define VROOT_CKPT_VERSION 4U
 
 // Standard reflected CRC-32 (poly 0xEDB88320). 'crc' is the RUNNING value:
 // start each stream at 0xFFFFFFFF and finish with crc ^ 0xFFFFFFFF. Used as a
@@ -41,8 +41,23 @@ static uint32_t ckpt_crc32_update(uint32_t crc, const uint8_t *buf, size_t n) {
 #define MAX_HOST_VMAS      256
 #define MAX_CKPT_VMAS      512
 #define MAX_CKPT_FDS       128
+#define MAX_CKPT_PIPES     32
+#define MAX_PIPE_BUF       65536
 #define MAX_CKPT_THREADS   64
 #define RESTORE_TSTACK_SZ  16384
+
+#ifndef FIONREAD
+#define FIONREAD 0x541B
+#endif
+#ifndef F_DUPFD_CLOEXEC
+#define F_DUPFD_CLOEXEC 1030
+#endif
+
+enum {
+    CKPT_FD_FILE    = 0,
+    CKPT_FD_PIPE_RD = 1,
+    CKPT_FD_PIPE_WR = 2,
+};
 
 #ifndef CLONE_VM
 #define CLONE_VM      0x00000100
@@ -83,7 +98,7 @@ struct ckpt_header {
     uint32_t vma_count;
     uint32_t island_count;
     uint32_t fd_count;
-    uint32_t _pad;
+    uint32_t pipe_count;
     uid_t    virt_uid, virt_euid, virt_suid;
     gid_t    virt_gid, virt_egid, virt_sgid;
     char     current_exe[MAX_PATH];
@@ -91,6 +106,12 @@ struct ckpt_header {
     char     hostname[65];
     uint32_t crc32;
     char     _pad2[3];
+};
+
+struct ckpt_pipe_desc {
+    uint64_t pipe_ino;
+    uint32_t data_bytes;
+    uint32_t _pad;
 };
 
 struct ckpt_vma_desc {
@@ -106,9 +127,13 @@ struct ckpt_fd_desc {
     int32_t  open_flags;
     int32_t  fd_flags;
     int32_t  is_dir;
+    uint32_t kind;
+    int32_t  pipe_idx;
     int64_t  offset;
     char     guest_path[MAX_PATH];
 };
+
+static uint8_t g_pipe_scratch[MAX_PIPE_BUF];
 
 static struct vma_range g_host_vmas[MAX_HOST_VMAS];
 static int g_host_vma_count = 0;
@@ -531,6 +556,49 @@ static void handle_sibling_capture(ucontext_t *uc) {
     __atomic_fetch_sub(&g_mt_ckpt.parked_siblings, 1, __ATOMIC_ACQ_REL);
 }
 
+static size_t drain_pipe_nonblock(int rfd, uint8_t *buf, size_t want) {
+    long old_fl = svc2(__NR_fcntl, rfd, F_GETFL);
+    int changed = 0;
+    if (old_fl >= 0 && !(old_fl & O_NONBLOCK)) {
+        svc3(__NR_fcntl, rfd, F_SETFL, old_fl | O_NONBLOCK);
+        changed = 1;
+    }
+    size_t got = 0;
+    while (got < want) {
+        long r = svc3(__NR_read, rfd, (long)(buf + got), (long)(want - got));
+        if (r > 0) {
+            got += (size_t)r;
+        } else if (r == -EINTR) {
+            continue;
+        } else {
+            break;
+        }
+    }
+    if (changed) svc3(__NR_fcntl, rfd, F_SETFL, old_fl);
+    return got;
+}
+
+static void reinject_pipe_nonblock(int wfd, const uint8_t *buf, size_t n) {
+    long old_fl = svc2(__NR_fcntl, wfd, F_GETFL);
+    int changed = 0;
+    if (old_fl >= 0 && !(old_fl & O_NONBLOCK)) {
+        svc3(__NR_fcntl, wfd, F_SETFL, old_fl | O_NONBLOCK);
+        changed = 1;
+    }
+    size_t sent = 0;
+    while (sent < n) {
+        long w = svc3(__NR_write, wfd, (long)(buf + sent), (long)(n - sent));
+        if (w > 0) {
+            sent += (size_t)w;
+        } else if (w == -EINTR) {
+            continue;
+        } else {
+            break;
+        }
+    }
+    if (changed) svc3(__NR_fcntl, wfd, F_SETFL, old_fl);
+}
+
 static void perform_live_checkpoint_coord(ucontext_t *uc) {
     if (!g_ckpt_ctl_path[0]) {
         __atomic_store_n(&g_mt_ckpt.phase, MT_IDLE, __ATOMIC_RELEASE);
@@ -683,9 +751,14 @@ static void perform_live_checkpoint_coord(ucontext_t *uc) {
         return;
     }
 
-    // 5. Enumerate open guest FDs (>= 3) with exact lseek() cursor offsets & flags
+    // 5. Enumerate open guest FDs (>= 3): regular/dir/chrdev FDs (with lseek offsets)
+    //    AND anonymous pipe FDs (grouped by kernel pipefs inode with in-flight FIONREAD bytes)!
     static struct ckpt_fd_desc fds[MAX_CKPT_FDS];
+    static struct ckpt_pipe_desc pipes[MAX_CKPT_PIPES];
+    static int pipe_rd_fd[MAX_CKPT_PIPES];
+    static int pipe_wr_fd[MAX_CKPT_PIPES];
     uint32_t fd_cnt = 0;
+    uint32_t pipe_cnt = 0;
     int dfd = (int)svc4(__NR_openat, AT_FDCWD, (long)"/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
     if (dfd >= 0) {
         char dbuf[4096];
@@ -705,20 +778,57 @@ static void perform_live_checkpoint_coord(ucontext_t *uc) {
                         if (rl > 0) {
                             htarget[rl] = '\0';
                             struct stat fst;
-                            if (svc2(__NR_fstat, gfd, (long)&fst) == 0 &&
-                                (S_ISREG(fst.st_mode) || S_ISDIR(fst.st_mode) || S_ISCHR(fst.st_mode))) {
-                                long fl = svc2(__NR_fcntl, gfd, F_GETFL);
-                                long fdfl = svc2(__NR_fcntl, gfd, F_GETFD);
-                                long off = S_ISREG(fst.st_mode) ? svc3(__NR_lseek, gfd, 0, SEEK_CUR) : 0;
-                                if (off < 0) off = 0;
-                                struct ckpt_fd_desc *ent = &fds[fd_cnt++];
-                                k_memset(ent, 0, sizeof(*ent));
-                                ent->fd = gfd;
-                                ent->open_flags = (int32_t)(fl >= 0 ? fl : O_RDONLY);
-                                ent->fd_flags = (int32_t)(fdfl >= 0 ? fdfl : 0);
-                                ent->is_dir = S_ISDIR(fst.st_mode) ? 1 : 0;
-                                ent->offset = off;
-                                host_to_guest(htarget, ent->guest_path, sizeof(ent->guest_path));
+                            if (svc2(__NR_fstat, gfd, (long)&fst) == 0) {
+                                if (S_ISREG(fst.st_mode) || S_ISDIR(fst.st_mode) || S_ISCHR(fst.st_mode)) {
+                                    long fl = svc2(__NR_fcntl, gfd, F_GETFL);
+                                    long fdfl = svc2(__NR_fcntl, gfd, F_GETFD);
+                                    long off = S_ISREG(fst.st_mode) ? svc3(__NR_lseek, gfd, 0, SEEK_CUR) : 0;
+                                    if (off < 0) off = 0;
+                                    struct ckpt_fd_desc *ent = &fds[fd_cnt++];
+                                    k_memset(ent, 0, sizeof(*ent));
+                                    ent->fd = gfd;
+                                    ent->open_flags = (int32_t)(fl >= 0 ? fl : O_RDONLY);
+                                    ent->fd_flags = (int32_t)(fdfl >= 0 ? fdfl : 0);
+                                    ent->is_dir = S_ISDIR(fst.st_mode) ? 1 : 0;
+                                    ent->kind = CKPT_FD_FILE;
+                                    ent->pipe_idx = -1;
+                                    ent->offset = off;
+                                    host_to_guest(htarget, ent->guest_path, sizeof(ent->guest_path));
+                                } else if (S_ISFIFO(fst.st_mode) && k_strncmp(htarget, "pipe:[", 6) == 0) {
+                                    long fl = svc2(__NR_fcntl, gfd, F_GETFL);
+                                    long fdfl = svc2(__NR_fcntl, gfd, F_GETFD);
+                                    int acc = (fl >= 0) ? (int)(fl & O_ACCMODE) : O_RDONLY;
+                                    int pidx = -1;
+                                    for (uint32_t p = 0; p < pipe_cnt; p++) {
+                                        if (pipes[p].pipe_ino == (uint64_t)fst.st_ino) {
+                                            pidx = (int)p;
+                                            break;
+                                        }
+                                    }
+                                    if (pidx < 0 && pipe_cnt < MAX_CKPT_PIPES) {
+                                        pidx = (int)pipe_cnt++;
+                                        k_memset(&pipes[pidx], 0, sizeof(pipes[pidx]));
+                                        pipes[pidx].pipe_ino = (uint64_t)fst.st_ino;
+                                        pipe_rd_fd[pidx] = -1;
+                                        pipe_wr_fd[pidx] = -1;
+                                    }
+                                    if (pidx >= 0) {
+                                        uint32_t kind = (acc == O_WRONLY) ? CKPT_FD_PIPE_WR : CKPT_FD_PIPE_RD;
+                                        if (acc == O_WRONLY) {
+                                            if (pipe_wr_fd[pidx] < 0) pipe_wr_fd[pidx] = gfd;
+                                        } else {
+                                            if (pipe_rd_fd[pidx] < 0) pipe_rd_fd[pidx] = gfd;
+                                            if (acc == O_RDWR && pipe_wr_fd[pidx] < 0) pipe_wr_fd[pidx] = gfd;
+                                        }
+                                        struct ckpt_fd_desc *ent = &fds[fd_cnt++];
+                                        k_memset(ent, 0, sizeof(*ent));
+                                        ent->fd = gfd;
+                                        ent->open_flags = (int32_t)(fl >= 0 ? fl : O_RDONLY);
+                                        ent->fd_flags = (int32_t)(fdfl >= 0 ? fdfl : 0);
+                                        ent->kind = kind;
+                                        ent->pipe_idx = pidx;
+                                    }
+                                }
                             }
                         }
                     }
@@ -729,7 +839,17 @@ static void perform_live_checkpoint_coord(ucontext_t *uc) {
         svc1(__NR_close, dfd);
     }
 
-    // 6. Populate checkpoint header (identity, cwd, hostname, thread/VMA/FD counts)
+    // Query exact in-flight byte count for each anonymous pipe while all threads are quiesced
+    for (uint32_t p = 0; p < pipe_cnt; p++) {
+        if (pipe_rd_fd[p] >= 0) {
+            int avail = 0;
+            if (svc3(__NR_ioctl, pipe_rd_fd[p], FIONREAD, (long)&avail) == 0 && avail > 0) {
+                pipes[p].data_bytes = (avail > MAX_PIPE_BUF) ? MAX_PIPE_BUF : (uint32_t)avail;
+            }
+        }
+    }
+
+    // 6. Populate checkpoint header (identity, cwd, hostname, thread/pipe/VMA/FD counts)
     static struct ckpt_header hdr;
     k_memset(&hdr, 0, sizeof(hdr));
     hdr.magic = VROOT_CKPT_MAGIC;
@@ -738,6 +858,7 @@ static void perform_live_checkpoint_coord(ucontext_t *uc) {
     hdr.vma_count = vma_cnt;
     hdr.island_count = isl_cnt;
     hdr.fd_count = fd_cnt;
+    hdr.pipe_count = pipe_cnt;
 
     hdr.virt_uid = g_virt_uid; hdr.virt_euid = g_virt_euid; hdr.virt_suid = g_virt_suid;
     hdr.virt_gid = g_virt_gid; hdr.virt_egid = g_virt_egid; hdr.virt_sgid = g_virt_sgid;
@@ -750,12 +871,25 @@ static void perform_live_checkpoint_coord(ucontext_t *uc) {
     }
     if (g_vstate) k_strlcpy(hdr.hostname, g_vstate->hostname, sizeof(hdr.hostname));
 
-    // 7. Write Header + Thread table + FD descriptors + VMA descriptors + Raw VMA Pages!
+    // 7. Write Header + Thread table + Pipe table + FD descriptors + VMA descriptors + Pipe payloads + Raw VMA Pages!
     int ok = 1;
     if (write_all_svc(out_fd, &hdr, sizeof(hdr)) < 0) ok = 0;
     if (ok && write_all_svc(out_fd, g_ckpt_threads, (size_t)thread_cnt * sizeof(g_ckpt_threads[0])) < 0) ok = 0;
+    if (ok && pipe_cnt > 0 && write_all_svc(out_fd, pipes, pipe_cnt * sizeof(pipes[0])) < 0) ok = 0;
     if (ok && fd_cnt > 0 && write_all_svc(out_fd, fds, fd_cnt * sizeof(fds[0])) < 0) ok = 0;
     if (ok && vma_cnt > 0 && write_all_svc(out_fd, vmas, vma_cnt * sizeof(vmas[0])) < 0) ok = 0;
+
+    // Drain & serialize in-flight anonymous pipe bytes; re-inject into write-end for lossless --leave-running!
+    for (uint32_t p = 0; ok && p < pipe_cnt; p++) {
+        uint32_t nb = pipes[p].data_bytes;
+        if (nb == 0) continue;
+        size_t got = (pipe_rd_fd[p] >= 0) ? drain_pipe_nonblock(pipe_rd_fd[p], g_pipe_scratch, nb) : 0;
+        if (got < nb) k_memset(g_pipe_scratch + got, 0, nb - got);
+        if (write_all_svc(out_fd, g_pipe_scratch, nb) < 0) ok = 0;
+        if (pipe_wr_fd[p] >= 0 && got > 0) {
+            reinject_pipe_nonblock(pipe_wr_fd[p], g_pipe_scratch, got);
+        }
+    }
 
     // Dump VMA page data page-by-page (so if a file-backed tail page beyond EOF returns -EFAULT,
     // write zero page cleanly instead of crashing!)
@@ -834,6 +968,8 @@ static void perform_live_checkpoint_coord(ucontext_t *uc) {
         k_utoa(isl_cnt, nb); k_strlcpy(msg + k_strlen(msg), nb, sizeof(msg) - k_strlen(msg));
         k_strlcpy(msg + k_strlen(msg), " fds=", sizeof(msg) - k_strlen(msg));
         k_utoa(fd_cnt, nb); k_strlcpy(msg + k_strlen(msg), nb, sizeof(msg) - k_strlen(msg));
+        k_strlcpy(msg + k_strlen(msg), " pipes=", sizeof(msg) - k_strlen(msg));
+        k_utoa(pipe_cnt, nb); k_strlcpy(msg + k_strlen(msg), nb, sizeof(msg) - k_strlen(msg));
         k_strlcpy(msg + k_strlen(msg), " threads=", sizeof(msg) - k_strlen(msg));
         k_utoa(thread_cnt, nb); k_strlcpy(msg + k_strlen(msg), nb, sizeof(msg) - k_strlen(msg));
         k_strlcpy(msg + k_strlen(msg), "\n", sizeof(msg) - k_strlen(msg));
@@ -932,7 +1068,8 @@ static void __attribute__((noreturn)) restore_on_loader_stack(void) {
     if (read_all_svc(fd, &g_restore_hdr, sizeof(g_restore_hdr)) != (long)sizeof(g_restore_hdr) ||
         g_restore_hdr.magic != VROOT_CKPT_MAGIC || g_restore_hdr.version != VROOT_CKPT_VERSION ||
         g_restore_hdr.thread_count == 0 || g_restore_hdr.thread_count > MAX_CKPT_THREADS ||
-        g_restore_hdr.vma_count > MAX_CKPT_VMAS || g_restore_hdr.fd_count > MAX_CKPT_FDS) {
+        g_restore_hdr.vma_count > MAX_CKPT_VMAS || g_restore_hdr.fd_count > MAX_CKPT_FDS ||
+        g_restore_hdr.pipe_count > MAX_CKPT_PIPES) {
         k_write_str(2, "vroot-restore: invalid checkpoint header\n");
         svc1(__NR_close, fd);
         svc1(__NR_exit_group, 125);
@@ -984,8 +1121,16 @@ static void __attribute__((noreturn)) restore_on_loader_stack(void) {
         }
     }
 
+    static struct ckpt_pipe_desc pipes[MAX_CKPT_PIPES];
     static struct ckpt_fd_desc fds[MAX_CKPT_FDS];
     static struct ckpt_vma_desc vmas[MAX_CKPT_VMAS];
+    if (g_restore_hdr.pipe_count > 0) {
+        size_t psz = (size_t)g_restore_hdr.pipe_count * sizeof(pipes[0]);
+        if (read_all_svc(fd, pipes, psz) != (long)psz) {
+            k_write_str(2, "vroot-restore: truncated pipe table\n");
+            svc1(__NR_exit_group, 125);
+        }
+    }
     if (g_restore_hdr.fd_count > 0) {
         size_t fsz = (size_t)g_restore_hdr.fd_count * sizeof(fds[0]);
         if (read_all_svc(fd, fds, fsz) != (long)fsz) {
@@ -1007,6 +1152,44 @@ static void __attribute__((noreturn)) restore_on_loader_stack(void) {
             k_write_str(2, "vroot-restore: EADDRINUSE VA collision with host ASLR (retry restore)\n");
             svc1(__NR_close, fd);
             svc1(__NR_exit_group, 75); // EX_TEMPFAIL -> vrun restore auto-retries!
+        }
+    }
+
+    // 1b. Recreate anonymous pipes at collision-free high FDs (>=256) and inject saved in-flight bytes!
+    int rpfd[MAX_CKPT_PIPES][2];
+    for (uint32_t p = 0; p < MAX_CKPT_PIPES; p++) { rpfd[p][0] = -1; rpfd[p][1] = -1; }
+    for (uint32_t p = 0; p < g_restore_hdr.pipe_count; p++) {
+        if (pipes[p].data_bytes > MAX_PIPE_BUF) {
+            k_write_str(2, "vroot-restore: invalid pipe buffer size\n");
+            svc1(__NR_close, fd);
+            svc1(__NR_exit_group, 125);
+        }
+        int tp[2] = { -1, -1 };
+        if (svc2(__NR_pipe2, (long)tp, O_CLOEXEC) < 0) {
+            k_write_str(2, "vroot-restore: pipe2 failed\n");
+            svc1(__NR_close, fd);
+            svc1(__NR_exit_group, 125);
+        }
+        for (int k = 0; k < 2; k++) {
+            int hi = (int)svc3(__NR_fcntl, tp[k], F_DUPFD_CLOEXEC, 256);
+            if (hi >= 0) {
+                svc1(__NR_close, tp[k]);
+                rpfd[p][k] = hi;
+            } else {
+                rpfd[p][k] = tp[k];
+            }
+        }
+        if (pipes[p].data_bytes > 0) {
+            if (read_all_svc(fd, g_pipe_scratch, pipes[p].data_bytes) != (long)pipes[p].data_bytes) {
+                k_write_str(2, "vroot-restore: truncated pipe payload\n");
+                svc1(__NR_close, fd);
+                svc1(__NR_exit_group, 125);
+            }
+            if (write_all_svc(rpfd[p][1], g_pipe_scratch, pipes[p].data_bytes) < 0) {
+                k_write_str(2, "vroot-restore: pipe payload inject failed\n");
+                svc1(__NR_close, fd);
+                svc1(__NR_exit_group, 125);
+            }
         }
     }
 
@@ -1077,8 +1260,20 @@ static void __attribute__((noreturn)) restore_on_loader_stack(void) {
         }
     }
 
-    // 4. Restore open Guest FDs at exact FD numbers + exact lseek() cursor offsets!
+    // 4. Restore open Guest FDs (files + anonymous pipes) at exact FD numbers, cursors & flags!
     for (uint32_t i = 0; i < g_restore_hdr.fd_count; i++) {
+        if (fds[i].kind == CKPT_FD_PIPE_RD || fds[i].kind == CKPT_FD_PIPE_WR) {
+            int pi = fds[i].pipe_idx;
+            if (pi < 0 || (uint32_t)pi >= g_restore_hdr.pipe_count) continue;
+            int src = (fds[i].kind == CKPT_FD_PIPE_WR) ? rpfd[pi][1] : rpfd[pi][0];
+            if (src < 0) continue;
+            int dflags = (fds[i].fd_flags & FD_CLOEXEC) ? O_CLOEXEC : 0;
+            if (svc3(__NR_dup3, src, fds[i].fd, dflags) < 0) continue;
+            if (fds[i].open_flags & O_NONBLOCK) {
+                svc3(__NR_fcntl, fds[i].fd, F_SETFL, O_NONBLOCK);
+            }
+            continue;
+        }
         char hpath[MAX_PATH];
         if (resolve_path(AT_FDCWD, fds[i].guest_path, hpath, sizeof(hpath), NULL, 0, 1) != 0) continue;
         int ofl = fds[i].open_flags & ~(O_CREAT | O_EXCL | O_TRUNC | O_CLOEXEC);
@@ -1095,6 +1290,10 @@ static void __attribute__((noreturn)) restore_on_loader_stack(void) {
         if (!fds[i].is_dir && fds[i].offset > 0) {
             svc3(__NR_lseek, fds[i].fd, (long)fds[i].offset, SEEK_SET);
         }
+    }
+    for (uint32_t p = 0; p < g_restore_hdr.pipe_count; p++) {
+        if (rpfd[p][0] >= 0) svc1(__NR_close, rpfd[p][0]);
+        if (rpfd[p][1] >= 0) svc1(__NR_close, rpfd[p][1]);
     }
 
     // 5. Unblock VROOT_CKPT_SIG, spawn sibling threads onto dedicated static stacks,

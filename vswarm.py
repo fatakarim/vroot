@@ -13,6 +13,7 @@ Turn 2+ Android phones (or local nodes) on the same Wi-Fi/LAN into a native cont
 - Built-in Round-Robin Ingress HTTP Load Balancer with automatic failover across nodes!
 """
 import argparse
+import hashlib
 import http.client
 import http.server
 import json
@@ -24,6 +25,7 @@ import socket
 import socketserver
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -196,7 +198,89 @@ def handle_agent_post(path: str, body: dict):
         rc, out = run_vrun(["exec", body["name"]] + cmd, timeout=30)
         return {"ok": rc == 0, "rc": rc, "output": out}
 
+    if path == "/agent/migrate-push":
+        argv = ["migrate", body["name"], body["target_url"], "--token", body["token"]]
+        if body.get("dest_name"):
+            argv += ["--name", body["dest_name"]]
+        if body.get("sandbox"):
+            argv.append("--sandbox")
+        if body.get("no_net"):
+            argv.append("--no-net")
+        if body.get("leave_running"):
+            argv.append("--leave-running")
+        for pm in body.get("ports") or []:
+            argv += ["-p", pm]
+        rc, out = run_vrun(argv, timeout=180)
+        return {"ok": rc == 0, "rc": rc, "output": out}
+
     return None
+
+
+def handle_migrate_receive(handler, node_name: str):
+    """Receive a live Mini-CRIU v4 .vckpt.tar.gz bundle, verify SHA-256, and resurrect container."""
+    t0 = time.monotonic()
+    try:
+        clen = int(handler.headers.get("Content-Length", "0"))
+    except ValueError:
+        handler._send_json({"ok": False, "error": "invalid Content-Length"}, 400)
+        return
+    if clen <= 0 or clen > 512 * 1024 * 1024:
+        handler._send_json({"ok": False, "error": f"invalid bundle size ({clen})"}, 400)
+        return
+
+    dest_name = (handler.headers.get("X-Migrate-Name") or "").strip()
+    if not dest_name or "/" in dest_name or ".." in dest_name:
+        handler._send_json({"ok": False, "error": "invalid X-Migrate-Name"}, 400)
+        return
+    exp_sha = (handler.headers.get("X-Migrate-Sha256") or "").strip().lower()
+    use_sandbox = handler.headers.get("X-Migrate-Sandbox", "0") == "1"
+    use_nonet = handler.headers.get("X-Migrate-NoNet", "0") == "1"
+    ports_hdr = (handler.headers.get("X-Migrate-Ports") or "").strip()
+
+    fd_b, bname = tempfile.mkstemp(prefix="vswarm-rx-", suffix=".vckpt.tar.gz")
+    bpath = Path(bname)
+    try:
+        h = hashlib.sha256()
+        rem = clen
+        with os.fdopen(fd_b, "wb") as f:
+            while rem > 0:
+                chunk = handler.rfile.read(min(65536, rem))
+                if not chunk:
+                    break
+                f.write(chunk)
+                h.update(chunk)
+                rem -= len(chunk)
+        if rem != 0:
+            handler._send_json({"ok": False, "error": "truncated bundle stream"}, 400)
+            return
+        actual_sha = h.hexdigest()
+        if exp_sha and actual_sha != exp_sha:
+            handler._send_json({"ok": False, "error": f"SHA-256 mismatch ({actual_sha[:12]} != {exp_sha[:12]})"}, 400)
+            return
+
+        argv = ["restore", "--from-bundle", str(bpath), "--sha256", actual_sha, "--name", dest_name, "-d"]
+        if use_sandbox:
+            argv.append("--sandbox")
+        if use_nonet:
+            argv.append("--no-net")
+        if ports_hdr:
+            for pm in ports_hdr.split(","):
+                pm = pm.strip()
+                if pm:
+                    argv += ["-p", pm]
+        rc, out = run_vrun(argv, timeout=180)
+        dt_ms = round((time.monotonic() - t0) * 1000.0, 1)
+        handler._send_json({
+            "ok": rc == 0,
+            "rc": rc,
+            "name": dest_name,
+            "node": node_name,
+            "sha256": actual_sha,
+            "elapsed_ms": dt_ms,
+            "output": out,
+        }, 200 if rc == 0 else 500)
+    finally:
+        bpath.unlink(missing_ok=True)
 
 
 # ---------------- Ingress Round-Robin Load Balancer ----------------
@@ -397,6 +481,10 @@ def start_manager_daemon(args):
             if not self._auth_ok():
                 self._send_json({"ok": False, "error": "unauthorized"}, 401)
                 return
+            if self.path == "/agent/migrate-receive":
+                handle_migrate_receive(self, state.node_name)
+                state.refresh_self()
+                return
             body = self._read_json()
 
             if self.path in ("/swarm/register", "/swarm/heartbeat"):
@@ -519,6 +607,38 @@ def start_manager_daemon(args):
                 self._send_json({"ok": True, "url": f"http://{lan_ip}:{lp}"})
                 return
 
+            if self.path == "/swarm/migrate":
+                cname = body["name"]
+                dst_node_name = body["target_node"]
+                src_nd = state.find_container_node(cname)
+                if not src_nd:
+                    self._send_json({"ok": False, "output": f"Container '{cname}' not found in cluster"}, 404)
+                    return
+                nodes_snap = state.get_nodes_snapshot()
+                dst_nd = next((n for n in nodes_snap if n["name"] == dst_node_name and n["ready"]), None)
+                if not dst_nd:
+                    self._send_json({"ok": False, "output": f"Target node '{dst_node_name}' not found or not Ready"}, 404)
+                    return
+                push_payload = {
+                    "name": cname,
+                    "dest_name": body.get("dest_name") or cname,
+                    "target_url": dst_nd["advertise_url"],
+                    "token": state.token,
+                    "sandbox": bool(body.get("sandbox", False)),
+                    "no_net": bool(body.get("no_net", False)),
+                    "leave_running": bool(body.get("leave_running", False)),
+                    "ports": body.get("ports") or [],
+                }
+                if src_nd["name"] == state.node_name:
+                    res = handle_agent_post("/agent/migrate-push", push_payload)
+                else:
+                    res = http_api(src_nd["advertise_url"], "/agent/migrate-push", state.token, push_payload, timeout=200)
+                res["source_node"] = src_nd["name"]
+                res["target_node"] = dst_nd["name"]
+                state.refresh_self()
+                self._send_json(res, 200 if res.get("ok") else 500)
+                return
+
             if self.path in ("/swarm/stop", "/swarm/rm", "/swarm/logs", "/swarm/exec"):
                 cname = body["name"]
                 nd = state.find_container_node(cname)
@@ -629,6 +749,9 @@ def start_worker_daemon(args):
         def do_POST(self):
             if not self._auth_ok():
                 self._send_json({"ok": False, "error": "unauthorized"}, 401)
+                return
+            if self.path == "/agent/migrate-receive":
+                handle_migrate_receive(self, node_name)
                 return
             body = self._read_json()
             res = handle_agent_post(self.path, body)
@@ -781,6 +904,23 @@ def cmd_remote_action(args, action):
         sys.exit(1)
 
 
+def cmd_swarm_migrate(args):
+    url, token = load_manager_client(args)
+    payload = {
+        "name": args.name,
+        "target_node": args.target_node,
+        "dest_name": args.dest_name or args.name,
+        "sandbox": args.sandbox,
+        "no_net": args.no_net,
+        "leave_running": args.leave_running,
+        "ports": args.publish or [],
+    }
+    res = http_api(url, "/swarm/migrate", token, payload, timeout=200)
+    print(f"[vswarm migrate] ({res.get('source_node', '?')} -> {res.get('target_node', '?')}) {res.get('output', '').strip()}")
+    if not res.get("ok"):
+        sys.exit(1)
+
+
 def cmd_leave(args):
     stopped = 0
     if MANAGER_CFG.exists():
@@ -863,6 +1003,17 @@ def main():
     sp_ex.add_argument("name")
     sp_ex.add_argument("cmd", nargs=argparse.REMAINDER)
 
+    sp_mig = sub.add_parser("migrate", help="Live-migrate a running container (Mini-CRIU v4) to another Swarm node")
+    sp_mig.add_argument("name", help="Running container name")
+    sp_mig.add_argument("target_node", help="Destination Swarm node name")
+    sp_mig.add_argument("--as", dest="dest_name", help="Container name on destination node")
+    sp_mig.add_argument("-p", "--publish", action="append", help="Override port mapping on destination")
+    sp_mig.add_argument("--sandbox", action="store_true")
+    sp_mig.add_argument("--no-net", action="store_true")
+    sp_mig.add_argument("--leave-running", action="store_true")
+    sp_mig.add_argument("--manager", help="Remote manager IP:PORT")
+    sp_mig.add_argument("--token", help="Cluster token")
+
     sub.add_parser("leave", help="Stop local Swarm manager/worker daemons")
 
     args = p.parse_args()
@@ -925,6 +1076,8 @@ def main():
         cmd_proxy(args)
     elif args.cmd_action in ("stop", "rm", "logs", "exec"):
         cmd_remote_action(args, args.cmd_action)
+    elif args.cmd_action == "migrate":
+        cmd_swarm_migrate(args)
     elif args.cmd_action == "leave":
         cmd_leave(args)
 
