@@ -705,9 +705,13 @@ def main():
         run_cmd([sys.executable, str(VRUN_PY), "rm", "-f", "vt-vproc"], check=False)
         run_cmd([sys.executable, str(VRUN_PY), "run", "-d", "--name", "vt-vproc", "nginx:alpine"])
         try:
-            time.sleep(0.5)
             host_pid = str(os.getpid())
-            ps_out = run_cmd([sys.executable, str(VRUN_PY), "exec", "vt-vproc", "ps", "-o", "pid,ppid,comm"]).stdout
+            ps_out = ""
+            for _ in range(30):
+                ps_out = run_cmd([sys.executable, str(VRUN_PY), "exec", "vt-vproc", "ps", "-o", "pid,ppid,comm"]).stdout
+                if "1     0 nginx" in ps_out or "1 0 nginx" in " ".join(ps_out.split()):
+                    break
+                time.sleep(0.1)
             assert "1     0 nginx" in ps_out or "1 0 nginx" in " ".join(ps_out.split()), f"Unexpected ps: {ps_out}"
             assert host_pid not in ps_out, f"Host PID {host_pid} leaked into container ps!"
             chk_vproc = run_cmd([
