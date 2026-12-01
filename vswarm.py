@@ -1,4 +1,10 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MPL-2.0
+# Copyright (c) 2026 Fata Fatikhul Karim (fatakarim)
+#
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """
 vswarm.py - Zero-dependency Multi-Node Phone Swarm Orchestrator for vroot/vrun!
 Turn 2+ Android phones (or local nodes) on the same Wi-Fi/LAN into a native container cluster:

@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/fatakarim/vroot/actions/workflows/ci.yml/badge.svg)](https://github.com/fatakarim/vroot/actions/workflows/ci.yml)
 ![Arch](https://img.shields.io/badge/arch-ARM64%20(aarch64)-blue)
-![License](https://img.shields.io/badge/license-MIT-green)
+![License](https://img.shields.io/badge/license-MPL--2.0-green)
 ![Release](https://img.shields.io/badge/release-v3.0.0--experimental-orange)
 
 > **Run ARM64 Linux OCI containers (`postgres`, `redis`, `nginx`, `traefik`) without root, Linux user/mount namespaces, PRoot (`ptrace`), QEMU, or external Python `pip` dependencies.**
@@ -198,4 +198,4 @@ vrun run --gpu --name gpu-job nginx:alpine /bin/sh -c 'ls -l /dev/kgsl-3d0 /run/
 ## Contributing & License
 
 Device reports (`vrun bench --markdown`), bug reports, architecture discussions, and security feedback are welcome — see **[CONTRIBUTING.md](CONTRIBUTING.md)** and **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.  
-Licensed under the **[MIT License](LICENSE)**.
+Licensed under the **[Mozilla Public License 2.0 (MPL-2.0)](LICENSE)**.

@@ -48,3 +48,7 @@ For deep implementation notes (ABI constraints, trampoline islands, Mini-CRIU `v
 - [ ] **Extended Dockerfile Builder**: Add `ARG`, `USER`, `HEALTHCHECK`, and layer caching in `cmd_build()` (`vrun.py`).
 - [ ] **Reduce `CONTINUE` TOCTOU Surface**: Convert additional path-reading syscalls in `src/sandbox.c` (e.g., `statx` / `faccessat2` / `readlinkat`) to supervisor-executed semantics where safe.
 - [ ] **Sandboxed TCP Loopback Filtering**: Add optional localhost port allowlist in `src/sandbox.c` `connect()` handler for finer network control without full `--no-net`.
+
+## License
+
+`vroot` is licensed under the **[Mozilla Public License 2.0 (MPL-2.0)](LICENSE)**. Contributions are submitted under the same license; please include the `SPDX-License-Identifier: MPL-2.0` Exhibit A header in new source files.

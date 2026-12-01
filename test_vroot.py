@@ -1,4 +1,10 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MPL-2.0
+# Copyright (c) 2026 Fata Fatikhul Karim (fatakarim)
+#
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """
 test_vroot.py - Adversarial Bug-Hunter, Hardening Verification & Hot-Path Benchmark Suite for vroot v1.3!
 Tests:

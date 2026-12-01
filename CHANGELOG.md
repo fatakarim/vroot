@@ -2,6 +2,10 @@
 
 All notable changes to `vroot` / `vrun` are documented in this file.
 
+## [Unreleased]
+### Changed
+- **License**: Relicensed repository from MIT to **Mozilla Public License 2.0 (MPL-2.0)** (`LICENSE` + Exhibit A / SPDX headers across source files).
+
 ## [3.0.0-experimental] - 2026-11-28 (Pre-release)
 ### Added
 - **Zero-SIGSYS ARM64 Dynamic Binary Syscall Rewriting (`src/rewriter.c`, `src/trampoline.S`)**:
