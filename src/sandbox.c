@@ -43,6 +43,9 @@
 #ifndef __NR_inotify_add_watch
 #define __NR_inotify_add_watch 27
 #endif
+#ifndef __NR_fchmodat2
+#define __NR_fchmodat2 452
+#endif
 #ifndef AT_EMPTY_PATH
 #define AT_EMPTY_PATH 0x1000
 #endif
@@ -670,7 +673,9 @@ static int supervisor_loop(int nfd, const struct sandbox_policy *pol, int *reape
                 break;
             }
             if (check_notif_valid(nfd, req.id) != 0) { resp.error = -ENOENT; break; }
-            long r = syscall(nr, AT_FDCWD, c1, AT_FDCWD, c2, (unsigned int)a[4]);
+            long r = (nr == __NR_renameat2)
+                         ? syscall(__NR_renameat2, AT_FDCWD, c1, AT_FDCWD, c2, (unsigned int)a[4])
+                         : syscall(__NR_renameat, AT_FDCWD, c1, AT_FDCWD, c2);
             if (r != 0) resp.error = -errno;
             break;
         }
@@ -688,18 +693,35 @@ static int supervisor_loop(int nfd, const struct sandbox_policy *pol, int *reape
             if (truncate(canon, (off_t)a[1]) != 0) resp.error = -errno;
             break;
         }
-        case __NR_fchmodat: {
+        case __NR_fchmodat:
+        case __NR_fchmodat2: {
+            // Linux raw __NR_fchmodat takes ONLY 3 args (dfd, path, mode); a[3] is undefined garbage!
+            // __NR_fchmodat2 (452) adds a 4th flags arg; emulate safely via __NR_fchmodat so Android
+            // host seccomp never kills the supervisor.
+            int flags = (nr == __NR_fchmodat2) ? (int)a[3] : 0;
+            if (flags & ~(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH)) { resp.error = -EINVAL; break; }
             char raw[MAX_PATH], canon[MAX_PATH];
             if (read_guest_str(nfd, req.id, rpid, a[1], raw, sizeof(raw)) < 0) { resp.error = -EFAULT; break; }
-            int crc = canonicalize_host_path(pol, nfd, req.id, rpid, (int)a[0], raw, 1, canon, sizeof(canon));
+            int follow = !(flags & AT_SYMLINK_NOFOLLOW);
+            int crc = canonicalize_host_path(pol, nfd, req.id, rpid, (int)a[0], raw, follow, canon, sizeof(canon));
             if (crc < 0) { resp.error = crc; break; }
             if (sandbox_path_allowed(pol, rpid, canon, 1) != 1) {
-                supervisor_log_block(pol, rpid, "fchmodat", canon);
+                supervisor_log_block(pol, rpid, nr == __NR_fchmodat2 ? "fchmodat2" : "fchmodat", canon);
                 resp.error = -EACCES;
                 break;
             }
             if (check_notif_valid(nfd, req.id) != 0) { resp.error = -ENOENT; break; }
-            if (fchmodat(AT_FDCWD, canon, (mode_t)a[2], (int)a[3]) != 0) resp.error = -errno;
+            if (flags & AT_SYMLINK_NOFOLLOW) {
+                uint8_t kbuf[K_STAT_SZ];
+                if (syscall(__NR_newfstatat, AT_FDCWD, canon, kbuf, AT_SYMLINK_NOFOLLOW) != 0) {
+                    resp.error = -errno;
+                    break;
+                }
+                uint32_t st_mode = 0;
+                memcpy(&st_mode, kbuf + 16, sizeof(st_mode));
+                if (S_ISLNK(st_mode)) { resp.error = -EOPNOTSUPP; break; }
+            }
+            if (syscall(__NR_fchmodat, AT_FDCWD, canon, (mode_t)a[2]) != 0) resp.error = -errno;
             break;
         }
         case __NR_newfstatat: {
@@ -1086,7 +1108,7 @@ static int install_sandbox_unotif_filter(int no_net) {
     // Enforce out-of-process supervisor execution (ZERO path-buffer CONTINUE TOCTOU!) on ALL path & AF_UNIX syscalls!
     static const uint32_t notif_syscalls[] = {
         __NR_openat, __NR_unlinkat, __NR_mkdirat, __NR_symlinkat, __NR_linkat,
-        __NR_renameat, __NR_renameat2, __NR_truncate, __NR_fchmodat, __NR_utimensat,
+        __NR_renameat, __NR_renameat2, __NR_truncate, __NR_fchmodat, __NR_fchmodat2, __NR_utimensat,
         __NR_newfstatat, __NR_statx, __NR_faccessat, __NR_faccessat2, __NR_readlinkat, __NR_statfs,
         __NR_connect, __NR_bind,
         __NR_kill, __NR_tgkill,

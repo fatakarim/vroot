@@ -18,7 +18,7 @@ body:
   - type: textarea
     id: env
     attributes:
-      label: "`vrun doctor` output"
+      label: "`vroot --version`, `vroot --probe-kernel`, and `vrun doctor` output"
       render: text
     validations:
       required: true

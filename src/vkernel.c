@@ -392,8 +392,13 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         if (ret == 0 && orig_stack != 0) {
             // Newly forked process (isolated CoW memory!) may use a tiny posix_spawn child_stack:
             // arm private g_altstack_mem for this child until its execve() resets SS_DISABLE!
+            // CRITICAL: Linux arm64 sys_rt_sigreturn() calls restore_altstack(&uc->uc_stack),
+            // which would undo sigaltstack() unless uc->uc_stack is updated too!
             stack_t ss = { .ss_sp = g_altstack_mem, .ss_flags = 0, .ss_size = ALTSTACK_SZ };
             svc2(__NR_sigaltstack, (long)&ss, 0);
+            uc->uc_stack.ss_sp = g_altstack_mem;
+            uc->uc_stack.ss_flags = 0;
+            uc->uc_stack.ss_size = ALTSTACK_SZ;
             uc->uc_mcontext.sp = (uint64_t)orig_stack;
         }
         break;

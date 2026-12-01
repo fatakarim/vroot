@@ -914,6 +914,19 @@ __asm__(".global _start\n_start:\n  mov x0, sp\n  bl _start_c\n");
         tr_lines = [ln for ln in tr.stderr.splitlines() if ln.startswith("[vtrace ")]
         print(f"  PASS: vrun strace captured {len(tr_lines)} trapped syscalls (sample: {tr_lines[0]})")
 
+        # Real-world ABI regressions: (a) musl popen()/posix_spawn(attr=NULL) uc->uc_stack altstack preservation,
+        # (b) --sandbox __NR_fchmodat 3-arg ARM64 ABI (garbage x3 must not cause EINVAL in dpkg/ldconfig/apt)
+        up_rw_abi = tmp / "up_rw_abi"
+        up_rw_abi.mkdir()
+        for mode_label, extra_flags in (("Zero-SIGSYS", []), ("--no-rewrite", ["--no-rewrite"])):
+            po_r = run_cmd([str(VROOT_BIN), *extra_flags, "--pid1", "--upper", str(up_rw_abi), str(NGINX_RF),
+                            "/bin/sh", "-c", 'awk \'BEGIN { cmd="echo POPEN_OK"; cmd | getline l; print l, close(cmd) }\''])
+            assert "POPEN_OK 0" in po_r.stdout, f"musl popen failed in {mode_label}: {po_r.stdout} {po_r.stderr}"
+        fch_r = run_cmd([str(VROOT_BIN), "--sandbox", "--pid1", "--upper", str(up_rw_abi), str(NGINX_RF),
+                         "/bin/sh", "-c", "touch /var/tmp_fch && chmod 0644 /var/tmp_fch && chmod 0755 /var/tmp_fch && stat -c %a /var/tmp_fch"])
+        assert fch_r.stdout.strip().endswith("755"), f"--sandbox fchmodat failed: {fch_r.stdout} {fch_r.stderr}"
+        print("  PASS: Real-world ABI regressions (musl popen/posix_spawn altstack & --sandbox fchmodat 3-arg ABI)!")
+
         # Verify --cores affinity & vrun top (use 0-3 on >=4-core hosts, or first online core on smaller CI runners)
         online_cpus = sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else list(range(os.cpu_count() or 2))
         cores_spec = "0-3" if all(c in online_cpus for c in range(4)) else str(online_cpus[0])

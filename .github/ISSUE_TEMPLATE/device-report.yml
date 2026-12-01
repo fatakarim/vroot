@@ -6,7 +6,15 @@ body:
     id: device
     attributes:
       label: Device / SoC / OS
-      placeholder: "e.g. Pixel 8, Tensor G3, Android 15, kernel 6.1.x, Termux"
+      placeholder: "e.g. Pixel 9, Tensor G4, Android 16 (16K pages), kernel 6.6.x, Termux"
+    validations:
+      required: true
+  - type: textarea
+    id: version_probe
+    attributes:
+      label: "`vroot --version` & `vroot --probe-kernel` output"
+      description: "Reports exact version, page_size (4K/16K/64K), and seccomp/USER_NOTIF/ADDFD kernel capabilities."
+      render: text
     validations:
       required: true
   - type: textarea

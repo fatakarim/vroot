@@ -3,14 +3,14 @@
 [![CI](https://github.com/fatakarim/vroot/actions/workflows/ci.yml/badge.svg)](https://github.com/fatakarim/vroot/actions/workflows/ci.yml)
 ![Arch](https://img.shields.io/badge/arch-ARM64%20(aarch64)-blue)
 ![License](https://img.shields.io/badge/license-MPL--2.0-green)
-![Release](https://img.shields.io/badge/release-v3.0.0--experimental-orange)
+![Release](https://img.shields.io/badge/release-v3.1.0--rc1-blue)
 
-> **Run ARM64 Linux OCI containers (`postgres`, `redis`, `nginx`, `traefik`) without root, Linux user/mount namespaces, PRoot (`ptrace`), QEMU, or external Python `pip` dependencies.**
+> **Run ARM64 Linux OCI containers (`debian`, `ubuntu`, `postgres`, `redis`, `nginx`, `node`, `traefik`) without root, Linux user/mount namespaces, PRoot (`ptrace`), QEMU, or external Python `pip` dependencies.**
 
-`vroot` is a ~8k LOC C + ARM64 assembly userspace ELF loader and virtual kernel paired with a zero-dependency Python OCI runner (`vrun`). Optional companion tools (`vrootd`, `vcompose`, `vswarm`, `vrun_ui`) live alongside the core runtime for Docker-compatible workflows.
+`vroot` is a ~8.5k LOC C + ARM64 assembly userspace ELF loader and virtual kernel paired with a zero-dependency Python OCI runner (`vrun`). Optional companion tools (`vrootd`, `vcompose`, `vswarm`, `vrun_ui`) live alongside the core runtime for Docker-compatible workflows.
 
-- **Stable Core**: In-process ARM64 ELF loader (dynamic `4 KiB` / `16 KiB` / `64 KiB` page-size support incl. shared-page 16K `PT_LOAD` merging), `SECCOMP_RET_TRAP` virtual kernel (`--no-rewrite`), Userspace OverlayFS + zero-SQLite persistent virtual ownership/mode store (`vmeta` in `upper/.vroot_meta`), userspace cBPF VM for guest `seccomp()` + `PR_SET_NO_NEW_PRIVS` (`vseccomp`), virtual `/proc` PID 1 namespace (`vproc`), SysV `vshm`, VNET, SHA-256 verified OCI layer pulls, and best-effort out-of-process `SECCOMP_RET_USER_NOTIF` hardening (`--sandbox` / `--no-net` with 42 kernel hard-denied syscalls and supervisor-executed path/Unix handling).
-- **Experimental Preview (`v3.0.0-experimental` Pre-release)**:
+- **Stable Core**: In-process ARM64 ELF loader (dynamic `4 KiB` / `16 KiB` / `64 KiB` page-size support incl. shared-page 16K `PT_LOAD` merging and overflow/malformed ELF hardening), `SECCOMP_RET_TRAP` virtual kernel (`--no-rewrite`), Userspace OverlayFS + zero-SQLite dynamic auto-growing persistent virtual ownership/mode store (`vmeta v2` in `upper/.vroot_meta`, up to `65,536` slots), userspace cBPF VM for guest `seccomp()` + `PR_SET_NO_NEW_PRIVS` + virtualized `rt_sigaction(SIGSYS)` / `SECCOMP_RET_TRAP` delivery (`vseccomp`, verified against 50,000 fuzzed cBPF programs), virtual `/proc` PID 1 namespace (`vproc`), SysV `vshm`, VNET, SHA-256 verified OCI layer pulls, and best-effort out-of-process `SECCOMP_RET_USER_NOTIF` hardening (`--sandbox` / `--no-net` with 42 kernel hard-denied syscalls and supervisor-executed path/Unix handling).
+- **Advanced Features (`v3.1.0-rc1` Release Candidate)**:
   1. **ARM64 `svc #0` Binary Rewriting (`src/rewriter.c`, opt-out via `--no-rewrite`)**: Rewrites guest `svc #0` instructions at load time into PC-relative branches (`b stub_i`) to bypass the `~13–25 µs` kernel `SECCOMP_RET_TRAP` → `SIGSYS` round-trip.
   2. **Rootless Live Process Checkpoint, Warm-Boot & Live Migration (`Mini-CRIU v4` in `src/checkpoint.c`, `vrun warm`, `vrun migrate`)**: Cooperative multi-thread quiesce (`VROOT_CKPT_SIG` + `/proc/self/task` barrier, up to 64 threads) and `rt_sigreturn`-based restore of per-thread ARM64 GPRs, NEON `v0..v31`, `TPIDR_EL0` TLS, `uc->uc_sigmask`, guest VMAs, open regular/dir/chrdev FDs with `lseek()` offsets, **anonymous pipes with in-flight `FIONREAD` ring-buffer preservation** (lossless re-injection on `--leave-running` + half-closed EOF support), and OverlayFS `upper/` (format v4 with whole-image CRC-32), plus portable SHA-256 `.vckpt.tar.gz` bundles, sub-100 ms `vrun warm` clones, and atomic-rollback live migration over HTTP (`vrun migrate` / `vrun swarm migrate`) without root or `CONFIG_CHECKPOINT_RESTORE`.
   3. **Opt-In Bare-Metal Adreno GPU Passthrough & Turnip Vulkan 1.3 Compute (`--gpu` + `src/vgpud.c`)**: Blocks `/dev/kgsl-3d0` by default (`-EACCES`), enables opt-in KGSL access under `--gpu`, and provides a standalone Turnip Vulkan 1.3 compute RPC bridge (`/run/vgpu.sock`).
@@ -26,7 +26,31 @@
 
 ## Quickstart (ARM64 Android Termux or Linux)
 
-### 1. Stable Core (Start Here)
+### Option A: Prebuilt Release (`v3.1.0-rc1`, Verified with `SHA256SUMS`)
+
+**Android / Termux ARM64 (`.deb`, Bionic NDK API 29+):**
+```bash
+TAG="v3.1.0-rc1"
+BASE="https://github.com/fatakarim/vroot/releases/download/${TAG}"
+curl -fsSLO "${BASE}/vroot-${TAG}-termux-aarch64.deb"
+curl -fsSLO "${BASE}/SHA256SUMS"
+grep "vroot-${TAG}-termux-aarch64.deb" SHA256SUMS | sha256sum -c -
+pkg install -y python && dpkg -i "vroot-${TAG}-termux-aarch64.deb"
+vrun --version && vrun doctor
+```
+
+**Linux ARM64 (glibc `.tar.gz` — Ubuntu, Debian, Raspberry Pi):**
+```bash
+TAG="v3.1.0-rc1"
+BASE="https://github.com/fatakarim/vroot/releases/download/${TAG}"
+curl -fsSLO "${BASE}/vroot-${TAG}-linux-aarch64.tar.gz"
+curl -fsSLO "${BASE}/SHA256SUMS"
+grep "vroot-${TAG}-linux-aarch64.tar.gz" SHA256SUMS | sha256sum -c -
+tar -xzf "vroot-${TAG}-linux-aarch64.tar.gz" && cd "vroot-${TAG}"
+./vroot --version && python3 vrun.py doctor
+```
+
+### Option B: Build from Source (`clang` + `make` + `python3`)
 
 ```bash
 git clone https://github.com/fatakarim/vroot.git && cd vroot && ./install.sh
@@ -36,7 +60,7 @@ vrun exec web ps -o pid,ppid,comm                                      # Virtual
 vrun bench --markdown                                                  # Reproduce Native vs vroot benchmark locally
 ```
 
-### 2. Experimental Features (`v3.0.0-experimental` Pre-release)
+### Advanced Workflows (`v3.1.0-rc1`)
 
 ```bash
 # Experimental Zero-SIGSYS binary rewriting (omit --no-rewrite)
@@ -97,10 +121,15 @@ Optional zero-dependency Python companion tools: `vrun.py` (core OCI CLI), `vroo
 
 | Environment | OS / Kernel / Libc | Suite Status | Highlight Metric |
 |---|---|---|---|
-| **Android Smartphone (`CPH2631`)** | Android 16, Linux `5.15.197`, Snapdragon `bengal` + Adreno 610, Termux (Bionic) | **11/11 PASS** (incl. KGSL / Turnip Vulkan 1.3) | OverlayFS `newfstatat`: **`7.79 µs`** pinned (`1.13×` native, `49.3×` faster than pinned PRoot) |
-| **GitHub Actions `ubuntu-24.04-arm`** | Ubuntu 24.04 ARM64 Linux (glibc) | **CI PASS on every push** (`10/11` run; Adreno GPU step skipped) | OverlayFS `newfstatat`: **`962 ns`** (`1.24×` native `776 ns`); Mini-CRIU freeze in **`22.2 ms`** |
+| **Android Smartphone (`CPH2631`)** | Android 16, Linux `5.15.197`, Snapdragon `bengal` + Adreno 610, Termux (Bionic) | **11/11 PASS** + `make fuzz` (50k cBPF) + KGSL / Turnip Vulkan 1.3 | OverlayFS `newfstatat`: **`7.79 µs`** pinned (`1.13×` native, `49.3×` faster than pinned PRoot) |
+| **GitHub Actions `ubuntu-24.04-arm`** | Ubuntu 24.04 ARM64 Linux (glibc) | **CI PASS on every push** (`10/11` + 50k cBPF fuzz; Adreno GPU step skipped) | OverlayFS `newfstatat`: **`962 ns`** (`1.24×` native `776 ns`); Mini-CRIU freeze in **`22.2 ms`** |
 
-Help expand this table! Run `vrun bench --markdown` on your ARM64 phone, SBC, or Linux server and open a [Device Compatibility Report](.github/ISSUE_TEMPLATE/device-report.yml).
+**Verified Real-World Distros & Production Workloads (on unrooted Android 16 ARM64):**
+- **Debian 13 (`debian:stable-slim`)**: `apt-get update && apt-get install -y --no-install-recommends jq file` (6 `.deb` packages, `dpkg`, `libc-bin` / `ldconfig` triggers, `vmeta v2` `chown 1000:1000` + `chmod 4755`) — **RC=0 in BOTH Fast Mode and `--sandbox`**!
+- **3-Tier Compose Stack (`docker-compose.yml`)**: `postgres:16-alpine` (`PostgreSQL 16.16` `initdb` + `Up (healthy)` + live SQL query), `redis:alpine` (`Up (healthy)` + `PONG`), `nginx:alpine` (`Up`).
+- **Additional Verified Runtimes**: `ubuntu:24.04` (`Ubuntu 24.04.5 LTS`), `node:alpine` (`Node.js v26.13.1 arm64`), `python:3-alpine`, `traefik:v3.2` (Go multi-thread runtime in Fast Mode + `--sandbox`).
+
+Help expand this table! Run `vroot --version`, `vroot --probe-kernel`, `vrun doctor`, and `vrun bench --markdown` on your ARM64 phone, SBC, or Linux server and open a [Device Compatibility Report](.github/ISSUE_TEMPLATE/device-report.yml).
 
 ---
 
@@ -172,7 +201,7 @@ vrun daemon & && vrun compose -f docker-compose.yml up -d
 vrun strace nginx:alpine /bin/sh -c 'cat /etc/hosts >/dev/null'
 vrun doctor && vrun bench --markdown
 
-# Experimental v3.0 features (Mini-CRIU v4, warm-boot, live migration & Adreno --gpu)
+# Advanced v3.1 features (Mini-CRIU v4, warm-boot, live migration & Adreno --gpu)
 vrun checkpoint web web-ckpt-1 [--leave-running] [--export web.vckpt.tar.gz]
 vrun checkpoints
 vrun restore web-ckpt-1 --name web-clone -d [--from-bundle web.vckpt.tar.gz]

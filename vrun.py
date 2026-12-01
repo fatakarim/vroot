@@ -1519,7 +1519,7 @@ def cmd_strace(args):
 def cmd_doctor():
     """Run comprehensive self-diagnostics on host kernel, vroot binary, OverlayFS, vrootd, GPU, RAM, and disk."""
     import platform
-    print("=== vrun doctor (vroot v3.0 diagnostics) ===")
+    print("=== vrun doctor (vroot v3.1.0-rc1 diagnostics) ===")
     ok_cnt = 0
     warn_cnt = 0
 
