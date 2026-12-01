@@ -68,9 +68,12 @@ Two subtle Linux 5.15 Android behaviors shaped this design: (1) `pidfd_open()` r
 
 `/dev/kgsl-3d0` is denied by default. `--gpu` allows it, which exposes the vendor KGSL ioctl surface to the guest and weakens `--sandbox`. `vgpud` is a standalone Turnip/Vulkan 1.3 compute server (SAXPY/SGEMM self-tests) reachable at `/run/vgpu.sock`.
 
-## 6. Supply Chain
+## 6. Supply Chain, Dynamic Page Size, Persistent Ownership & Guest Seccomp
 
-`vrun pull` recomputes the SHA-256 of every layer blob and rejects mismatches before extraction.
+- **Supply chain:** `vrun pull` recomputes the SHA-256 of every layer blob and rejects mismatches before extraction.
+- **Dynamic `4 KiB` / `16 KiB` / `64 KiB` page size (`g_page_size`):** probed at startup via `sysconf(_SC_PAGESIZE)` and propagated into `AT_PAGESZ`, ELF `PT_LOAD` alignment (with shared-page overlap preservation so 4K-aligned ELFs load cleanly on 16K/64K kernels), rewriter guard/patch pages, `ovl_init_shm`, `vshm`, `checkpoint.c` page dumps, and `--probe-kernel`.
+- **Persistent virtual ownership & mode (`src/vmeta.c`):** `fchown`/`fchownat`/`fchmod`/`fchmodat` (including setuid/setgid/sticky `07777` bits and non-root UID/GIDs) persist in a zero-SQLite `MAP_SHARED` open-addressing hash table at `upper/.vroot_meta` (hidden from guest `getdents64` and excluded from guest VMAs), projected into `newfstatat`/`fstat`/`statx` and kept coherent across `unlinkat`/`renameat`, container restarts, snapshots, clones, and live migrations.
+- **Userspace cBPF VM for guest `seccomp()` (`src/vseccomp.c`):** virtualizes `prctl(PR_SET/GET_NO_NEW_PRIVS, PR_SET/GET_SECCOMP)` and `seccomp(SECCOMP_SET_MODE_STRICT/FILTER, SECCOMP_GET_ACTION_AVAIL)` with classic BPF validation, stacked filter precedence, and zero overhead when unused; once installed, `vroot_rewriter_on_guest_seccomp()` activates `RW_CLASS_SECCOMP_GATE` so both virtualized and native rewritten syscalls enforce the guest's filter without `ptrace` or weakening `vroot`'s outer `--sandbox`.
 
 ## 7. Testing & CI
 

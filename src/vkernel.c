@@ -132,9 +132,39 @@ static void vtrace_emit(long nr, const char *hint, long ret) {
     svc3(__NR_write, 2, (long)line, (long)pos);
 }
 
+static void apply_vmeta_stat(const char *gpath, struct stat *st) {
+    st->st_uid = g_virt_euid;
+    st->st_gid = g_virt_egid;
+    uint32_t u = 0, g = 0, m = 0, fl = 0;
+    if (gpath && gpath[0] && vmeta_lookup(gpath, &u, &g, &m, &fl)) {
+        if (fl & VMETA_HAS_UID)  st->st_uid  = (uid_t)u;
+        if (fl & VMETA_HAS_GID)  st->st_gid  = (gid_t)g;
+        if (fl & VMETA_HAS_MODE) st->st_mode = (st->st_mode & (mode_t)S_IFMT) | (mode_t)(m & 07777U);
+    }
+}
+
+static void apply_vmeta_statx(const char *gpath, struct statx *sx) {
+    sx->stx_uid = g_virt_euid;
+    sx->stx_gid = g_virt_egid;
+    uint32_t u = 0, g = 0, m = 0, fl = 0;
+    if (gpath && gpath[0] && vmeta_lookup(gpath, &u, &g, &m, &fl)) {
+        if (fl & VMETA_HAS_UID)  sx->stx_uid  = u;
+        if (fl & VMETA_HAS_GID)  sx->stx_gid  = g;
+        if (fl & VMETA_HAS_MODE) sx->stx_mode = (uint16_t)((sx->stx_mode & S_IFMT) | (m & 07777U));
+    }
+}
+
 // --- Virtual Kernel Syscall Core (shared by Zero-SIGSYS Rewriter & SIGSYS Fallback) ---
 long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, long a5,
                          int is_fast_path, int *need_fallback, ucontext_t *uc) {
+    if (__builtin_expect(vseccomp_active(), 0)) {
+        long sc_ret = 0;
+        if (vseccomp_check(nr, a0, a1, a2, a3, a4, a5, uc ? uc->uc_mcontext.pc : 0, &sc_ret)) {
+            if (need_fallback) *need_fallback = 0;
+            return sc_ret;
+        }
+    }
+
     long ret = -ENOSYS;
 
     char p1[MAX_PATH], p2[MAX_PATH];
@@ -549,6 +579,8 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
                         if (k_strncmp(d->d_name, ".wh..wh.", 8) != 0) {
                             ovl_seen_add(slot, d->d_name + 4);
                         }
+                    } else if (k_strncmp(d->d_name, ".vroot_", 7) == 0) {
+                        // Hide internal vroot sidecar files (.vroot_meta, .vroot_ovl_shm)
                     } else {
                         ovl_seen_add(slot, d->d_name);
                         if (out_pos + d->d_reclen <= (size_t)a2) {
@@ -629,44 +661,49 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         break;
     }
     case __NR_newfstatat: {
+        char gpath[MAX_PATH];
+        gpath[0] = '\0';
         if ((a3 & AT_EMPTY_PATH) && (!a1 || ((const char *)a1)[0] == '\0')) {
             ret = svc4(__NR_newfstatat, a0, a1, a2, a3);
+            if (ret == 0 && vmeta_has_entries()) {
+                (void)get_dirfd_guest_path((int)a0, gpath, sizeof(gpath));
+            }
         } else {
             int follow = !((a3 & AT_SYMLINK_NOFOLLOW) != 0);
-            char gpath[MAX_PATH];
             int rc = resolve_path((int)a0, (const char *)a1, p1, sizeof(p1), gpath, sizeof(gpath), follow);
             if (rc == 0) rc = vproc_check_guest_path(gpath);
             ret = (rc < 0) ? rc : svc4(__NR_newfstatat, AT_FDCWD, (long)p1, a2, a3);
         }
         if (ret == 0 && a2) {
-            struct stat *st = (struct stat *)a2;
-            st->st_uid = g_virt_euid;
-            st->st_gid = g_virt_egid;
+            apply_vmeta_stat(gpath, (struct stat *)a2);
         }
         break;
     }
     case __NR_fstat:
         ret = svc2(__NR_fstat, a0, a1);
         if (ret == 0 && a1) {
-            struct stat *st = (struct stat *)a1;
-            st->st_uid = g_virt_euid;
-            st->st_gid = g_virt_egid;
+            char gpath[MAX_PATH];
+            gpath[0] = '\0';
+            if (vmeta_has_entries()) (void)get_dirfd_guest_path((int)a0, gpath, sizeof(gpath));
+            apply_vmeta_stat(gpath, (struct stat *)a1);
         }
         break;
     case __NR_statx: {
+        char gpath[MAX_PATH];
+        gpath[0] = '\0';
         if ((a2 & AT_EMPTY_PATH) && (!a1 || ((const char *)a1)[0] == '\0')) {
             ret = svc5(__NR_statx, a0, a1, a2, a3, a4);
+            if (ret == 0 && vmeta_has_entries()) {
+                (void)get_dirfd_guest_path((int)a0, gpath, sizeof(gpath));
+            }
         } else {
             int follow = !((a2 & AT_SYMLINK_NOFOLLOW) != 0);
-            char gpath[MAX_PATH];
             int rc = resolve_path((int)a0, (const char *)a1, p1, sizeof(p1), gpath, sizeof(gpath), follow);
             if (rc == 0) rc = vproc_check_guest_path(gpath);
             ret = (rc < 0) ? rc : svc5(__NR_statx, AT_FDCWD, (long)p1, a2, a3, a4);
         }
         if (ret == 0 && a4) {
-            struct statx *sx = (struct statx *)a4;
-            sx->stx_uid = g_virt_euid;
-            sx->stx_gid = g_virt_egid;
+            apply_vmeta_statx(gpath, (struct statx *)a4);
         }
         break;
     }
@@ -755,6 +792,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
                 }
                 if (lo_ex || ovl_lstat_exists(lo, NULL)) ovl_create_whiteout(gpath);
                 else ovl_bump_gen();
+                vmeta_delete(gpath);
                 ret = 0;
             } else {
                 int is_dir = up_ex ? S_ISDIR(ust.st_mode) : S_ISDIR(lst.st_mode);
@@ -765,11 +803,13 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
                 }
                 if (lo_ex || ovl_lstat_exists(lo, NULL)) ovl_create_whiteout(gpath);
                 else ovl_bump_gen();
+                vmeta_delete(gpath);
                 ret = 0;
             }
             break;
         }
         ret = svc3(__NR_unlinkat, AT_FDCWD, (long)p1, a2);
+        if (ret == 0) vmeta_delete(gpath);
         break;
     }
     case __NR_symlinkat: {
@@ -894,11 +934,13 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
             if (ret == 0) {
                 if (src_ovl && src_lo_ex) ovl_create_whiteout(g1);
                 if (dst_ovl && dst_lo_dir && S_ISDIR(st1.st_mode)) ovl_mark_opaque(g2);
+                vmeta_rename(g1, g2);
                 ovl_bump_gen();
             }
             break;
         }
         ret = svc5(nr, AT_FDCWD, (long)p1, AT_FDCWD, (long)p2, a4);
+        if (ret == 0) vmeta_rename(g1, g2);
         break;
     }
     case __NR_fchmodat: {
@@ -910,19 +952,52 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
             if (cu < 0) { ret = cu; break; }
             ovl_join(g_upper, g_upper_len, gpath, p1, sizeof(p1));
         }
-        long mode = a2 | 0600;
+        long mode = (a2 & 0777) | 0600;
         ret = svc4(__NR_fchmodat, AT_FDCWD, (long)p1, mode, a3);
         if (ret == -EPERM) ret = 0;
+        if (ret == 0) vmeta_set_mode(gpath, (uint32_t)(a2 & 07777));
         break;
     }
-    case __NR_fchmod:
-        ret = svc2(__NR_fchmod, a0, a1 | 0600);
+    case __NR_fchmod: {
+        ret = svc2(__NR_fchmod, a0, (a1 & 0777) | 0600);
         if (ret == -EPERM) ret = 0;
+        if (ret == 0) {
+            char gpath[MAX_PATH];
+            if (get_dirfd_guest_path((int)a0, gpath, sizeof(gpath)) == 0) {
+                vmeta_set_mode(gpath, (uint32_t)(a1 & 07777));
+            }
+        }
         break;
-    case __NR_fchownat:
-    case __NR_fchown:
+    }
+    case __NR_fchownat: {
+        char gpath[MAX_PATH];
+        int follow = !((a4 & AT_SYMLINK_NOFOLLOW) != 0);
+        if ((a4 & AT_EMPTY_PATH) && (!a1 || ((const char *)a1)[0] == '\0')) {
+            if (get_dirfd_guest_path((int)a0, gpath, sizeof(gpath)) == 0) {
+                vmeta_set_owner(gpath, (uid_t)a2, (gid_t)a3);
+            }
+            ret = 0;
+            break;
+        }
+        int rc = resolve_path((int)a0, (const char *)a1, p1, sizeof(p1), gpath, sizeof(gpath), follow);
+        if (rc < 0) { ret = rc; break; }
+        struct stat cst;
+        if (svc4(__NR_newfstatat, AT_FDCWD, (long)p1, (long)&cst, follow ? 0 : AT_SYMLINK_NOFOLLOW) != 0) {
+            ret = -ENOENT;
+            break;
+        }
+        vmeta_set_owner(gpath, (uid_t)a2, (gid_t)a3);
         ret = 0;
         break;
+    }
+    case __NR_fchown: {
+        char gpath[MAX_PATH];
+        if (get_dirfd_guest_path((int)a0, gpath, sizeof(gpath)) == 0) {
+            vmeta_set_owner(gpath, (uid_t)a1, (gid_t)a2);
+        }
+        ret = 0;
+        break;
+    }
     case __NR_utimensat: {
         if (!a1) {
             ret = svc4(__NR_utimensat, a0, 0, a2, a3);
@@ -1388,8 +1463,8 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         }
         if (slot < 0) { k_unlock(&g_vstate->shm_lock); ret = -ENOSPC; break; }
 
-        size_t aligned_sz = (size + 4095) & ~(size_t)4095;
-        if (aligned_sz == 0) aligned_sz = 4096;
+        size_t aligned_sz = (size_t)k_page_up(size);
+        if (aligned_sz == 0) aligned_sz = g_page_size;
         int shmid = ++g_vstate->next_shmid;
         struct vshm_entry *e = &g_vstate->shms[slot];
         k_memset(e, 0, sizeof(*e));
@@ -1571,8 +1646,23 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
     case __NR_membarrier:
         ret = 0;
         break;
-    case __NR_rseq:
+    case __NR_prctl:
+        if (a0 == PR_SET_NO_NEW_PRIVS) {
+            ret = vseccomp_prctl_nnp(1, a1, a2, a3, a4);
+        } else if (a0 == PR_GET_NO_NEW_PRIVS) {
+            ret = vseccomp_prctl_nnp(0, a1, a2, a3, a4);
+        } else if (a0 == PR_GET_SECCOMP) {
+            ret = vseccomp_get_mode();
+        } else if (a0 == PR_SET_SECCOMP) {
+            ret = vseccomp_prctl_set(a1, (void *)a2);
+        } else {
+            ret = svc5(__NR_prctl, a0, a1, a2, a3, a4);
+        }
+        break;
     case __NR_seccomp:
+        ret = vseccomp_syscall((unsigned int)a0, (unsigned int)a1, (void *)a2);
+        break;
+    case __NR_rseq:
     case 436: // __NR_close_range
     case 437: // __NR_openat2
     case 425: // __NR_io_uring_setup
@@ -1642,7 +1732,7 @@ int install_vroot_seccomp(void) {
         __NR_bind, __NR_connect, __NR_getsockname, __NR_getpeername,
         __NR_sendto, __NR_recvfrom, __NR_sendmsg, __NR_recvmsg, __NR_sendmmsg, __NR_recvmmsg,
         __NR_shmget, __NR_shmat, __NR_shmdt, __NR_shmctl,
-        __NR_prlimit64, __NR_seccomp,
+        __NR_prlimit64, __NR_prctl, __NR_seccomp,
     };
     const size_t n_trapped = sizeof(trapped_syscalls) / sizeof(trapped_syscalls[0]);
 

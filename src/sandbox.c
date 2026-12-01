@@ -139,7 +139,7 @@ static int read_guest_str(int nfd, uint64_t id, pid_t pid, uint64_t addr, char *
     size_t done = 0;
     while (done + 1 < maxsz) {
         // Read up to page boundary so we never fault past an unmapped adjacent page!
-        size_t page_rem = 4096 - ((addr + done) & 4095);
+        size_t page_rem = g_page_size - ((addr + done) & (g_page_size - 1));
         size_t want = maxsz - 1 - done;
         if (want > page_rem) want = page_rem;
         if (want > 256) want = 256;
@@ -1383,9 +1383,9 @@ int vroot_probe_kernel(void) {
     probe_user_notif_all(&has_unotif, &has_addfd, &has_addfd_send);
     printf("{\"trap\":%d,\"memfd\":%d,\"user_notif\":%d,\"pidfd_open\":%d,"
            "\"pidfd_getfd\":%d,\"addfd\":%d,\"addfd_send\":%d,"
-           "\"statx\":%d,\"faccessat2\":%d}\n",
+           "\"statx\":%d,\"faccessat2\":%d,\"page_size\":%zu}\n",
            has_trap, has_memfd, has_unotif, has_pidfd_open,
            has_pidfd_getfd, has_addfd, has_addfd_send,
-           has_statx, has_faccessat2);
+           has_statx, has_faccessat2, g_page_size);
     return 0;
 }

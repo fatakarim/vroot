@@ -9,7 +9,7 @@
 
 `vroot` is a ~6.7k LOC C + ARM64 assembly userspace ELF loader and virtual kernel paired with a zero-dependency Python OCI runner (`vrun`). Optional companion tools (`vrootd`, `vcompose`, `vswarm`, `vrun_ui`) live alongside the core runtime for Docker-compatible workflows.
 
-- **Stable Core**: In-process ARM64 ELF loader, `SECCOMP_RET_TRAP` virtual kernel (`--no-rewrite`), Userspace OverlayFS, virtual `/proc` PID 1 namespace (`vproc`), SysV `vshm`, VNET, SHA-256 verified OCI layer pulls, and best-effort out-of-process `SECCOMP_RET_USER_NOTIF` hardening (`--sandbox` / `--no-net` with 42 kernel hard-denied syscalls and supervisor-executed path/Unix handling).
+- **Stable Core**: In-process ARM64 ELF loader (dynamic `4 KiB` / `16 KiB` / `64 KiB` page-size support incl. shared-page 16K `PT_LOAD` merging), `SECCOMP_RET_TRAP` virtual kernel (`--no-rewrite`), Userspace OverlayFS + zero-SQLite persistent virtual ownership/mode store (`vmeta` in `upper/.vroot_meta`), userspace cBPF VM for guest `seccomp()` + `PR_SET_NO_NEW_PRIVS` (`vseccomp`), virtual `/proc` PID 1 namespace (`vproc`), SysV `vshm`, VNET, SHA-256 verified OCI layer pulls, and best-effort out-of-process `SECCOMP_RET_USER_NOTIF` hardening (`--sandbox` / `--no-net` with 42 kernel hard-denied syscalls and supervisor-executed path/Unix handling).
 - **Experimental Preview (`v3.0.0-experimental` Pre-release)**:
   1. **ARM64 `svc #0` Binary Rewriting (`src/rewriter.c`, opt-out via `--no-rewrite`)**: Rewrites guest `svc #0` instructions at load time into PC-relative branches (`b stub_i`) to bypass the `~13–25 µs` kernel `SECCOMP_RET_TRAP` → `SIGSYS` round-trip.
   2. **Rootless Live Process Checkpoint, Warm-Boot & Live Migration (`Mini-CRIU v4` in `src/checkpoint.c`, `vrun warm`, `vrun migrate`)**: Cooperative multi-thread quiesce (`VROOT_CKPT_SIG` + `/proc/self/task` barrier, up to 64 threads) and `rt_sigreturn`-based restore of per-thread ARM64 GPRs, NEON `v0..v31`, `TPIDR_EL0` TLS, `uc->uc_sigmask`, guest VMAs, open regular/dir/chrdev FDs with `lseek()` offsets, **anonymous pipes with in-flight `FIONREAD` ring-buffer preservation** (lossless re-injection on `--leave-running` + half-closed EOF support), and OverlayFS `upper/` (format v4 with whole-image CRC-32), plus portable SHA-256 `.vckpt.tar.gz` bundles, sub-100 ms `vrun warm` clones, and atomic-rollback live migration over HTTP (`vrun migrate` / `vrun swarm migrate`) without root or `CONFIG_CHECKPOINT_RESTORE`.
@@ -70,18 +70,20 @@ Linux Kernel Seccomp-BPF Filters
    └── [inner vroot safety net]  Unpatched/Fallback syscalls ──▶ SECCOMP_RET_TRAP (SIGSYS)
 ```
 
-### Modular Source Layout (`10` C/ASM modules, compiles with `-Wall -Wextra` and `0` warnings)
+### Modular Source Layout (`12` C/ASM modules, compiles with `-Wall -Wextra` and `0` warnings)
 
 ```text
 src/
-├── vroot.h         # Shared structs, freestanding k_* helpers, ARM64 atomic spinlocks
+├── vroot.h         # Shared structs, freestanding k_* helpers, dynamic g_page_size, async-signal shield, ARM64 spinlocks
 ├── trampoline.S    # real_svc6, jump_to_guest, 32B near-island stub template & 64KB stack-pool bridge
-├── rewriter.c      # Experimental ARM64 svc #0 scanner, +/-128MB islands, MOVZ X8 elision, mmap/mprotect hooks
+├── rewriter.c      # Experimental ARM64 svc #0 scanner, +/-128MB islands, MOVZ X8 elision, seccomp gate & mmap/mprotect hooks
 ├── checkpoint.c    # Experimental rootless Mini-CRIU v4 (multi-thread quiesce, in-flight pipes, CRC-32, VMA subtraction, clone+rt_sigreturn)
 ├── overlayfs.c     # Path virtualization, CoW, whiteouts, merged getdents64, MAP_SHARED path cache
+├── vmeta.c         # Zero-SQLite persistent virtual chown/chmod sidecar (upper/.vroot_meta MAP_SHARED hash table)
+├── vseccomp.c      # Userspace classic BPF (cBPF) VM for guest seccomp() + PR_SET_NO_NEW_PRIVS
 ├── vproc.c         # Virtual /proc PID namespace & memfd_create stat/status synthesis
 ├── sandbox.c       # Out-of-process SECCOMP_RET_USER_NOTIF supervisor (--sandbox / --no-net / --gpu gate, --probe-kernel, 42 hard-denies, TOCTOU-closed)
-├── elf_loader.c    # In-process ARM64 ELF loader (e_phnum <= 256), SHF_EXECINSTR rewrite, PR_SET_NAME, de_thread()
+├── elf_loader.c    # In-process ARM64 ELF loader (e_phnum <= 256, 4K/16K/64K PT_LOAD), SHF_EXECINSTR rewrite, PR_SET_NAME, de_thread()
 ├── vkernel.c       # Shared syscall dispatcher, VNET, sendmmsg/recvmmsg, vshm + GC, --trace
 ├── main.c          # CLI parser (--sandbox, --no-net, --gpu, --probe-kernel, --ckpt-ctl, --restore, --no-rewrite)
 └── vgpud.c         # Experimental Adreno Turnip Vulkan 1.3 compute RPC server (SPIR-V SAXPY & SGEMM)
@@ -144,7 +146,7 @@ Cross-process `ptrace` context switches bounce both tracer and tracee across big
 
 1. **Microbenchmark & Hot-Path Check**: Native vs `vroot` `pipe`, `mmap`, `futex`, pure CPU, `getpid`, `newfstatat`.
 2. **Concurrency Torture**: 8 concurrent OS threads × 300 OverlayFS ops (`2,400` ops) under a 500 Hz `SIGALRM` storm → `0` errors in both Fast Mode and `--sandbox`.
-3. **Filesystem, Signal & IPC Hardening**: `O_CREAT|O_EXCL`, `ENOENT` missing parent, `vshm`, `rt_sigprocmask` `uc_sigmask` persistence + dual-`SIGILL` `siglongjmp` recovery, FD 320 `O_CLOEXEC`, `PR_SET_CHILD_SUBREAPER` orphan reaping.
+3. **Filesystem, Ownership, Guest Seccomp & Signal Hardening**: `O_CREAT|O_EXCL`, `ENOENT` missing parent, `vshm`, `rt_sigprocmask` `uc_sigmask` persistence + dual-`SIGILL` `siglongjmp` recovery, FD 320 `O_CLOEXEC`, `PR_SET_CHILD_SUBREAPER` orphan reaping, persistent `vmeta` `chown`/`chmod` (`1001:2002:4755`, `70:70:1777`, rename/unlink, hidden sidecar across restarts in Fast & `--sandbox`), and userspace cBPF guest `seccomp()` + `PR_SET_NO_NEW_PRIVS` + stacked filters + `AT_PAGESZ` in Fast & `--sandbox`.
 4. **Tooling, Lifecycle & Watchdog**: `vroot --probe-kernel`, `vrun doctor`, `vrun strace`, `vrun top`, `--cores` kernel affinity verification, `run → stop → start` HTTP 200 lifecycle, `vrootd --restart always`.
 5. **Go Runtime Compatibility**: `traefik:v3.2` (Fast Mode + `--sandbox`) and `gosu` inside `postgres:16-alpine` (protected by `-ffixed-x28` and 128-byte red-zone skip).
 6. **Virtual `/proc` & OverlayFS Coherence**: `vproc` PID 1 `nginx`/`postgres`, foreign `/proc/<host_pid>` hidden, cross-process `vrun exec` cache invalidation.

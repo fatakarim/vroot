@@ -282,6 +282,15 @@ extern char g_sock_dir[128];
 extern struct ovl_dir_slot g_ovl_dirs[MAX_OVL_DIRS];
 extern volatile int g_ovl_dir_active;
 extern volatile int g_ovl_lock;
+extern size_t g_page_size;
+
+static inline uintptr_t k_page_down(uintptr_t a) {
+    return a & ~(uintptr_t)(g_page_size - 1);
+}
+
+static inline uintptr_t k_page_up(uintptr_t a) {
+    return (a + (uintptr_t)(g_page_size - 1)) & ~(uintptr_t)(g_page_size - 1);
+}
 extern char g_current_exe[MAX_PATH];
 extern uid_t g_virt_uid, g_virt_euid, g_virt_suid;
 extern gid_t g_virt_gid, g_virt_egid, g_virt_sgid;
@@ -354,10 +363,34 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
 void vroot_sigsys_handler(int sig, siginfo_t *info, void *uctx);
 int install_vroot_seccomp(void);
 
+// --- src/vmeta.c (Persistent Virtual Ownership & Mode Sidecar) ---
+#define VMETA_HAS_UID  1U
+#define VMETA_HAS_GID  2U
+#define VMETA_HAS_MODE 4U
+void vmeta_init(void);
+void *vmeta_mapping_base(size_t *out_len);
+int vmeta_has_entries(void);
+void vmeta_set_owner(const char *gpath, uid_t uid, gid_t gid);
+void vmeta_set_mode(const char *gpath, uint32_t mode_bits);
+int vmeta_lookup(const char *gpath, uint32_t *uid_out, uint32_t *gid_out,
+                 uint32_t *mode_out, uint32_t *flags_out);
+void vmeta_delete(const char *gpath);
+void vmeta_rename(const char *old_gpath, const char *new_gpath);
+
+// --- src/vseccomp.c (Userspace cBPF VM for Guest seccomp & PR_SET_NO_NEW_PRIVS) ---
+int vseccomp_active(void);
+int vseccomp_get_mode(void);
+long vseccomp_prctl_nnp(int is_set, long a1, long a2, long a3, long a4);
+long vseccomp_prctl_set(long mode, void *uargs);
+long vseccomp_syscall(unsigned int op, unsigned int flags, void *uargs);
+int vseccomp_check(long nr, long a0, long a1, long a2, long a3, long a4, long a5,
+                   uint64_t ip, long *out_ret);
+
 // --- src/rewriter.c (ARM64 Dynamic Binary Syscall Rewriting / Zero-SIGSYS) ---
-#define RW_CLASS_FALLBACK  0
-#define RW_CLASS_FAST      1
-#define RW_CLASS_EXEC_HOOK 3
+#define RW_CLASS_FALLBACK     0
+#define RW_CLASS_FAST         1
+#define RW_CLASS_EXEC_HOOK    3
+#define RW_CLASS_SECCOMP_GATE 4
 
 extern uint8_t g_syscall_class[512];
 extern uint8_t g_vk_stack_used[64];
@@ -372,6 +405,7 @@ extern uint32_t vroot_stub_template[];
 extern void vroot_rewriter_bridge(void);
 
 void vroot_rewriter_init(void);
+void vroot_rewriter_on_guest_seccomp(void);
 void vroot_rewriter_reset_on_exec(void);
 size_t vroot_rewrite_region(uintptr_t start, size_t len);
 long vroot_rewriter_dispatch(long nr, long a0, long a1, long a2, long a3, long a4, long a5,

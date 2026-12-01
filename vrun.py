@@ -1541,8 +1541,9 @@ def cmd_doctor():
             kp = json.loads(pr.stdout.strip()) if pr.returncode == 0 and pr.stdout.strip() else {}
             if kp:
                 core_ok = bool(kp.get("trap") and kp.get("memfd"))
+                psz_kb = int(kp.get("page_size", 4096)) // 1024
                 chk("ok" if core_ok else "fail", "Kernel Core/Fast Mode",
-                    f"seccomp={kp.get('trap',0)} memfd={kp.get('memfd',0)} statx={kp.get('statx',0)} faccessat2={kp.get('faccessat2',0)}")
+                    f"page={psz_kb}K seccomp={kp.get('trap',0)} memfd={kp.get('memfd',0)} statx={kp.get('statx',0)} faccessat2={kp.get('faccessat2',0)}")
                 sbx_ok = bool(kp.get("user_notif") and kp.get("pidfd_open") and kp.get("pidfd_getfd") and kp.get("addfd"))
                 sbx_detail = (
                     f"USER_NOTIF+ADDFD(send={kp.get('addfd_send',0)})+pidfd_getfd ready"

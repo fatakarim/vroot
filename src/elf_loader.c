@@ -80,8 +80,8 @@ static int load_elf_file(const char *host_path, struct loaded_elf *out) {
     uintptr_t max_v = 0;
     for (int i = 0; i < eh.e_phnum; i++) {
         if (phdrs[i].p_type == PT_LOAD) {
-            uintptr_t lo = phdrs[i].p_vaddr & ~(uintptr_t)0xfff;
-            uintptr_t hi = (phdrs[i].p_vaddr + phdrs[i].p_memsz + 0xfff) & ~(uintptr_t)0xfff;
+            uintptr_t lo = k_page_down(phdrs[i].p_vaddr);
+            uintptr_t hi = k_page_up(phdrs[i].p_vaddr + phdrs[i].p_memsz);
             if (lo < min_v) min_v = lo;
             if (hi > max_v) max_v = hi;
         } else if (phdrs[i].p_type == PT_INTERP && phdrs[i].p_filesz < sizeof(out->interp)) {
@@ -114,6 +114,8 @@ static int load_elf_file(const char *host_path, struct loaded_elf *out) {
     record_guest_map((void *)mapped, total_sz);
 
     uintptr_t phdr_vaddr = 0;
+    uintptr_t prev_hi = 0;
+    int prev_prot = 0;
     for (int i = 0; i < eh.e_phnum; i++) {
         if (phdrs[i].p_type == PT_PHDR) phdr_vaddr = load_bias + phdrs[i].p_vaddr;
         if (phdrs[i].p_type != PT_LOAD) continue;
@@ -124,13 +126,15 @@ static int load_elf_file(const char *host_path, struct loaded_elf *out) {
         if (phdrs[i].p_flags & PF_X) prot |= PROT_EXEC;
 
         uintptr_t vaddr = load_bias + phdrs[i].p_vaddr;
-        uintptr_t seg_lo = vaddr & ~(uintptr_t)0xfff;
-        uintptr_t file_hi = (vaddr + phdrs[i].p_filesz + 0xfff) & ~(uintptr_t)0xfff;
-        uintptr_t mem_hi  = (vaddr + phdrs[i].p_memsz + 0xfff) & ~(uintptr_t)0xfff;
+        uintptr_t seg_lo = k_page_down(vaddr);
+        uintptr_t file_hi = k_page_up(vaddr + phdrs[i].p_filesz);
+        uintptr_t mem_hi  = k_page_up(vaddr + phdrs[i].p_memsz);
+        uintptr_t pmask = (uintptr_t)(g_page_size - 1);
+        int overlap = (prev_hi > seg_lo);
 
-        if (((phdrs[i].p_offset & 0xfff) == (phdrs[i].p_vaddr & 0xfff)) && phdrs[i].p_filesz > 0) {
+        if (!overlap && ((phdrs[i].p_offset & pmask) == (phdrs[i].p_vaddr & pmask)) && phdrs[i].p_filesz > 0) {
             // File-backed mmap directly with final prot (avoids RW->RX execmem & shares clean code pages!)
-            off_t file_off = (off_t)(phdrs[i].p_offset & ~(uintptr_t)0xfff);
+            off_t file_off = (off_t)(phdrs[i].p_offset & ~pmask);
             long r = svc6(__NR_mmap, (long)seg_lo, (long)(file_hi - seg_lo),
                           prot, MAP_PRIVATE | MAP_FIXED, fd, (long)file_off);
             if (r < 0 && r > -4096) {
@@ -152,12 +156,18 @@ static int load_elf_file(const char *host_path, struct loaded_elf *out) {
                 }
             }
         } else {
-            // Fallback for zero-filesz or unaligned segments
-            long r = svc6(__NR_mmap, (long)seg_lo, (long)(mem_hi - seg_lo),
-                          PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
-            if (r < 0 && r > -4096) {
-                svc1(__NR_close, fd);
-                return (int)r;
+            // 16K/64K shared-page or unaligned PT_LOAD fallback: preserve existing overlap page bytes!
+            uintptr_t map_lo = overlap ? prev_hi : seg_lo;
+            if (mem_hi > map_lo) {
+                long r = svc6(__NR_mmap, (long)map_lo, (long)(mem_hi - map_lo),
+                              PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+                if (r < 0 && r > -4096) {
+                    svc1(__NR_close, fd);
+                    return (int)r;
+                }
+            }
+            if (overlap) {
+                svc3(__NR_mprotect, (long)seg_lo, (long)(prev_hi - seg_lo), PROT_READ | PROT_WRITE);
             }
             if (phdrs[i].p_filesz > 0) {
                 if (pread_all(fd, (void *)vaddr, phdrs[i].p_filesz, (off_t)phdrs[i].p_offset) !=
@@ -166,10 +176,24 @@ static int load_elf_file(const char *host_path, struct loaded_elf *out) {
                     return -EIO;
                 }
             }
-            if (prot != (PROT_READ | PROT_WRITE)) {
-                if (prot & PROT_EXEC) __builtin___clear_cache((char *)seg_lo, (char *)mem_hi);
-                svc3(__NR_mprotect, (long)seg_lo, (long)(mem_hi - seg_lo), prot);
+            if (phdrs[i].p_memsz > phdrs[i].p_filesz) {
+                k_memset((void *)(vaddr + phdrs[i].p_filesz), 0, phdrs[i].p_memsz - phdrs[i].p_filesz);
             }
+            if (overlap) {
+                int mprot = prev_prot | prot;
+                if (mprot & PROT_EXEC) __builtin___clear_cache((char *)seg_lo, (char *)prev_hi);
+                svc3(__NR_mprotect, (long)seg_lo, (long)(prev_hi - seg_lo), mprot);
+            }
+            if (mem_hi > map_lo && prot != (PROT_READ | PROT_WRITE)) {
+                if (prot & PROT_EXEC) __builtin___clear_cache((char *)map_lo, (char *)mem_hi);
+                svc3(__NR_mprotect, (long)map_lo, (long)(mem_hi - map_lo), prot);
+            }
+        }
+        if (mem_hi > prev_hi) {
+            prev_hi = mem_hi;
+            prev_prot = prot;
+        } else if (overlap) {
+            prev_prot |= prot;
         }
 
         if (!phdr_vaddr && eh.e_phoff >= phdrs[i].p_offset &&
@@ -507,7 +531,7 @@ void __attribute__((noreturn)) in_process_execve_trampoline(void) {
         AT_PHDR,   main_elf.phdr_vaddr,
         AT_PHENT,  main_elf.phent,
         AT_PHNUM,  main_elf.phnum,
-        AT_PAGESZ, 4096,
+        AT_PAGESZ, (uint64_t)g_page_size,
         AT_BASE,   interp_base,
         AT_FLAGS,  0,
         AT_ENTRY,  main_elf.entry,

@@ -85,10 +85,10 @@ void ovl_init_shm(void) {
     int fd = open(shm_path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
     if (fd < 0) return;
     struct stat st;
-    if (fstat(fd, &st) != 0 || st.st_size < 4096) {
-        if (ftruncate(fd, 4096) != 0) { close(fd); return; }
+    if (fstat(fd, &st) != 0 || (size_t)st.st_size < g_page_size) {
+        if (ftruncate(fd, (off_t)g_page_size) != 0) { close(fd); return; }
     }
-    void *m = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    void *m = mmap(NULL, g_page_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     close(fd);
     if (m == MAP_FAILED) return;
     g_ovl_shm = (struct ovl_shm_state *)m;

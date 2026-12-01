@@ -58,7 +58,7 @@ static inline int is_in_b_range(uintptr_t a, uintptr_t b) {
 static void init_self_bounds(void) {
     // Find vroot's own text/mapping bounds from /proc/self/maps once at startup (before seccomp)
     uintptr_t probe = (uintptr_t)vroot_rewriter_bridge;
-    g_self_lo = probe & ~(uintptr_t)0xfff;
+    g_self_lo = k_page_down(probe);
     g_self_hi = g_self_lo + 0x100000;
     FILE *fp = fopen("/proc/self/maps", "r");
     if (!fp) return;
@@ -88,15 +88,16 @@ void vroot_rewriter_init(void) {
 
     init_self_bounds();
 
-    // Reserve demand-paged 64 x 64 KB stack pool arena with 4KB PROT_NONE guard pages at both ends
+    // Reserve demand-paged 64 x 64 KB stack pool arena with page-sized PROT_NONE guard pages at both ends
     // so Linux mm/mmap.c vma_merge() can NEVER merge guest stacks/heaps into g_vk_stack_arena!
     if (!g_vk_stack_arena) {
         size_t arena_sz = (size_t)RW_VK_STACK_SLOTS * (size_t)RW_VK_STACK_SZ;
-        uint8_t *m = mmap(NULL, arena_sz + 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        size_t guard = g_page_size;
+        uint8_t *m = mmap(NULL, arena_sz + 2 * guard, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (m == MAP_FAILED) return;
-        mprotect(m, 4096, PROT_NONE);
-        mprotect(m + 4096 + arena_sz, 4096, PROT_NONE);
-        g_vk_stack_arena = (uintptr_t)(m + 4096);
+        mprotect(m, guard, PROT_NONE);
+        mprotect(m + guard + arena_sz, guard, PROT_NONE);
+        g_vk_stack_arena = (uintptr_t)(m + guard);
     }
 
     // Mark all 100% reentrant virtualized syscalls as RW_CLASS_FAST (Zero-SIGSYS!)
@@ -121,7 +122,7 @@ void vroot_rewriter_init(void) {
         __NR_utimensat, __NR_truncate, __NR_statfs, __NR_chdir, __NR_getcwd,
         __NR_bind, __NR_connect, __NR_getsockname, __NR_getpeername,
         __NR_sendto, __NR_recvfrom, __NR_sendmsg, __NR_recvmsg, __NR_sendmmsg, __NR_recvmmsg,
-        __NR_prlimit64, __NR_seccomp,
+        __NR_prlimit64, __NR_prctl, __NR_seccomp,
     };
     for (size_t i = 0; i < sizeof(fast_syscalls) / sizeof(fast_syscalls[0]); i++) {
         if (fast_syscalls[i] < 512) g_syscall_class[fast_syscalls[i]] = RW_CLASS_FAST;
@@ -138,6 +139,24 @@ void vroot_rewriter_init(void) {
     // Hook mmap & mprotect (only enters C if prot & PROT_EXEC!) to auto-rewrite shared libraries
     g_syscall_class[__NR_mmap] = RW_CLASS_EXEC_HOOK;
     g_syscall_class[__NR_mprotect] = RW_CLASS_EXEC_HOOK;
+}
+
+void vroot_rewriter_on_guest_seccomp(void) {
+    if (g_vstate && g_vstate->no_rewrite) return;
+    for (int nr = 0; nr < 512; nr++) {
+        if (nr == __NR_rt_sigreturn || nr == __NR_clone || nr == __NR_clone3 ||
+            nr == __NR_execve || nr == __NR_execveat ||
+            nr == __NR_rt_sigaction || nr == __NR_rt_sigprocmask ||
+            nr == __NR_getdents64 || nr == __NR_shmget || nr == __NR_shmat ||
+            nr == __NR_shmdt || nr == __NR_shmctl) {
+            continue;
+        }
+        if (__atomic_load_n(&g_syscall_class[nr], __ATOMIC_ACQUIRE) == RW_CLASS_FALLBACK) {
+            __atomic_store_n(&g_syscall_class[nr], RW_CLASS_SECCOMP_GATE, __ATOMIC_RELEASE);
+        }
+    }
+    __atomic_store_n(&g_syscall_class[__NR_mmap], RW_CLASS_FAST, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_syscall_class[__NR_mprotect], RW_CLASS_FAST, __ATOMIC_RELEASE);
 }
 
 void vroot_rewriter_reset_on_exec(void) {
@@ -192,7 +211,7 @@ static int find_or_alloc_island(uintptr_t near_addr) {
         +100663296LL, -100663296LL,
     };
 
-    uintptr_t aligned = near_addr & ~(uintptr_t)0xfff;
+    uintptr_t aligned = k_page_down(near_addr);
     uintptr_t chosen = 0;
     for (size_t k = 0; k < sizeof(deltas) / sizeof(deltas[0]); k++) {
         int64_t cand = (int64_t)aligned + deltas[k];
@@ -317,15 +336,15 @@ size_t vroot_rewrite_region(uintptr_t start, size_t len) {
         st[7] = b_fb_guest;             // b   (pc + 4)
         __builtin___clear_cache((char *)stub, (char *)(stub + RW_STUB_SZ));
 
-        // Switch guest page to RWX (only the specific 4KB page containing `svc #0`!)
-        uintptr_t page = pc & ~(uintptr_t)0xfff;
+        // Switch guest page to RWX (only the specific host page containing `svc #0`!)
+        uintptr_t page = k_page_down(pc);
         if (!cur_page_writable || page != cur_page) {
             if (cur_page_writable) {
-                __builtin___clear_cache((char *)cur_page, (char *)(cur_page + 4096));
-                svc3(__NR_mprotect, (long)cur_page, 4096, PROT_READ | PROT_EXEC);
+                __builtin___clear_cache((char *)cur_page, (char *)(cur_page + g_page_size));
+                svc3(__NR_mprotect, (long)cur_page, (long)g_page_size, PROT_READ | PROT_EXEC);
                 cur_page_writable = 0;
             }
-            if (svc3(__NR_mprotect, (long)page, 4096, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+            if (svc3(__NR_mprotect, (long)page, (long)g_page_size, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
                 continue;
             }
             cur_page = page;
@@ -339,8 +358,8 @@ size_t vroot_rewrite_region(uintptr_t start, size_t len) {
     }
 
     if (cur_page_writable) {
-        __builtin___clear_cache((char *)cur_page, (char *)(cur_page + 4096));
-        svc3(__NR_mprotect, (long)cur_page, 4096, PROT_READ | PROT_EXEC);
+        __builtin___clear_cache((char *)cur_page, (char *)(cur_page + g_page_size));
+        svc3(__NR_mprotect, (long)cur_page, (long)g_page_size, PROT_READ | PROT_EXEC);
     }
     if (cur_isl_writable && cur_isl >= 0) {
         uintptr_t ib = g_rw_islands[cur_isl].base;
@@ -384,7 +403,7 @@ static void rewrite_mapped_exec(uintptr_t addr, size_t map_len, long prot, long 
                     uintptr_t min_v = (uintptr_t)-1;
                     for (int i = 0; i < eh->e_phnum; i++) {
                         if (ph[i].p_type == PT_LOAD) {
-                            uintptr_t lo = ph[i].p_vaddr & ~(uintptr_t)0xfff;
+                            uintptr_t lo = k_page_down(ph[i].p_vaddr);
                             if (lo < min_v) min_v = lo;
                         }
                     }
@@ -434,8 +453,27 @@ static inline int rw_needs_sandbox_sigshield(long nr) {
 
 long vroot_rewriter_dispatch(long nr, long a0, long a1, long a2, long a3, long a4, long a5,
                              int *need_fallback) {
+    // Guest-installed seccomp cBPF gate for native (otherwise untrapped) syscalls
+    if (nr >= 0 && nr < 512 &&
+        __atomic_load_n(&g_syscall_class[nr], __ATOMIC_ACQUIRE) == RW_CLASS_SECCOMP_GATE) {
+        long sc_ret = 0;
+        if (vseccomp_check(nr, a0, a1, a2, a3, a4, a5, 0, &sc_ret)) {
+            *need_fallback = 0;
+            return sc_ret;
+        }
+        *need_fallback = 1;
+        return 0;
+    }
+
     // Handle dynamic shared-library loading hooks: mmap(PROT_EXEC) & mprotect(PROT_EXEC)
     if (nr == __NR_mmap) {
+        if (__builtin_expect(vseccomp_active(), 0)) {
+            long sc_ret = 0;
+            if (vseccomp_check(nr, a0, a1, a2, a3, a4, a5, 0, &sc_ret)) {
+                *need_fallback = 0;
+                return sc_ret;
+            }
+        }
         long ret = svc6(__NR_mmap, a0, a1, a2, a3, a4, a5);
         if (!(ret < 0 && ret > -4096) && (a2 & PROT_EXEC) && a1 > 0) {
             rewrite_mapped_exec((uintptr_t)ret, (size_t)a1, a2, a3, a4, a5);
@@ -444,6 +482,13 @@ long vroot_rewriter_dispatch(long nr, long a0, long a1, long a2, long a3, long a
         return ret;
     }
     if (nr == __NR_mprotect) {
+        if (__builtin_expect(vseccomp_active(), 0)) {
+            long sc_ret = 0;
+            if (vseccomp_check(nr, a0, a1, a2, a3, a4, a5, 0, &sc_ret)) {
+                *need_fallback = 0;
+                return sc_ret;
+            }
+        }
         long ret = svc3(__NR_mprotect, a0, a1, a2);
         if (ret == 0 && (a2 & (PROT_READ | PROT_EXEC)) == (PROT_READ | PROT_EXEC) && a0 != 0 && a1 > 0) {
             vroot_rewrite_region((uintptr_t)a0, (size_t)a1);

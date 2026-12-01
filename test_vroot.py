@@ -603,16 +603,140 @@ def main():
         ])
         print(f"  PASS: O_EXCL + ENOENT-parent + vshm + sigmask/dual-SIGILL + FD320-CLOEXEC verified! ({sub_res.stdout.strip()})")
 
+        # Verify persistent virtual ownership & mode (vmeta) across container restarts + rename + unlink + hidden sidecar!
+        up_meta = tmp / "up_meta"
+        up_meta.mkdir()
+        run_cmd([
+            str(VROOT_BIN), "--pid1", "--upper", str(up_meta), str(NGINX_RF), "/bin/sh", "-c",
+            "echo hi > /etc/vmeta_f && chown 1001:2002 /etc/vmeta_f && chmod 4755 /etc/vmeta_f && "
+            "mkdir -p /etc/vmeta_d && chown 70:70 /etc/vmeta_d && chmod 1777 /etc/vmeta_d"
+        ])
+        for mode_lbl, extra_fl in (("Fast", []), ("--sandbox", ["--sandbox"])):
+            vm_chk = run_cmd([
+                str(VROOT_BIN), *extra_fl, "--pid1", "--upper", str(up_meta), str(NGINX_RF), "/bin/sh", "-c",
+                "stat -c '%u:%g:%a' /etc/vmeta_f && stat -c '%u:%g:%a' /etc/vmeta_d && "
+                "(ls -a / | grep -q '^\\.vroot_' && echo LEAKED || echo HIDDEN_OK)"
+            ]).stdout.strip().splitlines()
+            assert vm_chk == ["1001:2002:4755", "70:70:1777", "HIDDEN_OK"], f"{mode_lbl} vmeta failed: {vm_chk}"
+        vm_mv = run_cmd([
+            str(VROOT_BIN), "--pid1", "--upper", str(up_meta), str(NGINX_RF), "/bin/sh", "-c",
+            "mv /etc/vmeta_f /etc/vmeta_moved && stat -c '%u:%g:%a' /etc/vmeta_moved && "
+            "rm /etc/vmeta_moved && echo new > /etc/vmeta_moved && stat -c '%u:%g' /etc/vmeta_moved"
+        ]).stdout.strip().splitlines()
+        assert vm_mv == ["1001:2002:4755", "0:0"], f"vmeta rename/unlink failed: {vm_mv}"
+        print("  PASS: vmeta persistent chown/chmod (1001:2002:4755, 70:70:1777), rename/unlink & hidden sidecar verified in Fast + --sandbox!")
+
+        # Verify userspace cBPF guest seccomp() + PR_SET_NO_NEW_PRIVS + dynamic AT_PAGESZ!
+        gsc_c = tmp / "guest_seccomp.c"
+        gsc_c.write_text(r'''
+#include <stdint.h>
+#include <sys/syscall.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <linux/audit.h>
+#define PR_GET_SECCOMP 21
+#define PR_SET_NO_NEW_PRIVS 38
+#define PR_GET_NO_NEW_PRIVS 39
+#define AT_FDCWD (-100)
+#define AT_PAGESZ 6
+static inline long sc1(long n, long a0) {
+    register long x8 __asm__("x8") = n; register long x0 __asm__("x0") = a0;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8) : "memory"); return x0;
+}
+static inline long sc3(long n, long a0, long a1, long a2) {
+    register long x8 __asm__("x8") = n; register long x0 __asm__("x0") = a0;
+    register long x1 __asm__("x1") = a1; register long x2 __asm__("x2") = a2;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2) : "memory"); return x0;
+}
+static inline long sc5(long n, long a0, long a1, long a2, long a3, long a4) {
+    register long x8 __asm__("x8") = n; register long x0 __asm__("x0") = a0;
+    register long x1 __asm__("x1") = a1; register long x2 __asm__("x2") = a2;
+    register long x3 __asm__("x3") = a3; register long x4 __asm__("x4") = a4;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4) : "memory"); return x0;
+}
+void _start_c(uint64_t *sp) {
+    uint64_t argc = sp[0];
+    uint64_t *envp = sp + 1 + argc + 1;
+    while (*envp) envp++;
+    uint64_t *auxv = envp + 1;
+    uint64_t pagesz = 0;
+    while (auxv[0] != 0) {
+        if (auxv[0] == AT_PAGESZ) pagesz = auxv[1];
+        auxv += 2;
+    }
+    int fail = 0;
+    if (pagesz != 4096 && pagesz != 16384 && pagesz != 65536) fail |= 1;
+    if (sc5(__NR_prctl, PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) != 0) fail |= 2;
+    if (sc5(__NR_prctl, PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) fail |= 4;
+    if (sc5(__NR_prctl, PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) != 1) fail |= 8;
+    if (sc5(__NR_prctl, PR_GET_SECCOMP, 0, 0, 0, 0) != 0) fail |= 16;
+
+    uint32_t act = SECCOMP_RET_ERRNO;
+    if (sc3(__NR_seccomp, SECCOMP_GET_ACTION_AVAIL, 0, (long)&act) != 0) fail |= 32;
+
+    // Filter 1: verify AUDIT_ARCH_AARCH64, return -EACCES(13) for mkdirat (virtualized)
+    // and -EPERM(1) for getrandom (native untrapped!), ALLOW everything else.
+    struct sock_filter f1[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 4), // offsetof(seccomp_data, arch)
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_AARCH64, 1, 0),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 0), // offsetof(seccomp_data, nr)
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_mkdirat, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | 13),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_getrandom, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog p1 = { .len = (unsigned short)(sizeof(f1) / sizeof(f1[0])), .filter = f1 };
+    if (sc3(__NR_seccomp, SECCOMP_SET_MODE_FILTER, 0, (long)&p1) != 0) fail |= 64;
+    if (sc5(__NR_prctl, PR_GET_SECCOMP, 0, 0, 0, 0) != 2) fail |= 128;
+
+    if (sc3(__NR_mkdirat, AT_FDCWD, (long)"/tmp/gsc_nope", 0755) != -13) fail |= 256;
+    uint8_t rbuf[8];
+    if (sc3(__NR_getrandom, (long)rbuf, 8, 0) != -1) fail |= 512;
+
+    // Filter 2 stacked: block symlinkat with -EROFS(30) while keeping getpid/write allowed!
+    struct sock_filter f2[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 0),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_symlinkat, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | 30),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog p2 = { .len = (unsigned short)(sizeof(f2) / sizeof(f2[0])), .filter = f2 };
+    if (sc3(__NR_seccomp, SECCOMP_SET_MODE_FILTER, 0, (long)&p2) != 0) fail |= 1024;
+    if (sc3(__NR_symlinkat, (long)"/etc/hosts", AT_FDCWD, (long)"/tmp/gsc_sym") != -30) fail |= 2048;
+    if (sc3(__NR_getrandom, (long)rbuf, 8, 0) != -1) fail |= 4096; // filter 1 still enforced!
+    if (sc1(__NR_getpid, 0) != 1) fail |= 8192;
+
+    sc3(__NR_write, 1, (long)(fail == 0 ? "PASS_GUEST_SECCOMP_CBPF\n" : "FAIL_GUEST_SECCOMP\n"), fail == 0 ? 24 : 19);
+    sc1(__NR_exit_group, fail);
+}
+__asm__(".global _start\n_start:\n  mov x0, sp\n  bl _start_c\n");
+''')
+        gsc_bin = run_tmp / "guest_seccomp"
+        run_cmd(["clang", "-O2", "-nostdlib", "-static", "-fno-stack-protector", "-ffreestanding", "-mno-outline-atomics",
+                 str(gsc_c), "-o", str(gsc_bin)])
+        os.chmod(gsc_bin, 0o755)
+        for mode_lbl, extra_fl in (("Fast Zero-SIGSYS", []), ("--sandbox", ["--sandbox"])):
+            gsc_r = run_cmd([
+                str(VROOT_BIN), *extra_fl, "--pid1", "--upper", str(up_meta),
+                "--bind", f"{run_tmp}:/tmp", str(NGINX_RF), "/tmp/guest_seccomp"
+            ])
+            assert "PASS_GUEST_SECCOMP_CBPF" in gsc_r.stdout, f"{mode_lbl} guest seccomp failed: {gsc_r.stdout} {gsc_r.stderr}"
+        print("  PASS: Guest userspace cBPF seccomp() + PR_SET_NO_NEW_PRIVS + stacked filters + AT_PAGESZ verified in Fast + --sandbox!")
+
         # --- TEST 4: vrun strace, vrun doctor, vrun top, --cores, vrootd --restart & --mem OOM watchdog ---
         print("\n[5/11] Verifying vrun doctor, vroot --probe-kernel, vrun strace, vrun top, --cores 0-3, and vrootd watchdog...")
         probe = run_cmd([str(VROOT_BIN), "--probe-kernel"])
         kp = json.loads(probe.stdout.strip())
-        for k_req in ("trap", "memfd", "user_notif", "pidfd_open", "pidfd_getfd", "addfd", "addfd_send", "statx", "faccessat2"):
+        for k_req in ("trap", "memfd", "user_notif", "pidfd_open", "pidfd_getfd", "addfd", "addfd_send", "statx", "faccessat2", "page_size"):
             assert k_req in kp, f"Missing probe key {k_req}: {kp}"
         assert kp["trap"] == 1 and kp["memfd"] == 1 and kp["user_notif"] == 1, f"Unsupported kernel core features: {kp}"
         assert kp["pidfd_open"] == 1 and kp["pidfd_getfd"] == 1 and kp["addfd"] == 1, f"Unsupported sandbox features: {kp}"
+        assert kp["page_size"] == os.sysconf("SC_PAGE_SIZE") and kp["page_size"] in (4096, 16384, 65536), f"Bad page_size: {kp}"
         doc = run_cmd([sys.executable, str(VRUN_PY), "doctor"])
         assert "Kernel Core/Fast Mode" in doc.stdout and "Kernel --sandbox" in doc.stdout, doc.stdout
+        assert f"page={kp['page_size'] // 1024}K" in doc.stdout, doc.stdout
         print("  vroot --probe-kernel:", kp)
         print("  vrun doctor:", [ln.strip() for ln in doc.stdout.splitlines() if "Summary:" in ln or "SECCOMP" in ln or "Kernel " in ln])
 

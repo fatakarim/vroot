@@ -13,9 +13,11 @@ For deep implementation notes (ABI constraints, trampoline islands, Mini-CRIU `v
 | `src/rewriter.c` | Experimental ARM64 `svc #0` binary rewriter, `±128 MB` near islands, `MOVZ X8` elision, `mmap`/`mprotect` hooks |
 | `src/checkpoint.c` | Experimental rootless Mini-CRIU v4 (multi-thread `/proc/self/task` quiesce, anonymous pipes + `FIONREAD` in-flight buffers, whole-image CRC-32, `VROOT_CKPT_SIG`, VMA subtraction, island re-binding & `clone` + `rt_sigreturn` resurrection) |
 | `src/overlayfs.c` | Path translation, Copy-on-Write copy-up, `.wh.*` whiteouts, opaque dirs, merged `getdents64`, `MAP_SHARED` coherence page & 64-slot path cache |
+| `src/vmeta.c` | Zero-SQLite persistent virtual `chown`/`chmod` sidecar (`upper/.vroot_meta` `MAP_SHARED` open-addressing hash table, `suid`/`sgid`/`sticky` bits & non-root UID/GID) |
+| `src/vseccomp.c` | Userspace classic BPF (cBPF) VM for guest `seccomp()` & `PR_SET_NO_NEW_PRIVS` (filter validation, stacking, `RW_CLASS_SECCOMP_GATE` native syscall gating) |
 | `src/vproc.c` | Virtual `/proc` PID namespace (`getdents64` filtering, `/proc/<host_pid>` hiding, `memfd_create` `/proc/<pid>/stat` & `status` synthesis) |
-| `src/sandbox.c` | Out-of-process `SECCOMP_RET_USER_NOTIF` + `ADDFD` / `pidfd_getfd` security supervisor (`--sandbox`, `--no-net`, `--gpu` gate, 42 kernel hard-denied syscalls, TOCTOU-closed) |
-| `src/elf_loader.c` | In-process ARM64 ELF loader (`e_phnum <= 256`), `SHF_EXECINSTR` rewrite, `PR_SET_NAME`, shebang, `de_thread()`, `/proc/self/fd` `FD_CLOEXEC`, `execve` trampoline |
+| `src/sandbox.c` | Out-of-process `SECCOMP_RET_USER_NOTIF` + `ADDFD` / `pidfd_getfd` security supervisor (`--sandbox`, `--no-net`, `--gpu` gate, `--probe-kernel`, 42 kernel hard-denied syscalls, TOCTOU-closed) |
+| `src/elf_loader.c` | In-process ARM64 ELF loader (`e_phnum <= 256`, dynamic `4K`/`16K`/`64K` `PT_LOAD` shared-page merging), `SHF_EXECINSTR` rewrite, `PR_SET_NAME`, shebang, `de_thread()`, `/proc/self/fd` `FD_CLOEXEC`, `execve` trampoline |
 | `src/vkernel.c` | Shared syscall dispatcher (PID 1, UID/GID, VNET, `sendmmsg`/`recvmmsg`, `vshm` + dead-PID GC, `--trace`, Android polyfills) & inner BPF filter |
 | `src/main.c` | CLI parser (`--sandbox`, `--no-net`, `--gpu`, `--ckpt-ctl`, `--restore`, `--no-rewrite`), `PR_SET_CHILD_SUBREAPER`, `SIGSYS` async-signal shield |
 | `src/vgpud.c` | Experimental Adreno Turnip Vulkan 1.3 compute RPC server (SPIR-V SAXPY & SGEMM) |

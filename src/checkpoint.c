@@ -286,7 +286,7 @@ static int is_host_or_internal_vma(uintptr_t start, uintptr_t end, const char *p
     // Check explicit vroot internal buffers
     if (g_vstate) {
         uintptr_t lo = (uintptr_t)g_vstate;
-        uintptr_t hi = lo + ((sizeof(struct vkernel_state) + 4095) & ~(size_t)4095);
+        uintptr_t hi = lo + (size_t)k_page_up(sizeof(struct vkernel_state));
         if (start < hi && end > lo) return 1;
     }
     if (g_altstack_mem) {
@@ -304,7 +304,15 @@ static int is_host_or_internal_vma(uintptr_t start, uintptr_t end, const char *p
     }
     if (g_ovl_shm) {
         uintptr_t lo = (uintptr_t)g_ovl_shm;
-        if (start < lo + 4096 && end > lo) return 1;
+        if (start < lo + g_page_size && end > lo) return 1;
+    }
+    {
+        size_t mlen = 0;
+        void *mb = vmeta_mapping_base(&mlen);
+        if (mb && mlen > 0) {
+            uintptr_t lo = (uintptr_t)mb;
+            if (start < lo + mlen && end > lo) return 1;
+        }
     }
     // Check baseline host VMAs snapshotted before guest ELF load
     for (int i = 0; i < g_host_vma_count; i++) {
@@ -925,7 +933,7 @@ static void perform_live_checkpoint_coord(ucontext_t *uc) {
 
     // Dump VMA page data page-by-page (so if a file-backed tail page beyond EOF returns -EFAULT,
     // write zero page cleanly instead of crashing!)
-    static uint8_t zero_page[4096];
+    static uint8_t zero_page[65536];
     for (uint32_t i = 0; ok && i < vma_cnt; i++) {
         if (vmas[i].data_bytes == 0) continue;
         uint64_t rem = vmas[i].data_bytes;
@@ -939,8 +947,8 @@ static void perform_live_checkpoint_coord(ucontext_t *uc) {
             } else if (wr == -EINTR) {
                 continue;
             } else {
-                // Fallback page-by-page (handles tail pages past file EOF cleanly!)
-                size_t pg = (rem > 4096) ? 4096 : (size_t)rem;
+                // Fallback page-by-page (handles tail pages past file EOF cleanly on 4K/16K/64K!)
+                size_t pg = (rem > g_page_size) ? g_page_size : (size_t)rem;
                 long pw = svc3(__NR_write, out_fd, (long)addr, (long)pg);
                 if (pw <= 0) {
                     if (write_all_svc(out_fd, zero_page, pg) < 0) { ok = 0; break; }

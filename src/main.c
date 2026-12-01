@@ -21,6 +21,7 @@ char g_sock_dir[128] = "/data/data/com.termux/files/usr/tmp";
 struct ovl_dir_slot g_ovl_dirs[MAX_OVL_DIRS];
 volatile int g_ovl_dir_active = 0;
 volatile int g_ovl_lock = 0;
+size_t g_page_size = 4096;
 char g_current_exe[MAX_PATH] = "/bin/sh";
 
 uid_t g_virt_uid = 0, g_virt_euid = 0, g_virt_suid = 0;
@@ -67,7 +68,13 @@ static char *find_in_path(const char *cmd, char *buf, size_t bufsz) {
 
 int main(int argc, char **argv) {
     if (argc >= 2 && strcmp(argv[1], "--probe-kernel") == 0) {
+        long ps = sysconf(_SC_PAGESIZE);
+        if (ps >= 4096 && (ps & (ps - 1)) == 0 && ps <= 65536) g_page_size = (size_t)ps;
         return vroot_probe_kernel();
+    }
+    {
+        long ps = sysconf(_SC_PAGESIZE);
+        if (ps >= 4096 && (ps & (ps - 1)) == 0 && ps <= 65536) g_page_size = (size_t)ps;
     }
     const char *hostname = "vroot-android";
     const char *workdir = "/";
@@ -204,6 +211,7 @@ int main(int argc, char **argv) {
             g_upper[--g_upper_len] = '\0';
         }
         ovl_init_shm();
+        vmeta_init();
     }
     i++;
 
@@ -222,7 +230,7 @@ int main(int argc, char **argv) {
     };
     char **guest_envp = inherit_env ? environ : default_envp;
 
-    size_t vstate_sz = (sizeof(struct vkernel_state) + 4095) & ~(size_t)4095;
+    size_t vstate_sz = (size_t)k_page_up(sizeof(struct vkernel_state));
     g_vstate = mmap(NULL, vstate_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     g_altstack_mem = mmap(NULL, ALTSTACK_SZ, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     g_loader_stack_mem = mmap(NULL, LOADER_STACK_SZ, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
