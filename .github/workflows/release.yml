@@ -176,12 +176,14 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REL_TAG: ${{ github.ref_name }}
+          GH_REPO: ${{ github.repository }}
         run: |
           PRERELEASE_FLAG=""
           case "${REL_TAG}" in
             *-rc*|*-alpha*|*-beta*|*-experimental*) PRERELEASE_FLAG="--prerelease" ;;
           esac
           gh release create "${REL_TAG}" \
+            --repo "${GH_REPO}" \
             "dist/vroot-${REL_TAG}-linux-aarch64.tar.gz" \
             "dist/vroot-${REL_TAG}-android-termux-aarch64.tar.gz" \
             "dist/vroot-${REL_TAG}-termux-aarch64.deb" \
