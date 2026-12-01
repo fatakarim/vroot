@@ -58,11 +58,11 @@ In Fast Mode the guest shares an address space with the virtual kernel, so a mal
 
 | Class | Mechanism | Race exposure |
 |---|---|---|
-| 39 hard-denied syscalls (`ptrace`, `io_uring_*`, `mount`-family, `unshare`, `pidfd_getfd`, …) | `SECCOMP_RET_ERRNO` in BPF | none |
-| `openat`, `unlinkat`, `mkdirat`, `symlinkat`, `linkat`, `renameat(2)`, `truncate`, `fchmodat` | supervisor canonicalizes the path from its own copy and performs the op (`openat` returns the fd via `SECCOMP_IOCTL_NOTIF_ADDFD`) | path-buffer TOCTOU closed |
-| `execve(at)`, `chdir`, `newfstatat`, `statx`, `faccessat(2)`, `readlinkat`, `statfs`, `utimensat`, `connect`, `bind`, `inotify_add_watch` | supervisor validates via `process_vm_readv`, then replies `CONTINUE` | **multithreaded TOCTOU remains** |
+| 42 hard-denied syscalls (`ptrace`, `io_uring_*`, `mount`-family, `unshare`, `pidfd_getfd`, `execve(at)`, `chdir`, …) | `SECCOMP_RET_ERRNO` in BPF (`execve` runs in-process; `chdir` lowers to `openat`+`fchdir`) | none |
+| All path syscalls (`openat`, `unlinkat`, `mkdirat`, `symlinkat`, `linkat`, `renameat(2)`, `truncate`, `fchmodat`, `utimensat`, `newfstatat`, `statx`, `faccessat(2)`, `readlinkat`, `statfs`, `inotify_add_watch`) + `AF_UNIX` `connect`/`bind` | supervisor resolves `/proc/*/root`/`cwd`/`exe`/`fd` & copies paths/`sockaddr_un`, executes directly (`ADDFD`, `pidfd_open(tgid)` + `pidfd_getfd()`, `process_vm_writev`) | path-buffer & `sockaddr_un` TOCTOU closed |
+| `kill`, `tgkill`, non-`AF_UNIX` `connect`/`bind` | scalar PID lineage check or immutable kernel `SO_DOMAIN != AF_UNIX` check, then `CONTINUE` | none for paths/`AF_UNIX` |
 
-`read_guest_str()` re-checks `SECCOMP_IOCTL_NOTIF_ID_VALID` to avoid PID-reuse confusion, but that does not close the `CONTINUE` race (see `seccomp_unotify(2)`). The 15-vector test in `test_vroot.py` is a regression suite, not an audit.
+Two subtle Linux 5.15 Android behaviors shaped this design: (1) `pidfd_open()` rejects non-leader worker TIDs (`-EINVAL`), so `dup_guest_fd()` always resolves `tgid` from `/proc/<tid>/status` first; (2) `SECCOMP_IOCTL_NOTIF_ADDFD` uses `fget()` (which rejects `O_PATH` FDs with `-EBADF`), so `k_chdir_path()` uses `O_RDONLY | O_DIRECTORY` and `openat` retries `O_PATH` requests on allowed targets when `ADDFD` returns `-EBADF`; and (3) Android app seccomp kills `__NR_faccessat2` (`439`), so the supervisor emulates `AT_SYMLINK_NOFOLLOW` via `newfstatat` + `__NR_faccessat` (`48`). The 21-vector test in `test_vroot.py` is a regression suite, not an independent audit.
 
 ## 5. Adreno GPU (`--gpu`, `src/vgpud.c`, experimental)
 
@@ -74,4 +74,4 @@ In Fast Mode the guest shares an address space with the virtual kernel, so a mal
 
 ## 7. Testing & CI
 
-`python3 test_vroot.py` runs 11 parts (microbench, 8-thread + 500 Hz `SIGALRM` torture, FS/IPC hardening, lifecycle, Go/Traefik, vproc, 15-vector sandbox regression, rewriter ABI canary, Mini-CRIU dual restore, GPU gate, compose stack). CI runs the build, a `pyflakes` gate, and the suite on `ubuntu-24.04-arm`; the GPU part self-skips without `/dev/kgsl-3d0`.
+`python3 test_vroot.py` runs 11 parts (microbench, 8-thread + 500 Hz `SIGALRM` torture, FS/IPC/sigmask+SIGILL hardening, lifecycle, Go/Traefik, vproc, 21-vector sandbox + MT TOCTOU race regression, rewriter ABI canary, Mini-CRIU dual restore, GPU gate, compose stack). CI runs the build, a `pyflakes` gate, and the suite on `ubuntu-24.04-arm`; the GPU part self-skips without `/dev/kgsl-3d0`.

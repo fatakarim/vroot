@@ -3,6 +3,16 @@
 All notable changes to `vroot` / `vrun` are documented in this file.
 
 ## [Unreleased]
+### Security
+- **Closed `SECCOMP_USER_NOTIF_FLAG_CONTINUE` TOCTOU & `/proc/self/root` Gaps in `src/sandbox.c`**:
+  - Moved `execve`, `execveat`, and `chdir` into BPF `deny_syscalls[]` (**42** kernel hard-denied syscalls); `vroot` executes `execve`/`execveat` 100% in-process and lowers `chdir` via `k_chdir_path()` (`src/vroot.h`, `src/vkernel.c`, `src/checkpoint.c`) to TOCTOU-free `openat(O_RDONLY|O_DIRECTORY)+fchdir()`.
+  - Eliminated path-buffer & `sockaddr_un` `CONTINUE` TOCTOU across `openat` (removed `O_NOCTTY` downgrade, translated `/proc/self*` inside supervisor, added Linux 5.15 `O_PATH` `ADDFD` retry), `newfstatat` (incl. `AT_EMPTY_PATH`), `statx` (incl. `AT_EMPTY_PATH`), `faccessat`/`faccessat2` (safely emulated via `newfstatat` + `__NR_faccessat`), `readlinkat`, `statfs`, `utimensat`, `inotify_add_watch`, and `AF_UNIX` `connect`/`bind` using `lookup_tgid()` + `pidfd_open(tgid)` + `pidfd_getfd()` + `process_vm_readv`/`process_vm_writev`.
+  - Hardened `canonicalize_host_path()` on `/proc/...` paths to force magic symlinks (`/root`, `/cwd`, `/exe`, `/fd/<N>` subpaths) through `realpath()` instead of lexical-only handling, blocking `/proc/self/root/...` escapes.
+  - Expanded Part `[8/11]` in `test_vroot.py` to **21 Red-Team exploit vectors** including live multithread pointer-flip TOCTOU races (`openat(O_NOCTTY)`, `newfstatat`, `AT_EMPTY_PATH`, `statx`, `faccessat2`, `statfs`, `inotify_add_watch`, `AF_UNIX connect`) and `/proc/self/root` escape checks.
+
+### Fixed
+- **`vkernel.c` `rt_sigprocmask` Mask Persistence (`node:alpine` `SIGILL` crash)**: Read and update 8-byte kernel signal mask directly in `uc->uc_sigmask` across `SIGSYS` so `rt_sigreturn` preserves `SIG_BLOCK`/`SIG_UNBLOCK`/`SIG_SETMASK` edits and OpenSSL `sigsetjmp`/`siglongjmp` CPU feature probing (`SM3`/`SM4` probes); added `--debug` crash inspection (`insn=`) for unhandled `SIGILL`/`SIGBUS` and a dual-`SIGILL` `UDF #0` regression check in `test_vroot.py`.
+
 ### Changed
 - **License**: Relicensed repository from MIT to **Mozilla Public License 2.0 (MPL-2.0)** (`LICENSE` + Exhibit A / SPDX headers across source files).
 

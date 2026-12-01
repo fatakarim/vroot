@@ -14,7 +14,7 @@ For deep implementation notes (ABI constraints, trampoline islands, Mini-CRIU `v
 | `src/checkpoint.c` | Experimental rootless Mini-CRIU v2 (`VROOT_CKPT_SIG`, whole-image CRC-32, VMA interval subtraction, island re-binding & `rt_sigreturn` resurrection) |
 | `src/overlayfs.c` | Path translation, Copy-on-Write copy-up, `.wh.*` whiteouts, opaque dirs, merged `getdents64`, `MAP_SHARED` coherence page & 64-slot path cache |
 | `src/vproc.c` | Virtual `/proc` PID namespace (`getdents64` filtering, `/proc/<host_pid>` hiding, `memfd_create` `/proc/<pid>/stat` & `status` synthesis) |
-| `src/sandbox.c` | Out-of-process `SECCOMP_RET_USER_NOTIF` + `ADDFD` security supervisor (`--sandbox`, `--no-net`, `--gpu` gate, 39 kernel hard-denied syscalls) |
+| `src/sandbox.c` | Out-of-process `SECCOMP_RET_USER_NOTIF` + `ADDFD` / `pidfd_getfd` security supervisor (`--sandbox`, `--no-net`, `--gpu` gate, 42 kernel hard-denied syscalls, TOCTOU-closed) |
 | `src/elf_loader.c` | In-process ARM64 ELF loader (`e_phnum <= 256`), `SHF_EXECINSTR` rewrite, `PR_SET_NAME`, shebang, `de_thread()`, `/proc/self/fd` `FD_CLOEXEC`, `execve` trampoline |
 | `src/vkernel.c` | Shared syscall dispatcher (PID 1, UID/GID, VNET, `sendmmsg`/`recvmmsg`, `vshm` + dead-PID GC, `--trace`, Android polyfills) & inner BPF filter |
 | `src/main.c` | CLI parser (`--sandbox`, `--no-net`, `--gpu`, `--ckpt-ctl`, `--restore`, `--no-rewrite`), `PR_SET_CHILD_SUBREAPER`, `SIGSYS` async-signal shield |
@@ -25,7 +25,7 @@ For deep implementation notes (ABI constraints, trampoline islands, Mini-CRIU `v
 | `vswarm.py` | Optional companion: Multi-Node LAN Swarm + Round-Robin Ingress LB |
 | `vrun_ui.py` | Optional companion: Real-time Web Control Panel |
 | `vbench.py` | `vrun bench` reproducible Native vs `vroot` (vs PRoot) benchmark & Markdown report generator |
-| `test_vroot.py` | 11-part adversarial torture, 15-vector Red-Team sandbox regression, ABI red-zone canary & Mini-CRIU verification suite |
+| `test_vroot.py` | 11-part adversarial torture, 21-vector Red-Team sandbox + MT TOCTOU regression, ABI red-zone canary & Mini-CRIU verification suite |
 | `.github/workflows/ci.yml` | Native `ubuntu-24.04-arm` CI (build, `pyflakes` hard gate, and full adversarial suite) |
 
 ## Coding Rules
@@ -46,7 +46,8 @@ For deep implementation notes (ABI constraints, trampoline islands, Mini-CRIU `v
 - [ ] **Multi-device testing**: Run `vrun bench --markdown` on Android 12–16 (Snapdragon / MediaTek / Exynos / Tensor) or ARM64 Linux SBCs/servers and submit a Device Compatibility Report.
 - [ ] **GHCR / Private Registry Auth**: Extend `get_token()` in `vrun.py` to parse `WWW-Authenticate` Bearer headers dynamically for `ghcr.io`, `quay.io`, and custom registries.
 - [ ] **Extended Dockerfile Builder**: Add `ARG`, `USER`, `HEALTHCHECK`, and layer caching in `cmd_build()` (`vrun.py`).
-- [ ] **Reduce `CONTINUE` TOCTOU Surface**: Convert additional path-reading syscalls in `src/sandbox.c` (e.g., `statx` / `faccessat2` / `readlinkat`) to supervisor-executed semantics where safe.
+- [ ] **Multi-Thread Mini-CRIU Checkpoint (`src/checkpoint.c`)**: Quiesce sibling threads under `/proc/self/task`, capture & restore per-thread GPR/NEON/`TPIDR_EL0`/`uc->uc_sigmask` state cleanly.
+- [ ] **Syscall & Binary-Rewriter Fuzzer**: Fuzz `--sandbox` path canonicalization edge cases and `src/rewriter.c` instruction-boundary scanning.
 - [ ] **Sandboxed TCP Loopback Filtering**: Add optional localhost port allowlist in `src/sandbox.c` `connect()` handler for finer network control without full `--no-net`.
 
 ## License

@@ -48,6 +48,20 @@ static inline long svc4(long nr, long a0, long a1, long a2, long a3) { return re
 static inline long svc5(long nr, long a0, long a1, long a2, long a3, long a4) { return real_svc6(nr, a0, a1, a2, a3, a4, 0); }
 static inline long svc6(long nr, long a0, long a1, long a2, long a3, long a4, long a5) { return real_svc6(nr, a0, a1, a2, a3, a4, a5); }
 
+#ifndef O_PATH
+#define O_PATH 010000000
+#endif
+
+static inline long k_chdir_path(const char *host_path) {
+    // Open O_RDONLY|O_DIRECTORY via openat (enforced by ADDFD in --sandbox; Linux 5.15 ADDFD
+    // rejects O_PATH via fget() -> EBADF) then fchdir(), closing __NR_chdir CONTINUE TOCTOU!
+    long fd = svc4(__NR_openat, AT_FDCWD, (long)host_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+    if (fd < 0) return fd;
+    long r = svc1(__NR_fchdir, fd);
+    svc1(__NR_close, fd);
+    return r;
+}
+
 // --- Freestanding helpers (never call Bionic after seccomp is active!) ---
 static inline size_t k_strlen(const char *s) {
     size_t n = 0;

@@ -15,8 +15,9 @@
 // Runs in a SEPARATE OS process (memory untouchable by guest) with ZERO IP-range bypass!
 // Even if a malicious guest discovers `real_svc_start` or tampers with in-process vroot globals,
 // the Linux kernel forces every sensitive syscall through this supervisor, which canonicalizes
-// paths and executes openat (via SECCOMP_IOCTL_NOTIF_ADDFD), unlinkat, mkdirat, renameat, etc.
-// itself — closing both the in-process seccomp bypass AND path-buffer TOCTOU races!
+// paths and executes them directly inside the supervisor (openat via ADDFD, metadata/readlink/
+// statfs/utimensat/inotify_add_watch/AF_UNIX connect+bind via pidfd_getfd & process_vm_writev,
+// while hard-denying raw execve/execveat/chdir in BPF) — closing path-buffer TOCTOU races!
 
 #ifndef SECCOMP_RET_USER_NOTIF
 #define SECCOMP_RET_USER_NOTIF 0x7fc00000U
@@ -30,6 +31,32 @@
 #ifndef SECCOMP_ADDFD_FLAG_SEND
 #define SECCOMP_ADDFD_FLAG_SEND (1UL << 1)
 #endif
+#ifndef __NR_pidfd_open
+#define __NR_pidfd_open 434
+#endif
+#ifndef __NR_pidfd_getfd
+#define __NR_pidfd_getfd 438
+#endif
+#ifndef __NR_statx
+#define __NR_statx 291
+#endif
+#ifndef __NR_inotify_add_watch
+#define __NR_inotify_add_watch 27
+#endif
+#ifndef AT_EMPTY_PATH
+#define AT_EMPTY_PATH 0x1000
+#endif
+#ifndef AT_SYMLINK_NOFOLLOW
+#define AT_SYMLINK_NOFOLLOW 0x100
+#endif
+#ifndef SO_DOMAIN
+#define SO_DOMAIN 39
+#endif
+
+// Fixed Linux AArch64 kernel ABI struct sizes (raw syscalls bypass libc struct padding!)
+#define K_STAT_SZ   128
+#define K_STATX_SZ  256
+#define K_STATFS_SZ 120
 
 struct sandbox_policy {
     char rootfs[MAX_PATH];
@@ -81,6 +108,31 @@ static int recv_fd_scm(int sock) {
     return fd;
 }
 
+static int check_notif_valid(int nfd, uint64_t id) {
+    return (ioctl(nfd, SECCOMP_IOCTL_NOTIF_ID_VALID, &id) == 0) ? 0 : -ENOENT;
+}
+
+static int read_guest_mem(int nfd, uint64_t id, pid_t pid, uint64_t addr, void *out, size_t sz) {
+    if (sz == 0) return check_notif_valid(nfd, id);
+    if (!addr) return -EFAULT;
+    struct iovec loc = { out, sz };
+    struct iovec rem = { (void *)(uintptr_t)addr, sz };
+    ssize_t n = process_vm_readv(pid, &loc, 1, &rem, 1, 0);
+    if (n != (ssize_t)sz) return -EFAULT;
+    return check_notif_valid(nfd, id);
+}
+
+static int write_guest_mem(int nfd, uint64_t id, pid_t pid, uint64_t addr, const void *buf, size_t sz) {
+    if (sz == 0) return check_notif_valid(nfd, id);
+    if (!addr) return -EFAULT;
+    if (check_notif_valid(nfd, id) != 0) return -ENOENT;
+    struct iovec loc = { (void *)buf, sz };
+    struct iovec rem = { (void *)(uintptr_t)addr, sz };
+    ssize_t n = process_vm_writev(pid, &loc, 1, &rem, 1, 0);
+    if (n != (ssize_t)sz) return -EFAULT;
+    return check_notif_valid(nfd, id);
+}
+
 static int read_guest_str(int nfd, uint64_t id, pid_t pid, uint64_t addr, char *out, size_t maxsz) {
     if (!addr || maxsz < 2) return -EFAULT;
     out[0] = '\0';
@@ -101,15 +153,100 @@ static int read_guest_str(int nfd, uint64_t id, pid_t pid, uint64_t addr, char *
         for (ssize_t i = 0; i < n; i++) {
             if (out[done + (size_t)i] == '\0') {
                 // Verify notification ID is still valid (prevents PID reuse race)
-                if (ioctl(nfd, SECCOMP_IOCTL_NOTIF_ID_VALID, &id) != 0) return -ENOENT;
-                return 0;
+                return check_notif_valid(nfd, id);
             }
         }
         done += (size_t)n;
     }
     out[maxsz - 1] = '\0';
-    if (ioctl(nfd, SECCOMP_IOCTL_NOTIF_ID_VALID, &id) != 0) return -ENOENT;
+    return check_notif_valid(nfd, id);
+}
+
+static int lookup_tgid(int nfd, uint64_t id, pid_t tid, pid_t *tgid_out) {
+    *tgid_out = tid;
+    char sp[64], buf[512];
+    snprintf(sp, sizeof(sp), "/proc/%d/status", (int)tid);
+    int fd = open(sp, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return check_notif_valid(nfd, id);
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (check_notif_valid(nfd, id) != 0) return -ENOENT;
+    if (n > 0) {
+        buf[n] = '\0';
+        char *tp = strstr(buf, "\nTgid:");
+        if (!tp && strncmp(buf, "Tgid:", 5) == 0) tp = buf;
+        if (tp) {
+            long tgid = 0;
+            if (sscanf(tp + (tp[0] == '\n' ? 6 : 5), "%ld", &tgid) == 1 && tgid > 0) {
+                *tgid_out = (pid_t)tgid;
+            }
+        }
+    }
     return 0;
+}
+
+// Borrow an open guest FD (or AT_FDCWD) via TGID pidfd_open + NOTIF_ID_VALID + pidfd_getfd!
+// NOTE: Linux 5.15 pidfd_open() requires a thread-group leader (tgid), not a worker TID.
+static int dup_guest_fd(int nfd, uint64_t id, pid_t rpid, int gfd, int allow_at_fdcwd) {
+    if (gfd == AT_FDCWD) {
+        if (!allow_at_fdcwd) return -EBADF;
+        if (check_notif_valid(nfd, id) != 0) return -ENOENT;
+        char cwdp[64];
+        snprintf(cwdp, sizeof(cwdp), "/proc/%d/cwd", (int)rpid);
+        int cfd = open(cwdp, O_PATH | O_DIRECTORY | O_CLOEXEC);
+        int saved = errno;
+        if (check_notif_valid(nfd, id) != 0) {
+            if (cfd >= 0) close(cfd);
+            return -ENOENT;
+        }
+        return (cfd >= 0) ? cfd : -saved;
+    }
+    if (gfd < 0) return -EBADF;
+    pid_t tgid = rpid;
+    if (lookup_tgid(nfd, id, rpid, &tgid) != 0) return -ENOENT;
+    int pfd = (int)syscall(__NR_pidfd_open, tgid, 0);
+    if (pfd < 0) return -errno;
+    if (check_notif_valid(nfd, id) != 0) {
+        close(pfd);
+        return -ENOENT;
+    }
+    int sfd = (int)syscall(__NR_pidfd_getfd, pfd, gfd, 0);
+    int saved = errno;
+    close(pfd);
+    if (sfd < 0) return -saved;
+    return sfd;
+}
+
+static void inject_open_fd(int nfd, uint64_t id, int sfd, int flags,
+                           struct seccomp_notif_resp *resp, int *already_sent) {
+    struct seccomp_notif_addfd af;
+    memset(&af, 0, sizeof(af));
+    af.id = id;
+    af.flags = SECCOMP_ADDFD_FLAG_SEND;
+    af.srcfd = (uint32_t)sfd;
+    af.newfd_flags = (flags & O_CLOEXEC) ? O_CLOEXEC : 0;
+    int added = ioctl(nfd, SECCOMP_IOCTL_NOTIF_ADDFD, &af);
+    if (added >= 0) {
+        close(sfd);
+        *already_sent = 1;
+        return;
+    }
+    if (errno == EINVAL) {
+        // Fallback for kernels without SECCOMP_ADDFD_FLAG_SEND
+        af.flags = 0;
+        added = ioctl(nfd, SECCOMP_IOCTL_NOTIF_ADDFD, &af);
+        close(sfd);
+        if (added >= 0) {
+            resp->val = added;
+            resp->error = 0;
+        } else {
+            resp->error = -errno;
+        }
+    } else {
+        int e = errno;
+        close(sfd);
+        resp->error = -e;
+    }
 }
 
 static int is_under_prefix(const char *path, const char *pfx, size_t plen) {
@@ -141,8 +278,12 @@ static int sup_pid_in_sandbox(const struct sandbox_policy *pol, pid_t pid) {
     return 0;
 }
 
+static int sandbox_path_allowed(const struct sandbox_policy *pol, pid_t req_pid,
+                                const char *canon, int want_write);
+
 // Canonicalize a host path (resolving ALL existing ancestor symlinks via realpath() so symlink escapes fail!)
-static int canonicalize_host_path(pid_t pid, int dirfd, const char *raw, int follow_last,
+static int canonicalize_host_path(const struct sandbox_policy *pol, int nfd, uint64_t id,
+                                  pid_t pid, int dirfd, const char *raw, int follow_last,
                                   char *canon_out, size_t csz) {
     char abs_p[MAX_PATH * 2];
     if (raw[0] == '/') {
@@ -155,12 +296,13 @@ static int canonicalize_host_path(pid_t pid, int dirfd, const char *raw, int fol
         ssize_t n = readlink(linkp, base, sizeof(base) - 1);
         if (n <= 0) return -ENOENT;
         base[n] = '\0';
+        if (base[0] != '/') return -ENOTDIR;
         snprintf(abs_p, sizeof(abs_p), "%s/%s", base, raw);
     }
 
-    // Special handling for /proc/... (keep lexical normalized path so /proc/self stays intact)
+    // Special handling for /proc/...: resolve self/thread-self and ALWAYS resolve magic proc symlinks
+    // (/root, /cwd, /exe, /fd/<N>) via realpath() so /proc/self/root/... cannot bypass sandbox!
     if (strncmp(abs_p, "/proc/", 6) == 0 || strcmp(abs_p, "/proc") == 0) {
-        // Normalize '.' and '..' lexically to prevent /proc/../sdcard traversal!
         char *parts[128];
         int np = 0;
         char copy[MAX_PATH * 2];
@@ -171,17 +313,101 @@ static int canonicalize_host_path(pid_t pid, int dirfd, const char *raw, int fol
             if (strcmp(tok, "..") == 0) { if (np > 0) np--; continue; }
             if (np < 128) parts[np++] = tok;
         }
-        size_t pos = 0;
-        if (np == 0) { snprintf(canon_out, csz, "/"); return 0; }
-        canon_out[0] = '\0';
-        for (int i = 0; i < np; i++) {
-            int w = snprintf(canon_out + pos, csz - pos, "/%s", parts[i]);
-            if (w < 0 || (size_t)w >= csz - pos) break;
-            pos += (size_t)w;
+        if (np == 0) {
+            snprintf(abs_p, sizeof(abs_p), "/");
+        } else if (strcmp(parts[0], "proc") != 0) {
+            size_t pos = 0;
+            abs_p[0] = '\0';
+            for (int i = 0; i < np; i++) {
+                int w = snprintf(abs_p + pos, sizeof(abs_p) - pos, "/%s", parts[i]);
+                if (w < 0 || (size_t)w >= sizeof(abs_p) - pos) break;
+                pos += (size_t)w;
+            }
+        } else if (np == 1) {
+            snprintf(canon_out, csz, "/proc");
+            return 0;
+        } else {
+            int is_self = (strcmp(parts[1], "self") == 0);
+            int is_thrd = (strcmp(parts[1], "thread-self") == 0);
+            if (np == 2 && !follow_last && (is_self || is_thrd)) {
+                snprintf(canon_out, csz, "/proc/%s", parts[1]);
+                return 0;
+            }
+            char proc_host[MAX_PATH * 2];
+            size_t pos = 0;
+            if (is_self || is_thrd) {
+                pid_t tgid = pid;
+                if (lookup_tgid(nfd, id, pid, &tgid) != 0) return -ENOENT;
+                if (is_self) pos = (size_t)snprintf(proc_host, sizeof(proc_host), "/proc/%d", (int)tgid);
+                else pos = (size_t)snprintf(proc_host, sizeof(proc_host), "/proc/%d/task/%d", (int)tgid, (int)pid);
+            } else {
+                pos = (size_t)snprintf(proc_host, sizeof(proc_host), "/proc/%s", parts[1]);
+            }
+            for (int i = 2; i < np && pos + 2 < sizeof(proc_host); i++) {
+                int w = snprintf(proc_host + pos, sizeof(proc_host) - pos, "/%s", parts[i]);
+                if (w < 0 || (size_t)w >= sizeof(proc_host) - pos) break;
+                pos += (size_t)w;
+            }
+
+            int base_idx = 2;
+            if (!is_self && !is_thrd && np >= 4 && strcmp(parts[2], "task") == 0) base_idx = 4;
+
+            if (base_idx < np) {
+                const char *comp = parts[base_idx];
+                if (strcmp(comp, "root") == 0) {
+                    // Always dereference /proc/*/root (blocks host root traversal and /proc/*/root reads!)
+                    snprintf(abs_p, sizeof(abs_p), "%s", proc_host);
+                    follow_last = 1;
+                    goto realpath_resolve;
+                }
+                if (strcmp(comp, "cwd") == 0) {
+                    snprintf(abs_p, sizeof(abs_p), "%s", proc_host);
+                    follow_last = 1;
+                    goto realpath_resolve;
+                }
+                if (strcmp(comp, "exe") == 0 && (np > base_idx + 1 || follow_last)) {
+                    snprintf(abs_p, sizeof(abs_p), "%s", proc_host);
+                    goto realpath_resolve;
+                }
+                if (strcmp(comp, "fd") == 0 && base_idx + 1 < np) {
+                    if (np > base_idx + 2) {
+                        snprintf(abs_p, sizeof(abs_p), "%s", proc_host);
+                        goto realpath_resolve;
+                    }
+                    if (follow_last) {
+                        char tgt[MAX_PATH * 2];
+                        ssize_t tn = readlink(proc_host, tgt, sizeof(tgt) - 1);
+                        if (tn > 0) {
+                            tgt[tn] = '\0';
+                            if (tgt[0] == '/') {
+                                char rp[MAX_PATH];
+                                if (realpath(proc_host, rp)) {
+                                    snprintf(canon_out, csz, "%s", rp);
+                                    return 0;
+                                }
+                                size_t tl = (size_t)tn;
+                                if (tl > 10 && strcmp(tgt + tl - 10, " (deleted)") == 0) {
+                                    tgt[tl - 10] = '\0';
+                                    if (!sandbox_path_allowed(pol, pid, tgt, 0)) return -EACCES;
+                                    snprintf(canon_out, csz, "%s", proc_host);
+                                    return 0;
+                                }
+                                snprintf(abs_p, sizeof(abs_p), "%s", proc_host);
+                                goto realpath_resolve;
+                            }
+                            // Anonymous kernel FD (pipe:[...], socket:[...], memfd:...): safe
+                            snprintf(canon_out, csz, "%s", proc_host);
+                            return 0;
+                        }
+                    }
+                }
+            }
+            snprintf(canon_out, csz, "%s", proc_host);
+            return 0;
         }
-        return 0;
     }
 
+realpath_resolve:
     // If follow_last and target exists, realpath() resolves the entire symlink chain in one shot!
     if (follow_last) {
         char rp[MAX_PATH];
@@ -198,7 +424,6 @@ static int canonicalize_host_path(pid_t pid, int dirfd, const char *raw, int fol
     size_t wl = strlen(work);
     while (wl > 1 && work[wl - 1] == '/') work[--wl] = '\0';
 
-    // First lexically resolve '.' and '..' on the unverified tail? No: resolve existing parent realpath!
     char *slash = strrchr(work, '/');
     while (slash) {
         char par[MAX_PATH * 2];
@@ -227,7 +452,7 @@ static int canonicalize_host_path(pid_t pid, int dirfd, const char *raw, int fol
 }
 
 // Check whether canonical host path is permitted under the immutable sandbox policy!
-// Returns: 1 = allow, 2 = allow via CONTINUE (per-process /proc/self), 0 = DENY!
+// Returns: 1 = allow, 0 = DENY!
 static int sandbox_path_allowed(const struct sandbox_policy *pol, pid_t req_pid,
                                 const char *canon, int want_write) {
     if (!canon || canon[0] != '/') return 0;
@@ -266,9 +491,9 @@ static int sandbox_path_allowed(const struct sandbox_policy *pol, pid_t req_pid,
     // 6. Safe read-only /proc & /sys
     if (!want_write) {
         if (strcmp(canon, "/proc") == 0 ||
-            strcmp(canon, "/proc/self") == 0 || strncmp(canon, "/proc/self/", 11) == 0 ||
-            strcmp(canon, "/proc/thread-self") == 0 || strncmp(canon, "/proc/thread-self/", 18) == 0) {
-            return 2; // Must CONTINUE in target process context for /proc/self!
+            strcmp(canon, "/proc/self") == 0 ||
+            strcmp(canon, "/proc/thread-self") == 0) {
+            return 1;
         }
         if (strcmp(canon, "/proc/meminfo") == 0 || strcmp(canon, "/proc/cpuinfo") == 0 ||
             strcmp(canon, "/proc/stat") == 0 || strcmp(canon, "/proc/uptime") == 0 ||
@@ -277,10 +502,14 @@ static int sandbox_path_allowed(const struct sandbox_policy *pol, pid_t req_pid,
             strncmp(canon, "/proc/sys/", 10) == 0 || strncmp(canon, "/sys/devices/system/cpu", 23) == 0) {
             return 1;
         }
-        // /proc/<pid>/... allowed ONLY if <pid> belongs to this sandbox!
+        // /proc/<pid>/... allowed ONLY if <pid> belongs to this sandbox (and never raw /root escape)!
         if (strncmp(canon, "/proc/", 6) == 0 && canon[6] >= '0' && canon[6] <= '9') {
             pid_t tpid = (pid_t)atoi(canon + 6);
-            if (tpid == req_pid || sup_pid_in_sandbox(pol, tpid)) return 2;
+            if (tpid == req_pid || sup_pid_in_sandbox(pol, tpid)) {
+                const char *sl = strchr(canon + 6, '/');
+                if (sl && (strcmp(sl, "/root") == 0 || strncmp(sl, "/root/", 6) == 0)) return 0;
+                return 1;
+            }
             return 0;
         }
     }
@@ -347,51 +576,29 @@ static int supervisor_loop(int nfd, const struct sandbox_policy *pol, int *reape
             mode_t mode = (mode_t)a[3];
             int follow = !(flags & O_NOFOLLOW);
             int want_write = (flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND)) != 0;
-            int crc = canonicalize_host_path(rpid, (int)a[0], raw, follow, canon, sizeof(canon));
+            int crc = canonicalize_host_path(pol, nfd, req.id, rpid, (int)a[0], raw, follow, canon, sizeof(canon));
             if (crc < 0) { resp.error = crc; break; }
-            int al = sandbox_path_allowed(pol, rpid, canon, want_write);
-            if (al == 0) {
+            if (sandbox_path_allowed(pol, rpid, canon, want_write) == 0) {
                 supervisor_log_block(pol, rpid, "openat", canon);
                 resp.error = -EACCES;
                 break;
             }
-            if (al == 2 || (flags & O_NOCTTY) || strcmp(canon, "/dev/tty") == 0 || strcmp(canon, "/dev/ptmx") == 0) {
-                resp.flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
-                break;
-            }
-            // TOCTOU-FREE: Supervisor opens canonical path itself & injects FD atomically via ADDFD!
+            // TOCTOU-FREE: Supervisor ALWAYS opens canonical path itself & injects FD atomically via ADDFD!
             int sfd = open(canon, flags | O_CLOEXEC, mode);
             if (sfd < 0) {
                 resp.error = -errno;
                 break;
             }
-            struct seccomp_notif_addfd af;
-            memset(&af, 0, sizeof(af));
-            af.id = req.id;
-            af.flags = SECCOMP_ADDFD_FLAG_SEND;
-            af.srcfd = (uint32_t)sfd;
-            af.newfd_flags = (flags & O_CLOEXEC) ? O_CLOEXEC : 0;
-            int added = ioctl(nfd, SECCOMP_IOCTL_NOTIF_ADDFD, &af);
-            if (added >= 0) {
-                close(sfd);
-                already_sent = 1;
-                break;
-            }
-            if (errno == EINVAL) {
-                // Fallback for kernels without SECCOMP_ADDFD_FLAG_SEND
-                af.flags = 0;
-                added = ioctl(nfd, SECCOMP_IOCTL_NOTIF_ADDFD, &af);
-                close(sfd);
-                if (added >= 0) {
-                    resp.val = added;
+            inject_open_fd(nfd, req.id, sfd, flags, &resp, &already_sent);
+            // Linux 5.15 SECCOMP_IOCTL_NOTIF_ADDFD uses fget(), which rejects O_PATH FDs with -EBADF.
+            // Retry with O_RDONLY (strictly when target is allowed and not an O_NOFOLLOW symlink).
+            if (!already_sent && resp.error == -EBADF && (flags & O_PATH)) {
+                int rflags = (flags & ~O_PATH) | O_RDONLY | O_CLOEXEC;
+                int rsfd = open(canon, rflags, mode);
+                if (rsfd >= 0) {
                     resp.error = 0;
-                } else {
-                    resp.error = -errno;
+                    inject_open_fd(nfd, req.id, rsfd, rflags, &resp, &already_sent);
                 }
-            } else {
-                int e = errno;
-                close(sfd);
-                resp.error = -e;
             }
             break;
         }
@@ -399,7 +606,7 @@ static int supervisor_loop(int nfd, const struct sandbox_policy *pol, int *reape
             char raw[MAX_PATH], canon[MAX_PATH];
             int rrc = read_guest_str(nfd, req.id, rpid, a[1], raw, sizeof(raw));
             if (rrc < 0) { resp.error = rrc; break; }
-            int crc = canonicalize_host_path(rpid, (int)a[0], raw, 0, canon, sizeof(canon));
+            int crc = canonicalize_host_path(pol, nfd, req.id, rpid, (int)a[0], raw, 0, canon, sizeof(canon));
             if (crc < 0) { resp.error = crc; break; }
             if (sandbox_path_allowed(pol, rpid, canon, 1) != 1) {
                 supervisor_log_block(pol, rpid, "unlinkat", canon);
@@ -413,7 +620,7 @@ static int supervisor_loop(int nfd, const struct sandbox_policy *pol, int *reape
             char raw[MAX_PATH], canon[MAX_PATH];
             int rrc = read_guest_str(nfd, req.id, rpid, a[1], raw, sizeof(raw));
             if (rrc < 0) { resp.error = rrc; break; }
-            int crc = canonicalize_host_path(rpid, (int)a[0], raw, 0, canon, sizeof(canon));
+            int crc = canonicalize_host_path(pol, nfd, req.id, rpid, (int)a[0], raw, 0, canon, sizeof(canon));
             if (crc < 0) { resp.error = crc; break; }
             if (sandbox_path_allowed(pol, rpid, canon, 1) != 1) {
                 supervisor_log_block(pol, rpid, "mkdirat", canon);
@@ -430,7 +637,7 @@ static int supervisor_loop(int nfd, const struct sandbox_policy *pol, int *reape
                 resp.error = -EFAULT;
                 break;
             }
-            int crc = canonicalize_host_path(rpid, (int)a[1], raw, 0, canon, sizeof(canon));
+            int crc = canonicalize_host_path(pol, nfd, req.id, rpid, (int)a[1], raw, 0, canon, sizeof(canon));
             if (crc < 0) { resp.error = crc; break; }
             if (sandbox_path_allowed(pol, rpid, canon, 1) != 1) {
                 supervisor_log_block(pol, rpid, "symlinkat", canon);
@@ -448,8 +655,8 @@ static int supervisor_loop(int nfd, const struct sandbox_policy *pol, int *reape
                 resp.error = -EFAULT;
                 break;
             }
-            int rc1 = canonicalize_host_path(rpid, (int)a[0], raw1, 0, c1, sizeof(c1));
-            int rc2 = canonicalize_host_path(rpid, (int)a[2], raw2, 0, c2, sizeof(c2));
+            int rc1 = canonicalize_host_path(pol, nfd, req.id, rpid, (int)a[0], raw1, 0, c1, sizeof(c1));
+            int rc2 = canonicalize_host_path(pol, nfd, req.id, rpid, (int)a[2], raw2, 0, c2, sizeof(c2));
             if (rc1 < 0) { resp.error = rc1; break; }
             if (rc2 < 0) { resp.error = rc2; break; }
             if (sandbox_path_allowed(pol, rpid, c1, 1) != 1 ||
@@ -465,7 +672,7 @@ static int supervisor_loop(int nfd, const struct sandbox_policy *pol, int *reape
         case __NR_truncate: {
             char raw[MAX_PATH], canon[MAX_PATH];
             if (read_guest_str(nfd, req.id, rpid, a[0], raw, sizeof(raw)) < 0) { resp.error = -EFAULT; break; }
-            int crc = canonicalize_host_path(rpid, AT_FDCWD, raw, 1, canon, sizeof(canon));
+            int crc = canonicalize_host_path(pol, nfd, req.id, rpid, AT_FDCWD, raw, 1, canon, sizeof(canon));
             if (crc < 0) { resp.error = crc; break; }
             if (sandbox_path_allowed(pol, rpid, canon, 1) != 1) {
                 supervisor_log_block(pol, rpid, "truncate", canon);
@@ -478,7 +685,7 @@ static int supervisor_loop(int nfd, const struct sandbox_policy *pol, int *reape
         case __NR_fchmodat: {
             char raw[MAX_PATH], canon[MAX_PATH];
             if (read_guest_str(nfd, req.id, rpid, a[1], raw, sizeof(raw)) < 0) { resp.error = -EFAULT; break; }
-            int crc = canonicalize_host_path(rpid, (int)a[0], raw, 1, canon, sizeof(canon));
+            int crc = canonicalize_host_path(pol, nfd, req.id, rpid, (int)a[0], raw, 1, canon, sizeof(canon));
             if (crc < 0) { resp.error = crc; break; }
             if (sandbox_path_allowed(pol, rpid, canon, 1) != 1) {
                 supervisor_log_block(pol, rpid, "fchmodat", canon);
@@ -488,30 +695,184 @@ static int supervisor_loop(int nfd, const struct sandbox_policy *pol, int *reape
             if (fchmodat(AT_FDCWD, canon, (mode_t)a[2], (int)a[3]) != 0) resp.error = -errno;
             break;
         }
-        case __NR_newfstatat:
+        case __NR_newfstatat: {
+            uint8_t kbuf[K_STAT_SZ];
+            int flags = (int)a[3];
+            char raw[MAX_PATH], canon[MAX_PATH];
+            int empty = 0;
+            if ((flags & AT_EMPTY_PATH) && a[1] == 0) {
+                empty = 1;
+            } else {
+                int rrc = read_guest_str(nfd, req.id, rpid, a[1], raw, sizeof(raw));
+                if (rrc < 0) { resp.error = rrc; break; }
+                if ((flags & AT_EMPTY_PATH) && raw[0] == '\0') empty = 1;
+            }
+            long r = -1;
+            if (empty) {
+                int sfd = dup_guest_fd(nfd, req.id, rpid, (int)a[0], 1);
+                if (sfd < 0) { resp.error = sfd; break; }
+                r = syscall(__NR_newfstatat, sfd, "", kbuf, flags);
+                if (r != 0) resp.error = -errno;
+                close(sfd);
+            } else {
+                int follow = !(flags & AT_SYMLINK_NOFOLLOW);
+                int crc = canonicalize_host_path(pol, nfd, req.id, rpid, (int)a[0], raw, follow, canon, sizeof(canon));
+                if (crc < 0) { resp.error = crc; break; }
+                if (sandbox_path_allowed(pol, rpid, canon, 0) == 0) {
+                    supervisor_log_block(pol, rpid, "newfstatat", canon);
+                    resp.error = -EACCES;
+                    break;
+                }
+                r = syscall(__NR_newfstatat, AT_FDCWD, canon, kbuf, flags & ~AT_EMPTY_PATH);
+                if (r != 0) resp.error = -errno;
+            }
+            if (r == 0) {
+                int wrc = write_guest_mem(nfd, req.id, rpid, a[2], kbuf, sizeof(kbuf));
+                if (wrc < 0) resp.error = wrc;
+            }
+            break;
+        }
+        case __NR_statx: {
+            uint8_t kbuf[K_STATX_SZ];
+            int flags = (int)a[2];
+            char raw[MAX_PATH], canon[MAX_PATH];
+            int empty = 0;
+            if ((flags & AT_EMPTY_PATH) && a[1] == 0) {
+                empty = 1;
+            } else {
+                int rrc = read_guest_str(nfd, req.id, rpid, a[1], raw, sizeof(raw));
+                if (rrc < 0) { resp.error = rrc; break; }
+                if ((flags & AT_EMPTY_PATH) && raw[0] == '\0') empty = 1;
+            }
+            long r = -1;
+            if (empty) {
+                int sfd = dup_guest_fd(nfd, req.id, rpid, (int)a[0], 1);
+                if (sfd < 0) { resp.error = sfd; break; }
+                r = syscall(__NR_statx, sfd, "", flags, (unsigned int)a[3], kbuf);
+                if (r != 0) resp.error = -errno;
+                close(sfd);
+            } else {
+                int follow = !(flags & AT_SYMLINK_NOFOLLOW);
+                int crc = canonicalize_host_path(pol, nfd, req.id, rpid, (int)a[0], raw, follow, canon, sizeof(canon));
+                if (crc < 0) { resp.error = crc; break; }
+                if (sandbox_path_allowed(pol, rpid, canon, 0) == 0) {
+                    supervisor_log_block(pol, rpid, "statx", canon);
+                    resp.error = -EACCES;
+                    break;
+                }
+                r = syscall(__NR_statx, AT_FDCWD, canon, flags & ~AT_EMPTY_PATH, (unsigned int)a[3], kbuf);
+                if (r != 0) resp.error = -errno;
+            }
+            if (r == 0) {
+                int wrc = write_guest_mem(nfd, req.id, rpid, a[4], kbuf, sizeof(kbuf));
+                if (wrc < 0) resp.error = wrc;
+            }
+            break;
+        }
         case __NR_faccessat:
         case __NR_faccessat2: {
+            int flags = (nr == __NR_faccessat2) ? (int)a[3] : 0;
             char raw[MAX_PATH], canon[MAX_PATH];
-            if ((nr == __NR_newfstatat || nr == __NR_faccessat2) && (a[3] & AT_EMPTY_PATH) && a[1] == 0) {
-                resp.flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
+            int empty = 0;
+            if (nr == __NR_faccessat2 && (flags & AT_EMPTY_PATH) && a[1] == 0) {
+                empty = 1;
+            } else {
+                int rrc = read_guest_str(nfd, req.id, rpid, a[1], raw, sizeof(raw));
+                if (rrc < 0) { resp.error = rrc; break; }
+                if (nr == __NR_faccessat2 && (flags & AT_EMPTY_PATH) && raw[0] == '\0') empty = 1;
+            }
+            if (empty) {
+                uint8_t kbuf[K_STAT_SZ];
+                int sfd = dup_guest_fd(nfd, req.id, rpid, (int)a[0], 1);
+                if (sfd < 0) { resp.error = sfd; break; }
+                if (syscall(__NR_newfstatat, sfd, "", kbuf, AT_EMPTY_PATH) != 0) resp.error = -errno;
+                close(sfd);
                 break;
             }
-            if (read_guest_str(nfd, req.id, rpid, a[1], raw, sizeof(raw)) < 0) { resp.error = -EFAULT; break; }
-            if ((nr == __NR_newfstatat || nr == __NR_faccessat2) && (a[3] & AT_EMPTY_PATH) && raw[0] == '\0') {
-                resp.flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
-                break;
-            }
-            int follow = (nr == __NR_faccessat) ? 1 : !((a[3] & AT_SYMLINK_NOFOLLOW) != 0);
-            int crc = canonicalize_host_path(rpid, (int)a[0], raw, follow, canon, sizeof(canon));
+            int follow = !(flags & AT_SYMLINK_NOFOLLOW);
+            int crc = canonicalize_host_path(pol, nfd, req.id, rpid, (int)a[0], raw, follow, canon, sizeof(canon));
             if (crc < 0) { resp.error = crc; break; }
             if (sandbox_path_allowed(pol, rpid, canon, 0) == 0) {
-                supervisor_log_block(pol, rpid,
-                                     nr == __NR_newfstatat ? "newfstatat" :
-                                     (nr == __NR_faccessat2 ? "faccessat2" : "faccessat"), canon);
+                supervisor_log_block(pol, rpid, nr == __NR_faccessat2 ? "faccessat2" : "faccessat", canon);
                 resp.error = -EACCES;
                 break;
             }
-            resp.flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
+            // Note: Android app seccomp kills __NR_faccessat2 (439); emulate AT_SYMLINK_NOFOLLOW safely
+            // and invoke __NR_faccessat (48) inside supervisor.
+            if (flags & AT_SYMLINK_NOFOLLOW) {
+                uint8_t kbuf[K_STAT_SZ];
+                if (syscall(__NR_newfstatat, AT_FDCWD, canon, kbuf, AT_SYMLINK_NOFOLLOW) != 0) {
+                    resp.error = -errno;
+                    break;
+                }
+                uint32_t st_mode = 0;
+                memcpy(&st_mode, kbuf + 16, sizeof(st_mode));
+                if (S_ISLNK(st_mode)) break; // Symlinks are always 0777 on Linux
+            }
+            if (syscall(__NR_faccessat, AT_FDCWD, canon, (int)a[2]) != 0) resp.error = -errno;
+            break;
+        }
+        case __NR_readlinkat: {
+            ssize_t bufsiz = (ssize_t)a[3];
+            if (bufsiz <= 0) { resp.error = -EINVAL; break; }
+            char raw[MAX_PATH], canon[MAX_PATH], lbuf[MAX_PATH];
+            int rrc = read_guest_str(nfd, req.id, rpid, a[1], raw, sizeof(raw));
+            if (rrc < 0) { resp.error = rrc; break; }
+            size_t want = (size_t)bufsiz < sizeof(lbuf) ? (size_t)bufsiz : sizeof(lbuf);
+            long n = -1;
+            if (raw[0] == '\0') {
+                int sfd = dup_guest_fd(nfd, req.id, rpid, (int)a[0], 0);
+                if (sfd < 0) { resp.error = sfd; break; }
+                n = syscall(__NR_readlinkat, sfd, "", lbuf, want);
+                if (n < 0) resp.error = -errno;
+                close(sfd);
+            } else {
+                int crc = canonicalize_host_path(pol, nfd, req.id, rpid, (int)a[0], raw, 0, canon, sizeof(canon));
+                if (crc < 0) { resp.error = crc; break; }
+                if (sandbox_path_allowed(pol, rpid, canon, 0) == 0) {
+                    supervisor_log_block(pol, rpid, "readlinkat", canon);
+                    resp.error = -EACCES;
+                    break;
+                }
+                if (strcmp(canon, "/proc/self") == 0 || strcmp(canon, "/proc/thread-self") == 0) {
+                    pid_t tgid = rpid;
+                    if (lookup_tgid(nfd, req.id, rpid, &tgid) != 0) { resp.error = -ENOENT; break; }
+                    char tmp[64];
+                    int tl = (strcmp(canon, "/proc/self") == 0)
+                                 ? snprintf(tmp, sizeof(tmp), "%d", (int)tgid)
+                                 : snprintf(tmp, sizeof(tmp), "%d/task/%d", (int)tgid, (int)rpid);
+                    n = (tl > 0) ? (long)((size_t)tl < want ? (size_t)tl : want) : 0;
+                    if (n > 0) memcpy(lbuf, tmp, (size_t)n);
+                } else {
+                    n = syscall(__NR_readlinkat, AT_FDCWD, canon, lbuf, want);
+                    if (n < 0) resp.error = -errno;
+                }
+            }
+            if (n >= 0) {
+                int wrc = write_guest_mem(nfd, req.id, rpid, a[2], lbuf, (size_t)n);
+                if (wrc < 0) resp.error = wrc;
+                else resp.val = n;
+            }
+            break;
+        }
+        case __NR_statfs: {
+            char raw[MAX_PATH], canon[MAX_PATH];
+            uint8_t kbuf[K_STATFS_SZ];
+            int rrc = read_guest_str(nfd, req.id, rpid, a[0], raw, sizeof(raw));
+            if (rrc < 0) { resp.error = rrc; break; }
+            int crc = canonicalize_host_path(pol, nfd, req.id, rpid, AT_FDCWD, raw, 1, canon, sizeof(canon));
+            if (crc < 0) { resp.error = crc; break; }
+            if (sandbox_path_allowed(pol, rpid, canon, 0) == 0) {
+                supervisor_log_block(pol, rpid, "statfs", canon);
+                resp.error = -EACCES;
+                break;
+            }
+            if (syscall(__NR_statfs, canon, kbuf) != 0) {
+                resp.error = -errno;
+            } else {
+                int wrc = write_guest_mem(nfd, req.id, rpid, a[1], kbuf, sizeof(kbuf));
+                if (wrc < 0) resp.error = wrc;
+            }
             break;
         }
         case __NR_linkat: {
@@ -522,8 +883,8 @@ static int supervisor_loop(int nfd, const struct sandbox_policy *pol, int *reape
                 break;
             }
             int follow = ((int)a[4] & AT_SYMLINK_FOLLOW) != 0;
-            int rc1 = canonicalize_host_path(rpid, (int)a[0], raw1, follow, c1, sizeof(c1));
-            int rc2 = canonicalize_host_path(rpid, (int)a[2], raw2, 0, c2, sizeof(c2));
+            int rc1 = canonicalize_host_path(pol, nfd, req.id, rpid, (int)a[0], raw1, follow, c1, sizeof(c1));
+            int rc2 = canonicalize_host_path(pol, nfd, req.id, rpid, (int)a[2], raw2, 0, c2, sizeof(c2));
             if (rc1 < 0) { resp.error = rc1; break; }
             if (rc2 < 0) { resp.error = rc2; break; }
             if (sandbox_path_allowed(pol, rpid, c1, 0) == 0 ||
@@ -536,87 +897,96 @@ static int supervisor_loop(int nfd, const struct sandbox_policy *pol, int *reape
             break;
         }
         case __NR_utimensat: {
+            struct timespec ts[2];
+            const struct timespec *tsp = NULL;
+            if (a[2] != 0) {
+                int trc = read_guest_mem(nfd, req.id, rpid, a[2], ts, sizeof(ts));
+                if (trc < 0) { resp.error = trc; break; }
+                tsp = ts;
+            }
             if (a[1] == 0) {
-                resp.flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
+                int sfd = dup_guest_fd(nfd, req.id, rpid, (int)a[0], 0);
+                if (sfd < 0) { resp.error = sfd; break; }
+                if (syscall(__NR_utimensat, sfd, 0, tsp, (int)a[3]) != 0) resp.error = -errno;
+                close(sfd);
                 break;
             }
             char raw[MAX_PATH], canon[MAX_PATH];
-            if (read_guest_str(nfd, req.id, rpid, a[1], raw, sizeof(raw)) < 0) { resp.error = -EFAULT; break; }
+            int rrc = read_guest_str(nfd, req.id, rpid, a[1], raw, sizeof(raw));
+            if (rrc < 0) { resp.error = rrc; break; }
             int follow = !((a[3] & AT_SYMLINK_NOFOLLOW) != 0);
-            int crc = canonicalize_host_path(rpid, (int)a[0], raw, follow, canon, sizeof(canon));
+            int crc = canonicalize_host_path(pol, nfd, req.id, rpid, (int)a[0], raw, follow, canon, sizeof(canon));
             if (crc < 0) { resp.error = crc; break; }
             if (sandbox_path_allowed(pol, rpid, canon, 1) != 1) {
                 supervisor_log_block(pol, rpid, "utimensat", canon);
                 resp.error = -EACCES;
                 break;
             }
-            resp.flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
-            break;
-        }
-        case __NR_statx:
-        case __NR_readlinkat:
-        case __NR_chdir:
-        case __NR_statfs:
-        case __NR_execve:
-        case __NR_execveat: {
-            int dirfd = AT_FDCWD;
-            uint64_t paddr = a[0];
-            int follow = 1;
-            if (nr == __NR_statx || nr == __NR_readlinkat || nr == __NR_execveat) {
-                dirfd = (int)a[0];
-                paddr = a[1];
-            }
-            if (nr == __NR_statx && (a[2] & AT_EMPTY_PATH) && paddr == 0) {
-                resp.flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
-                break;
-            }
-            if (nr == __NR_readlinkat) follow = 0;
-            if (nr == __NR_statx) follow = !((a[2] & AT_SYMLINK_NOFOLLOW) != 0);
-            char raw[MAX_PATH], canon[MAX_PATH];
-            if (read_guest_str(nfd, req.id, rpid, paddr, raw, sizeof(raw)) < 0) { resp.error = -EFAULT; break; }
-            if (nr == __NR_statx && (a[2] & AT_EMPTY_PATH) && raw[0] == '\0') {
-                resp.flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
-                break;
-            }
-            int crc = canonicalize_host_path(rpid, dirfd, raw, follow, canon, sizeof(canon));
-            if (crc < 0) { resp.error = crc; break; }
-            if (sandbox_path_allowed(pol, rpid, canon, 0) == 0) {
-                const char *op = (nr == __NR_execve || nr == __NR_execveat) ? "execve" :
-                                 (nr == __NR_chdir) ? "chdir" :
-                                 (nr == __NR_statx) ? "statx" :
-                                 (nr == __NR_readlinkat) ? "readlinkat" : "statfs";
-                supervisor_log_block(pol, rpid, op, canon);
-                resp.error = -EACCES;
-                break;
-            }
-            resp.flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
+            if (syscall(__NR_utimensat, AT_FDCWD, canon, tsp, (int)a[3]) != 0) resp.error = -errno;
             break;
         }
         case __NR_connect:
         case __NR_bind: {
-            // AF_UNIX Socket Firewall: block connecting/binding host Unix sockets outside container binds/sock_dir!
-            size_t alen = (size_t)a[2];
-            if (a[1] && alen >= sizeof(sa_family_t)) {
-                struct sockaddr_un su;
-                memset(&su, 0, sizeof(su));
-                size_t rlen = alen < sizeof(su) ? alen : sizeof(su);
-                struct iovec loc = { &su, rlen };
-                struct iovec rem = { (void *)(uintptr_t)a[1], rlen };
-                if (process_vm_readv(rpid, &loc, 1, &rem, 1, 0) >= (ssize_t)sizeof(sa_family_t) &&
-                    su.sun_family == AF_UNIX && rlen > offsetof(struct sockaddr_un, sun_path) &&
-                    su.sun_path[0] != '\0') {
-                    su.sun_path[sizeof(su.sun_path) - 1] = '\0';
-                    char canon[MAX_PATH];
-                    int crc = canonicalize_host_path(rpid, AT_FDCWD, su.sun_path, 0, canon, sizeof(canon));
-                    if (crc < 0 || sandbox_path_allowed(pol, rpid, canon, 1) != 1) {
-                        supervisor_log_block(pol, rpid, nr == __NR_connect ? "connect(AF_UNIX)" : "bind(AF_UNIX)",
-                                             crc == 0 ? canon : su.sun_path);
-                        resp.error = -EACCES;
-                        break;
-                    }
-                }
+            // Borrow kernel socket via pidfd_getfd; inspect immutable kernel SO_DOMAIN!
+            // Non-AF_UNIX sockets safely CONTINUE (kernel rejects AF_UNIX addrs on AF_INET sockets);
+            // AF_UNIX sockets execute connect/bind directly inside supervisor with zero sockaddr TOCTOU!
+            int sfd = dup_guest_fd(nfd, req.id, rpid, (int)a[0], 0);
+            if (sfd < 0) { resp.error = sfd; break; }
+            int dom = -1;
+            socklen_t dl = sizeof(dom);
+            if (getsockopt(sfd, SOL_SOCKET, SO_DOMAIN, &dom, &dl) != 0) {
+                int e = errno;
+                close(sfd);
+                resp.error = -e;
+                break;
             }
-            resp.flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
+            if (dom != AF_UNIX) {
+                close(sfd);
+                resp.flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
+                break;
+            }
+            size_t alen = (size_t)a[2];
+            if (!a[1] || alen < sizeof(sa_family_t) || alen > sizeof(struct sockaddr_un)) {
+                close(sfd);
+                resp.error = a[1] ? -EINVAL : -EFAULT;
+                break;
+            }
+            struct sockaddr_un su;
+            memset(&su, 0, sizeof(su));
+            int mrc = read_guest_mem(nfd, req.id, rpid, a[1], &su, alen);
+            if (mrc < 0) { close(sfd); resp.error = mrc; break; }
+            if (su.sun_family == AF_UNIX && alen > offsetof(struct sockaddr_un, sun_path) &&
+                su.sun_path[0] != '\0') {
+                size_t plen = alen - offsetof(struct sockaddr_un, sun_path);
+                char raw_u[sizeof(su.sun_path) + 1];
+                memcpy(raw_u, su.sun_path, plen);
+                raw_u[plen] = '\0';
+                char canon[MAX_PATH];
+                int crc = canonicalize_host_path(pol, nfd, req.id, rpid, AT_FDCWD, raw_u, 0, canon, sizeof(canon));
+                if (crc < 0 || sandbox_path_allowed(pol, rpid, canon, 1) != 1) {
+                    supervisor_log_block(pol, rpid, nr == __NR_connect ? "connect(AF_UNIX)" : "bind(AF_UNIX)",
+                                         crc == 0 ? canon : raw_u);
+                    close(sfd);
+                    resp.error = -EACCES;
+                    break;
+                }
+                struct sockaddr_un su_c;
+                memset(&su_c, 0, sizeof(su_c));
+                su_c.sun_family = AF_UNIX;
+                size_t cl = strlen(canon);
+                if (cl >= sizeof(su_c.sun_path)) { close(sfd); resp.error = -ENAMETOOLONG; break; }
+                memcpy(su_c.sun_path, canon, cl + 1);
+                socklen_t clen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + cl + 1);
+                int sr = (nr == __NR_connect) ? connect(sfd, (struct sockaddr *)&su_c, clen)
+                                              : bind(sfd, (struct sockaddr *)&su_c, clen);
+                if (sr != 0) resp.error = -errno;
+                close(sfd);
+                break;
+            }
+            int sr = (nr == __NR_connect) ? connect(sfd, (struct sockaddr *)&su, (socklen_t)alen)
+                                          : bind(sfd, (struct sockaddr *)&su, (socklen_t)alen);
+            if (sr != 0) resp.error = -errno;
+            close(sfd);
             break;
         }
         case __NR_kill: {
@@ -644,17 +1014,23 @@ static int supervisor_loop(int nfd, const struct sandbox_policy *pol, int *reape
             break;
         }
         case __NR_inotify_add_watch: {
-            // inotify_add_watch(fd, pathname, mask): watch = read-level access to the host path!
+            // inotify_add_watch(fd, pathname, mask): verify path first, then add watch on borrowed FD!
             char raw[MAX_PATH], canon[MAX_PATH];
-            if (read_guest_str(nfd, req.id, rpid, a[1], raw, sizeof(raw)) < 0) { resp.error = -EFAULT; break; }
-            int crc = canonicalize_host_path(rpid, AT_FDCWD, raw, 1, canon, sizeof(canon));
+            int rrc = read_guest_str(nfd, req.id, rpid, a[1], raw, sizeof(raw));
+            if (rrc < 0) { resp.error = rrc; break; }
+            int crc = canonicalize_host_path(pol, nfd, req.id, rpid, AT_FDCWD, raw, 1, canon, sizeof(canon));
             if (crc < 0) { resp.error = crc; break; }
             if (sandbox_path_allowed(pol, rpid, canon, 0) == 0) {
                 supervisor_log_block(pol, rpid, "inotify_add_watch", canon);
                 resp.error = -EACCES;
                 break;
             }
-            resp.flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
+            int sfd = dup_guest_fd(nfd, req.id, rpid, (int)a[0], 0);
+            if (sfd < 0) { resp.error = sfd; break; }
+            long wd = syscall(__NR_inotify_add_watch, sfd, canon, (uint32_t)a[2]);
+            if (wd < 0) resp.error = -errno;
+            else resp.val = wd;
+            close(sfd);
             break;
         }
         default:
@@ -680,6 +1056,9 @@ static int install_sandbox_unotif_filter(int no_net) {
         // for rewritten sites; hard-deny the slipped-through sites here)!
         __NR_mount, __NR_umount2, __NR_pivot_root, __NR_chroot,
         __NR_setns, __NR_unshare,
+        // vroot executes execve/execveat 100% in-process and converts chdir into TOCTOU-free
+        // openat(O_PATH|O_DIRECTORY)+fchdir, so raw kernel execve/execveat/chdir only come from gadgets!
+        __NR_execve, __NR_execveat, __NR_chdir,
         // io_uring submits work on kernel worker threads that bypass per-syscall
         // seccomp argument inspection on 5.15 — deny setup/enter/register!
         __NR_io_uring_setup, __NR_io_uring_enter, __NR_io_uring_register,
@@ -695,12 +1074,11 @@ static int install_sandbox_unotif_filter(int no_net) {
         // (same-UID processes pass kernel ptrace checks on Android)!
         __NR_pidfd_getfd, __NR_pidfd_send_signal, __NR_process_madvise,
     };
-    // Enforce out-of-process supervisor policy (ZERO IP-range bypass!) on ALL path, exec, AF_UNIX & signal syscalls!
+    // Enforce out-of-process supervisor execution (ZERO path-buffer CONTINUE TOCTOU!) on ALL path & AF_UNIX syscalls!
     static const uint32_t notif_syscalls[] = {
         __NR_openat, __NR_unlinkat, __NR_mkdirat, __NR_symlinkat, __NR_linkat,
         __NR_renameat, __NR_renameat2, __NR_truncate, __NR_fchmodat, __NR_utimensat,
-        __NR_newfstatat, __NR_statx, __NR_faccessat, __NR_faccessat2, __NR_readlinkat, __NR_chdir, __NR_statfs,
-        __NR_execve, __NR_execveat,
+        __NR_newfstatat, __NR_statx, __NR_faccessat, __NR_faccessat2, __NR_readlinkat, __NR_statfs,
         __NR_connect, __NR_bind,
         __NR_kill, __NR_tgkill,
         __NR_inotify_add_watch,

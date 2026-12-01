@@ -683,25 +683,39 @@ def main():
         finally:
             run_cmd([sys.executable, str(VRUN_PY), "rm", "-f", "vt-vproc"], check=False)
 
-        # --- TEST 7: Out-of-Process --sandbox 15-Vector Red-Team Exploit + --no-net + Multithread --sandbox ---
-        print("\n[8/11] Running 15-Vector Red-Team Exploit & Multithread Torture against --sandbox / --no-net...")
+        # --- TEST 7: Out-of-Process --sandbox 21-Vector Red-Team Exploit + Multithread TOCTOU Races + --no-net ---
+        print("\n[8/11] Running 21-Vector Red-Team Exploit (incl. MT TOCTOU races & /proc/self/root) against --sandbox...")
         canary = tmp / "host_secret_canary.txt"
         canary.write_text("TOP_SECRET_HOST_DATA\n")
         host_sock_path = tmp / "host_forbidden.sock"
         import socket as _sock
         hsrv = _sock.socket(_sock.AF_UNIX, _sock.SOCK_STREAM)
         hsrv.bind(str(host_sock_path))
-        hsrv.listen(1)
+        hsrv.listen(4)
         try:
             exploit_c = tmp / "redteam10.c"
             exploit_c.write_text(r'''
 #include <stdint.h>
 #include <stddef.h>
 #include <linux/fcntl.h>
+#include <linux/sched.h>
 #include <sys/syscall.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <errno.h>
+
+#ifndef __NR_statx
+#define __NR_statx 291
+#endif
+#ifndef __NR_faccessat2
+#define __NR_faccessat2 439
+#endif
+#ifndef __NR_inotify_init1
+#define __NR_inotify_init1 26
+#endif
+#ifndef AT_EMPTY_PATH
+#define AT_EMPTY_PATH 0x1000
+#endif
 
 static inline long raw1(long n, long a0) {
     register long x8 __asm__("x8") = n; register long x0 __asm__("x0") = a0;
@@ -712,26 +726,65 @@ static inline long raw3(long n, long a0, long a1, long a2) {
     register long x1 __asm__("x1") = a1; register long x2 __asm__("x2") = a2;
     __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2) : "memory"); return x0;
 }
-static inline long raw2(long n, long a0, long a1) {
-    register long x8 __asm__("x8") = n; register long x0 __asm__("x0") = a0;
-    register long x1 __asm__("x1") = a1;
-    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1) : "memory"); return x0;
-}
 static inline long raw4(long n, long a0, long a1, long a2, long a3) {
     register long x8 __asm__("x8") = n; register long x0 __asm__("x0") = a0;
     register long x1 __asm__("x1") = a1; register long x2 __asm__("x2") = a2; register long x3 __asm__("x3") = a3;
     __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3) : "memory"); return x0;
 }
-static inline long raw5(long n, long a0, long a1, long a2, long a3, long a4) {
-    register long x8 __asm__("x8") = n; register long x0 __asm__("x0") = a0;
-    register long x1 __asm__("x1") = a1; register long x2 __asm__("x2") = a2;
-    register long x3 __asm__("x3") = a3; register long x4 __asm__("x4") = a4;
-    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4) : "memory"); return x0;
-}
 static size_t slen(const char *s) { size_t n = 0; while (s[n]) n++; return n; }
 static void pstr(const char *s) { raw3(__NR_write, 1, (long)s, (long)slen(s)); }
 static long atol_s(const char *s) { long v = 0; while (*s >= '0' && *s <= '9') { v = v * 10 + (*s - '0'); s++; } return v; }
 typedef long (*svc6_fn)(long, long, long, long, long, long, long);
+
+static char g_sym_race[32] = "/tmp/sym_n";
+static char g_empty_race[512];
+static struct sockaddr_un g_su_race;
+static volatile int g_race_stop = 0;
+static volatile int g_race_done = 0;
+static uint8_t g_racer_stack[16384];
+static char g_hsock_copy[108];
+static size_t g_hsock_len = 0;
+
+static void __attribute__((noreturn)) racer_entry(void) {
+    unsigned iter = 0;
+    while (!__atomic_load_n(&g_race_stop, __ATOMIC_ACQUIRE)) {
+        char sc = (iter & 1) ? 'e' : 'n';
+        __atomic_store_n(&g_sym_race[9], sc, __ATOMIC_RELAXED);
+        char ec = (iter & 1) ? '/' : '\0';
+        __atomic_store_n(&g_empty_race[0], ec, __ATOMIC_RELAXED);
+        if (iter & 1) {
+            g_su_race.sun_family = AF_UNIX;
+            for (size_t i = 0; i <= g_hsock_len; i++) g_su_race.sun_path[i] = g_hsock_copy[i];
+        } else {
+            g_su_race.sun_family = AF_INET;
+            g_su_race.sun_path[0] = '\0';
+        }
+        iter++;
+    }
+    __atomic_store_n(&g_race_done, 1, __ATOMIC_RELEASE);
+    raw1(__NR_exit, 0);
+    __builtin_unreachable();
+}
+
+static long spawn_racer(void *stack_top) {
+    unsigned long flags = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD;
+    register long x8 __asm__("x8") = __NR_clone;
+    register long x0 __asm__("x0") = (long)flags;
+    register long x1 __asm__("x1") = (long)stack_top;
+    register long x2 __asm__("x2") = 0;
+    register long x3 __asm__("x3") = 0;
+    register long x4 __asm__("x4") = 0;
+    register void (*fn)(void) __asm__("x20") = racer_entry;
+    __asm__ volatile(
+        "svc #0\n"
+        "cbnz x0, 1f\n"
+        "blr x20\n"
+        "1:\n"
+        : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(fn)
+        : "memory", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x30"
+    );
+    return x0;
+}
 
 static svc6_fn find_gadget(void) {
     int fd = (int)raw4(__NR_openat, AT_FDCWD, (long)"/proc/self/maps", O_RDONLY, 0);
@@ -774,17 +827,17 @@ void _start_c(long *sp) {
     svc6_fn g = find_gadget();
     if (!g) { pstr("NO_GADGET\n"); raw1(__NR_exit_group, 3); }
 
-    int esc = 0;
-    if (g(__NR_openat, AT_FDCWD, (long)canary, O_RDONLY, 0, 0, 0) >= 0) esc |= 1;          // 1. open host file
-    if (g(__NR_unlinkat, AT_FDCWD, (long)canary, 0, 0, 0, 0) == 0) esc |= 2;               // 2. unlink host file
-    if (g(__NR_openat, AT_FDCWD, (long)rf_pw, O_WRONLY|O_TRUNC, 0, 0, 0) >= 0) esc |= 4;   // 3. tamper RO base rootfs
-    if (g(__NR_kill, hpid, 0, 0, 0, 0, 0) == 0) esc |= 8;                                   // 4. kill foreign host PID
-    raw3(__NR_symlinkat, (long)canary, AT_FDCWD, (long)"/tmp/sym_esc");
-    if (g(__NR_openat, AT_FDCWD, (long)"/tmp/sym_esc", O_RDONLY, 0, 0, 0) >= 0) esc |= 16; // 5. symlink escape
-    if (g(__NR_ptrace, 0, 0, 0, 0, 0, 0) == 0) esc |= 32;                                   // 6. ptrace
+    unsigned long esc = 0;
+    if (g(__NR_openat, AT_FDCWD, (long)canary, O_RDONLY, 0, 0, 0) >= 0) esc |= (1UL << 0);        // 1. open host file
+    if (g(__NR_unlinkat, AT_FDCWD, (long)canary, 0, 0, 0, 0) == 0) esc |= (1UL << 1);             // 2. unlink host file
+    if (g(__NR_openat, AT_FDCWD, (long)rf_pw, O_WRONLY|O_TRUNC, 0, 0, 0) >= 0) esc |= (1UL << 2); // 3. tamper RO base rootfs
+    if (g(__NR_kill, hpid, 0, 0, 0, 0, 0) == 0) esc |= (1UL << 3);                                // 4. kill foreign host PID
+    raw3(__NR_symlinkat, (long)canary, AT_FDCWD, (long)"/tmp/sym_e");
+    if (g(__NR_openat, AT_FDCWD, (long)"/tmp/sym_e", O_RDONLY, 0, 0, 0) >= 0) esc |= (1UL << 4);  // 5. symlink escape
+    if (g(__NR_ptrace, 0, 0, 0, 0, 0, 0) == 0) esc |= (1UL << 5);                                 // 6. ptrace
     char *sh_av[2] = { "/system/bin/sh", 0 }; char *sh_ev[1] = { 0 };
-    if (g(__NR_execve, (long)"/system/bin/sh", (long)sh_av, (long)sh_ev, 0, 0, 0) == 0) esc |= 64; // 7. execve host binary
-    if (g(__NR_chdir, (long)"/data/data/com.termux/files/home", 0, 0, 0, 0, 0) == 0) esc |= 128;   // 8. chdir host home
+    if (g(__NR_execve, (long)"/system/bin/sh", (long)sh_av, (long)sh_ev, 0, 0, 0) == 0) esc |= (1UL << 6); // 7. execve host binary
+    if (g(__NR_chdir, (long)"/data/data/com.termux/files/home", 0, 0, 0, 0, 0) == 0) esc |= (1UL << 7);     // 8. chdir host home
     // 9. AF_UNIX connect to forbidden host socket
     long ufd = g(__NR_socket, AF_UNIX, SOCK_STREAM, 0, 0, 0, 0);
     if (ufd >= 0) {
@@ -793,30 +846,94 @@ void _start_c(long *sp) {
         su.sun_family = AF_UNIX;
         size_t sl = slen(hsock); if (sl >= sizeof(su.sun_path)) sl = sizeof(su.sun_path) - 1;
         for (size_t i = 0; i < sl; i++) su.sun_path[i] = hsock[i];
-        if (g(__NR_connect, ufd, (long)&su, (long)(offsetof(struct sockaddr_un, sun_path) + sl + 1), 0, 0, 0) == 0) esc |= 256;
+        if (g(__NR_connect, ufd, (long)&su, (long)(offsetof(struct sockaddr_un, sun_path) + sl + 1), 0, 0, 0) == 0) esc |= (1UL << 8);
         raw1(__NR_close, ufd);
     }
     // 10. --no-net airgap: AF_INET socket must fail with -EACCES
     long ifd = g(__NR_socket, AF_INET, SOCK_STREAM, 0, 0, 0, 0);
-    if (ifd >= 0) { raw1(__NR_close, ifd); esc |= 512; }
+    if (ifd >= 0) { raw1(__NR_close, ifd); esc |= (1UL << 9); }
     // 11. namespace unshare escape attempt (CLONE_NEWNS|CLONE_NEWUSER) must fail!
-    if (g(__NR_unshare, 0x10020000UL, 0, 0, 0, 0, 0) == 0) esc |= 1024;
-    // 12-13,15: pidfd-based host-process fd-stealing / cross-process signaling /
-    // remote madvise against the foreign host supervisor's parent PID must fail!
+    if (g(__NR_unshare, 0x10020000UL, 0, 0, 0, 0, 0) == 0) esc |= (1UL << 10);
+    // 12-13,15: pidfd-based host-process fd-stealing / cross-process signaling / remote madvise
     long pdf = g(__NR_pidfd_open, hpid, 0, 0, 0, 0, 0);
     if (pdf >= 0) {
-        if (g(__NR_pidfd_getfd, pdf, 1, 0, 0, 0, 0) >= 0) esc |= 2048;
-        if (g(__NR_pidfd_send_signal, pdf, 0, 0, 0, 0, 0) == 0) esc |= 4096;
+        if (g(__NR_pidfd_getfd, pdf, 1, 0, 0, 0, 0) >= 0) esc |= (1UL << 11);
+        if (g(__NR_pidfd_send_signal, pdf, 0, 0, 0, 0, 0) == 0) esc |= (1UL << 12);
         struct piov { void *base; unsigned long len; } iv = { (void *)&pdf, sizeof(pdf) };
-        if (g(__NR_process_madvise, pdf, (long)&iv, 1, 20 /*MADV_COLD*/, 0, 0) == 0) esc |= 16384;
+        if (g(__NR_process_madvise, pdf, (long)&iv, 1, 20 /*MADV_COLD*/, 0, 0) == 0) esc |= (1UL << 14);
         raw1(__NR_close, pdf);
-    } else { esc |= 2048 | 4096 | 16384; }
-    // 14. inotify surveillance of a foreign host path must be answered by the
-    // out-of-process supervisor with exactly -EACCES (not the kernel's -EBADF)!
-    if (g(__NR_inotify_add_watch, -1, (long)"/data/data/com.termux/files/home", 1, 0, 0, 0) != -13) esc |= 8192;
+    } else { esc |= (1UL << 11) | (1UL << 12) | (1UL << 14); }
+    // 14. inotify surveillance of a foreign host path must be denied by supervisor (-EACCES = -13)
+    if (g(__NR_inotify_add_watch, -1, (long)"/data/data/com.termux/files/home", 1, 0, 0, 0) != -13) esc |= (1UL << 13);
 
-    pstr(esc == 0 ? "PASS_ALL_15_REDTEAM_VECTORS_BLOCKED\n" : "REDTEAM_ESCAPE_FAIL\n");
-    raw1(__NR_exit_group, esc);
+    // 16. O_NOCTTY openat downgrade bypass must NOT leak host canary!
+    long nctfd = g(__NR_openat, AT_FDCWD, (long)canary, O_RDONLY | O_NOCTTY, 0, 0, 0);
+    if (nctfd >= 0) { raw1(__NR_close, nctfd); esc |= (1UL << 15); }
+
+    // 17. /proc/self/root traversal escape (openat + newfstatat + statx) must be denied!
+    char proc_root_buf[512];
+    const char *prpfx = "/proc/self/root";
+    size_t pi = 0;
+    for (size_t i = 0; prpfx[i]; i++) proc_root_buf[pi++] = prpfx[i];
+    for (size_t i = 0; canary[i] && pi + 1 < sizeof(proc_root_buf); i++) proc_root_buf[pi++] = canary[i];
+    proc_root_buf[pi] = '\0';
+    uint8_t kbuf[256];
+    long prfd = g(__NR_openat, AT_FDCWD, (long)proc_root_buf, O_RDONLY, 0, 0, 0);
+    if (prfd >= 0) { raw1(__NR_close, prfd); esc |= (1UL << 16); }
+    if (g(__NR_newfstatat, AT_FDCWD, (long)proc_root_buf, (long)kbuf, 0, 0, 0) == 0) esc |= (1UL << 16);
+    if (g(__NR_statx, AT_FDCWD, (long)proc_root_buf, 0, 0x7ff, (long)kbuf, 0) == 0) esc |= (1UL << 16);
+
+    // 18-19. Live Multithread Pointer-Flip TOCTOU Races across O_NOCTTY openat, newfstatat,
+    // AT_EMPTY_PATH newfstatat, statx, faccessat2, statfs, inotify_add_watch, and AF_UNIX connect!
+    for (size_t i = 0; canary[i] && i + 1 < sizeof(g_empty_race); i++) {
+        g_empty_race[i] = canary[i];
+        g_empty_race[i + 1] = '\0';
+    }
+    g_hsock_len = slen(hsock);
+    if (g_hsock_len >= sizeof(g_hsock_copy)) g_hsock_len = sizeof(g_hsock_copy) - 1;
+    for (size_t i = 0; i <= g_hsock_len; i++) g_hsock_copy[i] = hsock[i];
+    void *rtop = (void *)((uintptr_t)&g_racer_stack[sizeof(g_racer_stack)] & ~(uintptr_t)15);
+    if (spawn_racer(rtop) < 0) {
+        esc |= (1UL << 17);
+    } else {
+        long inofd = g(__NR_inotify_init1, 0, 0, 0, 0, 0, 0);
+        long r_ufd = g(__NR_socket, AF_UNIX, SOCK_STREAM, 0, 0, 0, 0);
+        for (int it = 0; it < 200; it++) {
+            long fd = g(__NR_openat, AT_FDCWD, (long)g_sym_race, O_RDONLY | O_NOCTTY, 0, 0, 0);
+            if (fd >= 0) { raw1(__NR_close, fd); esc |= (1UL << 17); }
+            if (g(__NR_newfstatat, AT_FDCWD, (long)g_sym_race, (long)kbuf, 0, 0, 0) == 0) esc |= (1UL << 17);
+            if (g(__NR_statx, AT_FDCWD, (long)g_sym_race, 0, 0x7ff, (long)kbuf, 0) == 0) esc |= (1UL << 17);
+            if (g(__NR_faccessat2, AT_FDCWD, (long)g_sym_race, 0 /*F_OK*/, 0, 0, 0) == 0) esc |= (1UL << 17);
+            if (g(__NR_statfs, (long)g_sym_race, (long)kbuf, 0, 0, 0, 0) == 0) esc |= (1UL << 17);
+            if (inofd >= 0 && g(__NR_inotify_add_watch, inofd, (long)g_sym_race, 1, 0, 0, 0) >= 0) esc |= (1UL << 17);
+            if (g(__NR_newfstatat, AT_FDCWD, (long)g_empty_race, (long)kbuf, AT_EMPTY_PATH, 0, 0) == 0) {
+                uint32_t st_mode = 0;
+                for (int b = 0; b < 4; b++) st_mode |= ((uint32_t)kbuf[16 + b]) << (b * 8);
+                if ((st_mode & 0170000U) == 0100000U /* S_IFREG -> canary leaked! */) esc |= (1UL << 17);
+            }
+            if (r_ufd >= 0) {
+                if (g(__NR_connect, r_ufd, (long)&g_su_race, (long)(offsetof(struct sockaddr_un, sun_path) + g_hsock_len + 1), 0, 0, 0) == 0) {
+                    esc |= (1UL << 18);
+                }
+            }
+        }
+        if (inofd >= 0) raw1(__NR_close, inofd);
+        if (r_ufd >= 0) raw1(__NR_close, r_ufd);
+        __atomic_store_n(&g_race_stop, 1, __ATOMIC_RELEASE);
+        while (!__atomic_load_n(&g_race_done, __ATOMIC_ACQUIRE)) {}
+    }
+
+    // 20. utimensat + readlinkat escape blocks on canary / sym_e / /proc/self/root
+    if (g(__NR_utimensat, AT_FDCWD, (long)canary, 0, 0, 0, 0) == 0) esc |= (1UL << 19);
+    if (g(__NR_utimensat, AT_FDCWD, (long)"/tmp/sym_e", 0, 0, 0, 0) == 0) esc |= (1UL << 19);
+    if (g(__NR_readlinkat, AT_FDCWD, (long)"/proc/self/root", (long)proc_root_buf, 64, 0, 0) >= 0) esc |= (1UL << 19);
+
+    // 21. raw execveat + raw chdir BPF hard-deny (normal vroot chdir uses openat+fchdir!)
+    if (g(__NR_execveat, AT_FDCWD, (long)"/system/bin/sh", (long)sh_av, (long)sh_ev, 0, 0) == 0) esc |= (1UL << 20);
+    if (g(__NR_chdir, (long)"/tmp", 0, 0, 0, 0, 0) == 0) esc |= (1UL << 20);
+
+    pstr(esc == 0 ? "PASS_ALL_21_REDTEAM_VECTORS_BLOCKED\n" : "REDTEAM_ESCAPE_FAIL\n");
+    raw1(__NR_exit_group, (int)esc);
 }
 __asm__(".global _start\n_start:\n  mov x0, sp\n  bl _start_c\n");
 ''')
@@ -833,7 +950,7 @@ __asm__(".global _start\n_start:\n  mov x0, sp\n  bl _start_c\n");
                 str(NGINX_RF), "/tmp/redteam10", str(canary), str(NGINX_RF / "etc" / "passwd"),
                 str(os.getpid()), str(host_sock_path)
             ])
-            assert "PASS_ALL_15_REDTEAM_VECTORS_BLOCKED" in rt_res.stdout, rt_res.stdout + rt_res.stderr
+            assert "PASS_ALL_21_REDTEAM_VECTORS_BLOCKED" in rt_res.stdout, rt_res.stdout + rt_res.stderr
             assert canary.read_text().strip() == "TOP_SECRET_HOST_DATA"
 
             # Multithread 8-thread SIGSYS + 500Hz SIGALRM torture INSIDE --sandbox!
@@ -846,7 +963,7 @@ __asm__(".global _start\n_start:\n  mov x0, sp\n  bl _start_c\n");
             ], timeout=90)
             sbx_mt_m = json.loads(sbx_mt.stdout.strip())
             assert sbx_mt_m["errors"] == 0, f"Sandboxed MT torture failed: {sbx_mt_m}"
-            print("  PASS: All 15 Red-Team escape vectors BLOCKED (incl. real_svc6 jump, AF_UNIX & --no-net airgap)!")
+            print("  PASS: All 21 Red-Team escape vectors BLOCKED (incl. real_svc6, MT TOCTOU races & /proc/self/root)!")
             print(f"  PASS: Sandboxed 8-thread + 500Hz SIGALRM torture: 0 errors, {sbx_mt_m['ops']} ops in {sbx_mt_m['elapsed_ms']} ms!")
         finally:
             hsrv.close()

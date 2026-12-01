@@ -9,7 +9,7 @@
 
 `vroot` is a ~6.7k LOC C + ARM64 assembly userspace ELF loader and virtual kernel paired with a zero-dependency Python OCI runner (`vrun`). Optional companion tools (`vrootd`, `vcompose`, `vswarm`, `vrun_ui`) live alongside the core runtime for Docker-compatible workflows.
 
-- **Stable Core**: In-process ARM64 ELF loader, `SECCOMP_RET_TRAP` virtual kernel (`--no-rewrite`), Userspace OverlayFS, virtual `/proc` PID 1 namespace (`vproc`), SysV `vshm`, VNET, SHA-256 verified OCI layer pulls, and best-effort out-of-process `SECCOMP_RET_USER_NOTIF` hardening (`--sandbox` / `--no-net` with 39 kernel hard-denied syscalls).
+- **Stable Core**: In-process ARM64 ELF loader, `SECCOMP_RET_TRAP` virtual kernel (`--no-rewrite`), Userspace OverlayFS, virtual `/proc` PID 1 namespace (`vproc`), SysV `vshm`, VNET, SHA-256 verified OCI layer pulls, and best-effort out-of-process `SECCOMP_RET_USER_NOTIF` hardening (`--sandbox` / `--no-net` with 42 kernel hard-denied syscalls and supervisor-executed path/Unix handling).
 - **Experimental Preview (`v3.0.0-experimental` Pre-release)**:
   1. **ARM64 `svc #0` Binary Rewriting (`src/rewriter.c`, opt-out via `--no-rewrite`)**: Rewrites guest `svc #0` instructions at load time into PC-relative branches (`b stub_i`) to bypass the `~13–25 µs` kernel `SECCOMP_RET_TRAP` → `SIGSYS` round-trip.
   2. **Rootless Live Process Checkpoint & Restore (`Mini-CRIU` in `src/checkpoint.c`)**: Single-threaded cooperative freeze (`VROOT_CKPT_SIG`) and `rt_sigreturn`-based restore of ARM64 GPRs, NEON `v0..v31`, `TPIDR_EL0` TLS, guest VMAs, open regular/dir FDs with `lseek()` offsets, and OverlayFS `upper/` (format v2 with whole-image CRC-32 integrity verification) without root or `CONFIG_CHECKPOINT_RESTORE`.
@@ -19,7 +19,7 @@
 
 > **Security Boundary (Read [SECURITY.md](SECURITY.md) First):**
 > - **Default Fast Mode (`vrun run`)**: In-process virtualizer for **trusted developer workloads only** — **NOT** a security sandbox.
-> - **Hardened Mode (`vrun run --sandbox` / `--no-net`)**: **Best-effort defense-in-depth hardening** using an out-of-process `SECCOMP_RET_USER_NOTIF` supervisor. **Not formally audited, not guaranteed immune to escape** (see [SECURITY.md](SECURITY.md) for the exact breakdown of TOCTOU-free `ADDFD`/supervisor-executed syscalls vs `CONTINUE`-based syscalls).
+> - **Hardened Mode (`vrun run --sandbox` / `--no-net`)**: **Best-effort defense-in-depth hardening** using an out-of-process `SECCOMP_RET_USER_NOTIF` supervisor. **Not formally audited, not guaranteed immune to escape** (see [SECURITY.md](SECURITY.md) for the exact breakdown of hard-denied vs supervisor-executed syscalls).
 > - **GPU Warning (`--gpu`)**: Combining `--gpu` with `--sandbox` exposes `/dev/kgsl-3d0` kernel GPU driver IOCTLs directly to guest code and **significantly weakens `--sandbox` isolation**.
 
 ---
@@ -62,10 +62,10 @@ Guest ARM64 ELF (musl / glibc / Go / Python)
    │                                                                        ──▶ C virtual kernel (no SIGSYS)
    ▼
 Linux Kernel Seccomp-BPF Filters
-   ├── [--sandbox outer filter]  39 hard-denied syscalls + SECCOMP_RET_USER_NOTIF (no IP bypass)
-   │                             ──▶ Out-of-Process Supervisor
-   │                                 • ADDFD / supervisor-exec for openat/unlinkat/mkdirat/renameat
-   │                                 • CONTINUE-checked for execve/chdir/statx/connect/inotify_add_watch (see SECURITY.md)
+   ├── [--sandbox outer filter]  42 hard-denied syscalls (incl. raw execve/chdir) + SECCOMP_RET_USER_NOTIF (no IP bypass)
+   │                             ──▶ Out-of-Process Supervisor (0 path/AF_UNIX CONTINUE TOCTOU)
+   │                                 • ADDFD for openat; supervisor-exec + pidfd_getfd + process_vm_writev
+   │                                   for unlinkat/mkdirat/renameat/statx/newfstatat/readlinkat/statfs/inotify/AF_UNIX
    └── [inner vroot safety net]  Unpatched/Fallback syscalls ──▶ SECCOMP_RET_TRAP (SIGSYS)
 ```
 
@@ -79,7 +79,7 @@ src/
 ├── checkpoint.c    # Experimental rootless Mini-CRIU v2 (CRC-32, SIG 63, VMA subtraction, island re-bind & rt_sigreturn)
 ├── overlayfs.c     # Path virtualization, CoW, whiteouts, merged getdents64, MAP_SHARED path cache
 ├── vproc.c         # Virtual /proc PID namespace & memfd_create stat/status synthesis
-├── sandbox.c       # Out-of-process SECCOMP_RET_USER_NOTIF supervisor (--sandbox / --no-net / --gpu gate, 39 hard-denies)
+├── sandbox.c       # Out-of-process SECCOMP_RET_USER_NOTIF supervisor (--sandbox / --no-net / --gpu gate, 42 hard-denies, TOCTOU-closed)
 ├── elf_loader.c    # In-process ARM64 ELF loader (e_phnum <= 256), SHF_EXECINSTR rewrite, PR_SET_NAME, de_thread()
 ├── vkernel.c       # Shared syscall dispatcher, VNET, sendmmsg/recvmmsg, vshm + GC, --trace
 ├── main.c          # CLI parser (--sandbox, --no-net, --gpu, --ckpt-ctl, --restore, --no-rewrite)
@@ -143,11 +143,11 @@ Cross-process `ptrace` context switches bounce both tracer and tracee across big
 
 1. **Microbenchmark & Hot-Path Check**: Native vs `vroot` `pipe`, `mmap`, `futex`, pure CPU, `getpid`, `newfstatat`.
 2. **Concurrency Torture**: 8 concurrent OS threads × 300 OverlayFS ops (`2,400` ops) under a 500 Hz `SIGALRM` storm → `0` errors in both Fast Mode and `--sandbox`.
-3. **Filesystem & IPC Hardening**: `O_CREAT|O_EXCL`, `ENOENT` missing parent, `vshm`, FD 320 `O_CLOEXEC`, `PR_SET_CHILD_SUBREAPER` orphan reaping.
-4. **Tooling, Lifecycle & Watchdog**: `vrun doctor`, `vrun strace`, `vrun top`, `--cores 0-3` kernel affinity verification, `run → stop → start` HTTP 200 lifecycle, `vrootd --restart always`.
+3. **Filesystem, Signal & IPC Hardening**: `O_CREAT|O_EXCL`, `ENOENT` missing parent, `vshm`, `rt_sigprocmask` `uc_sigmask` persistence + dual-`SIGILL` `siglongjmp` recovery, FD 320 `O_CLOEXEC`, `PR_SET_CHILD_SUBREAPER` orphan reaping.
+4. **Tooling, Lifecycle & Watchdog**: `vrun doctor`, `vrun strace`, `vrun top`, `--cores` kernel affinity verification, `run → stop → start` HTTP 200 lifecycle, `vrootd --restart always`.
 5. **Go Runtime Compatibility**: `traefik:v3.2` (Fast Mode + `--sandbox`) and `gosu` inside `postgres:16-alpine` (protected by `-ffixed-x28` and 128-byte red-zone skip).
 6. **Virtual `/proc` & OverlayFS Coherence**: `vproc` PID 1 `nginx`/`postgres`, foreign `/proc/<host_pid>` hidden, cross-process `vrun exec` cache invalidation.
-7. **Self-Authored 15-Vector `--sandbox` / `--no-net` Regression Test**: Attempts direct `real_svc6` memory gadget jumps (host file read/unlink, RO base rootfs write, foreign `kill`, symlink escape, `ptrace`, host `execve`, host `chdir`, host `AF_UNIX`, `--no-net` `AF_INET`, `unshare`, `pidfd_getfd`, `pidfd_send_signal`, `inotify_add_watch` on foreign host path, `process_madvise`) — all 15 blocked in test.
+7. **Self-Authored 21-Vector `--sandbox` / `--no-net` Regression Test**: Attempts direct `real_svc6` memory gadget jumps (host file read/unlink, RO base rootfs write, foreign `kill`, symlink escape, `O_NOCTTY` openat downgrade, `/proc/self/root` traversal, live multithreaded pointer-flip TOCTOU races across `openat`/`newfstatat`/`AT_EMPTY_PATH`/`statx`/`faccessat2`/`statfs`/`inotify_add_watch`/`connect(AF_UNIX)`, `ptrace`, host `execve`/`execveat`, host `chdir`, host `AF_UNIX`, `--no-net` `AF_INET`, `unshare`, `pidfd_getfd`, `pidfd_send_signal`, foreign `inotify_add_watch`, `process_madvise`, `utimensat`, `readlinkat`) — all 21 blocked in test.
 8. **ARM64 Binary Rewriter ABI & Red-Zone Canary**: Checks bit-exact preservation of `x1..x30`, `NZCV`, NEON `q0..q31`, and `[sp-32..sp-1]`.
 9. **Experimental Mini-CRIU v2 Freeze & Restore**: Live Alpine container (`5.56 MB` RAM, 43 VMAs, 1 island, open FD cursor, whole-image CRC-32 verified) frozen (`22–36 ms`), original PID killed, restored twice (Fast Mode + `--sandbox`); separate C test verifies NEON `double`, `TPIDR_EL0`, heap, and `lseek()` preservation.
 10. **Experimental `--gpu` Gate & Vulkan 1.3 Compute**: Confirms `/dev/kgsl-3d0` returns `-EACCES` without `--gpu`; confirms raw Adreno 610 PM4 `CP_MEM_WRITE` (`0xcafebabe 0x56524f54`) and Turnip Vulkan 1.3 `SAXPY 1M` (`6.57 ms`) + `SGEMM 512×512` (`123–138 ms`, `1.94–2.17 GFLOP/s`) against CPU reference (skipped automatically on hosts without `/dev/kgsl-3d0`).
@@ -186,7 +186,7 @@ vrun run --gpu --name gpu-job nginx:alpine /bin/sh -c 'ls -l /dev/kgsl-3d0 /run/
   - Binaries that verify cryptographic checksums of their own `.text` pages will observe modified bytes; pass **`--no-rewrite`** (`vrun run --no-rewrite ...`) to disable binary rewriting cleanly.
 - **Security & TOCTOU Boundaries**:
   - Default Fast Mode is NOT a sandbox.
-  - `--sandbox` is best-effort hardening, not a formally audited security boundary; `CONTINUE`-based syscalls (`execve`, `chdir`, `statx`, `readlinkat`, `connect`, `bind`, `inotify_add_watch`) remain vulnerable to multithreaded memory-modification TOCTOU races (see [SECURITY.md](SECURITY.md)).
+  - `--sandbox` is best-effort hardening, not a formally audited security boundary; path-buffer and `AF_UNIX` `sockaddr` `CONTINUE` TOCTOU surfaces have been closed in `src/sandbox.c` (only scalar-PID `kill`/`tgkill` and kernel-validated non-`AF_UNIX` `connect`/`bind` use `CONTINUE`), while shared host `--bind` directories still face external host filesystem races (see [SECURITY.md](SECURITY.md)).
   - Enabling `--gpu` exposes `/dev/kgsl-3d0` kernel driver IOCTLs to guest code and substantially lowers `--sandbox` isolation.
 - **Experimental Mini-CRIU Scope (`src/checkpoint.c`)**:
   - Supports single-threaded processes (RAM VMAs, Zero-SIGSYS islands, GPR/NEON/TLS registers, regular/dir/chrdev FDs with `lseek()` offsets, `cwd`, and OverlayFS `upper/`).

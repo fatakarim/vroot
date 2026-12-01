@@ -798,7 +798,7 @@ static void __attribute__((noreturn)) restore_on_loader_stack(void) {
     if (g_restore_hdr.cwd_guest[0]) {
         char hcwd[MAX_PATH];
         if (resolve_path(AT_FDCWD, g_restore_hdr.cwd_guest, hcwd, sizeof(hcwd), NULL, 0, 1) == 0) {
-            svc1(__NR_chdir, (long)hcwd);
+            (void)k_chdir_path(hcwd);
         }
     }
 

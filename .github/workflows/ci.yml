@@ -6,7 +6,7 @@ name: CI
 # - "build": compiles vroot & vgpud with -Wall -Wextra (0 warnings) and enforces
 #   zero pyflakes findings across all Python CLI modules.
 # - "adversarial-suite": pulls real ARM64 OCI images (nginx:alpine + traefik:v3.2)
-#   and runs the full 11-part adversarial verification suite (15 red-team vectors,
+#   and runs the full 11-part adversarial verification suite (21 red-team vectors,
 #   8-thread SIGALRM torture, Go runtime ABI, and Mini-CRIU freeze/dual-restore).
 
 on:
@@ -62,7 +62,7 @@ jobs:
           python3 vrun.py pull nginx:alpine
           python3 vrun.py pull traefik:v3.2
 
-      - name: Run full adversarial suite (11 parts, 15 red-team vectors)
+      - name: Run full adversarial suite (11 parts, 21 red-team vectors)
         run: python3 test_vroot.py
 
       - name: Upload benchmark artifact

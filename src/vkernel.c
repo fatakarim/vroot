@@ -959,7 +959,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
     }
     case __NR_chdir: {
         int rc = resolve_path(AT_FDCWD, (const char *)a0, p1, sizeof(p1), NULL, 0, 1);
-        ret = (rc < 0) ? rc : svc1(__NR_chdir, (long)p1);
+        ret = (rc < 0) ? rc : k_chdir_path(p1);
         break;
     }
     case __NR_getcwd: {
