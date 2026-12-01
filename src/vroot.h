@@ -321,6 +321,7 @@ int vproc_try_open_virtual(const char *guest_path, const char *host_path, long o
 
 // --- src/sandbox.c ---
 int enter_sandbox_supervisor(int no_net);
+int vroot_probe_kernel(void);
 
 // --- src/elf_loader.c ---
 void debug_segv_handler(int sig, siginfo_t *info, void *uctx);

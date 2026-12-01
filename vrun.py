@@ -1536,6 +1536,23 @@ def cmd_doctor():
     chk("ok", "Kernel / Arch", f"{krel} ({platform.machine()})")
     if VROOT_BIN.exists() and os.access(VROOT_BIN, os.X_OK):
         chk("ok", "vroot binary", f"{VROOT_BIN} ({format_bytes(VROOT_BIN.stat().st_size)})")
+        try:
+            pr = subprocess.run([str(VROOT_BIN), "--probe-kernel"], capture_output=True, text=True, timeout=5)
+            kp = json.loads(pr.stdout.strip()) if pr.returncode == 0 and pr.stdout.strip() else {}
+            if kp:
+                core_ok = bool(kp.get("trap") and kp.get("memfd"))
+                chk("ok" if core_ok else "fail", "Kernel Core/Fast Mode",
+                    f"seccomp={kp.get('trap',0)} memfd={kp.get('memfd',0)} statx={kp.get('statx',0)} faccessat2={kp.get('faccessat2',0)}")
+                sbx_ok = bool(kp.get("user_notif") and kp.get("pidfd_open") and kp.get("pidfd_getfd") and kp.get("addfd"))
+                sbx_detail = (
+                    f"USER_NOTIF+ADDFD(send={kp.get('addfd_send',0)})+pidfd_getfd ready"
+                    if sbx_ok else
+                    f"unsupported on this kernel (need Linux >=5.9: unotif={kp.get('user_notif',0)} "
+                    f"pidfd_getfd={kp.get('pidfd_getfd',0)} addfd={kp.get('addfd',0)}; non-sandbox mode still works)"
+                )
+                chk("ok" if sbx_ok else "warn", "Kernel --sandbox", sbx_detail)
+        except Exception as e:
+            chk("warn", "Kernel capability probe", str(e))
     else:
         chk("fail", "vroot binary", f"missing or not executable at {VROOT_BIN}")
 

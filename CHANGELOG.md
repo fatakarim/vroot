@@ -3,6 +3,14 @@
 All notable changes to `vroot` / `vrun` are documented in this file.
 
 ## [Unreleased]
+### Added
+- **Multi-Thread Mini-CRIU v3 (`src/checkpoint.c`, `VROOT_CKPT_VERSION=3`)**:
+  - Added cooperative lock-free sibling quiescing across `/proc/self/task` (`MT_PREPARE` / `MT_CAPTURE` / `MT_RELEASE` / `MT_ABORT`, distinguishing self-`tgkill` via `SI_TKILL`, aborting to `RETRY` on mid-`vroot` PC or concurrent thread spawn, up to `64` threads).
+  - Captures and atomically restores per-thread ARM64 GPRs, `sp`, `pc`, `pstate`, `TPIDR_EL0`, NEON `v0..v31`, and 8-byte `uc->uc_sigmask` via raw `clone(CLONE_THREAD)` onto dedicated static `g_restore_stacks` slots followed by per-thread `rt_sigreturn`.
+  - Added a 3-live-thread ARM64 ELF dual-restore test (Fast Zero-SIGSYS + `--sandbox`) in `test_vroot.py` `[10/11]` verifying `threads=3`, `TPIDR_EL0`, NEON `q20`, `uc_sigmask`, and continued atomic worker counters.
+- **Host Kernel Compatibility Diagnostics (`--probe-kernel`, `vrun doctor`)**:
+  - Added `vroot --probe-kernel` (`src/sandbox.c`, `src/main.c`, `src/vroot.h`) using fork-isolated checks to emit JSON capability telemetry (`trap`, `memfd`, `user_notif`, `pidfd_open`, `pidfd_getfd`, `addfd`, `addfd_send`, `statx`, `faccessat2`), wired into `vrun doctor` (`Kernel Core/Fast Mode` & `Kernel --sandbox`) and asserted in `test_vroot.py` `[5/11]`.
+
 ### Security
 - **Closed `SECCOMP_USER_NOTIF_FLAG_CONTINUE` TOCTOU & `/proc/self/root` Gaps in `src/sandbox.c`**:
   - Moved `execve`, `execveat`, and `chdir` into BPF `deny_syscalls[]` (**42** kernel hard-denied syscalls); `vroot` executes `execve`/`execveat` 100% in-process and lowers `chdir` via `k_chdir_path()` (`src/vroot.h`, `src/vkernel.c`, `src/checkpoint.c`) to TOCTOU-free `openat(O_RDONLY|O_DIRECTORY)+fchdir()`.

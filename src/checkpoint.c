@@ -17,7 +17,7 @@
 //   - Process metadata (cwd, /proc/self/exe, PR_SET_NAME, virtual UID/GID, hostname)
 
 #define VROOT_CKPT_MAGIC   0x3154504B435256ULL // "VRCKPT01"
-#define VROOT_CKPT_VERSION 2U
+#define VROOT_CKPT_VERSION 3U
 
 // Standard reflected CRC-32 (poly 0xEDB88320). 'crc' is the RUNNING value:
 // start each stream at 0xFFFFFFFF and finish with crc ^ 0xFFFFFFFF. Used as a
@@ -41,28 +41,49 @@ static uint32_t ckpt_crc32_update(uint32_t crc, const uint8_t *buf, size_t n) {
 #define MAX_HOST_VMAS      256
 #define MAX_CKPT_VMAS      512
 #define MAX_CKPT_FDS       128
+#define MAX_CKPT_THREADS   64
+#define RESTORE_TSTACK_SZ  16384
+
+#ifndef CLONE_VM
+#define CLONE_VM      0x00000100
+#define CLONE_FS      0x00000200
+#define CLONE_FILES   0x00000400
+#define CLONE_SIGHAND 0x00000800
+#define CLONE_THREAD  0x00010000
+#endif
+
+#ifndef SI_TKILL
+#define SI_TKILL (-6)
+#endif
 
 struct vma_range {
     uintptr_t start;
     uintptr_t end;
 };
 
-struct ckpt_header {
-    uint64_t magic;
-    uint32_t version;
-    uint32_t vma_count;
-    uint32_t island_count;
-    uint32_t fd_count;
+struct ckpt_thread_desc {
+    uint64_t orig_tid;
+    uint32_t is_main;
+    uint32_t has_fpsimd;
     uint64_t regs[31];
     uint64_t sp;
     uint64_t pc;
     uint64_t pstate;
     uint64_t tpidr_el0;
-    uint32_t has_fpsimd;
+    uint64_t sigmask;
     uint32_t fpsr;
     uint32_t fpcr;
-    uint32_t _pad;
     uint8_t  vregs[32 * 16];
+};
+
+struct ckpt_header {
+    uint64_t magic;
+    uint32_t version;
+    uint32_t thread_count;
+    uint32_t vma_count;
+    uint32_t island_count;
+    uint32_t fd_count;
+    uint32_t _pad;
     uid_t    virt_uid, virt_euid, virt_suid;
     gid_t    virt_gid, virt_egid, virt_sgid;
     char     current_exe[MAX_PATH];
@@ -96,9 +117,38 @@ char g_ckpt_ctl_path[MAX_PATH];
 char g_restore_img_path[MAX_PATH];
 int g_restore_fd = -1;
 
-// Restore context staging (used by self-tgkill(VROOT_CKPT_SIG) -> rt_sigreturn!)
-static volatile int g_restore_ctx_armed = 0;
+// Restore & live multi-thread quiesce staging (.bss is snapshot-excluded from guest VMAs)
+enum {
+    MT_IDLE = 0,
+    MT_PREPARE = 1,
+    MT_CAPTURE = 2,
+    MT_RELEASE = 3,
+    MT_ABORT = 4,
+};
+
+struct mt_ckpt_state {
+    volatile int32_t phase;
+    volatile int32_t dirty_retry;
+    volatile int32_t coord_tid;
+    volatile int32_t next_slot;
+    volatile int32_t captured_siblings;
+    volatile int32_t parked_siblings;
+};
+
+struct ckpt_timespec {
+    long tv_sec;
+    long tv_nsec;
+};
+
+static struct mt_ckpt_state g_mt_ckpt;
+static struct ckpt_thread_desc g_ckpt_threads[MAX_CKPT_THREADS];
+
 static struct ckpt_header g_restore_hdr;
+static struct ckpt_thread_desc g_restore_threads[MAX_CKPT_THREADS];
+static uint8_t __attribute__((aligned(16))) g_restore_stacks[MAX_CKPT_THREADS][RESTORE_TSTACK_SZ];
+static volatile int32_t g_restore_slot_armed[MAX_CKPT_THREADS];
+static volatile int32_t g_restore_pending = 0;
+static volatile int32_t g_restore_ready_cnt = 0;
 
 // --- Freestanding Hex & Line Parsing Helpers (safe inside signal handler!) ---
 static int parse_hex_u64(const char **pp, uint64_t *out) {
@@ -361,27 +411,204 @@ static void emit_guest_vma_subtracted(uint64_t lo, uint64_t hi, uint32_t pr, con
     }
 }
 
-static void perform_live_checkpoint(ucontext_t *uc) {
-    if (!g_ckpt_ctl_path[0]) return;
+static void ckpt_pause_us(long us) {
+    struct ckpt_timespec ts = { .tv_sec = 0, .tv_nsec = us * 1000L };
+    svc2(__NR_nanosleep, (long)&ts, 0);
+}
 
-    // 1. Verify PC is at a clean guest boundary (never mid-vroot C code!)
+static int scan_proc_tasks(int my_tid, int *sib_tids, int max_sibs, int *total_out) {
+    int tfd = (int)svc4(__NR_openat, AT_FDCWD, (long)"/proc/self/task", O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+    if (tfd < 0) return -1;
+    int total = 0, n_sib = 0;
+    char dbuf[4096];
+    for (;;) {
+        long n = svc3(__NR_getdents64, tfd, (long)dbuf, sizeof(dbuf));
+        if (n <= 0) break;
+        long pos = 0;
+        while (pos < n) {
+            struct v_dirent64 *d = (struct v_dirent64 *)(dbuf + pos);
+            if (d->d_name[0] >= '0' && d->d_name[0] <= '9') {
+                int tid = (int)k_atou(d->d_name);
+                if (tid > 0) {
+                    total++;
+                    if (tid != my_tid && sib_tids && n_sib < max_sibs) {
+                        sib_tids[n_sib++] = tid;
+                    }
+                }
+            }
+            pos += d->d_reclen;
+        }
+    }
+    svc1(__NR_close, tfd);
+    if (total_out) *total_out = total;
+    return n_sib;
+}
+
+static void capture_ucontext_to_desc(ucontext_t *uc, uint64_t clean_pc,
+                                     struct ckpt_thread_desc *td, int is_main) {
+    k_memset(td, 0, sizeof(*td));
+    td->orig_tid = (uint64_t)svc1(__NR_gettid, 0);
+    td->is_main = is_main ? 1U : 0U;
+    for (int i = 0; i < 31; i++) td->regs[i] = uc->uc_mcontext.regs[i];
+    td->sp = uc->uc_mcontext.sp;
+    td->pc = clean_pc;
+    td->pstate = uc->uc_mcontext.pstate;
+    uint64_t tpidr = 0;
+    __asm__ volatile("mrs %0, tpidr_el0" : "=r"(tpidr));
+    td->tpidr_el0 = tpidr;
+    uint64_t sm = 0;
+    k_memcpy(&sm, &uc->uc_sigmask, 8);
+    td->sigmask = sm;
+    struct fpsimd_context *fp = find_fpsimd_ctx(uc);
+    if (fp) {
+        td->has_fpsimd = 1;
+        td->fpsr = fp->fpsr;
+        td->fpcr = fp->fpcr;
+        k_memcpy(td->vregs, fp->vregs, sizeof(td->vregs));
+    }
+}
+
+static void apply_desc_to_ucontext(const struct ckpt_thread_desc *td, ucontext_t *uc) {
+    for (int i = 0; i < 31; i++) uc->uc_mcontext.regs[i] = td->regs[i];
+    uc->uc_mcontext.sp = td->sp;
+    uc->uc_mcontext.pc = td->pc;
+    uc->uc_mcontext.pstate = td->pstate;
+    if (td->has_fpsimd) {
+        struct fpsimd_context *fp = find_fpsimd_ctx(uc);
+        if (fp) {
+            fp->fpsr = td->fpsr;
+            fp->fpcr = td->fpcr;
+            k_memcpy(fp->vregs, td->vregs, sizeof(td->vregs));
+        }
+    }
+    uint64_t sm = td->sigmask;
+    sm &= ~((1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)) |
+            (1ULL << (SIGSYS - 1))  | (1ULL << (VROOT_CKPT_SIG - 1)) |
+            (1ULL << (VROOT_KILL_THREAD_SIG - 1)));
+    k_memcpy(&uc->uc_sigmask, &sm, 8);
+    uint64_t tpidr = td->tpidr_el0;
+    __asm__ volatile("msr tpidr_el0, %0" :: "r"(tpidr));
+}
+
+static int resolve_restore_slot(uintptr_t stack_addr) {
+    uintptr_t lbase = (uintptr_t)g_loader_stack_mem;
+    if (stack_addr >= lbase && stack_addr < lbase + LOADER_STACK_SZ) return 0;
+    for (int i = 1; i < MAX_CKPT_THREADS; i++) {
+        uintptr_t sbase = (uintptr_t)g_restore_stacks[i];
+        if (stack_addr >= sbase && stack_addr < sbase + RESTORE_TSTACK_SZ) return i;
+    }
+    return -1;
+}
+
+static void mt_release_and_reset(int phase_out) {
+    __atomic_store_n(&g_mt_ckpt.phase, phase_out, __ATOMIC_RELEASE);
+    for (int w = 0; w < 5000 && __atomic_load_n(&g_mt_ckpt.parked_siblings, __ATOMIC_ACQUIRE) > 0; w++) {
+        svc1(__NR_sched_yield, 0);
+        if ((w & 63) == 63) ckpt_pause_us(100);
+    }
+    __atomic_store_n(&g_mt_ckpt.phase, MT_IDLE, __ATOMIC_RELEASE);
+}
+
+static void handle_sibling_capture(ucontext_t *uc) {
     uint64_t clean_pc = 0;
     if (resolve_dump_pc(uc->uc_mcontext.pc, &clean_pc) != 0) {
+        __atomic_store_n(&g_mt_ckpt.dirty_retry, 1, __ATOMIC_RELEASE);
+        return;
+    }
+    int slot = __atomic_fetch_add(&g_mt_ckpt.next_slot, 1, __ATOMIC_ACQ_REL);
+    if (slot <= 0 || slot >= MAX_CKPT_THREADS) {
+        __atomic_store_n(&g_mt_ckpt.dirty_retry, 1, __ATOMIC_RELEASE);
+        return;
+    }
+    __atomic_fetch_add(&g_mt_ckpt.parked_siblings, 1, __ATOMIC_ACQ_REL);
+    capture_ucontext_to_desc(uc, clean_pc, &g_ckpt_threads[slot], 0);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    __atomic_fetch_add(&g_mt_ckpt.captured_siblings, 1, __ATOMIC_ACQ_REL);
+
+    while (__atomic_load_n(&g_mt_ckpt.phase, __ATOMIC_ACQUIRE) == MT_CAPTURE) {
+        svc1(__NR_sched_yield, 0);
+    }
+    __atomic_fetch_sub(&g_mt_ckpt.parked_siblings, 1, __ATOMIC_ACQ_REL);
+}
+
+static void perform_live_checkpoint_coord(ucontext_t *uc) {
+    if (!g_ckpt_ctl_path[0]) {
+        __atomic_store_n(&g_mt_ckpt.phase, MT_IDLE, __ATOMIC_RELEASE);
+        return;
+    }
+
+    // 1. Verify Coordinator PC is at a clean guest boundary (never mid-vroot C code!)
+    uint64_t clean_pc = 0;
+    if (resolve_dump_pc(uc->uc_mcontext.pc, &clean_pc) != 0) {
+        __atomic_store_n(&g_mt_ckpt.phase, MT_IDLE, __ATOMIC_RELEASE);
         write_ctl_status("RETRY\n");
         return;
     }
+
+    int32_t my_tid = (int32_t)svc1(__NR_gettid, 0);
+    int32_t my_pid = (int32_t)svc1(__NR_getpid, 0);
+    capture_ucontext_to_desc(uc, clean_pc, &g_ckpt_threads[0], (my_tid == my_pid));
+
+    // Quiesce sibling threads (if any) into clean guest-PC spin barrier
+    int sib_tids[MAX_CKPT_THREADS];
+    int total_tasks = 0;
+    int n_sib = scan_proc_tasks(my_tid, sib_tids, MAX_CKPT_THREADS, &total_tasks);
+    if (n_sib < 0 || total_tasks > MAX_CKPT_THREADS) {
+        __atomic_store_n(&g_mt_ckpt.phase, MT_IDLE, __ATOMIC_RELEASE);
+        write_ctl_status("ERR_THREADS\n");
+        return;
+    }
+
+    g_mt_ckpt.dirty_retry = 0;
+    g_mt_ckpt.coord_tid = my_tid;
+    g_mt_ckpt.next_slot = 1;
+    g_mt_ckpt.captured_siblings = 0;
+    g_mt_ckpt.parked_siblings = 0;
+    __atomic_store_n(&g_mt_ckpt.phase, MT_CAPTURE, __ATOMIC_RELEASE);
+
+    if (n_sib > 0) {
+        for (int i = 0; i < n_sib; i++) {
+            if (svc3(__NR_tgkill, my_pid, sib_tids[i], VROOT_CKPT_SIG) < 0) {
+                __atomic_store_n(&g_mt_ckpt.dirty_retry, 1, __ATOMIC_RELEASE);
+                break;
+            }
+        }
+        for (int w = 0; w < 1000; w++) {
+            if (__atomic_load_n(&g_mt_ckpt.dirty_retry, __ATOMIC_ACQUIRE)) break;
+            if (__atomic_load_n(&g_mt_ckpt.captured_siblings, __ATOMIC_ACQUIRE) >= n_sib) break;
+            svc1(__NR_sched_yield, 0);
+            if (w >= 250) ckpt_pause_us(200);
+        }
+        if (__atomic_load_n(&g_mt_ckpt.dirty_retry, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&g_mt_ckpt.captured_siblings, __ATOMIC_ACQUIRE) < n_sib) {
+            mt_release_and_reset(MT_ABORT);
+            write_ctl_status("RETRY\n");
+            return;
+        }
+        int verify_total = 0;
+        if (scan_proc_tasks(my_tid, NULL, 0, &verify_total) < 0 ||
+            verify_total != 1 + __atomic_load_n(&g_mt_ckpt.captured_siblings, __ATOMIC_ACQUIRE)) {
+            mt_release_and_reset(MT_ABORT);
+            write_ctl_status("RETRY\n");
+            return;
+        }
+    }
+
+    uint32_t thread_cnt = 1U + (uint32_t)__atomic_load_n(&g_mt_ckpt.captured_siblings, __ATOMIC_ACQUIRE);
 
     // 2. Read target checkpoint output file path from control file
     char out_path[MAX_PATH];
     k_memset(out_path, 0, sizeof(out_path));
     int cfd = (int)svc4(__NR_openat, AT_FDCWD, (long)g_ckpt_ctl_path, O_RDONLY | O_CLOEXEC, 0);
     if (cfd < 0) {
+        mt_release_and_reset(MT_RELEASE);
         write_ctl_status("ERR_NO_CTL\n");
         return;
     }
     long cn = svc3(__NR_read, cfd, (long)out_path, sizeof(out_path) - 1);
     svc1(__NR_close, cfd);
     if (cn <= 0) {
+        mt_release_and_reset(MT_RELEASE);
         write_ctl_status("ERR_EMPTY_CTL\n");
         return;
     }
@@ -393,6 +620,7 @@ static void perform_live_checkpoint(ucontext_t *uc) {
     static char maps_buf[65536];
     int mfd = (int)svc4(__NR_openat, AT_FDCWD, (long)"/proc/self/maps", O_RDONLY | O_CLOEXEC, 0);
     if (mfd < 0) {
+        mt_release_and_reset(MT_RELEASE);
         write_ctl_status("ERR_MAPS\n");
         return;
     }
@@ -450,6 +678,7 @@ static void perform_live_checkpoint(ucontext_t *uc) {
     // 4. Open checkpoint image output file BEFORE enumerating FDs so we skip out_fd itself
     int out_fd = (int)svc4(__NR_openat, AT_FDCWD, (long)out_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     if (out_fd < 0) {
+        mt_release_and_reset(MT_RELEASE);
         write_ctl_status("ERR_OPEN_OUT\n");
         return;
     }
@@ -500,29 +729,15 @@ static void perform_live_checkpoint(ucontext_t *uc) {
         svc1(__NR_close, dfd);
     }
 
-    // 6. Populate checkpoint header (CPU GPRs + PC + SP + PSTATE + TPIDR_EL0 + NEON v0..v31)
+    // 6. Populate checkpoint header (identity, cwd, hostname, thread/VMA/FD counts)
     static struct ckpt_header hdr;
     k_memset(&hdr, 0, sizeof(hdr));
     hdr.magic = VROOT_CKPT_MAGIC;
     hdr.version = VROOT_CKPT_VERSION;
+    hdr.thread_count = thread_cnt;
     hdr.vma_count = vma_cnt;
     hdr.island_count = isl_cnt;
     hdr.fd_count = fd_cnt;
-    for (int i = 0; i < 31; i++) hdr.regs[i] = uc->uc_mcontext.regs[i];
-    hdr.sp = uc->uc_mcontext.sp;
-    hdr.pc = clean_pc;
-    hdr.pstate = uc->uc_mcontext.pstate;
-    uint64_t tpidr = 0;
-    __asm__ volatile("mrs %0, tpidr_el0" : "=r"(tpidr));
-    hdr.tpidr_el0 = tpidr;
-
-    struct fpsimd_context *fp = find_fpsimd_ctx(uc);
-    if (fp) {
-        hdr.has_fpsimd = 1;
-        hdr.fpsr = fp->fpsr;
-        hdr.fpcr = fp->fpcr;
-        k_memcpy(hdr.vregs, fp->vregs, sizeof(hdr.vregs));
-    }
 
     hdr.virt_uid = g_virt_uid; hdr.virt_euid = g_virt_euid; hdr.virt_suid = g_virt_suid;
     hdr.virt_gid = g_virt_gid; hdr.virt_egid = g_virt_egid; hdr.virt_sgid = g_virt_sgid;
@@ -535,9 +750,10 @@ static void perform_live_checkpoint(ucontext_t *uc) {
     }
     if (g_vstate) k_strlcpy(hdr.hostname, g_vstate->hostname, sizeof(hdr.hostname));
 
-    // 7. Write Header + FD descriptors + VMA descriptors + Raw VMA Pages!
+    // 7. Write Header + Thread table + FD descriptors + VMA descriptors + Raw VMA Pages!
     int ok = 1;
     if (write_all_svc(out_fd, &hdr, sizeof(hdr)) < 0) ok = 0;
+    if (ok && write_all_svc(out_fd, g_ckpt_threads, (size_t)thread_cnt * sizeof(g_ckpt_threads[0])) < 0) ok = 0;
     if (ok && fd_cnt > 0 && write_all_svc(out_fd, fds, fd_cnt * sizeof(fds[0])) < 0) ok = 0;
     if (ok && vma_cnt > 0 && write_all_svc(out_fd, vmas, vma_cnt * sizeof(vmas[0])) < 0) ok = 0;
 
@@ -611,47 +827,96 @@ static void perform_live_checkpoint(ucontext_t *uc) {
 
     svc1(__NR_close, out_fd);
     if (ok) {
-        char msg[128], nb[32];
+        char msg[160], nb[32];
         k_strlcpy(msg, "OK vmas=", sizeof(msg));
         k_utoa(vma_cnt, nb); k_strlcpy(msg + k_strlen(msg), nb, sizeof(msg) - k_strlen(msg));
         k_strlcpy(msg + k_strlen(msg), " islands=", sizeof(msg) - k_strlen(msg));
         k_utoa(isl_cnt, nb); k_strlcpy(msg + k_strlen(msg), nb, sizeof(msg) - k_strlen(msg));
         k_strlcpy(msg + k_strlen(msg), " fds=", sizeof(msg) - k_strlen(msg));
         k_utoa(fd_cnt, nb); k_strlcpy(msg + k_strlen(msg), nb, sizeof(msg) - k_strlen(msg));
+        k_strlcpy(msg + k_strlen(msg), " threads=", sizeof(msg) - k_strlen(msg));
+        k_utoa(thread_cnt, nb); k_strlcpy(msg + k_strlen(msg), nb, sizeof(msg) - k_strlen(msg));
         k_strlcpy(msg + k_strlen(msg), "\n", sizeof(msg) - k_strlen(msg));
         write_ctl_status(msg);
     } else {
         write_ctl_status("ERR_WRITE\n");
     }
+    mt_release_and_reset(MT_RELEASE);
 }
 
 void vroot_ckpt_signal_handler(int sig, siginfo_t *info, void *uctx) {
-    (void)sig; (void)info;
+    (void)sig;
     ucontext_t *uc = (ucontext_t *)uctx;
+    volatile int stack_probe = 0;
 
-    // Mode 1: Restore Path — self-tgkill(VROOT_CKPT_SIG) uses EL1 rt_sigreturn to atomically
-    // restore ALL 31 GPRs, SP, PC, PSTATE, TPIDR_EL0, and 32 NEON registers (q0..q31)!
-    if (g_restore_ctx_armed) {
-        g_restore_ctx_armed = 0;
-        for (int i = 0; i < 31; i++) uc->uc_mcontext.regs[i] = g_restore_hdr.regs[i];
-        uc->uc_mcontext.sp = g_restore_hdr.sp;
-        uc->uc_mcontext.pc = g_restore_hdr.pc;
-        uc->uc_mcontext.pstate = g_restore_hdr.pstate;
-        if (g_restore_hdr.has_fpsimd) {
-            struct fpsimd_context *fp = find_fpsimd_ctx(uc);
-            if (fp) {
-                fp->fpsr = g_restore_hdr.fpsr;
-                fp->fpcr = g_restore_hdr.fpcr;
-                k_memcpy(fp->vregs, g_restore_hdr.vregs, sizeof(g_restore_hdr.vregs));
-            }
+    // Mode 1: Restore Path — per-thread EL1 rt_sigreturn atomically resurrects
+    // ALL 31 GPRs, SP, PC, PSTATE, TPIDR_EL0, uc_sigmask, and 32 NEON registers!
+    if (__atomic_load_n(&g_restore_pending, __ATOMIC_ACQUIRE) > 0) {
+        int slot = resolve_restore_slot((uintptr_t)&stack_probe);
+        if (slot >= 0 && slot < MAX_CKPT_THREADS &&
+            __atomic_exchange_n(&g_restore_slot_armed[slot], 0, __ATOMIC_ACQ_REL)) {
+            apply_desc_to_ucontext(&g_restore_threads[slot], uc);
+            __atomic_fetch_sub(&g_restore_pending, 1, __ATOMIC_ACQ_REL);
+            return;
         }
-        uint64_t tpidr = g_restore_hdr.tpidr_el0;
-        __asm__ volatile("msr tpidr_el0, %0" :: "r"(tpidr));
+    }
+
+    // Mode 2: Live Checkpoint Dump Path (coordinator or quiesced sibling)
+    int32_t my_tid = (int32_t)svc1(__NR_gettid, 0);
+    int32_t my_pid = (int32_t)svc1(__NR_getpid, 0);
+    int is_self_tkill = (info && info->si_code == SI_TKILL && (int32_t)info->si_pid == my_pid);
+
+    int32_t expected = MT_IDLE;
+    if (!is_self_tkill &&
+        __atomic_compare_exchange_n(&g_mt_ckpt.phase, &expected, MT_PREPARE,
+                                    0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        perform_live_checkpoint_coord(uc);
         return;
     }
 
-    // Mode 2: Live Checkpoint Dump Path
-    perform_live_checkpoint(uc);
+    while ((expected = __atomic_load_n(&g_mt_ckpt.phase, __ATOMIC_ACQUIRE)) == MT_PREPARE) {
+        svc1(__NR_sched_yield, 0);
+    }
+    if (expected == MT_CAPTURE && my_tid != __atomic_load_n(&g_mt_ckpt.coord_tid, __ATOMIC_ACQUIRE)) {
+        handle_sibling_capture(uc);
+    }
+}
+
+static void __attribute__((noreturn, used)) restore_sibling_entry(int slot) {
+    (void)slot;
+    uint64_t unblock = (1ULL << (VROOT_CKPT_SIG - 1)) | (1ULL << (SIGSYS - 1));
+    svc4(__NR_rt_sigprocmask, SIG_UNBLOCK, (long)&unblock, 0, 8);
+    __atomic_fetch_add(&g_restore_ready_cnt, 1, __ATOMIC_ACQ_REL);
+    long pid = svc1(__NR_getpid, 0);
+    long tid = svc1(__NR_gettid, 0);
+    svc3(__NR_tgkill, pid, tid, VROOT_CKPT_SIG);
+    svc1(__NR_exit, 124);
+    for (;;) {}
+}
+
+static long spawn_restore_sibling(int slot) {
+    uintptr_t sp_top = (uintptr_t)(g_restore_stacks[slot] + RESTORE_TSTACK_SZ - 16);
+    *(volatile uint64_t *)(sp_top + 0) = (uint64_t)(uint32_t)slot;
+    *(volatile uint64_t *)(sp_top + 8) = (uint64_t)(uintptr_t)restore_sibling_entry;
+    long flags = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD;
+    register long x0 __asm__("x0") = flags;
+    register long x1 __asm__("x1") = (long)sp_top;
+    register long x2 __asm__("x2") = 0;
+    register long x3 __asm__("x3") = 0;
+    register long x4 __asm__("x4") = 0;
+    register long x8 __asm__("x8") = __NR_clone;
+    __asm__ volatile(
+        "svc #0\n"
+        "cbnz x0, 1f\n"
+        "ldr w0, [sp, #0]\n"
+        "ldr x16, [sp, #8]\n"
+        "br  x16\n"
+        "1:\n"
+        : "+r"(x0)
+        : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x8)
+        : "cc", "memory"
+    );
+    return x0;
 }
 
 static void __attribute__((noreturn)) restore_on_loader_stack(void) {
@@ -666,6 +931,7 @@ static void __attribute__((noreturn)) restore_on_loader_stack(void) {
 
     if (read_all_svc(fd, &g_restore_hdr, sizeof(g_restore_hdr)) != (long)sizeof(g_restore_hdr) ||
         g_restore_hdr.magic != VROOT_CKPT_MAGIC || g_restore_hdr.version != VROOT_CKPT_VERSION ||
+        g_restore_hdr.thread_count == 0 || g_restore_hdr.thread_count > MAX_CKPT_THREADS ||
         g_restore_hdr.vma_count > MAX_CKPT_VMAS || g_restore_hdr.fd_count > MAX_CKPT_FDS) {
         k_write_str(2, "vroot-restore: invalid checkpoint header\n");
         svc1(__NR_close, fd);
@@ -704,6 +970,15 @@ static void __attribute__((noreturn)) restore_on_loader_stack(void) {
         }
         if ((crc ^ 0xFFFFFFFFu) != g_restore_hdr.crc32) {
             k_write_str(2, "vroot-restore: checkpoint image CRC32 mismatch (truncated or tampered)\n");
+            svc1(__NR_close, fd);
+            svc1(__NR_exit_group, 125);
+        }
+    }
+
+    {
+        size_t tsz = (size_t)g_restore_hdr.thread_count * sizeof(g_restore_threads[0]);
+        if (read_all_svc(fd, g_restore_threads, tsz) != (long)tsz) {
+            k_write_str(2, "vroot-restore: truncated checkpoint thread table\n");
             svc1(__NR_close, fd);
             svc1(__NR_exit_group, 125);
         }
@@ -822,10 +1097,28 @@ static void __attribute__((noreturn)) restore_on_loader_stack(void) {
         }
     }
 
-    // 5. Unblock VROOT_CKPT_SIG and trigger atomic EL1 hardware context resurrection via rt_sigreturn!
+    // 5. Unblock VROOT_CKPT_SIG, spawn sibling threads onto dedicated static stacks,
+    // wait until all siblings are armed, and fire atomic EL1 rt_sigreturn resurrection!
     uint64_t unblock = (1ULL << (VROOT_CKPT_SIG - 1)) | (1ULL << (SIGSYS - 1));
     svc4(__NR_rt_sigprocmask, SIG_UNBLOCK, (long)&unblock, 0, 8);
-    g_restore_ctx_armed = 1;
+
+    uint32_t n_threads = g_restore_hdr.thread_count;
+    __atomic_store_n(&g_restore_ready_cnt, 0, __ATOMIC_RELEASE);
+    for (uint32_t i = 0; i < n_threads; i++) {
+        __atomic_store_n(&g_restore_slot_armed[i], 1, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&g_restore_pending, (int32_t)n_threads, __ATOMIC_RELEASE);
+
+    for (uint32_t i = 1; i < n_threads; i++) {
+        if (spawn_restore_sibling((int)i) < 0) {
+            k_write_str(2, "vroot-restore: failed to clone restored sibling thread\n");
+            svc1(__NR_exit_group, 124);
+        }
+    }
+    while (__atomic_load_n(&g_restore_ready_cnt, __ATOMIC_ACQUIRE) < (int32_t)(n_threads - 1)) {
+        svc1(__NR_sched_yield, 0);
+    }
+
     long pid = svc1(__NR_getpid, 0);
     long tid = svc1(__NR_gettid, 0);
     svc3(__NR_tgkill, pid, tid, VROOT_CKPT_SIG);

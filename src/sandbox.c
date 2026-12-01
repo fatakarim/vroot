@@ -1193,3 +1193,190 @@ int enter_sandbox_supervisor(int no_net) {
     if (WIFSIGNALED(status)) _exit(128 + WTERMSIG(status));
     _exit(0);
 }
+
+#ifndef __NR_memfd_create
+#define __NR_memfd_create 279
+#endif
+#ifndef __NR_faccessat2
+#define __NR_faccessat2 439
+#endif
+
+static int probe_isolated(int (*fn)(void)) {
+    pid_t pid = fork();
+    if (pid < 0) return 0;
+    if (pid == 0) {
+        _exit(fn() == 0 ? 0 : 1);
+    }
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    return (WIFEXITED(st) && WEXITSTATUS(st) == 0) ? 1 : 0;
+}
+
+static int probe_trap_fn(void) {
+    struct sock_filter f[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_getuid, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) return -1;
+    struct sock_fprog prog = { .len = (unsigned short)(sizeof(f) / sizeof(f[0])), .filter = f };
+    if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) != 0) return -1;
+    errno = 0;
+    long r = syscall(__NR_getuid);
+    return (r == -1 && errno == EPERM) ? 0 : -1;
+}
+
+static int probe_memfd_fn(void) {
+    int fd = (int)syscall(__NR_memfd_create, "vp", 1 /* MFD_CLOEXEC */);
+    if (fd < 0) return -1;
+    close(fd);
+    return 0;
+}
+
+static int probe_statx_fn(void) {
+    uint8_t kbuf[K_STATX_SZ];
+    return syscall(__NR_statx, AT_FDCWD, "/dev/null", 0, 0x7ff, kbuf) == 0 ? 0 : -1;
+}
+
+static int probe_faccessat2_fn(void) {
+    return syscall(__NR_faccessat2, AT_FDCWD, "/dev/null", 0, 0) == 0 ? 0 : -1;
+}
+
+static int probe_pidfd_fn(int test_getfd) {
+    int sp[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sp) != 0) return -1;
+    pid_t cpid = fork();
+    if (cpid < 0) { close(sp[0]); close(sp[1]); return -1; }
+    if (cpid == 0) {
+        close(sp[0]);
+        int nfd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+        (void)write(sp[1], &nfd, sizeof(nfd));
+        char c;
+        (void)read(sp[1], &c, 1);
+        _exit(0);
+    }
+    close(sp[1]);
+    int c_nfd = -1;
+    ssize_t rn = read(sp[0], &c_nfd, sizeof(c_nfd));
+    int ok = -1;
+    if (rn == (ssize_t)sizeof(c_nfd) && c_nfd >= 0) {
+        int pfd = (int)syscall(__NR_pidfd_open, cpid, 0);
+        if (pfd >= 0) {
+            if (!test_getfd) {
+                ok = 0;
+            } else {
+                int gfd = (int)syscall(__NR_pidfd_getfd, pfd, c_nfd, 0);
+                if (gfd >= 0) { ok = 0; close(gfd); }
+            }
+            close(pfd);
+        }
+    }
+    (void)write(sp[0], "q", 1);
+    close(sp[0]);
+    waitpid(cpid, NULL, 0);
+    return ok;
+}
+
+static int probe_pidfd_open_fn(void) { return probe_pidfd_fn(0); }
+static int probe_pidfd_getfd_fn(void) { return probe_pidfd_fn(1); }
+
+static void probe_user_notif_all(int *has_unotif, int *has_addfd, int *has_addfd_send) {
+    *has_unotif = 0; *has_addfd = 0; *has_addfd_send = 0;
+    int sp[2];
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sp) != 0) return;
+    pid_t cpid = fork();
+    if (cpid < 0) { close(sp[0]); close(sp[1]); return; }
+    if (cpid == 0) {
+        close(sp[0]);
+        struct sock_filter f[] = {
+            BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_openat, 0, 1),
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_USER_NOTIF),
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        };
+        if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) _exit(1);
+        struct sock_fprog prog = { .len = (unsigned short)(sizeof(f) / sizeof(f[0])), .filter = f };
+        int nfd = (int)syscall(__NR_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_NEW_LISTENER, &prog);
+        if (nfd < 0) _exit(1);
+        if (send_fd_scm(sp[1], nfd) != 0) { close(nfd); _exit(1); }
+        close(nfd);
+        char b = 0;
+        (void)read(sp[1], &b, 1);
+        int fd1 = (int)syscall(__NR_openat, AT_FDCWD, "/dev/null", O_RDONLY | O_CLOEXEC, 0);
+        if (fd1 >= 0) close(fd1);
+        int fd2 = (int)syscall(__NR_openat, AT_FDCWD, "/dev/null", O_RDONLY | O_CLOEXEC, 0);
+        if (fd2 >= 0) close(fd2);
+        close(sp[1]);
+        _exit((fd1 >= 0 && fd2 >= 0) ? 0 : 2);
+    }
+    close(sp[1]);
+    int nfd = recv_fd_scm(sp[0]);
+    if (nfd >= 0) {
+        *has_unotif = 1;
+        (void)write(sp[0], "R", 1);
+        for (int round = 0; round < 2; round++) {
+            struct seccomp_notif req;
+            memset(&req, 0, sizeof(req));
+            if (ioctl(nfd, SECCOMP_IOCTL_NOTIF_RECV, &req) != 0) break;
+            int sfd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+            int sent = 0;
+            if (sfd >= 0) {
+                struct seccomp_notif_addfd af;
+                memset(&af, 0, sizeof(af));
+                af.id = req.id;
+                af.srcfd = (uint32_t)sfd;
+                af.newfd_flags = O_CLOEXEC;
+                if (round == 0) {
+                    af.flags = SECCOMP_ADDFD_FLAG_SEND;
+                    if (ioctl(nfd, SECCOMP_IOCTL_NOTIF_ADDFD, &af) >= 0) {
+                        *has_addfd = 1;
+                        *has_addfd_send = 1;
+                        sent = 1;
+                    }
+                } else {
+                    af.flags = 0;
+                    int rfd = ioctl(nfd, SECCOMP_IOCTL_NOTIF_ADDFD, &af);
+                    if (rfd >= 0) {
+                        *has_addfd = 1;
+                        struct seccomp_notif_resp resp;
+                        memset(&resp, 0, sizeof(resp));
+                        resp.id = req.id;
+                        resp.val = rfd;
+                        (void)ioctl(nfd, SECCOMP_IOCTL_NOTIF_SEND, &resp);
+                        sent = 1;
+                    }
+                }
+                close(sfd);
+            }
+            if (!sent) {
+                struct seccomp_notif_resp resp;
+                memset(&resp, 0, sizeof(resp));
+                resp.id = req.id;
+                resp.error = -ENOSYS;
+                (void)ioctl(nfd, SECCOMP_IOCTL_NOTIF_SEND, &resp);
+            }
+        }
+        close(nfd);
+    }
+    close(sp[0]);
+    waitpid(cpid, NULL, 0);
+}
+
+int vroot_probe_kernel(void) {
+    int has_trap = probe_isolated(probe_trap_fn);
+    int has_memfd = probe_isolated(probe_memfd_fn);
+    int has_pidfd_open = probe_isolated(probe_pidfd_open_fn);
+    int has_pidfd_getfd = probe_isolated(probe_pidfd_getfd_fn);
+    int has_statx = probe_isolated(probe_statx_fn);
+    int has_faccessat2 = probe_isolated(probe_faccessat2_fn);
+    int has_unotif = 0, has_addfd = 0, has_addfd_send = 0;
+    probe_user_notif_all(&has_unotif, &has_addfd, &has_addfd_send);
+    printf("{\"trap\":%d,\"memfd\":%d,\"user_notif\":%d,\"pidfd_open\":%d,"
+           "\"pidfd_getfd\":%d,\"addfd\":%d,\"addfd_send\":%d,"
+           "\"statx\":%d,\"faccessat2\":%d}\n",
+           has_trap, has_memfd, has_unotif, has_pidfd_open,
+           has_pidfd_getfd, has_addfd, has_addfd_send,
+           has_statx, has_faccessat2);
+    return 0;
+}

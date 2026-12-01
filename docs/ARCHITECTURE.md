@@ -44,13 +44,13 @@ Cross-process coherence (e.g. `vrun exec` into a running container) uses a `MAP_
 
 Real CRIU needs `CAP_SYS_ADMIN`/`CONFIG_CHECKPOINT_RESTORE`. `vroot` can instead cooperate with itself because it owns the guest's address space:
 
-1. **Freeze:** a control path signals the guest with `VROOT_CKPT_SIG` (63); the handler captures `ucontext` (GPRs, `sp`, `pc`, `pstate`, `TPIDR_EL0`, FP/NEON state) and dumps guest VMAs, open regular/dir/chrdev FDs with their `lseek` offsets, `cwd`, and virtual IDs.
-2. **VMA hygiene:** vroot's own mappings (e.g. the stack arena) can be merged by the kernel with neighbouring guest VMAs; the dumper subtracts vroot-owned intervals so only guest memory is saved.
-3. **Integrity (format v2):** a whole-image reflected CRC-32 (poly `0xEDB88320`) is verified before any table or page is trusted. This catches truncation/corruption; it is *not* authentication against a malicious writer.
-4. **Restore:** a fresh `vroot` maps the VMAs, re-binds the rewriter island bridge pointers to the new process, then self-signals and returns through `rt_sigreturn` with the saved context.
+1. **Freeze:** a control path signals the guest with `VROOT_CKPT_SIG` (63); the handler runs a cooperative quiesce barrier across all live guest threads under `/proc/self/task` (`MT_PREPARE` → `MT_CAPTURE`, distinguishing internal `tgkill` via `SI_TKILL`, aborting cleanly to `RETRY` if any thread is mid-`vroot` C code or spawns concurrently), captures per-thread `ucontext` (GPRs, `sp`, `pc`, `pstate`, `TPIDR_EL0`, FP/NEON `v0..v31`, 8-byte `uc_sigmask`) into up to `64` slots (`MAX_CKPT_THREADS`), and dumps guest VMAs, open regular/dir/chrdev FDs with their `lseek` offsets, `cwd`, and virtual IDs.
+2. **VMA hygiene:** vroot's own mappings (including the stack arena and `g_restore_stacks` in `.bss`) can be merged by the kernel with neighbouring guest VMAs; `vroot_snapshot_host_vmas()` subtracts vroot-owned intervals so only guest memory is saved.
+3. **Integrity (format v3):** a whole-image reflected CRC-32 (poly `0xEDB88320`) covers header, per-thread table, FDs, VMAs, and raw pages before anything is trusted. This catches truncation/corruption; it is *not* authentication against a malicious writer.
+4. **Restore:** a fresh `vroot` validates CRC-32, maps VMAs, re-binds the rewriter island bridge pointers to the new process, spawns sibling slots `1..N-1` on static `g_restore_stacks[slot]` via raw AArch64 `clone(CLONE_THREAD)`, synchronizes on `g_restore_ready_cnt`, and has every thread self-`tgkill(VROOT_CKPT_SIG)` to return through `rt_sigreturn` with its saved registers, `TPIDR_EL0`, NEON state, and masked `uc_sigmask`.
 5. **Resume PC subtlety:** with `SA_RESTART`, the saved `pc` of an interrupted syscall can point at the `svc #0` itself or at its stub; `resolve_dump_pc()` decodes the branch target from both offsets.
 
-**Limits:** single-threaded guests only; no sockets, pipes, or pending kernel timers (a guest blocked in `nanosleep(30s)` resumes immediately).
+**Limits:** supports up to `64` threads per process; no active sockets, pipes, or pending kernel timers (a thread blocked in `nanosleep(30s)` resumes immediately).
 
 ## 4. `--sandbox`: Out-of-Process `SECCOMP_RET_USER_NOTIF` (`src/sandbox.c`)
 
@@ -74,4 +74,4 @@ Two subtle Linux 5.15 Android behaviors shaped this design: (1) `pidfd_open()` r
 
 ## 7. Testing & CI
 
-`python3 test_vroot.py` runs 11 parts (microbench, 8-thread + 500 Hz `SIGALRM` torture, FS/IPC/sigmask+SIGILL hardening, lifecycle, Go/Traefik, vproc, 21-vector sandbox + MT TOCTOU race regression, rewriter ABI canary, Mini-CRIU dual restore, GPU gate, compose stack). CI runs the build, a `pyflakes` gate, and the suite on `ubuntu-24.04-arm`; the GPU part self-skips without `/dev/kgsl-3d0`.
+`python3 test_vroot.py` runs 11 parts (microbench, 8-thread + 500 Hz `SIGALRM` torture, FS/IPC/sigmask+SIGILL hardening, lifecycle + `vroot --probe-kernel` + `vrun doctor`, Go/Traefik, vproc, 21-vector sandbox + MT TOCTOU race regression, rewriter ABI canary, single- & 3-thread Mini-CRIU v3 dual restore, GPU gate, compose stack). CI runs the build, a `pyflakes` gate, and the suite on `ubuntu-24.04-arm`; the GPU part self-skips without `/dev/kgsl-3d0`.

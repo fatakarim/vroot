@@ -66,6 +66,9 @@ static char *find_in_path(const char *cmd, char *buf, size_t bufsz) {
 }
 
 int main(int argc, char **argv) {
+    if (argc >= 2 && strcmp(argv[1], "--probe-kernel") == 0) {
+        return vroot_probe_kernel();
+    }
     const char *hostname = "vroot-android";
     const char *workdir = "/";
     const char *vnet_ip_str = NULL;

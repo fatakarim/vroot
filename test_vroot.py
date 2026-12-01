@@ -570,9 +570,17 @@ def main():
         print(f"  PASS: O_EXCL + ENOENT-parent + vshm + sigmask/dual-SIGILL + FD320-CLOEXEC verified! ({sub_res.stdout.strip()})")
 
         # --- TEST 4: vrun strace, vrun doctor, vrun top, --cores, vrootd --restart & --mem OOM watchdog ---
-        print("\n[5/11] Verifying vrun doctor, vrun strace, vrun top, --cores 0-3, and vrootd watchdog...")
+        print("\n[5/11] Verifying vrun doctor, vroot --probe-kernel, vrun strace, vrun top, --cores 0-3, and vrootd watchdog...")
+        probe = run_cmd([str(VROOT_BIN), "--probe-kernel"])
+        kp = json.loads(probe.stdout.strip())
+        for k_req in ("trap", "memfd", "user_notif", "pidfd_open", "pidfd_getfd", "addfd", "addfd_send", "statx", "faccessat2"):
+            assert k_req in kp, f"Missing probe key {k_req}: {kp}"
+        assert kp["trap"] == 1 and kp["memfd"] == 1 and kp["user_notif"] == 1, f"Unsupported kernel core features: {kp}"
+        assert kp["pidfd_open"] == 1 and kp["pidfd_getfd"] == 1 and kp["addfd"] == 1, f"Unsupported sandbox features: {kp}"
         doc = run_cmd([sys.executable, str(VRUN_PY), "doctor"])
-        print("  vrun doctor:", [ln.strip() for ln in doc.stdout.splitlines() if "Summary:" in ln or "SECCOMP" in ln])
+        assert "Kernel Core/Fast Mode" in doc.stdout and "Kernel --sandbox" in doc.stdout, doc.stdout
+        print("  vroot --probe-kernel:", kp)
+        print("  vrun doctor:", [ln.strip() for ln in doc.stdout.splitlines() if "Summary:" in ln or "SECCOMP" in ln or "Kernel " in ln])
 
         tr = run_cmd([sys.executable, str(VRUN_PY), "strace", "nginx:alpine", "/bin/sh", "-c", "cat /etc/hosts >/dev/null"])
         assert "[vtrace " in tr.stderr and "openat(" in tr.stderr, f"strace missing output: {tr.stderr[:300]}"
@@ -1055,6 +1063,210 @@ void _start(void) {
             for cn in ("vt-ckpt-src", "vt-ckpt-r1", "vt-ckpt-r2"):
                 run_cmd([sys.executable, str(VRUN_PY), "rm", "-f", cn], check=False)
             run_cmd([sys.executable, str(VRUN_PY), "checkpoints", "--rm", "vt-ckpt-img"], check=False)
+
+        # Multi-Thread Mini-CRIU v3: 3 live threads (main + 2 workers), TPIDR_EL0, NEON q20, uc_sigmask, shared atomics
+        mt_ckpt_c = tmp / "mt_ckpt.c"
+        mt_ckpt_c.write_text(r'''
+#include <stdint.h>
+#include <sys/syscall.h>
+#define CLONE_VM      0x00000100
+#define CLONE_FS      0x00000200
+#define CLONE_FILES   0x00000400
+#define CLONE_SIGHAND 0x00000800
+#define CLONE_THREAD  0x00010000
+#define SIG_SETMASK   2
+#define SIGUSR1       10
+#define SIGUSR2       12
+
+struct ts_k { long s; long ns; };
+static volatile int32_t g_ready = 0;
+static volatile int32_t g_stop = 0;
+static volatile uint64_t g_ctr[3] = {0, 0, 0};
+static volatile uint64_t g_tp_ok[3] = {1, 1, 1};
+static volatile uint64_t g_neon_ok[3] = {1, 1, 1};
+static volatile uint64_t g_mask_ok[3] = {1, 1, 1};
+static uint8_t __attribute__((aligned(16))) g_wstack[2][16384];
+
+static inline long s1(long n, long a0) {
+    register long x8 __asm__("x8") = n;
+    register long x0 __asm__("x0") = a0;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8) : "memory");
+    return x0;
+}
+static inline long s3(long n, long a0, long a1, long a2) {
+    register long x8 __asm__("x8") = n;
+    register long x0 __asm__("x0") = a0;
+    register long x1 __asm__("x1") = a1;
+    register long x2 __asm__("x2") = a2;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2) : "memory");
+    return x0;
+}
+static inline long s4(long n, long a0, long a1, long a2, long a3) {
+    register long x8 __asm__("x8") = n;
+    register long x0 __asm__("x0") = a0;
+    register long x1 __asm__("x1") = a1;
+    register long x2 __asm__("x2") = a2;
+    register long x3 __asm__("x3") = a3;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3) : "memory");
+    return x0;
+}
+static void pnum(uint64_t v, char *buf, int *pos) {
+    char tmp[24]; int i = 0;
+    if (v == 0) tmp[i++] = '0';
+    while (v > 0) { tmp[i++] = (char)('0' + (v % 10)); v /= 10; }
+    while (i > 0) buf[(*pos)++] = tmp[--i];
+}
+static void pstr(const char *s, char *buf, int *pos) {
+    while (*s) buf[(*pos)++] = *s++;
+}
+static uint64_t neon_sleep_check(int id, long ns) {
+    uint64_t pin[2]  = { 0xCAFE000000000000ULL + (uint64_t)id, 0xBEEF000000000000ULL + (uint64_t)(id * 17) };
+    uint64_t pout[2] = { 0, 0 };
+    struct ts_k ts = { .s = 0, .ns = ns };
+    __asm__ volatile(
+        "ldr q20, [%[in]]\n"
+        "mov x0, %[ts]\n"
+        "mov x1, #0\n"
+        "mov x8, %[nr]\n"
+        "svc #0\n"
+        "str q20, [%[out]]\n"
+        :
+        : [in] "r"(pin), [out] "r"(pout), [ts] "r"(&ts), [nr] "r"((long)__NR_nanosleep)
+        : "x0", "x1", "x8", "v20", "cc", "memory"
+    );
+    return (pout[0] == pin[0] && pout[1] == pin[1]) ? 1 : 0;
+}
+static void thread_loop(int id, uint64_t exp_tp, uint64_t exp_mask, long step_ns) {
+    __asm__ volatile("msr tpidr_el0, %0" :: "r"(exp_tp));
+    s4(__NR_rt_sigprocmask, SIG_SETMASK, (long)&exp_mask, 0, 8);
+    __atomic_fetch_add(&g_ready, 1, __ATOMIC_ACQ_REL);
+    while (__atomic_load_n(&g_ready, __ATOMIC_ACQUIRE) < 3) {
+        s1(__NR_sched_yield, 0);
+    }
+    while (!__atomic_load_n(&g_stop, __ATOMIC_ACQUIRE)) {
+        if (!neon_sleep_check(id, step_ns)) __atomic_store_n(&g_neon_ok[id], 0, __ATOMIC_RELEASE);
+        uint64_t tp = 0;
+        __asm__ volatile("mrs %0, tpidr_el0" : "=r"(tp));
+        if (tp != exp_tp) __atomic_store_n(&g_tp_ok[id], 0, __ATOMIC_RELEASE);
+        uint64_t kmask = 0;
+        s4(__NR_rt_sigprocmask, SIG_SETMASK, 0, (long)&kmask, 8);
+        if ((kmask & exp_mask) != exp_mask) __atomic_store_n(&g_mask_ok[id], 0, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&g_ctr[id], 1, __ATOMIC_ACQ_REL);
+    }
+}
+static void __attribute__((noreturn)) worker_entry(int id) {
+    uint64_t tp = (id == 1) ? 0x2222000000000002ULL : 0x3333000000000003ULL;
+    uint64_t m  = (id == 1) ? ((1ULL << (SIGUSR1 - 1)) | (1ULL << (SIGUSR2 - 1))) : (1ULL << (SIGUSR2 - 1));
+    thread_loop(id, tp, m, 20000000L);
+    s1(__NR_exit, 0);
+    for (;;) {}
+}
+static long spawn_worker(int id, void *sp_top) {
+    uintptr_t top = (uintptr_t)sp_top - 16;
+    *(volatile uint64_t *)(top + 0) = (uint64_t)(uint32_t)id;
+    *(volatile uint64_t *)(top + 8) = (uint64_t)(uintptr_t)worker_entry;
+    long fl = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD;
+    register long x0 __asm__("x0") = fl;
+    register long x1 __asm__("x1") = (long)top;
+    register long x2 __asm__("x2") = 0;
+    register long x3 __asm__("x3") = 0;
+    register long x4 __asm__("x4") = 0;
+    register long x8 __asm__("x8") = __NR_clone;
+    __asm__ volatile(
+        "svc #0\n cbnz x0, 1f\n ldr w0, [sp, #0]\n ldr x16, [sp, #8]\n br x16\n 1:\n"
+        : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x8) : "cc", "memory"
+    );
+    return x0;
+}
+void _start(void) {
+    spawn_worker(1, &g_wstack[0][16384]);
+    spawn_worker(2, &g_wstack[1][16384]);
+    uint64_t exp_tp = 0x1111000000000001ULL;
+    uint64_t exp_m  = (1ULL << (SIGUSR2 - 1));
+    __asm__ volatile("msr tpidr_el0, %0" :: "r"(exp_tp));
+    s4(__NR_rt_sigprocmask, SIG_SETMASK, (long)&exp_m, 0, 8);
+    __atomic_fetch_add(&g_ready, 1, __ATOMIC_ACQ_REL);
+    while (__atomic_load_n(&g_ready, __ATOMIC_ACQUIRE) < 3) s1(__NR_sched_yield, 0);
+
+    for (int tick = 1; tick <= 60; tick++) {
+        if (!neon_sleep_check(0, 60000000L)) __atomic_store_n(&g_neon_ok[0], 0, __ATOMIC_RELEASE);
+        uint64_t tp = 0; __asm__ volatile("mrs %0, tpidr_el0" : "=r"(tp));
+        if (tp != exp_tp) __atomic_store_n(&g_tp_ok[0], 0, __ATOMIC_RELEASE);
+        uint64_t km = 0; s4(__NR_rt_sigprocmask, SIG_SETMASK, 0, (long)&km, 8);
+        if ((km & exp_m) != exp_m) __atomic_store_n(&g_mask_ok[0], 0, __ATOMIC_RELEASE);
+        uint64_t w1 = __atomic_load_n(&g_ctr[1], __ATOMIC_ACQUIRE);
+        uint64_t w2 = __atomic_load_n(&g_ctr[2], __ATOMIC_ACQUIRE);
+        uint64_t tp_ok = __atomic_load_n(&g_tp_ok[0], __ATOMIC_ACQUIRE) &
+                         __atomic_load_n(&g_tp_ok[1], __ATOMIC_ACQUIRE) &
+                         __atomic_load_n(&g_tp_ok[2], __ATOMIC_ACQUIRE);
+        uint64_t ne_ok = __atomic_load_n(&g_neon_ok[0], __ATOMIC_ACQUIRE) &
+                         __atomic_load_n(&g_neon_ok[1], __ATOMIC_ACQUIRE) &
+                         __atomic_load_n(&g_neon_ok[2], __ATOMIC_ACQUIRE);
+        uint64_t mk_ok = __atomic_load_n(&g_mask_ok[0], __ATOMIC_ACQUIRE) &
+                         __atomic_load_n(&g_mask_ok[1], __ATOMIC_ACQUIRE) &
+                         __atomic_load_n(&g_mask_ok[2], __ATOMIC_ACQUIRE);
+        long pid = s1(__NR_getpid, 0);
+        char line[160]; int p = 0;
+        pstr("MT_TICK=", line, &p); pnum((uint64_t)tick, line, &p);
+        pstr(" W1=", line, &p); pnum(w1, line, &p);
+        pstr(" W2=", line, &p); pnum(w2, line, &p);
+        pstr(" TP=", line, &p); pnum(tp_ok, line, &p);
+        pstr(" NEON=", line, &p); pnum(ne_ok, line, &p);
+        pstr(" MASK=", line, &p); pnum(mk_ok, line, &p);
+        pstr(" PID=", line, &p); pnum((uint64_t)pid, line, &p);
+        line[p++] = '\n';
+        s3(__NR_write, 1, (long)line, p);
+    }
+    __atomic_store_n(&g_stop, 1, __ATOMIC_RELEASE);
+    s1(__NR_exit_group, 0);
+}
+''')
+        mt_ckpt_bin = run_tmp / "mt_ckpt"
+        run_cmd(["clang", "-O2", "-nostdlib", "-static", "-fno-stack-protector", "-ffreestanding", "-mno-outline-atomics",
+                 str(mt_ckpt_c), "-o", str(mt_ckpt_bin)])
+        os.chmod(mt_ckpt_bin, 0o755)
+        for cn in ("vt-mt-src", "vt-mt-r1", "vt-mt-r2"):
+            run_cmd([sys.executable, str(VRUN_PY), "rm", "-f", cn], check=False)
+        run_cmd([sys.executable, str(VRUN_PY), "checkpoints", "--rm", "vt-mt-img"], check=False)
+        try:
+            run_cmd([
+                sys.executable, str(VRUN_PY), "run", "-d", "--name", "vt-mt-src",
+                "-v", f"{run_tmp}:/mtbin", "nginx:alpine", "/mtbin/mt_ckpt"
+            ])
+            snap_w1 = snap_w2 = 0
+            for _ in range(50):
+                src_lgs = run_cmd([sys.executable, str(VRUN_PY), "logs", "vt-mt-src"]).stdout.strip().splitlines()
+                if any("MT_TICK=4 " in ln for ln in src_lgs):
+                    last_ln = src_lgs[-1]
+                    snap_w1 = int(last_ln.split("W1=")[1].split()[0])
+                    snap_w2 = int(last_ln.split("W2=")[1].split()[0])
+                    if snap_w1 > 0 and snap_w2 > 0:
+                        break
+                time.sleep(0.06)
+            assert snap_w1 > 0 and snap_w2 > 0, "MT checkpoint source workers did not start cleanly"
+            mt_ck = run_cmd([sys.executable, str(VRUN_PY), "checkpoint", "vt-mt-src", "vt-mt-img"]).stdout.strip()
+            assert "threads=3" in mt_ck, f"Expected 3 captured threads in checkpoint output, got: {mt_ck}"
+
+            run_cmd([sys.executable, str(VRUN_PY), "restore", "vt-mt-img", "--name", "vt-mt-r1", "-d"])
+            run_cmd([sys.executable, str(VRUN_PY), "restore", "vt-mt-img", "--name", "vt-mt-r2", "-d", "--sandbox"])
+            time.sleep(0.6)
+            for label, cname in (("Zero-SIGSYS", "vt-mt-r1"), ("--sandbox", "vt-mt-r2")):
+                rlgs = run_cmd([sys.executable, str(VRUN_PY), "logs", cname]).stdout.strip().splitlines()
+                assert len(rlgs) >= 2, f"{label} MT restore produced too few ticks: {rlgs}"
+                first_t = int(rlgs[0].split("MT_TICK=")[1].split()[0])
+                last_r = rlgs[-1]
+                w1_end = int(last_r.split("W1=")[1].split()[0])
+                w2_end = int(last_r.split("W2=")[1].split()[0])
+                w1_beg = int(rlgs[0].split("W1=")[1].split()[0])
+                w2_beg = int(rlgs[0].split("W2=")[1].split()[0])
+                assert first_t > 1, f"{label} MT restore started from tick 1 instead of resuming: {rlgs[0]}"
+                assert w1_end > w1_beg and w2_end > w2_beg, f"{label} restored workers stopped advancing: {rlgs}"
+                assert "TP=1 NEON=1 MASK=1 PID=1" in last_r, f"{label} lost TPIDR_EL0/NEON/sigmask/PID1: {last_r}"
+            print(f"  PASS: MT Mini-CRIU v3 ({mt_ck.splitlines()[-1]}) — 3 live threads dual-resurrected with TPIDR_EL0, NEON q20, sigmask & worker progress!")
+        finally:
+            for cn in ("vt-mt-src", "vt-mt-r1", "vt-mt-r2"):
+                run_cmd([sys.executable, str(VRUN_PY), "rm", "-f", cn], check=False)
+            run_cmd([sys.executable, str(VRUN_PY), "checkpoints", "--rm", "vt-mt-img"], check=False)
 
         # --- TEST 10: Bare-Metal Adreno GPU (--gpu) Sandbox Gate + Turnip Vulkan 1.3 Compute ---
         print("\n[11/11] Verifying --gpu Sandbox Gate & Adreno Turnip Vulkan 1.3 Compute (vgpud)...")

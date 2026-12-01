@@ -11,7 +11,7 @@ For deep implementation notes (ABI constraints, trampoline islands, Mini-CRIU `v
 | `src/vroot.h` | Shared data structures, freestanding string/mem helpers (no libc calls inside `SIGSYS` / rewritten dispatch!), ARM64 spinlocks |
 | `src/trampoline.S` | ARM64 `real_svc6` raw syscall bridge (`real_svc_start..real_svc_end`), `jump_to_guest`, 32B near-island stub template & 64KB lock-free stack-pool bridge |
 | `src/rewriter.c` | Experimental ARM64 `svc #0` binary rewriter, `±128 MB` near islands, `MOVZ X8` elision, `mmap`/`mprotect` hooks |
-| `src/checkpoint.c` | Experimental rootless Mini-CRIU v2 (`VROOT_CKPT_SIG`, whole-image CRC-32, VMA interval subtraction, island re-binding & `rt_sigreturn` resurrection) |
+| `src/checkpoint.c` | Experimental rootless Mini-CRIU v3 (multi-thread `/proc/self/task` quiesce, whole-image CRC-32, `VROOT_CKPT_SIG`, VMA subtraction, island re-binding & `clone` + `rt_sigreturn` resurrection) |
 | `src/overlayfs.c` | Path translation, Copy-on-Write copy-up, `.wh.*` whiteouts, opaque dirs, merged `getdents64`, `MAP_SHARED` coherence page & 64-slot path cache |
 | `src/vproc.c` | Virtual `/proc` PID namespace (`getdents64` filtering, `/proc/<host_pid>` hiding, `memfd_create` `/proc/<pid>/stat` & `status` synthesis) |
 | `src/sandbox.c` | Out-of-process `SECCOMP_RET_USER_NOTIF` + `ADDFD` / `pidfd_getfd` security supervisor (`--sandbox`, `--no-net`, `--gpu` gate, 42 kernel hard-denied syscalls, TOCTOU-closed) |
@@ -46,7 +46,7 @@ For deep implementation notes (ABI constraints, trampoline islands, Mini-CRIU `v
 - [ ] **Multi-device testing**: Run `vrun bench --markdown` on Android 12–16 (Snapdragon / MediaTek / Exynos / Tensor) or ARM64 Linux SBCs/servers and submit a Device Compatibility Report.
 - [ ] **GHCR / Private Registry Auth**: Extend `get_token()` in `vrun.py` to parse `WWW-Authenticate` Bearer headers dynamically for `ghcr.io`, `quay.io`, and custom registries.
 - [ ] **Extended Dockerfile Builder**: Add `ARG`, `USER`, `HEALTHCHECK`, and layer caching in `cmd_build()` (`vrun.py`).
-- [ ] **Multi-Thread Mini-CRIU Checkpoint (`src/checkpoint.c`)**: Quiesce sibling threads under `/proc/self/task`, capture & restore per-thread GPR/NEON/`TPIDR_EL0`/`uc->uc_sigmask` state cleanly.
+- [x] **Multi-Thread Mini-CRIU Checkpoint (`src/checkpoint.c`)**: Quiesce sibling threads under `/proc/self/task`, capture & restore per-thread GPR/NEON/`TPIDR_EL0`/`uc->uc_sigmask` state cleanly (shipped in Mini-CRIU v3, up to 64 threads).
 - [ ] **Syscall & Binary-Rewriter Fuzzer**: Fuzz `--sandbox` path canonicalization edge cases and `src/rewriter.c` instruction-boundary scanning.
 - [ ] **Sandboxed TCP Loopback Filtering**: Add optional localhost port allowlist in `src/sandbox.c` `connect()` handler for finer network control without full `--no-net`.
 
