@@ -220,34 +220,42 @@ static int dup_guest_fd(int nfd, uint64_t id, pid_t rpid, int gfd, int allow_at_
     return sfd;
 }
 
+static int g_has_addfd_send = 1;
+
 static void inject_open_fd(int nfd, uint64_t id, int sfd, int flags,
                            struct seccomp_notif_resp *resp, int *already_sent) {
     struct seccomp_notif_addfd af;
     memset(&af, 0, sizeof(af));
     af.id = id;
-    af.flags = SECCOMP_ADDFD_FLAG_SEND;
     af.srcfd = (uint32_t)sfd;
     af.newfd_flags = (flags & O_CLOEXEC) ? O_CLOEXEC : 0;
-    int added = ioctl(nfd, SECCOMP_IOCTL_NOTIF_ADDFD, &af);
-    if (added >= 0) {
-        close(sfd);
-        *already_sent = 1;
-        return;
-    }
-    if (errno == EINVAL) {
-        // Fallback for kernels without SECCOMP_ADDFD_FLAG_SEND
-        af.flags = 0;
-        added = ioctl(nfd, SECCOMP_IOCTL_NOTIF_ADDFD, &af);
-        close(sfd);
+
+    if (__atomic_load_n(&g_has_addfd_send, __ATOMIC_RELAXED)) {
+        af.flags = SECCOMP_ADDFD_FLAG_SEND;
+        int added = ioctl(nfd, SECCOMP_IOCTL_NOTIF_ADDFD, &af);
         if (added >= 0) {
-            resp->val = added;
-            resp->error = 0;
-        } else {
-            resp->error = -errno;
+            close(sfd);
+            *already_sent = 1;
+            return;
         }
-    } else {
         int e = errno;
-        close(sfd);
+        if (e != EINVAL) {
+            close(sfd);
+            resp->error = -e;
+            return;
+        }
+        // Kernel 5.9–5.13 supports ADDFD without SECCOMP_ADDFD_FLAG_SEND: cache once and use 2-step!
+        __atomic_store_n(&g_has_addfd_send, 0, __ATOMIC_RELAXED);
+    }
+
+    af.flags = 0;
+    int added = ioctl(nfd, SECCOMP_IOCTL_NOTIF_ADDFD, &af);
+    int e = errno;
+    close(sfd);
+    if (added >= 0) {
+        resp->val = added;
+        resp->error = 0;
+    } else {
         resp->error = -e;
     }
 }
@@ -1183,7 +1191,11 @@ int enter_sandbox_supervisor(int no_net) {
         }
         int nfd = install_sandbox_unotif_filter(no_net);
         if (nfd < 0) {
-            perror("SECCOMP_FILTER_FLAG_NEW_LISTENER");
+            int e = errno;
+            fprintf(stderr,
+                    "[vroot --sandbox] Host kernel does not support SECCOMP_FILTER_FLAG_NEW_LISTENER (%s).\n"
+                    "[vroot --sandbox] --sandbox requires Linux 5.9+ (USER_NOTIF+ADDFD); run 'vrun doctor' or omit --sandbox for Fast Mode.\n",
+                    strerror(e));
             _exit(125);
         }
         if (send_fd_scm(sp[1], nfd) != 0) {

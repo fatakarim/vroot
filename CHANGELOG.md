@@ -4,6 +4,15 @@ All notable changes to `vroot` / `vrun` are documented in this file.
 
 ## [Unreleased]
 
+## [3.2.0-rc2] - 2026-12-02 (Release Candidate — Universal ARM64)
+### Added
+- **Universal Linux ARM64 `-static-pie` (musl, 64 KiB ELF aligned)**: Release workflow now builds `vroot` as a `DYN` `-static-pie` musl binary with zero `PT_INTERP` and `-Wl,-z,max-page-size=65536` (running across Debian/Ubuntu/Alpine/RPi OS/Oracle/Asahi on 4K/16K/64K kernels with no `0x400000` guest collision and fewer host VMAs for Mini-CRIU restore).
+- **Broader Android Compatibility (NDK API 26 / Android 8.0+ & 16 KiB ELF Alignment)**: Lowered Android release target to `aarch64-linux-android26-clang` with `-Wl,-z,max-page-size=16384` (and `Makefile` default `LDFLAGS`), backed by automated CI hard-gates verifying every `LOAD` segment alignment (`>= 0x4000` Android, `>= 0x10000` Linux) and zero post-API-26 Bionic symbol leaks (`llvm-nm -u`).
+- **Best-Effort Vulkan 1.1 & Vendor Loader Fallback (`src/vgpud.c`)**: Lowered Vulkan instance `apiVersion` to `1.1` (matching SPIR-V 1.0 compute shaders) with automatic fallback from Termux Turnip to system `/system/lib64/libvulkan.so` / `libvulkan.so.1` while dynamically querying DMA-BUF extensions so non-Adreno GPUs degrade cleanly without `VK_ERROR_EXTENSION_NOT_PRESENT`.
+
+### Fixed
+- **`--sandbox` 2-Step `ADDFD` Fallback & Older-Kernel Diagnostics (`src/sandbox.c`)**: Preserved `errno` before `close(sfd)` in `inject_open_fd()`, atomically cached `g_has_addfd_send` so Linux 5.9–5.13 kernels avoid repeated `EINVAL` probes on every `openat`, and printed an actionable message when kernels `< 5.9` lack `SECCOMP_FILTER_FLAG_NEW_LISTENER`.
+
 ## [3.2.0-rc1] - 2026-12-02 (Release Candidate)
 ### Added
 - **Mini-CRIU v5 — `TCP_LISTEN`, `epoll` & `eventfd` Replay (`src/checkpoint.c`, `VROOT_CKPT_VERSION=5`)**:

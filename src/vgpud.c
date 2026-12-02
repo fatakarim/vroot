@@ -851,14 +851,11 @@ static int run_3buf_shared_fd(const uint32_t *spv, size_t spv_words,
     return rc;
 }
 
-static int init_vulkan_adreno(void) {
-    setenv("VK_ICD_FILENAMES", "/data/data/com.termux/files/usr/share/vulkan/icd.d/freedreno_icd.aarch64.json", 0);
-    setenv("TU_DEBUG", "noconform", 0);
-    void *lib = dlopen("/data/data/com.termux/files/usr/lib/libvulkan.so", RTLD_NOW);
-    if (!lib) lib = dlopen("libvulkan.so", RTLD_NOW);
-    if (!lib) { fprintf(stderr, "vgpud: cannot dlopen libvulkan.so: %s\n", dlerror()); return -1; }
+static int try_open_vk_loader(const char *lib_path, void **lib_out) {
+    void *lib = dlopen(lib_path, RTLD_NOW);
+    if (!lib) return -1;
 
-#define LOAD_VK(fn) do { *(void **)(&vk.fn) = dlsym(lib, "vk" #fn); if (!vk.fn) { fprintf(stderr, "missing vk%s\n", #fn); return -1; } } while (0)
+#define LOAD_VK(fn) do { *(void **)(&vk.fn) = dlsym(lib, "vk" #fn); if (!vk.fn) { dlclose(lib); return -1; } } while (0)
     LOAD_VK(CreateInstance); LOAD_VK(DestroyInstance); LOAD_VK(EnumeratePhysicalDevices);
     LOAD_VK(EnumerateDeviceExtensionProperties);
     LOAD_VK(GetPhysicalDeviceProperties); LOAD_VK(GetPhysicalDeviceQueueFamilyProperties);
@@ -881,17 +878,51 @@ static int init_vulkan_adreno(void) {
     LOAD_VK(QueueSubmit); LOAD_VK(CreateFence); LOAD_VK(DestroyFence); LOAD_VK(WaitForFences);
 #undef LOAD_VK
 
-    VkApplicationInfo app = { .sType = 0, .pApplicationName = "vroot-vgpud", .apiVersion = (1U << 22) | (3U << 12) };
+    // Target Vulkan 1.1 so both Mesa Turnip (1.3) and vendor Mali/Xclipse/PowerVR drivers (1.1+) work cleanly!
+    VkApplicationInfo app = { .sType = 0, .pApplicationName = "vroot-vgpud", .apiVersion = (1U << 22) | (1U << 12) };
     VkInstanceCreateInfo ici = { .sType = 1, .pApplicationInfo = &app };
-    if (vk.CreateInstance(&ici, NULL, &g_inst) != 0) return -1;
+    if (vk.CreateInstance(&ici, NULL, &g_inst) != 0) {
+        dlclose(lib);
+        return -1;
+    }
 
     uint32_t cnt = 0;
     vk.EnumeratePhysicalDevices(g_inst, &cnt, NULL);
-    if (cnt == 0) return -1;
+    if (cnt == 0) {
+        vk.DestroyInstance(g_inst, NULL);
+        g_inst = NULL;
+        dlclose(lib);
+        return -1;
+    }
     VkPhysicalDevice devs[8];
     if (cnt > 8) cnt = 8;
     vk.EnumeratePhysicalDevices(g_inst, &cnt, devs);
     g_phys = devs[0];
+    *lib_out = lib;
+    return 0;
+}
+
+static int init_vulkan_adreno(void) {
+    const char *turnip_icd = "/data/data/com.termux/files/usr/share/vulkan/icd.d/freedreno_icd.aarch64.json";
+    if (access("/dev/kgsl-3d0", R_OK | W_OK) == 0 && access(turnip_icd, R_OK) == 0) {
+        setenv("VK_ICD_FILENAMES", turnip_icd, 0);
+        setenv("TU_DEBUG", "noconform", 0);
+    }
+
+    static const char *const loaders[] = {
+        "/data/data/com.termux/files/usr/lib/libvulkan.so",
+        "/system/lib64/libvulkan.so",
+        "libvulkan.so.1",
+        "libvulkan.so",
+    };
+    void *lib = NULL;
+    for (size_t i = 0; i < sizeof(loaders) / sizeof(loaders[0]); i++) {
+        if (try_open_vk_loader(loaders[i], &lib) == 0) break;
+    }
+    if (!lib) {
+        fprintf(stderr, "vgpud: no usable Vulkan 1.1+ GPU loader/device found\n");
+        return -1;
+    }
 
     uint8_t pbuf[1024];
     memset(pbuf, 0, sizeof(pbuf));

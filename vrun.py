@@ -1523,7 +1523,7 @@ def cmd_strace(args):
 def cmd_doctor():
     """Run comprehensive self-diagnostics on host kernel, vroot binary, OverlayFS, vrootd, GPU, RAM, and disk."""
     import platform
-    print("=== vrun doctor (vroot v3.2.0-rc1 diagnostics) ===")
+    print("=== vrun doctor (vroot v3.2.0-rc2 diagnostics) ===")
     ok_cnt = 0
     warn_cnt = 0
 
@@ -3059,7 +3059,7 @@ def main():
     if args.version:
         if VROOT_BIN.exists():
             os.execv(str(VROOT_BIN), [str(VROOT_BIN), "--version"])
-        print("vrun 3.2.0-rc1")
+        print("vrun 3.2.0-rc2")
         return
     if not args.action:
         p.print_help()

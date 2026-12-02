@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag for dry-run verification (e.g. v3.1.0-rc1)'
+        description: 'Release tag for dry-run verification (e.g. v3.2.0-rc2)'
         required: true
 
 permissions:
@@ -15,29 +15,62 @@ permissions:
 
 jobs:
   build-linux-aarch64:
-    name: Build & verify Linux ARM64 (glibc)
+    name: Build & verify Universal Linux ARM64 (-static-pie 64K)
     runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install toolchain
+      - name: Install host toolchain for fuzz & lint
         run: |
           sudo apt-get update
           sudo apt-get install -y clang make file binutils python3 python3-pip
 
-      - name: Build, fuzz & lint
+      - name: Build vgpud (64K aligned), run 50k cBPF fuzz & Python lint
         run: |
-          make clean && make
+          make clean
+          make LDFLAGS="-Wl,-z,max-page-size=65536" vgpud
           make fuzz
-          ./vroot --version
-          ./vroot --probe-kernel
-          file vroot vgpud
-          readelf -l vroot | grep -E 'Requesting program interpreter'
           python3 -m pip install --quiet --break-system-packages pyflakes
           python3 -m pyflakes $(git ls-files '*.py')
           python3 -m py_compile $(git ls-files '*.py')
 
-      - name: Package linux-aarch64 tarball & smoke test
+      - name: Build universal -static-pie musl vroot (64K ELF aligned, zero glibc dependency)
+        run: |
+          docker run --rm -v "${PWD}:/work" -w /work alpine:3.21 sh -c '
+            set -e
+            apk add --no-cache gcc musl-dev linux-headers
+            gcc -O2 -fno-stack-protector -ffixed-x28 -Wall -Wextra -Isrc \
+                -fPIE -static-pie -Wl,-z,max-page-size=65536 \
+                src/main.c src/vkernel.c src/overlayfs.c src/vproc.c src/vmeta.c \
+                src/vseccomp.c src/sandbox.c src/rewriter.c src/checkpoint.c \
+                src/elf_loader.c src/trampoline.S -o vroot
+          '
+          chmod +x vroot
+
+      - name: Hard-gate verify -static-pie DYN, zero PT_INTERP & 64K LOAD alignment
+        run: |
+          file vroot vgpud
+          file vroot | grep -qi 'ARM aarch64'
+          readelf -h vroot | grep -qE 'Type:[[:space:]]+DYN'
+          if readelf -l vroot | grep -q 'INTERP'; then
+            echo "ERROR: Linux release vroot unexpectedly has PT_INTERP (not static-pie)!" >&2
+            exit 1
+          fi
+          python3 -c '
+          import subprocess, sys
+          for path, min_align in [("vroot", 0x10000), ("vgpud", 0x10000)]:
+              out = subprocess.check_output(["readelf", "-W", "-l", path], text=True)
+              loads = [ln for ln in out.splitlines() if ln.strip().startswith("LOAD")]
+              assert loads, f"No LOAD segments in {path}"
+              for ln in loads:
+                  align = int(ln.split()[-1], 16)
+                  assert align >= min_align, f"{path} LOAD align {hex(align)} < {hex(min_align)}: {ln}"
+              print(f"OK {path}: {len(loads)} LOAD segments all >= {hex(min_align)}")
+          '
+          ./vroot --version
+          ./vroot --probe-kernel
+
+      - name: Package linux-aarch64 tarball & live smoke test
         env:
           REL_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
@@ -47,15 +80,14 @@ jobs:
           mkdir -p "staging/vroot-${REL_TAG}/docs"
           cp docs/*.md "staging/vroot-${REL_TAG}/docs/"
           chmod +x "staging/vroot-${REL_TAG}/vroot" "staging/vroot-${REL_TAG}/vgpud" \
-                   "staging/vroot-${REL_TAG}/vrun.py" "staging/vroot-${REL_TAG}/vrootd.py" \
-                   "staging/vroot-${REL_TAG}/vcompose.py" "staging/vroot-${REL_TAG}/vswarm.py" \
-                   "staging/vroot-${REL_TAG}/vrun_ui.py" "staging/vroot-${REL_TAG}/vbench.py" \
-                   "staging/vroot-${REL_TAG}/install.sh"
+                   "staging/vroot-${REL_TAG}/"*.py "staging/vroot-${REL_TAG}/install.sh"
           tar -C staging -czf "dist/vroot-${REL_TAG}-linux-aarch64.tar.gz" "vroot-${REL_TAG}"
           mkdir -p smoke
           tar -C smoke -xzf "dist/vroot-${REL_TAG}-linux-aarch64.tar.gz"
           "smoke/vroot-${REL_TAG}/vroot" --version
           python3 "smoke/vroot-${REL_TAG}/vrun.py" --version
+          python3 "smoke/vroot-${REL_TAG}/vrun.py" pull alpine:latest
+          python3 "smoke/vroot-${REL_TAG}/vrun.py" run --sandbox alpine:latest /bin/sh -c 'echo STATIC_PIE_SANDBOX_OK uid=$(id -u) pid=$$' | grep -q 'STATIC_PIE_SANDBOX_OK uid=0 pid=1'
 
       - uses: actions/upload-artifact@v4
         with:
@@ -63,28 +95,54 @@ jobs:
           path: dist/vroot-*-linux-aarch64.tar.gz
 
   build-android-termux:
-    name: Build & verify Android/Termux ARM64 (Bionic NDK)
+    name: Build & verify Android/Termux ARM64 (Bionic NDK API 26, 16K aligned)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Cross-compile for Android ARM64 (Bionic API 29)
+      - name: Cross-compile for Android ARM64 (Bionic API 26 + 16K ELF alignment)
         run: |
           NDK_DIR="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}}"
           if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
             NDK_DIR="$(ls -d /usr/local/lib/android/sdk/ndk/* 2>/dev/null | sort -V | tail -n 1)"
           fi
           echo "Using Android NDK: $NDK_DIR"
-          CC_ANDROID="${NDK_DIR}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang"
+          NDK_BIN="${NDK_DIR}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          CC_ANDROID="${NDK_BIN}/aarch64-linux-android26-clang"
+          LLVM_NM="${NDK_BIN}/llvm-nm"
           test -x "$CC_ANDROID"
           make clean
-          make CC="$CC_ANDROID" vroot vgpud
+          make CC="$CC_ANDROID" LDFLAGS="-Wl,-z,max-page-size=16384" vroot vgpud
           file vroot vgpud
           file vroot | grep -qi 'ARM aarch64'
           file vgpud | grep -qi 'ARM aarch64'
           readelf -l vroot | grep -q '/system/bin/linker64'
           readelf -l vgpud | grep -q '/system/bin/linker64'
-          echo "Verified Android Bionic aarch64 ELF binaries!"
+
+          # Hard-gate 1: verify EVERY LOAD segment of BOTH vroot & vgpud has Align >= 0x4000 (16 KiB pages!)
+          python3 -c '
+          import subprocess
+          for path in ("vroot", "vgpud"):
+              out = subprocess.check_output(["readelf", "-W", "-l", path], text=True)
+              loads = [ln for ln in out.splitlines() if ln.strip().startswith("LOAD")]
+              assert loads, f"No LOAD segments in {path}"
+              for ln in loads:
+                  align = int(ln.split()[-1], 16)
+                  assert align >= 0x4000, f"{path} LOAD align {hex(align)} < 0x4000: {ln}"
+              print(f"OK {path}: {len(loads)} LOAD segments all >= 0x4000 (16K ready)")
+          '
+
+          # Hard-gate 2: verify zero post-API-26 Bionic symbols leaked into undefined imports!
+          for bin in vroot vgpud; do
+            SYMS="$("$LLVM_NM" -u "$bin" | awk '{print $NF}' | sed 's/@.*//')"
+            for forbidden in getrandom memfd_create pidfd_open pidfd_getfd statx close_range copy_file_range faccessat2 fchmodat2; do
+              if echo "$SYMS" | grep -qx "$forbidden"; then
+                echo "ERROR: $bin imports post-API-26 symbol '$forbidden'!" >&2
+                exit 1
+              fi
+            done
+            echo "OK $bin: API 26 symbol audit passed ($(echo "$SYMS" | wc -l) undefined imports)"
+          done
 
       - name: Package android-termux tarball & Termux .deb
         env:
@@ -112,7 +170,6 @@ jobs:
           cp vroot vgpud vrun.py vrootd.py vcompose.py vswarm.py vrun_ui.py vbench.py \
              README.md LICENSE SECURITY.md CHANGELOG.md "${TERMUX_PREFIX}/lib/vroot/"
           cp docs/*.md "${TERMUX_PREFIX}/lib/vroot/docs/"
-          # Rewrite Python shebangs to Termux prefix so CLI works even without termux-exec
           for pyf in "${TERMUX_PREFIX}/lib/vroot/"*.py; do
             sed -i '1s|^#!/usr/bin/env python3$|#!/data/data/com.termux/files/usr/bin/env python3|' "$pyf"
             chmod 0755 "$pyf"
@@ -130,8 +187,8 @@ jobs:
           Homepage: https://github.com/fatakarim/vroot
           Description: Rootless ARM64 Linux OCI container engine for Android/Termux
            Run real ARM64 Linux Docker/OCI images natively without root, PRoot, or QEMU
-           using Zero-SIGSYS ARM64 binary rewriting, True OverlayFS, vmeta v2, Mini-CRIU v4,
-           and an out-of-process SECCOMP_RET_USER_NOTIF --sandbox supervisor.
+           using Zero-SIGSYS ARM64 binary rewriting, True OverlayFS, vmeta v2, Mini-CRIU v5,
+           vrun wake Scale-to-Zero, and an out-of-process SECCOMP_RET_USER_NOTIF --sandbox.
           EOF
           dpkg-deb --root-owner-group --build "${PKG_ROOT}" "dist/vroot-${REL_TAG}-termux-aarch64.deb"
           dpkg-deb -I "dist/vroot-${REL_TAG}-termux-aarch64.deb"

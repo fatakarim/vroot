@@ -3,14 +3,14 @@
 [![CI](https://github.com/fatakarim/vroot/actions/workflows/ci.yml/badge.svg)](https://github.com/fatakarim/vroot/actions/workflows/ci.yml)
 ![Arch](https://img.shields.io/badge/arch-ARM64%20(aarch64)-blue)
 ![License](https://img.shields.io/badge/license-MPL--2.0-green)
-![Release](https://img.shields.io/badge/release-v3.2.0--rc1-blue)
+![Release](https://img.shields.io/badge/release-v3.2.0--rc2-blue)
 
 > **Run ARM64 Linux OCI containers (`debian`, `ubuntu`, `postgres`, `redis`, `nginx`, `node`, `traefik`) without root, Linux user/mount namespaces, PRoot (`ptrace`), QEMU, or external Python `pip` dependencies.**
 
 `vroot` is a ~9k LOC C + ARM64 assembly userspace ELF loader and virtual kernel paired with a zero-dependency Python OCI runner (`vrun`). Optional companion tools (`vrootd`, `vcompose`, `vswarm`, `vrun_ui`) live alongside the core runtime for Docker-compatible workflows.
 
 - **Stable Core**: In-process ARM64 ELF loader (dynamic `4 KiB` / `16 KiB` / `64 KiB` page-size support incl. shared-page 16K `PT_LOAD` merging and overflow/malformed ELF hardening), `SECCOMP_RET_TRAP` virtual kernel (`--no-rewrite`), Userspace OverlayFS + zero-SQLite dynamic auto-growing persistent virtual ownership/mode store (`vmeta v2` in `upper/.vroot_meta`, up to `65,536` slots), userspace cBPF VM for guest `seccomp()` + `PR_SET_NO_NEW_PRIVS` + virtualized `rt_sigaction(SIGSYS)` / `SECCOMP_RET_TRAP` delivery (`vseccomp`, verified against 50,000 fuzzed cBPF programs), virtual `/proc` PID 1 namespace (`vproc`), SysV `vshm`, VNET, SHA-256 verified OCI layer pulls, and best-effort out-of-process `SECCOMP_RET_USER_NOTIF` hardening (`--sandbox` / `--no-net` with 42 kernel hard-denied syscalls and supervisor-executed path/Unix handling).
-- **Advanced Features (`v3.2.0-rc1` Release Candidate)**:
+- **Advanced Features (`v3.2.0-rc2` Release Candidate)**:
   1. **ARM64 `svc #0` Binary Rewriting (`src/rewriter.c`, opt-out via `--no-rewrite`)**: Rewrites guest `svc #0` instructions at load time into PC-relative branches (`b stub_i`) to bypass the `~13–25 µs` kernel `SECCOMP_RET_TRAP` → `SIGSYS` round-trip.
   2. **Rootless Live Checkpoint, Incremental Delta, Scale-to-Zero & Live Migration (`Mini-CRIU v5` in `src/checkpoint.c`, `vrun warm`, `vrun wake`, `vrun checkpoint --parent`, `vrun migrate`)**: Cooperative multi-thread quiesce (`VROOT_CKPT_SIG` + `/proc/self/task` barrier, up to 64 threads) and `rt_sigreturn`-based restore of per-thread ARM64 GPRs, NEON `v0..v31`, `TPIDR_EL0` TLS, `uc->uc_sigmask`, guest VMAs, open regular/dir/chrdev FDs with `lseek()` offsets, **anonymous pipes with in-flight `FIONREAD`/`tee(2)` preservation**, **listening/bound sockets (`TCP_LISTEN`/UDP/`AF_UNIX`), `epoll` (`/proc/self/fdinfo` replay), and `eventfd`**, plus **page-hash incremental delta checkpoints (`--parent`, up to 99.9% smaller)** for time-travel branching, **`vrun wake` serverless scale-to-zero holding proxy (`0 B` RAM idle → `~160–200 ms` `--sandbox` wake → HTTP 200)**, sub-100 ms `vrun warm` clones, and atomic-rollback live HTTP migration without root or `CONFIG_CHECKPOINT_RESTORE`.
   3. **Opt-In Bare-Metal Adreno GPU Passthrough & Zero-Copy `DMA-BUF` Turnip Vulkan 1.3 Compute (`--gpu` + `src/vgpud.c`)**: Blocks `/dev/kgsl-3d0` by default (`-EACCES`), enables opt-in KGSL access under `--gpu`, and provides a standalone Turnip Vulkan 1.3 compute RPC bridge (`/run/vgpu.sock`) supporting **true zero-copy kernel `DMA-BUF`** (`VK_EXT_external_memory_dma_buf` + `/dev/dma_heap/system` via `SCM_RIGHTS`, up to `4.04 GFLOP/s` `SGEMM+ReLU 512×512` on Adreno 610) with automatic `memfd` fallback.
@@ -26,11 +26,11 @@
 
 ## Quickstart (ARM64 Android Termux or Linux)
 
-### Option A: Prebuilt Release (`v3.2.0-rc1`, Verified with `SHA256SUMS`)
+### Option A: Prebuilt Release (`v3.2.0-rc2`, Verified with `SHA256SUMS`)
 
-**Android / Termux ARM64 (`.deb`, Bionic NDK API 29+):**
+**Android / Termux ARM64 (`.deb`, Bionic NDK API 26 / Android 8.0+, 16 KiB aligned):**
 ```bash
-TAG="v3.2.0-rc1"
+TAG="v3.2.0-rc2"
 BASE="https://github.com/fatakarim/vroot/releases/download/${TAG}"
 curl -fsSLO "${BASE}/vroot-${TAG}-termux-aarch64.deb"
 curl -fsSLO "${BASE}/SHA256SUMS"
@@ -39,9 +39,9 @@ pkg install -y python && dpkg -i "vroot-${TAG}-termux-aarch64.deb"
 vrun --version && vrun doctor
 ```
 
-**Linux ARM64 (glibc `.tar.gz` — Ubuntu, Debian, Raspberry Pi):**
+**Universal Linux ARM64 (`-static-pie` musl `.tar.gz`, 64 KiB aligned — Ubuntu, Debian, Alpine, Raspberry Pi, Asahi, Graviton):**
 ```bash
-TAG="v3.2.0-rc1"
+TAG="v3.2.0-rc2"
 BASE="https://github.com/fatakarim/vroot/releases/download/${TAG}"
 curl -fsSLO "${BASE}/vroot-${TAG}-linux-aarch64.tar.gz"
 curl -fsSLO "${BASE}/SHA256SUMS"
@@ -60,7 +60,7 @@ vrun exec web ps -o pid,ppid,comm                                      # Virtual
 vrun bench --markdown                                                  # Reproduce Native vs vroot benchmark locally
 ```
 
-### Advanced Workflows (`v3.2.0-rc1`)
+### Advanced Workflows (`v3.2.0-rc2`)
 
 ```bash
 # Zero-SIGSYS binary rewriting (omit --no-rewrite)
