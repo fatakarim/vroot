@@ -877,12 +877,19 @@ __asm__(".global _start\n_start:\n  mov x0, sp\n  bl _start_c\n");
             buf[crc_off:crc_off + 4] = struct.pack("<I", c)
             return bytes(buf)
 
-        # Header size: magic(8)+ver(4)+thr(4)+vma(4)+isl(4)+fd(4)+pipe(4)+6*id(24)+exe(1024)+cwd(1024)+host(65)+pad(3)+crc(4)+pad(4) = 2176, crc at 2172
+        # Header v5 size: magic(8)+8*u32(32)+6*id(24)+exe(1024)+cwd(1024)+host(65)+pad1(3)+crc(4) = 2184, crc at 2180
         bad_ckpts = [b"", b"VRCKPT01" + b"\x00" * 16]
-        for ver, thr, vma, fd_c, pip_c in [(99, 1, 0, 0, 0), (4, 0, 0, 0, 0), (4, 999, 0, 0, 0), (4, 1, 0, 0, 999)]:
-            hb = bytearray(2176)
-            struct.pack_into("<QIIIIII", hb, 0, 0x3154504B435256, ver, thr, vma, 0, fd_c, pip_c)
-            bad_ckpts.append(_stamp_ckpt_crc(hb, 2172))
+        for ver, thr, vma, fd_c, pip_c, sck_c, ep_c in [
+            (99, 1, 0, 0, 0, 0, 0),
+            (5, 0, 0, 0, 0, 0, 0),
+            (5, 999, 0, 0, 0, 0, 0),
+            (5, 1, 0, 0, 999, 0, 0),
+            (5, 1, 0, 0, 0, 999, 0),
+            (5, 1, 0, 0, 0, 0, 999),
+        ]:
+            hb = bytearray(2184)
+            struct.pack_into("<Q8I", hb, 0, 0x3154504B435256, ver, thr, vma, 0, fd_c, pip_c, sck_c, ep_c)
+            bad_ckpts.append(_stamp_ckpt_crc(hb, 2180))
         for idx, cbuf in enumerate(bad_ckpts):
             cp = tmp / f"bad_ckpt_{idx}.img"
             cp.write_bytes(cbuf)
@@ -895,7 +902,7 @@ __asm__(".global _start\n_start:\n  mov x0, sp\n  bl _start_c\n");
         print("\n[5/11] Verifying vroot --version, vrun doctor, vroot --probe-kernel, vrun strace, vrun top, --cores 0-3, and vrootd watchdog...")
         ver_r = run_cmd([str(VROOT_BIN), "--version"]).stdout.strip()
         vrun_ver = run_cmd([sys.executable, str(VRUN_PY), "--version"]).stdout.strip()
-        assert "vroot " in ver_r and "ckpt=v4" in ver_r and "vmeta=v2" in ver_r and ver_r == vrun_ver, (ver_r, vrun_ver)
+        assert "vroot " in ver_r and "ckpt=v5" in ver_r and "vmeta=v2" in ver_r and ver_r == vrun_ver, (ver_r, vrun_ver)
         probe = run_cmd([str(VROOT_BIN), "--probe-kernel"])
         kp = json.loads(probe.stdout.strip())
         for k_req in ("trap", "memfd", "user_notif", "pidfd_open", "pidfd_getfd", "addfd", "addfd_send", "statx", "faccessat2", "page_size"):
@@ -1719,10 +1726,99 @@ void _start(void) {
                     mgr_p.wait(timeout=5)
                 except Exception:
                     mgr_p.kill()
-        finally:
-            for cn in ("vt-mt-src", "vt-mt-r1", "vt-mt-r2", "vt-warm-c1", "vt-mig-src", "vt-mig-dst"):
+
+            # Mini-CRIU v5: TCP_LISTEN + epoll replay, vrun wake Scale-to-Zero, and Incremental Delta Checkpoints!
+            def _pick_free_port():
+                _s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                _s.bind(("127.0.0.1", 0))
+                _p = _s.getsockname()[1]
+                _s.close()
+                return _p
+
+            ngx_be_port = _pick_free_port()
+            ngx_fe_port = _pick_free_port()
+            for cn in ("vt-ngx-src", "vt-ngx-wake", "vt-ngx-delta"):
                 run_cmd([sys.executable, str(VRUN_PY), "rm", "-f", cn], check=False)
-            for ck in ("vt-mt-img", "vt-warm-snap"):
+            for ck in ("vt-ngx-d1", "vt-ngx-base"):
+                run_cmd([sys.executable, str(VRUN_PY), "checkpoints", "--rm", ck], check=False)
+            run_cmd([
+                sys.executable, str(VRUN_PY), "run", "-d", "--name", "vt-ngx-src",
+                "-p", f"{ngx_be_port}:80", "nginx:alpine", "nginx", "-g", "daemon off; master_process off;"
+            ])
+            for _ in range(40):
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{ngx_be_port}/", timeout=1) as _r:
+                        if _r.status == 200:
+                            break
+                except Exception:
+                    time.sleep(0.05)
+            base_out = run_cmd([sys.executable, str(VRUN_PY), "checkpoint", "vt-ngx-src", "vt-ngx-base", "--leave-running"]).stdout
+            assert "socks=" in base_out and "socks=0" not in base_out and "epolls=1" in base_out, base_out
+            # Hit Nginx once, then create incremental page-hash delta checkpoint against vt-ngx-base!
+            with urllib.request.urlopen(f"http://127.0.0.1:{ngx_be_port}/", timeout=3) as _r:
+                assert _r.status == 200
+            d1_out = run_cmd([sys.executable, str(VRUN_PY), "checkpoint", "vt-ngx-src", "vt-ngx-d1", "--parent", "vt-ngx-base"]).stdout
+            assert "delta<-'vt-ngx-base'" in d1_out, d1_out
+            d1_meta = json.loads((STORE_DIR / "checkpoints" / "vt-ngx-d1" / "ckpt.json").read_text())
+            assert d1_meta["img_bytes"] < d1_meta["full_img_bytes"] * 0.25, d1_meta
+            run_cmd([sys.executable, str(VRUN_PY), "rm", "-f", "vt-ngx-src"], check=False)
+
+            # Verify incremental delta restores cleanly inside --sandbox and serves HTTP 200 via replayed TCP_LISTEN + epoll!
+            run_cmd([sys.executable, str(VRUN_PY), "restore", "vt-ngx-d1", "--name", "vt-ngx-delta", "--sandbox", "-d"])
+            got_delta_http = False
+            for _ in range(40):
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{ngx_be_port}/", timeout=2) as _r:
+                        if _r.status == 200 and b"Welcome to nginx" in _r.read():
+                            got_delta_http = True
+                            break
+                except Exception:
+                    time.sleep(0.05)
+            assert got_delta_http, "Delta-restored Nginx did not serve HTTP 200!"
+            run_cmd([sys.executable, str(VRUN_PY), "rm", "-f", "vt-ngx-delta"], check=False)
+
+            # Verify vrun wake Scale-to-Zero Holding Proxy (0 B RAM -> cold wake inside --sandbox -> idle sleep -> 2nd wake!)
+            wake_p = subprocess.Popen(
+                [sys.executable, str(VRUN_PY), "wake", "vt-ngx-d1",
+                 "--port", str(ngx_fe_port), "--backend-port", str(ngx_be_port),
+                 "--idle", "1.0", "--sandbox", "--name", "vt-ngx-wake"],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            )
+            try:
+                # Wait until wake proxy is listening
+                for _ in range(40):
+                    try:
+                        with socket.create_connection(("127.0.0.1", ngx_fe_port), timeout=0.05):
+                            break
+                    except OSError:
+                        time.sleep(0.05)
+                # Note: probe connection above triggers cold wake; issue real HTTP GET + wait idle sleep + 2nd cold wake!
+                with urllib.request.urlopen(f"http://127.0.0.1:{ngx_fe_port}/", timeout=10) as _r:
+                    body1 = _r.read()
+                    assert _r.status == 200 and b"Welcome to nginx" in body1
+                time.sleep(1.8)
+                t_w2 = time.monotonic()
+                with urllib.request.urlopen(f"http://127.0.0.1:{ngx_fe_port}/", timeout=10) as _r:
+                    body2 = _r.read()
+                    assert _r.status == 200 and b"Welcome to nginx" in body2
+                w2_ms = (time.monotonic() - t_w2) * 1000.0
+                saved_pct = (1.0 - d1_meta["img_bytes"] / max(1, d1_meta["full_img_bytes"])) * 100.0
+                print(
+                    f"  PASS: Mini-CRIU v5 (TCP_LISTEN+epoll, delta {saved_pct:.1f}% saved "
+                    f"[{d1_meta['img_bytes'] // 1024} KB vs {d1_meta['full_img_bytes'] // 1024} KB], "
+                    f"vrun wake --sandbox Scale-to-Zero 2nd cold wake HTTP 200 in {w2_ms:.1f} ms)!"
+                )
+            finally:
+                wake_p.terminate()
+                try:
+                    wake_p.wait(timeout=8)
+                except Exception:
+                    wake_p.kill()
+        finally:
+            for cn in ("vt-mt-src", "vt-mt-r1", "vt-mt-r2", "vt-warm-c1", "vt-mig-src", "vt-mig-dst",
+                       "vt-ngx-src", "vt-ngx-wake", "vt-ngx-delta"):
+                run_cmd([sys.executable, str(VRUN_PY), "rm", "-f", cn], check=False)
+            for ck in ("vt-mt-img", "vt-warm-snap", "vt-ngx-d1", "vt-ngx-base"):
                 run_cmd([sys.executable, str(VRUN_PY), "checkpoints", "--rm", ck], check=False)
 
         # --- TEST 10: Bare-Metal Adreno GPU (--gpu) Sandbox Gate + Turnip Vulkan 1.3 Compute ---
@@ -1740,6 +1836,10 @@ void _start(void) {
             vk_r = run_cmd([str(vgpud_bin), "--self-test"], timeout=30)
             assert "SAXPY_1M: rc=0 ok=1" in vk_r.stdout and "SGEMM_512: rc=0 ok=1" in vk_r.stdout, vk_r.stdout + vk_r.stderr
             sg_line = [ln for ln in vk_r.stdout.splitlines() if "SGEMM_512:" in ln][0]
+            dm_lines = [ln for ln in vk_r.stdout.splitlines() if "DMABUF_ZERO_COPY_SGEMM_RELU_512:" in ln]
+            if dm_lines:
+                assert "rc=0 zero_copy=1 ok=1" in dm_lines[0], vk_r.stdout + vk_r.stderr
+                sg_line = f"{sg_line} | {dm_lines[0]}"
             print("  PASS: /dev/kgsl-3d0 blocked by default, authorized under --gpu --sandbox!")
             print(f"  PASS: Adreno Vulkan 1.3 Compute verified ({sg_line})!")
         else:

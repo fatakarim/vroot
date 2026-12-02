@@ -15,18 +15,40 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 
-// --- vgpud: Bare-Metal Adreno Turnip Vulkan 1.3 Compute Server for vroot --gpu Containers ---
+// --- vgpud v2: Bare-Metal Adreno Turnip Vulkan 1.3 Zero-Copy DMA-BUF Compute Server ---
 // Zero compile-time Vulkan SDK headers required (loads libvulkan.so + Turnip Freedreno ICD at runtime).
 // Exposes Unix socket RPC (/run/vgpu.sock inside --gpu containers):
-//   OP_INFO  (1): Live Adreno hardware & Vulkan 1.3 device info JSON
-//   OP_SAXPY (2): Hardware Vulkan Compute Shader C[i] = alpha * A[i] + B[i] (float32)
-//   OP_SGEMM (3): Hardware Vulkan Compute Shader C = A x B (N x N float32 matrix multiply!)
-//   OP_SPIRV (4): Execute arbitrary guest-supplied SPIR-V compute shader on Adreno GPU!
+//   OP_INFO          (1): Live Adreno hardware, Vulkan 1.3 & DMA-BUF Zero-Copy capability JSON
+//   OP_SAXPY         (2): Hardware Vulkan Compute Shader C[i] = alpha * A[i] + B[i] (float32)
+//   OP_SGEMM         (3): Hardware Vulkan Compute Shader C = A x B (N x N float32 matrix multiply)
+//   OP_ALLOC_DMABUF  (5): Allocate kernel DMA-BUF (/dev/dma_heap/system) & return FD via SCM_RIGHTS
+//   OP_SGEMM_FD      (6): Zero-Copy DMA-BUF (or memfd fallback) SGEMM via SCM_RIGHTS FD
+//   OP_SGEMM_RELU_FD (7): Zero-Copy DMA-BUF (or memfd fallback) Neural Dense Layer C = ReLU(A x B)
+
+struct dma_heap_allocation_data {
+    uint64_t len;
+    uint32_t fd;
+    uint32_t fd_flags;
+    uint64_t heap_flags;
+};
+#define DMA_HEAP_IOCTL_ALLOC _IOWR('H', 0x0, struct dma_heap_allocation_data)
+
+struct dma_buf_sync_data {
+    uint64_t flags;
+};
+#define DMA_BUF_SYNC_READ      (1ULL << 0)
+#define DMA_BUF_SYNC_WRITE     (2ULL << 0)
+#define DMA_BUF_SYNC_RW        (DMA_BUF_SYNC_READ | DMA_BUF_SYNC_WRITE)
+#define DMA_BUF_SYNC_START     (0ULL << 2)
+#define DMA_BUF_SYNC_END       (1ULL << 2)
+#define DMA_BUF_IOCTL_SYNC     _IOW('b', 0, struct dma_buf_sync_data)
 
 // --- Minimal Vulkan 1.0/1.3 ABI Definitions (Zero external header dependencies!) ---
 typedef uint32_t VkFlags;
@@ -171,17 +193,29 @@ typedef struct {
     uint32_t signalSemaphoreCount; const void *pSignalSemaphores;
 } VkSubmitInfo;
 typedef struct { uint32_t sType; const void *pNext; VkFlags flags; } VkFenceCreateInfo;
+typedef struct { char extensionName[256]; uint32_t specVersion; } VkExtensionProperties;
+typedef struct { uint32_t sType; const void *pNext; uint32_t handleTypes; } VkExternalMemoryBufferCreateInfo;
+typedef struct { uint32_t sType; const void *pNext; uint32_t handleType; int fd; } VkImportMemoryFdInfoKHR;
+typedef struct { uint32_t sType; void *pNext; uint32_t memoryTypeBits; } VkMemoryFdPropertiesKHR;
+
+#define VK_STYPE_EXTERNAL_MEMORY_BUFFER_CI 1000072008U
+#define VK_STYPE_IMPORT_MEMORY_FD_INFO_KHR 1000074000U
+#define VK_STYPE_MEMORY_FD_PROPS_KHR       1000074001U
+#define VK_EXT_MEM_HANDLE_DMABUF_BIT       0x00000200U
 
 // --- Vulkan Function Pointers ---
 static struct {
     VkResult (*CreateInstance)(const VkInstanceCreateInfo *, const void *, VkInstance *);
     void (*DestroyInstance)(VkInstance, const void *);
     VkResult (*EnumeratePhysicalDevices)(VkInstance, uint32_t *, VkPhysicalDevice *);
+    VkResult (*EnumerateDeviceExtensionProperties)(VkPhysicalDevice, const char *, uint32_t *, VkExtensionProperties *);
     void (*GetPhysicalDeviceProperties)(VkPhysicalDevice, void *);
     void (*GetPhysicalDeviceQueueFamilyProperties)(VkPhysicalDevice, uint32_t *, VkQueueFamilyProperties *);
     void (*GetPhysicalDeviceMemoryProperties)(VkPhysicalDevice, VkPhysicalDeviceMemoryProperties *);
     VkResult (*CreateDevice)(VkPhysicalDevice, const VkDeviceCreateInfo *, const void *, VkDevice *);
     void (*DestroyDevice)(VkDevice, const void *);
+    void *(*GetDeviceProcAddr)(VkDevice, const char *);
+    VkResult (*GetMemoryFdPropertiesKHR)(VkDevice, uint32_t, int, VkMemoryFdPropertiesKHR *);
     void (*GetDeviceQueue)(VkDevice, uint32_t, uint32_t, VkQueue *);
     VkResult (*CreateBuffer)(VkDevice, const VkBufferCreateInfo *, const void *, VkBuffer *);
     void (*DestroyBuffer)(VkDevice, VkBuffer, const void *);
@@ -229,6 +263,8 @@ static VkPhysicalDeviceMemoryProperties g_memprops;
 static char g_gpu_name[256] = "Unknown";
 static uint32_t g_api_ver = 0, g_vendor_id = 0, g_dev_id = 0;
 static uint32_t g_gmem_kb = 0;
+static int g_has_dmabuf_ext = 0;
+static int g_has_dma_heap = 0;
 
 static double now_ms(void) {
     struct timespec ts;
@@ -358,7 +394,7 @@ static void build_spv_saxpy(struct spv_buf *b) {
 //       C[row*N + col] = acc;
 //     }
 //   }
-static void build_spv_sgemm(struct spv_buf *b) {
+static void build_spv_sgemm_ex(struct spv_buf *b, int apply_relu) {
     b->n = 0;
     spv_u32(b, 0x07230203U); spv_u32(b, 0x00010000U); spv_u32(b, 0); spv_u32(b, 96); spv_u32(b, 0);
     spv_op(b, 17, 2); spv_u32(b, 1);
@@ -463,12 +499,18 @@ static void build_spv_sgemm(struct spv_buf *b) {
     spv_op(b, 62, 3);  spv_u32(b, 31); spv_u32(b, 61);
     spv_op(b, 249, 2); spv_u32(b, 45);
 
-    // %48: loop exit: C[rowN + col] = acc
+    // %48: loop exit: C[rowN + col] = apply_relu ? max(acc, 0.0f) : acc
     spv_op(b, 248, 2); spv_u32(b, 48);
     spv_op(b, 128, 5); spv_u32(b, 6); spv_u32(b, 62); spv_u32(b, 44); spv_u32(b, 34);
     spv_op(b, 61, 4);  spv_u32(b, 7); spv_u32(b, 63); spv_u32(b, 32);
+    uint32_t out_id = 63;
+    if (apply_relu) {
+        spv_op(b, 186, 5); spv_u32(b, 5); spv_u32(b, 65); spv_u32(b, 63); spv_u32(b, 13); // OpFOrdGreaterThan(acc, 0.0f)
+        spv_op(b, 169, 6); spv_u32(b, 7); spv_u32(b, 66); spv_u32(b, 65); spv_u32(b, 63); spv_u32(b, 13); // OpSelect
+        out_id = 66;
+    }
     spv_op(b, 65, 6);  spv_u32(b, 26); spv_u32(b, 64); spv_u32(b, 20); spv_u32(b, 11); spv_u32(b, 62);
-    spv_op(b, 62, 3);  spv_u32(b, 64); spv_u32(b, 63);
+    spv_op(b, 62, 3);  spv_u32(b, 64); spv_u32(b, out_id);
     spv_op(b, 249, 2); spv_u32(b, 43);
 
     // %43: return
@@ -476,6 +518,9 @@ static void build_spv_sgemm(struct spv_buf *b) {
     spv_op(b, 253, 1);
     spv_op(b, 56, 1);
 }
+
+static void build_spv_sgemm(struct spv_buf *b) { build_spv_sgemm_ex(b, 0); }
+static void build_spv_sgemm_relu(struct spv_buf *b) { build_spv_sgemm_ex(b, 1); }
 
 static uint32_t find_mem_type(uint32_t type_bits, uint32_t req_flags) {
     for (uint32_t i = 0; i < g_memprops.memoryTypeCount; i++) {
@@ -603,6 +648,209 @@ static int run_3buf_compute(const uint32_t *spv, size_t spv_words,
     return sr == 0 ? 0 : -4;
 }
 
+static size_t align4k(size_t n) { return (n + 4095U) & ~(size_t)4095U; }
+
+static int alloc_dma_buf(size_t sz) {
+    int hfd = open("/dev/dma_heap/system", O_RDONLY | O_CLOEXEC);
+    if (hfd < 0) return -1;
+    struct dma_heap_allocation_data d = {
+        .len = (uint64_t)align4k(sz),
+        .fd = 0,
+        .fd_flags = O_RDWR | O_CLOEXEC,
+        .heap_flags = 0,
+    };
+    int rc = ioctl(hfd, DMA_HEAP_IOCTL_ALLOC, &d);
+    close(hfd);
+    return (rc == 0) ? (int)d.fd : -1;
+}
+
+// TRUE ZERO-COPY DMA-BUF Compute: imports a single kernel DMA-BUF FD holding [A | B | C]
+// directly into a single Turnip Vulkan 1.3 VkBuffer (0 bytes memcpy, 0 socket payload copy)!
+static int run_3buf_dmabuf_zero_copy(const uint32_t *spv, size_t spv_words,
+                                     int dmabuf_fd, size_t total_sz,
+                                     size_t szA, size_t offB, size_t szB, size_t offC, size_t szC,
+                                     const void *pc_data, uint32_t pc_sz,
+                                     uint32_t gx, uint32_t gy, uint32_t gz,
+                                     double *gpu_ms_out) {
+    if (!g_has_dmabuf_ext || !vk.GetMemoryFdPropertiesKHR) return -10;
+
+    VkMemoryFdPropertiesKHR fdprops = { .sType = VK_STYPE_MEMORY_FD_PROPS_KHR, .pNext = NULL, .memoryTypeBits = 0 };
+    if (vk.GetMemoryFdPropertiesKHR(g_dev, VK_EXT_MEM_HANDLE_DMABUF_BIT, dmabuf_fd, &fdprops) != 0) {
+        return -11; // Not a DMA-BUF (e.g. plain memfd) -> caller falls back cleanly!
+    }
+
+    VkExternalMemoryBufferCreateInfo embi = {
+        .sType = VK_STYPE_EXTERNAL_MEMORY_BUFFER_CI,
+        .pNext = NULL,
+        .handleTypes = VK_EXT_MEM_HANDLE_DMABUF_BIT,
+    };
+    VkBufferCreateInfo bi = {
+        .sType = 12, .pNext = &embi, .size = total_sz,
+        .usage = 0x20 /* STORAGE_BUFFER */, .sharingMode = 0,
+    };
+    VkBuffer buf = 0;
+    if (vk.CreateBuffer(g_dev, &bi, NULL, &buf) != 0) return -12;
+
+    VkMemoryRequirements mr;
+    vk.GetBufferMemoryRequirements(g_dev, buf, &mr);
+    uint32_t valid_bits = mr.memoryTypeBits & fdprops.memoryTypeBits;
+    if (!valid_bits) { vk.DestroyBuffer(g_dev, buf, NULL); return -13; }
+
+    int dup_fd = dup(dmabuf_fd);
+    if (dup_fd < 0) { vk.DestroyBuffer(g_dev, buf, NULL); return -14; }
+
+    VkImportMemoryFdInfoKHR imp = {
+        .sType = VK_STYPE_IMPORT_MEMORY_FD_INFO_KHR,
+        .pNext = NULL,
+        .handleType = VK_EXT_MEM_HANDLE_DMABUF_BIT,
+        .fd = dup_fd,
+    };
+    uint32_t mem_idx = 0;
+    for (uint32_t i = 0; i < g_memprops.memoryTypeCount; i++) {
+        if (valid_bits & (1U << i)) { mem_idx = i; break; }
+    }
+    VkMemoryAllocateInfo ai = {
+        .sType = 5, .pNext = &imp,
+        .allocationSize = (mr.size > total_sz) ? mr.size : total_sz,
+        .memoryTypeIndex = mem_idx,
+    };
+    VkDeviceMemory mem = 0;
+    if (vk.AllocateMemory(g_dev, &ai, NULL, &mem) != 0) {
+        close(dup_fd); // Only close on failure; Vulkan owns dup_fd on success
+        vk.DestroyBuffer(g_dev, buf, NULL);
+        return -15;
+    }
+    if (vk.BindBufferMemory(g_dev, buf, mem, 0) != 0) {
+        vk.DestroyBuffer(g_dev, buf, NULL);
+        vk.FreeMemory(g_dev, mem, NULL);
+        return -16;
+    }
+
+    // Flush CPU writes to physical RAM for Adreno GPU visibility
+    struct dma_buf_sync_data s_end = { .flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE };
+    (void)ioctl(dmabuf_fd, DMA_BUF_IOCTL_SYNC, &s_end);
+
+    VkShaderModule sm = 0;
+    VkShaderModuleCreateInfo smci = { .sType = 16, .codeSize = spv_words * 4, .pCode = spv };
+    if (vk.CreateShaderModule(g_dev, &smci, NULL, &sm) != 0) {
+        vk.DestroyBuffer(g_dev, buf, NULL); vk.FreeMemory(g_dev, mem, NULL); return -2;
+    }
+    VkDescriptorSetLayoutBinding bds[3];
+    for (uint32_t i = 0; i < 3; i++) {
+        bds[i] = (VkDescriptorSetLayoutBinding){ .binding = i, .descriptorType = 7, .descriptorCount = 1, .stageFlags = 0x20 };
+    }
+    VkDescriptorSetLayout dsl = 0;
+    VkDescriptorSetLayoutCreateInfo dslci = { .sType = 32, .bindingCount = 3, .pBindings = bds };
+    vk.CreateDescriptorSetLayout(g_dev, &dslci, NULL, &dsl);
+
+    VkPushConstantRange pcr = { .stageFlags = 0x20, .offset = 0, .size = pc_sz };
+    VkPipelineLayout pl = 0;
+    VkPipelineLayoutCreateInfo plci = {
+        .sType = 30, .setLayoutCount = 1, .pSetLayouts = &dsl,
+        .pushConstantRangeCount = pc_sz ? 1 : 0, .pPushConstantRanges = pc_sz ? &pcr : NULL,
+    };
+    vk.CreatePipelineLayout(g_dev, &plci, NULL, &pl);
+
+    VkPipeline pipe = 0;
+    VkComputePipelineCreateInfo cpci = {
+        .sType = 29,
+        .stage = { .sType = 18, .stage = 0x20, .module = sm, .pName = "main" },
+        .layout = pl, .basePipelineIndex = -1,
+    };
+    if (vk.CreateComputePipelines(g_dev, 0, 1, &cpci, NULL, &pipe) != 0) {
+        vk.DestroyPipelineLayout(g_dev, pl, NULL); vk.DestroyDescriptorSetLayout(g_dev, dsl, NULL);
+        vk.DestroyShaderModule(g_dev, sm, NULL); vk.DestroyBuffer(g_dev, buf, NULL); vk.FreeMemory(g_dev, mem, NULL);
+        return -3;
+    }
+
+    VkDescriptorPoolSize dps = { .type = 7, .descriptorCount = 3 };
+    VkDescriptorPool dp = 0;
+    VkDescriptorPoolCreateInfo dpci = { .sType = 33, .maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &dps };
+    vk.CreateDescriptorPool(g_dev, &dpci, NULL, &dp);
+
+    VkDescriptorSet ds = 0;
+    VkDescriptorSetAllocateInfo dsai = { .sType = 34, .descriptorPool = dp, .descriptorSetCount = 1, .pSetLayouts = &dsl };
+    vk.AllocateDescriptorSets(g_dev, &dsai, &ds);
+
+    VkDescriptorBufferInfo dbis[3] = {
+        { .buffer = buf, .offset = 0,    .range = szA },
+        { .buffer = buf, .offset = offB, .range = szB },
+        { .buffer = buf, .offset = offC, .range = szC },
+    };
+    VkWriteDescriptorSet wds[3];
+    for (uint32_t i = 0; i < 3; i++) {
+        wds[i] = (VkWriteDescriptorSet){
+            .sType = 35, .dstSet = ds, .dstBinding = i, .descriptorCount = 1,
+            .descriptorType = 7, .pBufferInfo = &dbis[i],
+        };
+    }
+    vk.UpdateDescriptorSets(g_dev, 3, wds, 0, NULL);
+
+    VkCommandBuffer cb = NULL;
+    VkCommandBufferAllocateInfo cbai = { .sType = 40, .commandPool = g_cmdpool, .level = 0, .commandBufferCount = 1 };
+    vk.AllocateCommandBuffers(g_dev, &cbai, &cb);
+    VkCommandBufferBeginInfo cbbi = { .sType = 42, .flags = 1 };
+    vk.BeginCommandBuffer(cb, &cbbi);
+    vk.CmdBindPipeline(cb, 1, pipe);
+    vk.CmdBindDescriptorSets(cb, 1, pl, 0, 1, &ds, 0, NULL);
+    if (pc_sz) vk.CmdPushConstants(cb, pl, 0x20, 0, pc_sz, pc_data);
+    vk.CmdDispatch(cb, gx, gy, gz);
+    vk.EndCommandBuffer(cb);
+
+    VkFence fence = 0;
+    VkFenceCreateInfo fci = { .sType = 8 };
+    vk.CreateFence(g_dev, &fci, NULL, &fence);
+
+    VkSubmitInfo si = { .sType = 4, .commandBufferCount = 1, .pCommandBuffers = &cb };
+    double t0 = now_ms();
+    VkResult sr = vk.QueueSubmit(g_queue, 1, &si, fence);
+    if (sr == 0) vk.WaitForFences(g_dev, 1, &fence, 1, 10000000000ULL);
+    double t1 = now_ms();
+    if (gpu_ms_out) *gpu_ms_out = t1 - t0;
+
+    // Invalidate CPU cache so guest reads fresh Adreno GPU output directly from its DMA-BUF mmap!
+    struct dma_buf_sync_data s_rd = { .flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ };
+    (void)ioctl(dmabuf_fd, DMA_BUF_IOCTL_SYNC, &s_rd);
+
+    vk.DestroyFence(g_dev, fence, NULL);
+    vk.FreeCommandBuffers(g_dev, g_cmdpool, 1, &cb);
+    vk.DestroyDescriptorPool(g_dev, dp, NULL);
+    vk.DestroyPipeline(g_dev, pipe, NULL);
+    vk.DestroyPipelineLayout(g_dev, pl, NULL);
+    vk.DestroyDescriptorSetLayout(g_dev, dsl, NULL);
+    vk.DestroyShaderModule(g_dev, sm, NULL);
+    vk.DestroyBuffer(g_dev, buf, NULL);
+    vk.FreeMemory(g_dev, mem, NULL);
+    return sr == 0 ? 0 : -4;
+}
+
+static int run_3buf_shared_fd(const uint32_t *spv, size_t spv_words,
+                              int shm_fd, size_t szA, size_t szB, size_t szC,
+                              const void *pc_data, uint32_t pc_sz,
+                              uint32_t gx, uint32_t gy, uint32_t gz,
+                              double *gpu_ms_out, int *used_dmabuf_out) {
+    size_t offB = align4k(szA);
+    size_t offC = offB + align4k(szB);
+    size_t total = offC + align4k(szC);
+    struct stat st;
+    if (fstat(shm_fd, &st) != 0 || (size_t)st.st_size < total) return -1;
+
+    if (used_dmabuf_out) *used_dmabuf_out = 0;
+    if (g_has_dmabuf_ext &&
+        run_3buf_dmabuf_zero_copy(spv, spv_words, shm_fd, total, szA, offB, szB, offC, szC,
+                                  pc_data, pc_sz, gx, gy, gz, gpu_ms_out) == 0) {
+        if (used_dmabuf_out) *used_dmabuf_out = 1;
+        return 0;
+    }
+    // Fallback for plain memfd (still zero Unix-socket copy!)
+    uint8_t *base = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_SHARED, shm_fd, 0);
+    if (base == MAP_FAILED) return -2;
+    int rc = run_3buf_compute(spv, spv_words, base, szA, base + offB, szB, base + offC, szC,
+                              pc_data, pc_sz, gx, gy, gz, gpu_ms_out);
+    munmap(base, total);
+    return rc;
+}
+
 static int init_vulkan_adreno(void) {
     setenv("VK_ICD_FILENAMES", "/data/data/com.termux/files/usr/share/vulkan/icd.d/freedreno_icd.aarch64.json", 0);
     setenv("TU_DEBUG", "noconform", 0);
@@ -612,8 +860,10 @@ static int init_vulkan_adreno(void) {
 
 #define LOAD_VK(fn) do { *(void **)(&vk.fn) = dlsym(lib, "vk" #fn); if (!vk.fn) { fprintf(stderr, "missing vk%s\n", #fn); return -1; } } while (0)
     LOAD_VK(CreateInstance); LOAD_VK(DestroyInstance); LOAD_VK(EnumeratePhysicalDevices);
+    LOAD_VK(EnumerateDeviceExtensionProperties);
     LOAD_VK(GetPhysicalDeviceProperties); LOAD_VK(GetPhysicalDeviceQueueFamilyProperties);
     LOAD_VK(GetPhysicalDeviceMemoryProperties); LOAD_VK(CreateDevice); LOAD_VK(DestroyDevice);
+    LOAD_VK(GetDeviceProcAddr);
     LOAD_VK(GetDeviceQueue); LOAD_VK(CreateBuffer); LOAD_VK(DestroyBuffer);
     LOAD_VK(GetBufferMemoryRequirements); LOAD_VK(AllocateMemory); LOAD_VK(FreeMemory);
     LOAD_VK(BindBufferMemory); LOAD_VK(MapMemory); LOAD_VK(UnmapMemory);
@@ -661,11 +911,44 @@ static int init_vulkan_adreno(void) {
         if (qprops[i].queueFlags & 0x2) { g_qfam = i; break; }
     }
 
+    uint32_t ecnt = 0;
+    vk.EnumerateDeviceExtensionProperties(g_phys, NULL, &ecnt, NULL);
+    int has_em = 0, has_em_fd = 0, has_em_dma = 0;
+    if (ecnt > 0) {
+        if (ecnt > 512) ecnt = 512;
+        VkExtensionProperties *exts = calloc(ecnt, sizeof(VkExtensionProperties));
+        if (exts) {
+            vk.EnumerateDeviceExtensionProperties(g_phys, NULL, &ecnt, exts);
+            for (uint32_t i = 0; i < ecnt; i++) {
+                if (strcmp(exts[i].extensionName, "VK_KHR_external_memory") == 0) has_em = 1;
+                else if (strcmp(exts[i].extensionName, "VK_KHR_external_memory_fd") == 0) has_em_fd = 1;
+                else if (strcmp(exts[i].extensionName, "VK_EXT_external_memory_dma_buf") == 0) has_em_dma = 1;
+            }
+            free(exts);
+        }
+    }
+    const char *dev_exts[3] = {
+        "VK_KHR_external_memory",
+        "VK_KHR_external_memory_fd",
+        "VK_EXT_external_memory_dma_buf",
+    };
+    uint32_t dev_ext_cnt = (has_em && has_em_fd && has_em_dma) ? 3U : 0U;
+
     float prio = 1.0f;
     VkDeviceQueueCreateInfo dqci = { .sType = 2, .queueFamilyIndex = g_qfam, .queueCount = 1, .pQueuePriorities = &prio };
-    VkDeviceCreateInfo dci = { .sType = 3, .queueCreateInfoCount = 1, .pQueueCreateInfos = &dqci };
+    VkDeviceCreateInfo dci = {
+        .sType = 3, .queueCreateInfoCount = 1, .pQueueCreateInfos = &dqci,
+        .enabledExtensionCount = dev_ext_cnt,
+        .ppEnabledExtensionNames = dev_ext_cnt ? dev_exts : NULL,
+    };
     if (vk.CreateDevice(g_phys, &dci, NULL, &g_dev) != 0) return -1;
     vk.GetDeviceQueue(g_dev, g_qfam, 0, &g_queue);
+    if (dev_ext_cnt == 3U) {
+        *(void **)(&vk.GetMemoryFdPropertiesKHR) = vk.GetDeviceProcAddr(g_dev, "vkGetMemoryFdPropertiesKHR");
+        if (vk.GetMemoryFdPropertiesKHR) g_has_dmabuf_ext = 1;
+    }
+    int probe_dmabuf = alloc_dma_buf(4096);
+    if (probe_dmabuf >= 0) { g_has_dma_heap = 1; close(probe_dmabuf); }
 
     VkCommandPoolCreateInfo cpci = { .sType = 39, .flags = 0x2 /* RESET */, .queueFamilyIndex = g_qfam };
     if (vk.CreateCommandPool(g_dev, &cpci, NULL, &g_cmdpool) != 0) return -1;
@@ -707,31 +990,132 @@ static int write_exact(int fd, const void *buf, size_t n) {
 //   Req header:  uint32_t magic (0x56475055 "VGPU"), uint32_t op, uint32_t p1, uint32_t p2
 //   Resp header: uint32_t status (0=OK), uint32_t payload_bytes, double gpu_ms, double gflops
 #define VGPU_MAGIC 0x56475055U
-#define VGPU_OP_INFO  1
-#define VGPU_OP_SAXPY 2
-#define VGPU_OP_SGEMM 3
+#define VGPU_OP_INFO          1
+#define VGPU_OP_SAXPY         2
+#define VGPU_OP_SGEMM         3
+#define VGPU_OP_ALLOC_DMABUF  5
+#define VGPU_OP_SGEMM_FD      6
+#define VGPU_OP_SGEMM_RELU_FD 7
 
 struct vgpu_req { uint32_t magic, op, p1, p2; };
 struct vgpu_resp { uint32_t status, payload_bytes; double gpu_ms, gflops; };
 
+static int send_fd_with_resp(int sock, const struct vgpu_resp *resp, int fd) {
+    struct msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    struct iovec iov = { .iov_base = (void *)resp, .iov_len = sizeof(*resp) };
+    char cbuf[CMSG_SPACE(sizeof(int))];
+    memset(cbuf, 0, sizeof(cbuf));
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    if (fd >= 0) {
+        msg.msg_control = cbuf;
+        msg.msg_controllen = sizeof(cbuf);
+        struct cmsghdr *cm = CMSG_FIRSTHDR(&msg);
+        cm->cmsg_level = SOL_SOCKET;
+        cm->cmsg_type = SCM_RIGHTS;
+        cm->cmsg_len = CMSG_LEN(sizeof(int));
+        memcpy(CMSG_DATA(cm), &fd, sizeof(int));
+    }
+    return sendmsg(sock, &msg, 0) == (ssize_t)sizeof(*resp) ? 0 : -1;
+}
+
+static int recv_req_opt_fd(int sock, struct vgpu_req *req, int *fd_out) {
+    *fd_out = -1;
+    struct msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    struct iovec iov = { .iov_base = req, .iov_len = sizeof(*req) };
+    char cbuf[CMSG_SPACE(sizeof(int))];
+    memset(cbuf, 0, sizeof(cbuf));
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cbuf;
+    msg.msg_controllen = sizeof(cbuf);
+    ssize_t n = recvmsg(sock, &msg, 0);
+    if (n <= 0) return -1;
+    size_t got = (size_t)n;
+    if (got < sizeof(*req) && read_exact(sock, ((uint8_t *)req) + got, sizeof(*req) - got) != 0) return -1;
+    for (struct cmsghdr *cm = CMSG_FIRSTHDR(&msg); cm; cm = CMSG_NXTHDR(&msg, cm)) {
+        if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS && cm->cmsg_len >= CMSG_LEN(sizeof(int))) {
+            memcpy(fd_out, CMSG_DATA(cm), sizeof(int));
+            break;
+        }
+    }
+    return 0;
+}
+
 static void handle_client(int cfd) {
     struct vgpu_req req;
-    if (read_exact(cfd, &req, sizeof(req)) != 0 || req.magic != VGPU_MAGIC) return;
+    int rx_fd = -1;
+    if (recv_req_opt_fd(cfd, &req, &rx_fd) != 0 || req.magic != VGPU_MAGIC) {
+        if (rx_fd >= 0) close(rx_fd);
+        return;
+    }
 
     struct vgpu_resp resp = { 0, 0, 0.0, 0.0 };
 
     if (req.op == VGPU_OP_INFO) {
+        if (rx_fd >= 0) close(rx_fd);
         char json[512];
         int len = snprintf(json, sizeof(json),
-            "{\"gpu\":\"%s\",\"vulkan\":\"%u.%u.%u\",\"vendor\":\"0x%x\",\"device\":\"0x%x\",\"kgsl_gmem_kb\":%u}\n",
+            "{\"gpu\":\"%s\",\"vulkan\":\"%u.%u.%u\",\"vendor\":\"0x%x\",\"device\":\"0x%x\","
+            "\"kgsl_gmem_kb\":%u,\"dmabuf_ext\":%d,\"dma_heap\":%d,\"dmabuf_zero_copy\":%d}\n",
             g_gpu_name, (g_api_ver >> 22), (g_api_ver >> 12) & 0x3ff, g_api_ver & 0xfff,
-            g_vendor_id, g_dev_id, g_gmem_kb);
+            g_vendor_id, g_dev_id, g_gmem_kb, g_has_dmabuf_ext, g_has_dma_heap,
+            (g_has_dmabuf_ext && g_has_dma_heap) ? 1 : 0);
         resp.status = 0;
         resp.payload_bytes = (uint32_t)len;
         write_exact(cfd, &resp, sizeof(resp));
         write_exact(cfd, json, (size_t)len);
         return;
     }
+
+    if (req.op == VGPU_OP_ALLOC_DMABUF) {
+        if (rx_fd >= 0) close(rx_fd);
+        uint32_t req_sz = req.p1;
+        if (req_sz == 0 || req_sz > (64U * 1024U * 1024U)) {
+            resp.status = 1;
+            write_exact(cfd, &resp, sizeof(resp));
+            return;
+        }
+        int dfd = alloc_dma_buf((size_t)req_sz);
+        if (dfd < 0) {
+            resp.status = 2;
+            write_exact(cfd, &resp, sizeof(resp));
+            return;
+        }
+        resp.status = 0;
+        resp.payload_bytes = (uint32_t)align4k(req_sz);
+        send_fd_with_resp(cfd, &resp, dfd);
+        close(dfd);
+        return;
+    }
+
+    if (req.op == VGPU_OP_SGEMM_FD || req.op == VGPU_OP_SGEMM_RELU_FD) {
+        uint32_t n = req.p1;
+        if (rx_fd < 0 || n == 0 || n > 2048) {
+            if (rx_fd >= 0) close(rx_fd);
+            resp.status = 1;
+            write_exact(cfd, &resp, sizeof(resp));
+            return;
+        }
+        size_t bytes = (size_t)n * (size_t)n * sizeof(float);
+        struct spv_buf spv;
+        build_spv_sgemm_ex(&spv, req.op == VGPU_OP_SGEMM_RELU_FD ? 1 : 0);
+        double ms = 0.0;
+        int used_dmabuf = 0;
+        int rc = run_3buf_shared_fd(spv.w, spv.n, rx_fd, bytes, bytes, bytes,
+                                    &n, sizeof(n), (n + 15) / 16, (n + 15) / 16, 1,
+                                    &ms, &used_dmabuf);
+        close(rx_fd);
+        resp.status = (rc == 0) ? 0 : (uint32_t)(-rc);
+        resp.payload_bytes = (uint32_t)used_dmabuf; // 1 = TRUE zero-copy DMA-BUF, 0 = memfd zero-socket-copy
+        resp.gpu_ms = ms;
+        resp.gflops = (ms > 0.0) ? ((2.0 * (double)n * (double)n * (double)n) / (ms * 1e6)) : 0.0;
+        write_exact(cfd, &resp, sizeof(resp));
+        return;
+    }
+    if (rx_fd >= 0) close(rx_fd);
 
     if (req.op == VGPU_OP_SAXPY) {
         uint32_t n = req.p1;
@@ -840,7 +1224,51 @@ int main(int argc, char **argv) {
         printf("SGEMM_512: rc=%d ok=%d gpu_ms=%.2f ms (%.2f GFLOP/s)\n",
                r2, ok2, ms2, (2.0 * M * M * M) / (ms2 * 1e6));
         free(MA); free(MB); free(MC);
-        return (ok1 && ok2) ? 0 : 1;
+
+        // 3. Zero-Copy DMA-BUF Neural Dense Layer C = ReLU(A x B) (512x512, signed weights) on Adreno 610!
+        int ok3 = 1;
+        if (g_has_dmabuf_ext && g_has_dma_heap) {
+            size_t offB = align4k(mbytes), offC = offB + align4k(mbytes), tot = offC + align4k(mbytes);
+            int dfd = alloc_dma_buf(tot);
+            ok3 = 0;
+            if (dfd >= 0) {
+                uint8_t *base = mmap(NULL, tot, PROT_READ | PROT_WRITE, MAP_SHARED, dfd, 0);
+                if (base != MAP_FAILED) {
+                    struct dma_buf_sync_data s_wr = { .flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE };
+                    (void)ioctl(dfd, DMA_BUF_IOCTL_SYNC, &s_wr);
+                    float *DA = (float *)base;
+                    float *DB = (float *)(base + offB);
+                    float *DC = (float *)(base + offC);
+                    for (uint32_t i = 0; i < M * M; i++) {
+                        DA[i] = ((float)(i % 9) - 4.0f) * 0.25f;
+                        DB[i] = ((float)((i * 5) % 7) - 3.0f) * 0.25f;
+                        DC[i] = -999.0f;
+                    }
+                    struct spv_buf spv3; build_spv_sgemm_relu(&spv3);
+                    double ms3 = 0.0;
+                    int zc = 0;
+                    int r3 = run_3buf_shared_fd(spv3.w, spv3.n, dfd, mbytes, mbytes, mbytes,
+                                                &M, sizeof(M), (M + 15) / 16, (M + 15) / 16, 1, &ms3, &zc);
+                    ok3 = (r3 == 0 && zc == 1);
+                    int saw_zero = 0, saw_pos = 0;
+                    for (uint32_t row = 0; ok3 && row < M; row += 67) {
+                        for (uint32_t col = 0; ok3 && col < M; col += 71) {
+                            float ref = 0.0f;
+                            for (uint32_t k = 0; k < M; k++) ref += DA[row * M + k] * DB[k * M + col];
+                            if (ref < 0.0f) { ref = 0.0f; saw_zero = 1; } else if (ref > 0.0f) saw_pos = 1;
+                            float got = DC[row * M + col];
+                            if (got - ref > 1e-1f || ref - got > 1e-1f) ok3 = 0;
+                        }
+                    }
+                    if (!saw_zero || !saw_pos) ok3 = 0;
+                    printf("DMABUF_ZERO_COPY_SGEMM_RELU_512: rc=%d zero_copy=%d ok=%d gpu_ms=%.2f ms (%.2f GFLOP/s)\n",
+                           r3, zc, ok3, ms3, (2.0 * M * M * M) / (ms3 * 1e6));
+                    munmap(base, tot);
+                }
+                close(dfd);
+            }
+        }
+        return (ok1 && ok2 && ok3) ? 0 : 1;
     }
 
     char def_sock[256];
