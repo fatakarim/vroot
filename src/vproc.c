@@ -193,10 +193,37 @@ long vproc_getdents64(int fd, void *user_buf, size_t user_sz) {
     return (long)out_pos;
 }
 
+static unsigned int g_vproc_tmp_seq = 0;
+
 static int vproc_make_memfd(const char *data, size_t len, long open_flags) {
     unsigned int mflags = (open_flags & O_CLOEXEC) ? 1U /* MFD_CLOEXEC */ : 0U;
     int mfd = (int)svc2(__NR_memfd_create, (long)"vproc", (long)mflags);
-    if (mfd < 0) return -1;
+    if (mfd < 0) {
+        // Fallback for older Android 8/9 OEM kernels (4.4/4.9) where untrusted_app seccomp
+        // or SELinux blocks memfd_create with EPERM/ENOSYS: create an immediately-unlinked
+        // private temp file under g_sock_dir (vr-vproc-*, allowed by --sandbox) or g_upper.
+        const char *dir = (g_sock_dir[0] != '\0') ? g_sock_dir : (g_upper_len > 0 ? g_upper : NULL);
+        if (!dir) return -1;
+        unsigned int seq = __atomic_add_fetch(&g_vproc_tmp_seq, 1, __ATOMIC_RELAXED);
+        long pid = svc1(__NR_getpid, 0);
+        char tpath[MAX_PATH];
+        size_t pos = 0;
+        const char *p = dir;
+        while (*p && pos + 48 < sizeof(tpath)) tpath[pos++] = *p++;
+        const char *pfx = (dir == g_sock_dir) ? "/vr-vproc-" : "/.vroot_vproc_";
+        while (*pfx && pos + 32 < sizeof(tpath)) tpath[pos++] = *pfx++;
+        char nb[32];
+        k_itoa(pid, nb);
+        for (size_t i = 0; nb[i] && pos + 16 < sizeof(tpath); i++) tpath[pos++] = nb[i];
+        tpath[pos++] = '_';
+        k_itoa((long)seq, nb);
+        for (size_t i = 0; nb[i] && pos + 2 < sizeof(tpath); i++) tpath[pos++] = nb[i];
+        tpath[pos] = '\0';
+        int of = O_RDWR | O_CREAT | O_EXCL | ((open_flags & O_CLOEXEC) ? O_CLOEXEC : 0);
+        mfd = (int)svc4(__NR_openat, AT_FDCWD, (long)tpath, of, 0600);
+        if (mfd < 0) return -1;
+        svc3(__NR_unlinkat, AT_FDCWD, (long)tpath, 0);
+    }
     size_t off = 0;
     while (off < len) {
         long w = svc3(__NR_write, mfd, (long)(data + off), (long)(len - off));

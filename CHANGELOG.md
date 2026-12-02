@@ -3,6 +3,14 @@
 All notable changes to `vroot` / `vrun` are documented in this file.
 
 ## [Unreleased]
+### Security & Hardening
+- **`--sandbox` P0 Hardening (`src/sandbox.c`)**: Isolated sandbox root process group (`setpgid(0, 0)` + `PR_SET_PDEATHSIG(SIGKILL)` + `SIGTERM`/`SIGINT` group forwarding), blocked `kill(-1, ...)` and foreign process groups, blocked abstract namespace `AF_UNIX` (`sun_path[0] == '\0'`) and autobind sockets, eliminated `SECCOMP_USER_NOTIF_FLAG_CONTINUE` FD-swap TOCTOU on `connect`/`bind` across all domains (offloading blocking TCP `connect()` to detached supervisor worker threads), expanded outer BPF hard-denies to **62 syscalls** (`*xattr`, `fchownat`, `mknodat`, `fanotify_*`, `mq_*`, `quotactl`, `acct`, `shmget`/`shmctl`/`shmat`/`shmdt`) + `clone3 -> ENOSYS`, closed `upper/` symlink-swap races via confined component-by-component `O_NOFOLLOW` walks (avoiding Android-blocked `openat2`), added `prctl(PR_SET_DUMPABLE, 0)` on the supervisor, blocked `/proc/*/mem` & `/proc/*/map_files`, and expanded the Red-Team suite to **26 vectors**.
+- **16 KiB Merged-Page `RWX` Preservation (`src/rewriter.c`, `src/elf_loader.c`)**: Added `vroot_rewrite_region_prot()` so 16 KiB/64 KiB pages shared between `PF_X` (`.text`) and `PF_W` (`.data`/`.got`) — as well as `RWX` `mmap`/`mprotect` pages — never have `PROT_WRITE` stripped after `svc #0` patching.
+
+### Added
+- **Android 8–9 `vproc` Fallback (`src/vproc.c`)**: Automatically falls back to an immediately-unlinked private temp file under `g_sock_dir` (`vr-vproc-*`) or `g_upper` if `memfd_create()` returns `-EPERM`/`-ENOSYS`.
+- **Fail-Fast `VA_BITS` Guard (`vrun.py`)**: `check_ckpt_va_compat()` verifies checkpoint VMA addresses against the host kernel's `VA_BITS` (39-bit Android vs 48-bit Linux) before invoking `vroot --restore`.
+- **Multi-Distro `-static-pie` CI Verification (`.github/workflows/release.yml`)**: Live-verifies the released `-static-pie` musl `vroot` binary inside `alpine:3.21` (musl, zero glibc) and `debian:12-slim` (glibc 2.36) containers in addition to `ubuntu-24.04-arm`.
 
 ## [3.2.0-rc2] - 2026-12-02 (Release Candidate — Broader ARM64 Portability)
 ### Added

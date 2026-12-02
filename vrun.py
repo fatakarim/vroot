@@ -2237,6 +2237,47 @@ def unpack_checkpoint_bundle(bundle_path: Path, ckpt_id: str, expected_sha256: s
     return ckdir
 
 
+def detect_host_va_limit():
+    """Return (va_bits, task_size_limit) for the running ARM64 kernel via /proc/self/maps."""
+    max_addr = 0
+    try:
+        with open("/proc/self/maps", "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                dash = line.find("-")
+                sp = line.find(" ")
+                if 0 < dash < sp:
+                    hi = int(line[dash + 1:sp], 16)
+                    if hi > max_addr:
+                        max_addr = hi
+    except OSError:
+        return (48, 1 << 48)
+    if max_addr > (1 << 48):
+        return (52, 1 << 52)
+    if max_addr > (1 << 39):
+        return (48, 1 << 48)
+    return (39, 1 << 39)
+
+
+def check_ckpt_va_compat(img_path: Path):
+    """Fail fast if a checkpoint contains VMAs above this host kernel's VA_BITS limit (e.g. 48-bit Linux -> 39-bit Android)."""
+    va_bits, task_limit = detect_host_va_limit()
+    try:
+        raw = img_path.read_bytes()
+        _pfx, vmas, _off = parse_ckpt_v5_layout(raw)
+    except Exception:
+        return  # Let vroot's native CRC-32 / header validation report corrupt/legacy images
+    max_vma_end = 0
+    for _vs, ve, _vdb in vmas:
+        if ve > max_vma_end:
+            max_vma_end = ve
+    if max_vma_end > task_limit:
+        raise RuntimeError(
+            f"VA_BITS mismatch: checkpoint maps guest VMA up to 0x{max_vma_end:x}, exceeding this host's "
+            f"{va_bits}-bit user address space (0x{task_limit:x}). Cross-host migrate/restore requires "
+            f"compatible kernel VA width (e.g. 39-bit Android <-> 39-bit Android or 48-bit Linux <-> 48-bit Linux)."
+        )
+
+
 def cmd_restore(args):
     """Resurrect a live checkpointed container (exact RAM, ARM64 regs, NEON, TLS, pipes, FDs & OverlayFS)!"""
     from_bundle = getattr(args, "from_bundle", None)
@@ -2283,6 +2324,13 @@ def cmd_restore(args):
             print(f"vrun restore: failed to materialize delta checkpoint '{ckpt_id}': {e}", file=sys.stderr)
             sys.exit(1)
         img_file = mat_img
+    try:
+        check_ckpt_va_compat(img_file)
+    except RuntimeError as e:
+        if mat_img:
+            mat_img.unlink(missing_ok=True)
+        print(f"vrun restore: {e}", file=sys.stderr)
+        sys.exit(1)
     vnet_ip = args.ip or (orig_st.get("ip") if cname == meta["container"] else alloc_vnet_ip(cname))
     upper_dir = cdir / "upper"
     rw_dir = cdir / "rw"

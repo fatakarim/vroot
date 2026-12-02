@@ -89,6 +89,22 @@ jobs:
           python3 "smoke/vroot-${REL_TAG}/vrun.py" --version
           python3 "smoke/vroot-${REL_TAG}/vrun.py" pull alpine:latest
           python3 "smoke/vroot-${REL_TAG}/vrun.py" run --sandbox alpine:latest /bin/sh -c 'echo STATIC_PIE_SANDBOX_OK uid=$(id -u) pid=$$' | grep -q 'STATIC_PIE_SANDBOX_OK uid=0 pid=1'
+          # Multi-distro portability proof: run the exact -static-pie vroot binary inside Alpine (musl, 0 glibc) & Debian 12 (glibc 2.36)!
+          ALP_RF="$(find "${PWD}/smoke/vroot-${REL_TAG}" -path '*/library_alpine__latest/rootfs' -type d | head -n 1)"
+          test -d "$ALP_RF"
+          for DIST_IMG in alpine:3.21 debian:12-slim; do
+            echo "=== Smoke-testing -static-pie vroot inside ${DIST_IMG} ==="
+            docker run --rm --security-opt seccomp=unconfined \
+              -v "${PWD}/smoke/vroot-${REL_TAG}:/opt/vroot:ro" \
+              -v "${ALP_RF}:/opt/alp_rf:ro" \
+              "${DIST_IMG}" /bin/sh -c '
+                set -e
+                mkdir -p /tmp/vr_up
+                /opt/vroot/vroot --version
+                /opt/vroot/vroot --probe-kernel
+                /opt/vroot/vroot --sandbox --pid1 --upper /tmp/vr_up /opt/alp_rf /bin/sh -c "echo DISTRO_OK uid=\$(id -u) pid=\$\$" | grep -q "DISTRO_OK uid=0 pid=1"
+              '
+          done
 
       - uses: actions/upload-artifact@v4
         with:
