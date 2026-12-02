@@ -851,7 +851,7 @@ static int run_3buf_shared_fd(const uint32_t *spv, size_t spv_words,
     return rc;
 }
 
-static int try_open_vk_loader(const char *lib_path, void **lib_out) {
+static int try_open_vk_loader(const char *lib_path, int require_hw_gpu, void **lib_out) {
     void *lib = dlopen(lib_path, RTLD_NOW);
     if (!lib) return -1;
 
@@ -897,7 +897,31 @@ static int try_open_vk_loader(const char *lib_path, void **lib_out) {
     VkPhysicalDevice devs[8];
     if (cnt > 8) cnt = 8;
     vk.EnumeratePhysicalDevices(g_inst, &cnt, devs);
-    g_phys = devs[0];
+
+    // Prefer a real hardware GPU (VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU=1 or DISCRETE_GPU=2)
+    // over software CPU rasterizers like Termux llvmpipe (deviceType=4), so Mali/Xclipse devices
+    // cleanly skip Termux llvmpipe and fall through to /system/lib64/libvulkan.so!
+    VkPhysicalDevice chosen = NULL;
+    for (uint32_t d = 0; d < cnt; d++) {
+        uint8_t pbuf[1024];
+        memset(pbuf, 0, sizeof(pbuf));
+        vk.GetPhysicalDeviceProperties(devs[d], pbuf);
+        uint32_t dev_type = ((uint32_t *)pbuf)[4];
+        if (dev_type == 1U || dev_type == 2U) {
+            chosen = devs[d];
+            break;
+        }
+    }
+    if (!chosen) {
+        if (require_hw_gpu) {
+            vk.DestroyInstance(g_inst, NULL);
+            g_inst = NULL;
+            dlclose(lib);
+            return -1;
+        }
+        chosen = devs[0];
+    }
+    g_phys = chosen;
     *lib_out = lib;
     return 0;
 }
@@ -916,13 +940,28 @@ static int init_vulkan_adreno(void) {
         "libvulkan.so",
     };
     void *lib = NULL;
+    const char *used_loader = NULL;
+    // Pass 1: Require real hardware GPU (skips Termux llvmpipe on Mali/Xclipse -> loads /system/lib64/libvulkan.so!)
     for (size_t i = 0; i < sizeof(loaders) / sizeof(loaders[0]); i++) {
-        if (try_open_vk_loader(loaders[i], &lib) == 0) break;
+        if (try_open_vk_loader(loaders[i], 1, &lib) == 0) {
+            used_loader = loaders[i];
+            break;
+        }
+    }
+    // Pass 2: Fallback to any available Vulkan device (including CPU llvmpipe) if no HW GPU is present
+    if (!lib) {
+        for (size_t i = 0; i < sizeof(loaders) / sizeof(loaders[0]); i++) {
+            if (try_open_vk_loader(loaders[i], 0, &lib) == 0) {
+                used_loader = loaders[i];
+                break;
+            }
+        }
     }
     if (!lib) {
         fprintf(stderr, "vgpud: no usable Vulkan 1.1+ GPU loader/device found\n");
         return -1;
     }
+    fprintf(stderr, "[vgpud] Loaded Vulkan loader: %s\n", used_loader ? used_loader : "unknown");
 
     uint8_t pbuf[1024];
     memset(pbuf, 0, sizeof(pbuf));
@@ -1210,7 +1249,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--self-test") == 0) self_test = 1;
     }
     if (init_vulkan_adreno() != 0) {
-        fprintf(stderr, "vgpud: failed to initialize Adreno Turnip Vulkan 1.3!\n");
+        fprintf(stderr, "vgpud: failed to initialize Vulkan 1.1+ compute device!\n");
         return 1;
     }
     fprintf(stderr, "[vgpud] Initialized %s (Vulkan %u.%u.%u, GMEM=%u KB, Compute QueueFamily=%u)\n",

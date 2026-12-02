@@ -1594,13 +1594,18 @@ def cmd_doctor():
 
     # Hardware GPU & vgpud check
     kgsl_ok = os.path.exists("/dev/kgsl-3d0") and os.access("/dev/kgsl-3d0", os.R_OK | os.W_OK)
+    mali_ok = os.path.exists("/dev/mali0")
+    sys_vk_ok = os.path.exists("/system/lib64/libvulkan.so")
     vgpud_ok = (BASE_DIR / "vgpud").exists() and os.access(BASE_DIR / "vgpud", os.X_OK)
     if kgsl_ok and vgpud_ok:
-        chk("ok", "GPU (--gpu / vgpud)", "/dev/kgsl-3d0 (RW) + vgpud Vulkan 1.3 ready")
+        chk("ok", "GPU (--gpu / vgpud)", "/dev/kgsl-3d0 (Adreno RW) + vgpud Vulkan 1.1 ready")
     elif kgsl_ok:
-        chk("ok", "GPU (--gpu / KGSL)", "/dev/kgsl-3d0 (RW) ready (vgpud not built)")
+        chk("ok", "GPU (--gpu / KGSL)", "/dev/kgsl-3d0 (Adreno RW) ready (vgpud not built)")
+    elif (mali_ok or sys_vk_ok) and vgpud_ok:
+        dev_lbl = "/dev/mali0 + " if mali_ok else ""
+        chk("ok", "GPU (vgpud Vulkan)", f"{dev_lbl}/system/lib64/libvulkan.so (vgpud Vulkan 1.1 fallback ready)")
     else:
-        chk("warn", "GPU (--gpu)", "/dev/kgsl-3d0 unavailable on this device")
+        chk("warn", "GPU (--gpu / vgpud)", "no Android GPU (/dev/kgsl-3d0, /dev/mali0) detected")
 
     # vrootd & vroot-dns
     sock_up = unix_sock_alive(BASE_DIR / "vroot.sock")
