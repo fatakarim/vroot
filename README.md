@@ -3,17 +3,17 @@
 [![CI](https://github.com/fatakarim/vroot/actions/workflows/ci.yml/badge.svg)](https://github.com/fatakarim/vroot/actions/workflows/ci.yml)
 ![Arch](https://img.shields.io/badge/arch-ARM64%20(aarch64)-blue)
 ![License](https://img.shields.io/badge/license-MPL--2.0-green)
-![Release](https://img.shields.io/badge/release-v3.1.0--rc1-blue)
+![Release](https://img.shields.io/badge/release-v3.2.0--rc1-blue)
 
 > **Run ARM64 Linux OCI containers (`debian`, `ubuntu`, `postgres`, `redis`, `nginx`, `node`, `traefik`) without root, Linux user/mount namespaces, PRoot (`ptrace`), QEMU, or external Python `pip` dependencies.**
 
-`vroot` is a ~8.5k LOC C + ARM64 assembly userspace ELF loader and virtual kernel paired with a zero-dependency Python OCI runner (`vrun`). Optional companion tools (`vrootd`, `vcompose`, `vswarm`, `vrun_ui`) live alongside the core runtime for Docker-compatible workflows.
+`vroot` is a ~9k LOC C + ARM64 assembly userspace ELF loader and virtual kernel paired with a zero-dependency Python OCI runner (`vrun`). Optional companion tools (`vrootd`, `vcompose`, `vswarm`, `vrun_ui`) live alongside the core runtime for Docker-compatible workflows.
 
 - **Stable Core**: In-process ARM64 ELF loader (dynamic `4 KiB` / `16 KiB` / `64 KiB` page-size support incl. shared-page 16K `PT_LOAD` merging and overflow/malformed ELF hardening), `SECCOMP_RET_TRAP` virtual kernel (`--no-rewrite`), Userspace OverlayFS + zero-SQLite dynamic auto-growing persistent virtual ownership/mode store (`vmeta v2` in `upper/.vroot_meta`, up to `65,536` slots), userspace cBPF VM for guest `seccomp()` + `PR_SET_NO_NEW_PRIVS` + virtualized `rt_sigaction(SIGSYS)` / `SECCOMP_RET_TRAP` delivery (`vseccomp`, verified against 50,000 fuzzed cBPF programs), virtual `/proc` PID 1 namespace (`vproc`), SysV `vshm`, VNET, SHA-256 verified OCI layer pulls, and best-effort out-of-process `SECCOMP_RET_USER_NOTIF` hardening (`--sandbox` / `--no-net` with 42 kernel hard-denied syscalls and supervisor-executed path/Unix handling).
-- **Advanced Features (`v3.1.0-rc1` Release Candidate)**:
+- **Advanced Features (`v3.2.0-rc1` Release Candidate)**:
   1. **ARM64 `svc #0` Binary Rewriting (`src/rewriter.c`, opt-out via `--no-rewrite`)**: Rewrites guest `svc #0` instructions at load time into PC-relative branches (`b stub_i`) to bypass the `~13–25 µs` kernel `SECCOMP_RET_TRAP` → `SIGSYS` round-trip.
-  2. **Rootless Live Process Checkpoint, Warm-Boot & Live Migration (`Mini-CRIU v4` in `src/checkpoint.c`, `vrun warm`, `vrun migrate`)**: Cooperative multi-thread quiesce (`VROOT_CKPT_SIG` + `/proc/self/task` barrier, up to 64 threads) and `rt_sigreturn`-based restore of per-thread ARM64 GPRs, NEON `v0..v31`, `TPIDR_EL0` TLS, `uc->uc_sigmask`, guest VMAs, open regular/dir/chrdev FDs with `lseek()` offsets, **anonymous pipes with in-flight `FIONREAD` ring-buffer preservation** (lossless re-injection on `--leave-running` + half-closed EOF support), and OverlayFS `upper/` (format v4 with whole-image CRC-32), plus portable SHA-256 `.vckpt.tar.gz` bundles, sub-100 ms `vrun warm` clones, and atomic-rollback live migration over HTTP (`vrun migrate` / `vrun swarm migrate`) without root or `CONFIG_CHECKPOINT_RESTORE`.
-  3. **Opt-In Bare-Metal Adreno GPU Passthrough & Turnip Vulkan 1.3 Compute (`--gpu` + `src/vgpud.c`)**: Blocks `/dev/kgsl-3d0` by default (`-EACCES`), enables opt-in KGSL access under `--gpu`, and provides a standalone Turnip Vulkan 1.3 compute RPC bridge (`/run/vgpu.sock`).
+  2. **Rootless Live Checkpoint, Incremental Delta, Scale-to-Zero & Live Migration (`Mini-CRIU v5` in `src/checkpoint.c`, `vrun warm`, `vrun wake`, `vrun checkpoint --parent`, `vrun migrate`)**: Cooperative multi-thread quiesce (`VROOT_CKPT_SIG` + `/proc/self/task` barrier, up to 64 threads) and `rt_sigreturn`-based restore of per-thread ARM64 GPRs, NEON `v0..v31`, `TPIDR_EL0` TLS, `uc->uc_sigmask`, guest VMAs, open regular/dir/chrdev FDs with `lseek()` offsets, **anonymous pipes with in-flight `FIONREAD`/`tee(2)` preservation**, **listening/bound sockets (`TCP_LISTEN`/UDP/`AF_UNIX`), `epoll` (`/proc/self/fdinfo` replay), and `eventfd`**, plus **page-hash incremental delta checkpoints (`--parent`, up to 99.9% smaller)** for time-travel branching, **`vrun wake` serverless scale-to-zero holding proxy (`0 B` RAM idle → `~160–200 ms` `--sandbox` wake → HTTP 200)**, sub-100 ms `vrun warm` clones, and atomic-rollback live HTTP migration without root or `CONFIG_CHECKPOINT_RESTORE`.
+  3. **Opt-In Bare-Metal Adreno GPU Passthrough & Zero-Copy `DMA-BUF` Turnip Vulkan 1.3 Compute (`--gpu` + `src/vgpud.c`)**: Blocks `/dev/kgsl-3d0` by default (`-EACCES`), enables opt-in KGSL access under `--gpu`, and provides a standalone Turnip Vulkan 1.3 compute RPC bridge (`/run/vgpu.sock`) supporting **true zero-copy kernel `DMA-BUF`** (`VK_EXT_external_memory_dma_buf` + `/dev/dma_heap/system` via `SCM_RIGHTS`, up to `4.04 GFLOP/s` `SGEMM+ReLU 512×512` on Adreno 610) with automatic `memfd` fallback.
 
 > **Deep Technical Dive & Guides:** Read **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** for the low-level ARM64 ABI, `vma_merge()` interval subtraction, `rt_sigreturn` resurrection, `ADDFD` vs `CONTINUE` TOCTOU analysis, and OverlayFS coherence internals — or **[docs/POCKET_SERVER.md](docs/POCKET_SERVER.md)** to turn an ARM64 Android phone/SBC into a personal pocket OCI server with Compose, warm-boot scale-to-zero, and LAN live migration.
 
@@ -26,11 +26,11 @@
 
 ## Quickstart (ARM64 Android Termux or Linux)
 
-### Option A: Prebuilt Release (`v3.1.0-rc1`, Verified with `SHA256SUMS`)
+### Option A: Prebuilt Release (`v3.2.0-rc1`, Verified with `SHA256SUMS`)
 
 **Android / Termux ARM64 (`.deb`, Bionic NDK API 29+):**
 ```bash
-TAG="v3.1.0-rc1"
+TAG="v3.2.0-rc1"
 BASE="https://github.com/fatakarim/vroot/releases/download/${TAG}"
 curl -fsSLO "${BASE}/vroot-${TAG}-termux-aarch64.deb"
 curl -fsSLO "${BASE}/SHA256SUMS"
@@ -41,7 +41,7 @@ vrun --version && vrun doctor
 
 **Linux ARM64 (glibc `.tar.gz` — Ubuntu, Debian, Raspberry Pi):**
 ```bash
-TAG="v3.1.0-rc1"
+TAG="v3.2.0-rc1"
 BASE="https://github.com/fatakarim/vroot/releases/download/${TAG}"
 curl -fsSLO "${BASE}/vroot-${TAG}-linux-aarch64.tar.gz"
 curl -fsSLO "${BASE}/SHA256SUMS"
@@ -60,19 +60,24 @@ vrun exec web ps -o pid,ppid,comm                                      # Virtual
 vrun bench --markdown                                                  # Reproduce Native vs vroot benchmark locally
 ```
 
-### Advanced Workflows (`v3.1.0-rc1`)
+### Advanced Workflows (`v3.2.0-rc1`)
 
 ```bash
-# Experimental Zero-SIGSYS binary rewriting (omit --no-rewrite)
+# Zero-SIGSYS binary rewriting (omit --no-rewrite)
 vrun run -d --sandbox --name web-fast -p 8081:80 nginx:alpine
 
-# Experimental rootless live freeze, warm-boot & cross-host migration (up to 64 threads + live pipes)
-vrun warm --as web-warm --ready-log READY nginx:alpine /bin/sh -c 'echo READY; sleep 300'
-vrun restore web-warm --name web-clone -d                              # ~90 ms warm-boot clone
-vrun migrate web-clone http://192.168.1.50:2378 --token <tok> --sandbox  # Live migration over LAN
+# Serverless Scale-to-Zero (0 B RAM idle -> instant --sandbox wake on first HTTP request!)
+vrun run -d --name ngx-src -p 18081:80 nginx:alpine nginx -g "daemon off; master_process off;"
+vrun checkpoint ngx-src ngx-warm && vrun rm -f ngx-src
+vrun wake ngx-warm --port 8080 --backend-port 18081 --idle 30 --sandbox
 
-# Experimental opt-in Adreno GPU passthrough & Vulkan 1.3 compute (NOT for untrusted code)
-vrun run --gpu --name gpu-job nginx:alpine /bin/sh -c 'ls -l /dev/kgsl-3d0 /run/vgpu.sock'
+# Incremental Page-Hash Delta Checkpoints & Time-Travel + Live LAN Migration
+vrun checkpoint app snap-1 --leave-running
+vrun checkpoint app snap-2 --parent snap-1 --leave-running             # Stores dirty pages only (up to 99.9% saved!)
+vrun migrate app http://192.168.1.50:2378 --token <tok> --sandbox      # Live migration over LAN
+
+# Opt-in Adreno GPU passthrough & Zero-Copy DMA-BUF Vulkan 1.3 compute (NOT for untrusted code)
+vrun run --gpu --name gpu-job python:3-alpine /bin/sh -c 'ls -l /dev/kgsl-3d0 /run/vgpu.sock'
 ```
 
 ---
@@ -201,13 +206,14 @@ vrun daemon & && vrun compose -f docker-compose.yml up -d
 vrun strace nginx:alpine /bin/sh -c 'cat /etc/hosts >/dev/null'
 vrun doctor && vrun bench --markdown
 
-# Advanced v3.1 features (Mini-CRIU v4, warm-boot, live migration & Adreno --gpu)
-vrun checkpoint web web-ckpt-1 [--leave-running] [--export web.vckpt.tar.gz]
+# Advanced v3.2 features (Mini-CRIU v5, incremental deltas, vrun wake Scale-to-Zero, live migration & Adreno --gpu)
+vrun checkpoint web web-ckpt-1 [--leave-running] [--parent base-ckpt] [--export web.vckpt.tar.gz]
 vrun checkpoints
 vrun restore web-ckpt-1 --name web-clone -d [--from-bundle web.vckpt.tar.gz]
+vrun wake web-ckpt-1 --port 8080 --backend-port 18081 --idle 30 --sandbox [--save-on-idle]
 vrun warm --as web-warm --ready-log READY nginx:alpine /bin/sh -c 'echo READY; sleep 300'
 vrun migrate web http://<peer>:2378 --token <tok> --sandbox
-vrun run --gpu --name gpu-job nginx:alpine /bin/sh -c 'ls -l /dev/kgsl-3d0 /run/vgpu.sock'
+vrun run --gpu --name gpu-job python:3-alpine /bin/sh -c 'ls -l /dev/kgsl-3d0 /run/vgpu.sock'
 ```
 
 ---
@@ -222,9 +228,9 @@ vrun run --gpu --name gpu-job nginx:alpine /bin/sh -c 'ls -l /dev/kgsl-3d0 /run/
   - Default Fast Mode is NOT a sandbox.
   - `--sandbox` is best-effort hardening, not a formally audited security boundary; path-buffer and `AF_UNIX` `sockaddr` `CONTINUE` TOCTOU surfaces have been closed in `src/sandbox.c` (only scalar-PID `kill`/`tgkill` and kernel-validated non-`AF_UNIX` `connect`/`bind` use `CONTINUE`), while shared host `--bind` directories still face external host filesystem races (see [SECURITY.md](SECURITY.md)).
   - Enabling `--gpu` exposes `/dev/kgsl-3d0` kernel driver IOCTLs to guest code and substantially lowers `--sandbox` isolation.
-- **Experimental Mini-CRIU Scope (`src/checkpoint.c`)**:
-  - Supports single- and multi-threaded processes up to `64` threads (`VROOT_CKPT_VERSION=4`): RAM VMAs, Zero-SIGSYS islands, per-thread GPR/NEON/`TPIDR_EL0`/`uc->uc_sigmask` registers, regular/dir/chrdev FDs with `lseek()` offsets, up to `32` anonymous pipes with up to `64 KiB` in-flight `FIONREAD` buffer preservation (including half-closed EOF & lossless `--leave-running` re-injection), `cwd`, OverlayFS `upper/`, portable SHA-256 bundles, `vrun warm`, and `vrun migrate`.
-  - Does **not** checkpoint processes exceeding `64` threads, active TCP/Unix sockets, named FIFOs across processes, or pending kernel timers (e.g., a thread blocked in `nanosleep(30s)` resumes immediately rather than waiting the remaining interval).
+- **Experimental Mini-CRIU v5 Scope (`src/checkpoint.c`)**:
+  - Supports single- and multi-threaded processes up to `64` threads (`VROOT_CKPT_VERSION=5`): RAM VMAs, Zero-SIGSYS islands, per-thread GPR/NEON/`TPIDR_EL0`/`uc->uc_sigmask` registers, regular/dir/chrdev FDs with `lseek()` offsets, up to `32` anonymous pipes with up to `64 KiB` in-flight `FIONREAD`/`tee(2)` preservation (including half-closed EOF & lossless `--leave-running`), up to `32` listening/bound sockets (`TCP_LISTEN`, bound `UDP`, listening `AF_UNIX`), up to `16` `epoll` instances (`/proc/self/fdinfo` replay), `eventfd`, `cwd`, OverlayFS `upper/`, incremental page-hash delta checkpoints (`--parent`), portable SHA-256 bundles, `vrun warm`, `vrun wake` scale-to-zero proxy, and `vrun migrate`.
+  - Does **not** checkpoint processes exceeding `64` threads, established active TCP/Unix peer connections (freeze when idle; listening sockets replay automatically), named FIFOs across processes, V8 multi-GB sparse cages exceeding the dump window, or pending kernel timers (e.g., a thread blocked in `nanosleep(30s)` resumes immediately rather than waiting the remaining interval).
 - **Subset of OCI Spec**: Supports practical Docker Hub v2 ARM64 pulls (with SHA-256 layer digest verification), `Entrypoint`/`Cmd`/`Env`/`WorkingDir`/`ExposedPorts`, whiteouts, and core Dockerfile instructions; does not yet implement full OCI Runtime `config.json` or private registry auth.
 
 ---

@@ -44,23 +44,29 @@ vrun top
 
 ---
 
-## 3. Scale-to-Zero & Sub-100 ms Warm-Boot (`Mini-CRIU v4`)
+## 3. Serverless Scale-to-Zero (`vrun wake`) & Incremental Delta Time-Travel (`Mini-CRIU v5`)
 
-Pre-boot a service once, capture its live memory + FDs + pipes, and clone new instances in ~90 ms whenever needed:
+Freeze a listening HTTP server (`nginx:alpine`, `python:3-alpine`, etc.) to `0 B` RAM, then put `vrun wake` in front of it: incoming TCP/HTTP requests are held cleanly while the container wakes inside `--sandbox` in `~160–200 ms`, served with `HTTP 200 OK`, and automatically scaled back to `0 B` RAM after idle timeout:
 
 ```bash
-# Create a warm snapshot as soon as the app prints READY
-vrun warm --as app-warm --ready-log READY nginx:alpine /bin/sh -c 'echo READY; sleep 300'
+# 1. Boot once & freeze listening server (captures TCP_LISTEN + epoll + RAM)
+vrun run -d --name ngx-src -p 18081:80 nginx:alpine nginx -g "daemon off; master_process off;"
+vrun checkpoint ngx-src ngx-warm
+vrun rm -f ngx-src
 
-# Instant clone from snapshot (supports --sandbox)
-vrun restore app-warm --name app-1 --sandbox -d
+# 2. Launch Scale-to-Zero Holding Proxy (container stays at 0 B RAM until traffic arrives!)
+vrun wake ngx-warm --port 8080 --backend-port 18081 --idle 30 --sandbox
+# Optional: add --save-on-idle to live-checkpoint mutated RAM state back before sleeping!
 ```
 
-To hibernate a running container (`0 B` RAM while idle) and resume it later:
+For frequent checkpoints or live time-travel debugging, use **incremental page-hash delta checkpoints** (up to 99.9% smaller on disk, 0% runtime overhead):
 
 ```bash
-vrun checkpoint app-1 app-saved
-vrun restore app-saved --name app-1 --sandbox -d
+vrun checkpoint app-1 snap-base --leave-running
+vrun checkpoint app-1 snap-t1 --parent snap-base --leave-running
+vrun checkpoint app-1 snap-t2 --parent snap-t1
+vrun checkpoints                              # Shows delta parent chain & savings
+vrun restore snap-t1 --name branch-a --sandbox -d
 ```
 
 ---

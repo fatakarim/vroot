@@ -4,6 +4,23 @@ All notable changes to `vroot` / `vrun` are documented in this file.
 
 ## [Unreleased]
 
+## [3.2.0-rc1] - 2026-12-02 (Release Candidate)
+### Added
+- **Mini-CRIU v5 — `TCP_LISTEN`, `epoll` & `eventfd` Replay (`src/checkpoint.c`, `VROOT_CKPT_VERSION=5`)**:
+  - Introspects live listening/bound sockets (`TCP_LISTEN`, bound `UDP`, listening `AF_UNIX`) at freeze time via `getsockopt(SO_DOMAIN/SO_TYPE/SO_PROTOCOL/SO_ACCEPTCONN/SO_REUSEADDR/SO_REUSEPORT/IPV6_V6ONLY)` + `getsockname()` without touching hot-path `vkernel.c`.
+  - Captures `anon_inode:[eventpoll]` registrations (`tfd`, `events`, 64-bit `data`) and `anon_inode:[eventfd]` counters/flags from `/proc/self/fdinfo/<fd>`, restoring sockets/files/pipes/eventfds in Pass 1 and recreating `epoll` instances + `epoll_ctl(EPOLL_CTL_ADD)` in Pass 2 before `rt_sigreturn`.
+  - Verified live on `nginx:alpine` (including dual-stack IPv4+IPv6 `socks=2 epolls=1` in CI) and `python:3-alpine` HTTP servers across full process death (`0 B` RAM) and `--sandbox` resurrection.
+- **Serverless Scale-to-Zero Holding Proxy (`vrun wake` in `vrun.py`)**:
+  - Holds incoming TCP/HTTP connections while a container sleeps at `0 B` RAM, resurrects the Mini-CRIU v5 snapshot (supporting `--sandbox` and fast `--ready-port` settle), forwards full bidirectional traffic with zero `ECONNREFUSED`, and auto-scales back to `0 B` RAM after `--idle` seconds (with optional `--save-on-idle` to persist mutated in-memory state).
+  - Verified live on real `nginx:alpine` inside `--sandbox`: Cold Wake #1 in `202.6 ms`, auto-scale to `0 B` RAM, Cold Wake #2 in `160.7 ms` — `HTTP 200 OK` on every request.
+- **Incremental Page-Hash Delta Checkpoints & Time-Travel Branching (`vrun checkpoint --parent` in `vrun.py`)**:
+  - Computes page-level (`g_page_size`: 4K/16K/64K) dirty-page diffs post-freeze with 0% runtime overhead and zero signal conflicts, supporting chained deltas (`base -> d1 -> d2`), parent-deletion guards in `vrun checkpoints --rm`, and bit-exact materialization validated by `vroot`'s native whole-image CRC-32.
+  - Verified live: `nginx:alpine` delta compressed `14,744 KB -> 10 KB` (`99.9% saved`); `python:3-alpine` stateful server compressed `31.80 MB -> 190.5 KB` (`99.4% saved`) and chained `155.4 KB` (`99.5% saved`) with verified backwards/forwards Time-Travel inside `--sandbox`.
+- **`vgpud v2` — True Zero-Copy Kernel `DMA-BUF` Vulkan 1.3 Compute (`src/vgpud.c`)**:
+  - Probes and enables `VK_KHR_external_memory`, `VK_KHR_external_memory_fd`, and `VK_EXT_external_memory_dma_buf` plus `/dev/dma_heap/system` (`DMA_HEAP_IOCTL_ALLOC` + `DMA_BUF_IOCTL_SYNC`), with automatic `memfd` zero-socket-copy fallback.
+  - Added `SCM_RIGHTS` FD RPC ops `VGPU_OP_ALLOC_DMABUF (5)`, `VGPU_OP_SGEMM_FD (6)`, and `VGPU_OP_SGEMM_RELU_FD (7)` (hand-assembled SPIR-V 1.0 Neural Dense Layer `C = ReLU(A x B)`).
+  - Verified on Adreno 610 Turnip: `DMABUF_ZERO_COPY_SGEMM_RELU_512` (`zero_copy=1 ok=1`) runs in `66.42–68.34 ms` (`3.93–4.04 GFLOP/s`, ~2× faster than copy-buffer `SGEMM_512`), and executes end-to-end from inside `python:3-alpine --gpu --sandbox` (`N=256`, `25.76 ms` GPU / `32.39 ms` e2e).
+
 ## [3.1.0-rc1] - 2026-12-01 (Release Candidate)
 ### Added
 - **Production-Ready Hardening & Scale (`src/vmeta.c`, `src/vseccomp.c`, `src/elf_loader.c`, `tests/fuzz_vroot.c`, `.github/workflows/release.yml`)**:
