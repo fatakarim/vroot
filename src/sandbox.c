@@ -10,6 +10,8 @@
 #include <sys/uio.h>
 #include <sys/wait.h>
 #include <poll.h>
+#include <pthread.h>
+#include <stdlib.h>
 
 // --- Out-of-Process SECCOMP_RET_USER_NOTIF Security Supervisor (--sandbox) ---
 // Runs in a SEPARATE OS process (memory untouchable by guest) with ZERO IP-range bypass!
@@ -52,9 +54,25 @@
 #ifndef AT_SYMLINK_NOFOLLOW
 #define AT_SYMLINK_NOFOLLOW 0x100
 #endif
+#ifndef __NR_clone3
+#define __NR_clone3 435
+#endif
+#ifndef PR_SET_DUMPABLE
+#define PR_SET_DUMPABLE 4
+#endif
+#ifndef PR_SET_PDEATHSIG
+#define PR_SET_PDEATHSIG 1
+#endif
 #ifndef SO_DOMAIN
 #define SO_DOMAIN 39
 #endif
+
+static volatile pid_t g_sup_child_pgid = 0;
+
+static void sup_forward_term(int sig) {
+    pid_t pg = g_sup_child_pgid;
+    if (pg > 0) (void)kill(-pg, sig);
+}
 
 // Fixed Linux AArch64 kernel ABI struct sizes (raw syscalls bypass libc struct padding!)
 #define K_STAT_SZ   128
@@ -64,16 +82,152 @@
 struct sandbox_policy {
     char rootfs[MAX_PATH];
     size_t rootfs_len;
+    int rootfs_fd;
     char upper[MAX_PATH];
     size_t upper_len;
+    int upper_fd;
     char sock_dir[128];
     size_t sock_dir_len;
+    int sock_dir_fd;
     struct bind_mount binds[MAX_BIND_MOUNTS];
+    int bind_fds[MAX_BIND_MOUNTS];
     int bind_count;
     pid_t root_child_pid;
     int debug;
     int gpu;
+    int no_net;
 };
+
+// Walk a validated canonical path component-by-component from its pre-opened anchor root_fd
+// using O_DIRECTORY | O_NOFOLLOW at every ancestor directory. Closes symlink-swap TOCTOU races
+// inside guest-writable trees (upper/, binds/, sock_dir/) without relying on __NR_openat2
+// (which Android app seccomp kills with SIGSYS).
+static int safe_resolve_confined(const struct sandbox_policy *pol, const char *canon,
+                                 int *dir_fd_out, int *need_close_out,
+                                 char *leaf_out, size_t leaf_sz) {
+    int root_fd = -1;
+    const char *rel = NULL;
+
+    if (pol->upper_len > 0 && pol->upper_fd >= 0 &&
+        strncmp(canon, pol->upper, pol->upper_len) == 0 &&
+        (canon[pol->upper_len] == '\0' || canon[pol->upper_len] == '/')) {
+        root_fd = pol->upper_fd;
+        rel = canon + pol->upper_len;
+    } else {
+        for (int i = 0; i < pol->bind_count; i++) {
+            size_t hl = strlen(pol->binds[i].host_prefix);
+            if (pol->bind_fds[i] >= 0 && hl > 0 &&
+                strncmp(canon, pol->binds[i].host_prefix, hl) == 0 &&
+                (canon[hl] == '\0' || canon[hl] == '/')) {
+                root_fd = pol->bind_fds[i];
+                rel = canon + hl;
+                break;
+            }
+        }
+    }
+    if (root_fd < 0 && pol->rootfs_len > 0 && pol->rootfs_fd >= 0 &&
+        strncmp(canon, pol->rootfs, pol->rootfs_len) == 0 &&
+        (canon[pol->rootfs_len] == '\0' || canon[pol->rootfs_len] == '/')) {
+        root_fd = pol->rootfs_fd;
+        rel = canon + pol->rootfs_len;
+    }
+    if (root_fd < 0 && pol->sock_dir_len > 0 && pol->sock_dir_fd >= 0 &&
+        strncmp(canon, pol->sock_dir, pol->sock_dir_len) == 0 &&
+        (canon[pol->sock_dir_len] == '\0' || canon[pol->sock_dir_len] == '/')) {
+        root_fd = pol->sock_dir_fd;
+        rel = canon + pol->sock_dir_len;
+    }
+
+    if (root_fd < 0) {
+        // Non-directory anchor (/dev/*, /proc/*, or single-file bind mount)
+        *dir_fd_out = AT_FDCWD;
+        *need_close_out = 0;
+        snprintf(leaf_out, leaf_sz, "%s", canon);
+        return 0;
+    }
+
+    while (*rel == '/') rel++;
+    if (*rel == '\0') {
+        *dir_fd_out = root_fd;
+        *need_close_out = 0;
+        snprintf(leaf_out, leaf_sz, ".");
+        return 0;
+    }
+
+    int cur_fd = root_fd;
+    int cur_owned = 0;
+    const char *p = rel;
+    for (;;) {
+        const char *slash = strchr(p, '/');
+        if (!slash) {
+            if (*p == '\0' || strcmp(p, "..") == 0) {
+                if (cur_owned) close(cur_fd);
+                return -EACCES;
+            }
+            if (strlen(p) >= leaf_sz) {
+                if (cur_owned) close(cur_fd);
+                return -ENAMETOOLONG;
+            }
+            snprintf(leaf_out, leaf_sz, "%s", p);
+            *dir_fd_out = cur_fd;
+            *need_close_out = cur_owned;
+            return 0;
+        }
+        size_t clen = (size_t)(slash - p);
+        if (clen == 0) {
+            p = slash + 1;
+            continue;
+        }
+        if (clen >= 256 || (clen == 2 && p[0] == '.' && p[1] == '.')) {
+            if (cur_owned) close(cur_fd);
+            return -EACCES;
+        }
+        char comp[256];
+        memcpy(comp, p, clen);
+        comp[clen] = '\0';
+        const char *next_p = slash + 1;
+        while (*next_p == '/') next_p++;
+        if (*next_p == '\0') {
+            // Trailing slash on final component
+            snprintf(leaf_out, leaf_sz, "%s", comp);
+            *dir_fd_out = cur_fd;
+            *need_close_out = cur_owned;
+            return 0;
+        }
+        int nfd = openat(cur_fd, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (nfd < 0) {
+            int e = errno;
+            if (cur_owned) close(cur_fd);
+            return -e;
+        }
+        if (cur_owned) close(cur_fd);
+        cur_fd = nfd;
+        cur_owned = 1;
+        p = next_p;
+    }
+}
+
+struct connect_task {
+    int nfd;
+    uint64_t id;
+    int sfd;
+    struct sockaddr_storage ss;
+    socklen_t alen;
+};
+
+static void *connect_worker_thread(void *arg) {
+    struct connect_task *t = (struct connect_task *)arg;
+    struct seccomp_notif_resp resp;
+    memset(&resp, 0, sizeof(resp));
+    resp.id = t->id;
+    if (connect(t->sfd, (struct sockaddr *)&t->ss, t->alen) != 0) {
+        resp.error = -errno;
+    }
+    close(t->sfd);
+    (void)ioctl(t->nfd, SECCOMP_IOCTL_NOTIF_SEND, &resp);
+    free(t);
+    return NULL;
+}
 
 static int send_fd_scm(int sock, int fd) {
     char b = 'S';
@@ -513,12 +667,16 @@ static int sandbox_path_allowed(const struct sandbox_policy *pol, pid_t req_pid,
             strncmp(canon, "/proc/sys/", 10) == 0 || strncmp(canon, "/sys/devices/system/cpu", 23) == 0) {
             return 1;
         }
-        // /proc/<pid>/... allowed ONLY if <pid> belongs to this sandbox (and never raw /root escape)!
+        // /proc/<pid>/... allowed ONLY if <pid> belongs to this sandbox (and never /root, /mem, /map_files)!
         if (strncmp(canon, "/proc/", 6) == 0 && canon[6] >= '0' && canon[6] <= '9') {
             pid_t tpid = (pid_t)atoi(canon + 6);
             if (tpid == req_pid || sup_pid_in_sandbox(pol, tpid)) {
                 const char *sl = strchr(canon + 6, '/');
-                if (sl && (strcmp(sl, "/root") == 0 || strncmp(sl, "/root/", 6) == 0)) return 0;
+                if (sl && (strcmp(sl, "/root") == 0 || strncmp(sl, "/root/", 6) == 0 ||
+                           strcmp(sl, "/mem") == 0 || strncmp(sl, "/mem/", 5) == 0 ||
+                           strcmp(sl, "/map_files") == 0 || strncmp(sl, "/map_files/", 11) == 0)) {
+                    return 0;
+                }
                 return 1;
             }
             return 0;
@@ -594,11 +752,18 @@ static int supervisor_loop(int nfd, const struct sandbox_policy *pol, int *reape
                 resp.error = -EACCES;
                 break;
             }
-            // TOCTOU-FREE: Supervisor ALWAYS opens canonical path itself & injects FD atomically via ADDFD!
+            // TOCTOU-FREE: Confined component-by-component O_NOFOLLOW walk + atomic ADDFD!
             if (check_notif_valid(nfd, req.id) != 0) { resp.error = -ENOENT; break; }
-            int sfd = open(canon, flags | O_CLOEXEC, mode);
+            int pdir = AT_FDCWD, pdir_owned = 0;
+            char leaf[MAX_PATH];
+            int rsc = safe_resolve_confined(pol, canon, &pdir, &pdir_owned, leaf, sizeof(leaf));
+            if (rsc < 0) { resp.error = rsc; break; }
+            int oflags = flags | O_CLOEXEC;
+            if (pdir != AT_FDCWD) oflags |= O_NOFOLLOW;
+            int sfd = openat(pdir, leaf, oflags, mode);
             if (sfd < 0) {
                 resp.error = -errno;
+                if (pdir_owned) close(pdir);
                 break;
             }
             inject_open_fd(nfd, req.id, sfd, flags, &resp, &already_sent);
@@ -606,12 +771,14 @@ static int supervisor_loop(int nfd, const struct sandbox_policy *pol, int *reape
             // Retry with O_RDONLY (strictly when target is allowed and not an O_NOFOLLOW symlink).
             if (!already_sent && resp.error == -EBADF && (flags & O_PATH)) {
                 int rflags = (flags & ~O_PATH) | O_RDONLY | O_CLOEXEC;
-                int rsfd = open(canon, rflags, mode);
+                if (pdir != AT_FDCWD) rflags |= O_NOFOLLOW;
+                int rsfd = openat(pdir, leaf, rflags, mode);
                 if (rsfd >= 0) {
                     resp.error = 0;
                     inject_open_fd(nfd, req.id, rsfd, rflags, &resp, &already_sent);
                 }
             }
+            if (pdir_owned) close(pdir);
             break;
         }
         case __NR_unlinkat: {
@@ -626,7 +793,12 @@ static int supervisor_loop(int nfd, const struct sandbox_policy *pol, int *reape
                 break;
             }
             if (check_notif_valid(nfd, req.id) != 0) { resp.error = -ENOENT; break; }
-            if (unlinkat(AT_FDCWD, canon, (int)a[2]) != 0) resp.error = -errno;
+            int pdir = AT_FDCWD, pdir_owned = 0;
+            char leaf[MAX_PATH];
+            int rsc = safe_resolve_confined(pol, canon, &pdir, &pdir_owned, leaf, sizeof(leaf));
+            if (rsc < 0) { resp.error = rsc; break; }
+            if (unlinkat(pdir, leaf, (int)a[2]) != 0) resp.error = -errno;
+            if (pdir_owned) close(pdir);
             break;
         }
         case __NR_mkdirat: {
@@ -641,7 +813,12 @@ static int supervisor_loop(int nfd, const struct sandbox_policy *pol, int *reape
                 break;
             }
             if (check_notif_valid(nfd, req.id) != 0) { resp.error = -ENOENT; break; }
-            if (mkdirat(AT_FDCWD, canon, (mode_t)a[2]) != 0) resp.error = -errno;
+            int pdir = AT_FDCWD, pdir_owned = 0;
+            char leaf[MAX_PATH];
+            int rsc = safe_resolve_confined(pol, canon, &pdir, &pdir_owned, leaf, sizeof(leaf));
+            if (rsc < 0) { resp.error = rsc; break; }
+            if (mkdirat(pdir, leaf, (mode_t)a[2]) != 0) resp.error = -errno;
+            if (pdir_owned) close(pdir);
             break;
         }
         case __NR_symlinkat: {
@@ -659,7 +836,12 @@ static int supervisor_loop(int nfd, const struct sandbox_policy *pol, int *reape
                 break;
             }
             if (check_notif_valid(nfd, req.id) != 0) { resp.error = -ENOENT; break; }
-            if (symlinkat(target, AT_FDCWD, canon) != 0) resp.error = -errno;
+            int pdir = AT_FDCWD, pdir_owned = 0;
+            char leaf[MAX_PATH];
+            int rsc = safe_resolve_confined(pol, canon, &pdir, &pdir_owned, leaf, sizeof(leaf));
+            if (rsc < 0) { resp.error = rsc; break; }
+            if (symlinkat(target, pdir, leaf) != 0) resp.error = -errno;
+            if (pdir_owned) close(pdir);
             break;
         }
         case __NR_renameat:
@@ -967,8 +1149,7 @@ static int supervisor_loop(int nfd, const struct sandbox_policy *pol, int *reape
         case __NR_connect:
         case __NR_bind: {
             // Borrow kernel socket via pidfd_getfd; inspect immutable kernel SO_DOMAIN!
-            // Non-AF_UNIX sockets safely CONTINUE (kernel rejects AF_UNIX addrs on AF_INET sockets);
-            // AF_UNIX sockets execute connect/bind directly inside supervisor with zero sockaddr TOCTOU!
+            // Execute connect/bind directly inside supervisor (ZERO CONTINUE -> closes FD-swap TOCTOU!).
             int sfd = dup_guest_fd(nfd, req.id, rpid, (int)a[0], 0);
             if (sfd < 0) { resp.error = sfd; break; }
             int dom = -1;
@@ -979,12 +1160,63 @@ static int supervisor_loop(int nfd, const struct sandbox_policy *pol, int *reape
                 resp.error = -e;
                 break;
             }
-            if (dom != AF_UNIX) {
+            if (pol->no_net && (dom == AF_INET || dom == AF_INET6)) {
+                supervisor_log_block(pol, rpid, nr == __NR_connect ? "connect(--no-net)" : "bind(--no-net)", "AF_INET/6");
                 close(sfd);
-                resp.flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
+                resp.error = -EACCES;
                 break;
             }
             size_t alen = (size_t)a[2];
+            if (dom != AF_UNIX) {
+                if (!a[1] || alen < sizeof(sa_family_t) || alen > sizeof(struct sockaddr_storage)) {
+                    close(sfd);
+                    resp.error = a[1] ? -EINVAL : -EFAULT;
+                    break;
+                }
+                struct sockaddr_storage ss;
+                memset(&ss, 0, sizeof(ss));
+                int mrc = read_guest_mem(nfd, req.id, rpid, a[1], &ss, alen);
+                if (mrc < 0) { close(sfd); resp.error = mrc; break; }
+                if (nr == __NR_bind) {
+                    if (bind(sfd, (struct sockaddr *)&ss, (socklen_t)alen) != 0) resp.error = -errno;
+                    close(sfd);
+                    break;
+                }
+                int fl = fcntl(sfd, F_GETFL);
+                int stype = 0;
+                socklen_t stl = sizeof(stype);
+                (void)getsockopt(sfd, SOL_SOCKET, SO_TYPE, &stype, &stl);
+                // Non-blocking sockets, UDP/DGRAM, and non-INET sockets never stall the supervisor loop!
+                if ((fl >= 0 && (fl & O_NONBLOCK)) || stype == SOCK_DGRAM ||
+                    (dom != AF_INET && dom != AF_INET6)) {
+                    if (connect(sfd, (struct sockaddr *)&ss, (socklen_t)alen) != 0) resp.error = -errno;
+                    close(sfd);
+                    break;
+                }
+                // Blocking TCP connect: offload to a tiny detached supervisor thread so other guest
+                // syscalls keep flowing while STILL holding sfd (zero FD-swap TOCTOU!).
+                struct connect_task *ct = (struct connect_task *)malloc(sizeof(*ct));
+                if (!ct) { close(sfd); resp.error = -ENOMEM; break; }
+                ct->nfd = nfd;
+                ct->id = req.id;
+                ct->sfd = sfd;
+                ct->ss = ss;
+                ct->alen = (socklen_t)alen;
+                pthread_t th;
+                pthread_attr_t attr;
+                pthread_attr_init(&attr);
+                pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+                int prc = pthread_create(&th, &attr, connect_worker_thread, ct);
+                pthread_attr_destroy(&attr);
+                if (prc != 0) {
+                    close(sfd);
+                    free(ct);
+                    resp.error = -EAGAIN;
+                    break;
+                }
+                already_sent = 1;
+                break;
+            }
             if (!a[1] || alen < sizeof(sa_family_t) || alen > sizeof(struct sockaddr_un)) {
                 close(sfd);
                 resp.error = a[1] ? -EINVAL : -EFAULT;
@@ -994,43 +1226,63 @@ static int supervisor_loop(int nfd, const struct sandbox_policy *pol, int *reape
             memset(&su, 0, sizeof(su));
             int mrc = read_guest_mem(nfd, req.id, rpid, a[1], &su, alen);
             if (mrc < 0) { close(sfd); resp.error = mrc; break; }
-            if (su.sun_family == AF_UNIX && alen > offsetof(struct sockaddr_un, sun_path) &&
-                su.sun_path[0] != '\0') {
-                size_t plen = alen - offsetof(struct sockaddr_un, sun_path);
-                char raw_u[sizeof(su.sun_path) + 1];
-                memcpy(raw_u, su.sun_path, plen);
-                raw_u[plen] = '\0';
-                char canon[MAX_PATH];
-                int crc = canonicalize_host_path(pol, nfd, req.id, rpid, AT_FDCWD, raw_u, 0, canon, sizeof(canon));
-                if (crc < 0 || sandbox_path_allowed(pol, rpid, canon, 1) != 1) {
-                    supervisor_log_block(pol, rpid, nr == __NR_connect ? "connect(AF_UNIX)" : "bind(AF_UNIX)",
-                                         crc == 0 ? canon : raw_u);
-                    close(sfd);
-                    resp.error = -EACCES;
-                    break;
-                }
-                struct sockaddr_un su_c;
-                memset(&su_c, 0, sizeof(su_c));
-                su_c.sun_family = AF_UNIX;
-                size_t cl = strlen(canon);
-                if (cl >= sizeof(su_c.sun_path)) { close(sfd); resp.error = -ENAMETOOLONG; break; }
-                memcpy(su_c.sun_path, canon, cl + 1);
-                socklen_t clen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + cl + 1);
-                int sr = (nr == __NR_connect) ? connect(sfd, (struct sockaddr *)&su_c, clen)
-                                              : bind(sfd, (struct sockaddr *)&su_c, clen);
-                if (sr != 0) resp.error = -errno;
+            if (su.sun_family != AF_UNIX) {
                 close(sfd);
+                resp.error = -EINVAL;
                 break;
             }
-            int sr = (nr == __NR_connect) ? connect(sfd, (struct sockaddr *)&su, (socklen_t)alen)
-                                          : bind(sfd, (struct sockaddr *)&su, (socklen_t)alen);
+            // Block abstract namespace Unix sockets (sun_path[0] == '\0') & autobind sockets!
+            if (alen <= offsetof(struct sockaddr_un, sun_path) || su.sun_path[0] == '\0') {
+                supervisor_log_block(pol, rpid,
+                                     nr == __NR_connect ? "connect(AF_UNIX@abstract)" : "bind(AF_UNIX@abstract)",
+                                     "@abstract");
+                close(sfd);
+                resp.error = -EACCES;
+                break;
+            }
+            size_t plen = alen - offsetof(struct sockaddr_un, sun_path);
+            char raw_u[sizeof(su.sun_path) + 1];
+            memcpy(raw_u, su.sun_path, plen);
+            raw_u[plen] = '\0';
+            char canon[MAX_PATH];
+            int crc = canonicalize_host_path(pol, nfd, req.id, rpid, AT_FDCWD, raw_u, 0, canon, sizeof(canon));
+            if (crc < 0 || sandbox_path_allowed(pol, rpid, canon, 1) != 1) {
+                supervisor_log_block(pol, rpid, nr == __NR_connect ? "connect(AF_UNIX)" : "bind(AF_UNIX)",
+                                     crc == 0 ? canon : raw_u);
+                close(sfd);
+                resp.error = -EACCES;
+                break;
+            }
+            struct sockaddr_un su_c;
+            memset(&su_c, 0, sizeof(su_c));
+            su_c.sun_family = AF_UNIX;
+            size_t cl = strlen(canon);
+            if (cl >= sizeof(su_c.sun_path)) { close(sfd); resp.error = -ENAMETOOLONG; break; }
+            memcpy(su_c.sun_path, canon, cl + 1);
+            socklen_t clen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + cl + 1);
+            int sr = (nr == __NR_connect) ? connect(sfd, (struct sockaddr *)&su_c, clen)
+                                          : bind(sfd, (struct sockaddr *)&su_c, clen);
             if (sr != 0) resp.error = -errno;
             close(sfd);
             break;
         }
         case __NR_kill: {
             pid_t target = (pid_t)a[0];
-            if (target <= 0 || target == rpid || sup_pid_in_sandbox(pol, target)) {
+            int allow = 0;
+            if (target == -1) {
+                // NEVER allow kill(-1, sig) — would broadcast to all same-UID host processes (Termux/supervisor)!
+                allow = 0;
+            } else if (target == 0) {
+                // Allow kill(0, sig) ONLY if sender's process group is isolated inside this sandbox!
+                pid_t pg = getpgid(rpid);
+                if (pg > 0 && (pg == pol->root_child_pid || sup_pid_in_sandbox(pol, pg))) allow = 1;
+            } else if (target < -1) {
+                pid_t pg = -target;
+                if (pg > 0 && (pg == pol->root_child_pid || sup_pid_in_sandbox(pol, pg))) allow = 1;
+            } else if (target == rpid || sup_pid_in_sandbox(pol, target)) {
+                allow = 1;
+            }
+            if (allow) {
                 resp.flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
             } else {
                 char nb[32];
@@ -1042,7 +1294,7 @@ static int supervisor_loop(int nfd, const struct sandbox_policy *pol, int *reape
         }
         case __NR_tgkill: {
             pid_t tgid = (pid_t)a[0];
-            if (tgid == rpid || sup_pid_in_sandbox(pol, tgid)) {
+            if (tgid > 0 && (tgid == rpid || sup_pid_in_sandbox(pol, tgid))) {
                 resp.flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
             } else {
                 char nb[32];
@@ -1112,8 +1364,18 @@ static int install_sandbox_unotif_filter(int no_net) {
         // pidfd-based fd-stealing / cross-process signaling / remote madvise
         // (same-UID processes pass kernel ptrace checks on Android)!
         __NR_pidfd_getfd, __NR_pidfd_send_signal, __NR_process_madvise,
+        // Path oracle / xattr / direct node & ownership / fanotify / POSIX MQ / quota / acct
+        // (vkernel emulates fchownat in vmeta v2 via higher-priority RET_TRAP; never hits host)!
+        __NR_setxattr, __NR_lsetxattr, __NR_getxattr, __NR_lgetxattr,
+        __NR_listxattr, __NR_llistxattr, __NR_removexattr, __NR_lremovexattr,
+        __NR_fchownat, __NR_mknodat,
+        __NR_fanotify_init, __NR_fanotify_mark,
+        __NR_mq_open, __NR_mq_unlink,
+        __NR_quotactl, __NR_acct,
+        // Direct host SysV SHM (vkernel emulates guest SysV SHM in vshm via higher-priority RET_TRAP)!
+        __NR_shmget, __NR_shmctl, __NR_shmat, __NR_shmdt,
     };
-    // Enforce out-of-process supervisor execution (ZERO path-buffer CONTINUE TOCTOU!) on ALL path & AF_UNIX syscalls!
+    // Enforce out-of-process supervisor execution (ZERO path/connect/bind CONTINUE TOCTOU!)
     static const uint32_t notif_syscalls[] = {
         __NR_openat, __NR_unlinkat, __NR_mkdirat, __NR_symlinkat, __NR_linkat,
         __NR_renameat, __NR_renameat2, __NR_truncate, __NR_fchmodat, __NR_fchmodat2, __NR_utimensat,
@@ -1123,10 +1385,13 @@ static int install_sandbox_unotif_filter(int no_net) {
         __NR_inotify_add_watch,
     };
 
-    struct sock_filter f[224];
+    struct sock_filter f[320];
     size_t idx = 0;
 
     f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
+    // Return ENOSYS for raw clone3 so glibc/musl/Go cleanly fall back to clone!
+    f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_clone3, 0, 1);
+    f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ENOSYS);
     // Optional air-gap mode (--no-net): hard-block AF_INET (2) & AF_INET6 (10) socket creation in kernel!
     if (no_net) {
         f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_socket, 0, 5);
@@ -1157,6 +1422,11 @@ static int install_sandbox_unotif_filter(int no_net) {
 int enter_sandbox_supervisor(int no_net) {
     struct sandbox_policy pol;
     memset(&pol, 0, sizeof(pol));
+    pol.rootfs_fd = -1;
+    pol.upper_fd = -1;
+    pol.sock_dir_fd = -1;
+    for (int i = 0; i < MAX_BIND_MOUNTS; i++) pol.bind_fds[i] = -1;
+    pol.no_net = no_net;
     snprintf(pol.rootfs, sizeof(pol.rootfs), "%s", g_rootfs);
     pol.rootfs_len = g_rootfs_len;
     snprintf(pol.upper, sizeof(pol.upper), "%s", g_upper);
@@ -1176,6 +1446,7 @@ int enter_sandbox_supervisor(int no_net) {
         return -1;
     }
 
+    pid_t sup_pid = getpid();
     pid_t cpid = fork();
     if (cpid < 0) {
         perror("sandbox fork");
@@ -1183,8 +1454,12 @@ int enter_sandbox_supervisor(int no_net) {
         return -1;
     }
     if (cpid == 0) {
-        // Child: update init_pid if --pid1 was enabled, install outer USER_NOTIF filter, send fd to supervisor!
+        // Child: guarantee kernel kills sandbox root if supervisor ever dies, isolate process group
+        // from host Termux/supervisor, update init_pid if --pid1, install outer USER_NOTIF filter!
         close(sp[0]);
+        (void)prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0);
+        if (getppid() != sup_pid) _exit(125);
+        (void)setpgid(0, 0);
         if (g_vstate && g_vstate->init_pid > 0) {
             g_vstate->init_pid = getpid();
             prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
@@ -1213,6 +1488,24 @@ int enter_sandbox_supervisor(int no_net) {
 
     // Parent = Out-of-Process Security Supervisor!
     close(sp[1]);
+    g_sup_child_pgid = cpid;
+    {
+        struct sigaction fsa;
+        memset(&fsa, 0, sizeof(fsa));
+        fsa.sa_handler = sup_forward_term;
+        sigemptyset(&fsa.sa_mask);
+        sigaction(SIGTERM, &fsa, NULL);
+        sigaction(SIGINT, &fsa, NULL);
+    }
+    // Harden supervisor against same-UID ptrace / /proc/<sup_pid>/mem introspection
+    (void)prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+    // Pre-open anchor directory FDs for confined O_NOFOLLOW walks (closing upper/ symlink-swap races)
+    if (pol.rootfs_len > 0) pol.rootfs_fd = open(pol.rootfs, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (pol.upper_len > 0) pol.upper_fd = open(pol.upper, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (pol.sock_dir_len > 0) pol.sock_dir_fd = open(pol.sock_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    for (int i = 0; i < pol.bind_count; i++) {
+        pol.bind_fds[i] = open(pol.binds[i].host_prefix, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    }
     pol.root_child_pid = cpid;
     int nfd = recv_fd_scm(sp[0]);
     if (nfd < 0) {
@@ -1229,7 +1522,14 @@ int enter_sandbox_supervisor(int no_net) {
     int status = 0;
     int already_reaped = supervisor_loop(nfd, &pol, &status);
     close(nfd);
+    if (pol.rootfs_fd >= 0) close(pol.rootfs_fd);
+    if (pol.upper_fd >= 0) close(pol.upper_fd);
+    if (pol.sock_dir_fd >= 0) close(pol.sock_dir_fd);
+    for (int i = 0; i < pol.bind_count; i++) {
+        if (pol.bind_fds[i] >= 0) close(pol.bind_fds[i]);
+    }
     if (!already_reaped) {
+        (void)kill(-cpid, SIGKILL);
         while (waitpid(cpid, &status, 0) < 0 && errno == EINTR) {}
     }
     if (WIFEXITED(status)) _exit(WEXITSTATUS(status));

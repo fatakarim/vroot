@@ -232,7 +232,9 @@ static int load_elf_file(const char *host_path, struct loaded_elf *out) {
     // Dynamic Binary Syscall Rewriting (Zero-SIGSYS):
     // Prefer exact SHF_EXECINSTR sections when section headers are present (never scanning .rodata!),
     // otherwise fall back to PF_X PT_LOAD segments for fully stripped binaries.
+    // On 16K/64K kernels, a host page shared between RX (.text) and RW (.data/.got) MUST keep PROT_WRITE!
     if (!(g_vstate && g_vstate->no_rewrite)) {
+        // Inline helper block: split [r_lo, r_hi) across host-page boundaries that overlap any PF_W PT_LOAD
         int rewrote_via_shdr = 0;
         if (eh.e_shoff > 0 && eh.e_shnum > 0 && eh.e_shnum <= 128 &&
             eh.e_shentsize == sizeof(Elf64_Shdr)) {
@@ -244,7 +246,24 @@ static int load_elf_file(const char *host_path, struct loaded_elf *out) {
                     if ((shdrs[s].sh_flags & SHF_EXECINSTR) &&
                         (shdrs[s].sh_flags & SHF_ALLOC) &&
                         shdrs[s].sh_size >= 4) {
-                        vroot_rewrite_region(load_bias + shdrs[s].sh_addr, (size_t)shdrs[s].sh_size);
+                        uintptr_t cur = load_bias + shdrs[s].sh_addr;
+                        uintptr_t end = cur + (size_t)shdrs[s].sh_size;
+                        while (cur < end) {
+                            uintptr_t pg = k_page_down(cur);
+                            uintptr_t nxt = pg + g_page_size;
+                            if (nxt > end) nxt = end;
+                            int w = 0;
+                            for (int j = 0; j < eh.e_phnum; j++) {
+                                if (phdrs[j].p_type == PT_LOAD && (phdrs[j].p_flags & PF_W)) {
+                                    uintptr_t wlo = k_page_down(load_bias + phdrs[j].p_vaddr);
+                                    uintptr_t whi = k_page_up(load_bias + phdrs[j].p_vaddr + phdrs[j].p_memsz);
+                                    if (pg >= wlo && pg < whi) { w = 1; break; }
+                                }
+                            }
+                            vroot_rewrite_region_prot(cur, (size_t)(nxt - cur),
+                                                      w ? (PROT_READ | PROT_WRITE | PROT_EXEC) : (PROT_READ | PROT_EXEC));
+                            cur = nxt;
+                        }
                     }
                 }
             }
@@ -252,7 +271,24 @@ static int load_elf_file(const char *host_path, struct loaded_elf *out) {
         if (!rewrote_via_shdr) {
             for (int i = 0; i < eh.e_phnum; i++) {
                 if (phdrs[i].p_type == PT_LOAD && (phdrs[i].p_flags & PF_X) && phdrs[i].p_filesz >= 4) {
-                    vroot_rewrite_region(load_bias + phdrs[i].p_vaddr, (size_t)phdrs[i].p_filesz);
+                    uintptr_t cur = load_bias + phdrs[i].p_vaddr;
+                    uintptr_t end = cur + (size_t)phdrs[i].p_filesz;
+                    while (cur < end) {
+                        uintptr_t pg = k_page_down(cur);
+                        uintptr_t nxt = pg + g_page_size;
+                        if (nxt > end) nxt = end;
+                        int w = 0;
+                        for (int j = 0; j < eh.e_phnum; j++) {
+                            if (phdrs[j].p_type == PT_LOAD && (phdrs[j].p_flags & PF_W)) {
+                                uintptr_t wlo = k_page_down(load_bias + phdrs[j].p_vaddr);
+                                uintptr_t whi = k_page_up(load_bias + phdrs[j].p_vaddr + phdrs[j].p_memsz);
+                                if (pg >= wlo && pg < whi) { w = 1; break; }
+                            }
+                        }
+                        vroot_rewrite_region_prot(cur, (size_t)(nxt - cur),
+                                                  w ? (PROT_READ | PROT_WRITE | PROT_EXEC) : (PROT_READ | PROT_EXEC));
+                        cur = nxt;
+                    }
                 }
             }
         }

@@ -413,6 +413,7 @@ extern void vroot_rewriter_bridge(void);
 void vroot_rewriter_init(void);
 void vroot_rewriter_on_guest_seccomp(void);
 void vroot_rewriter_reset_on_exec(void);
+size_t vroot_rewrite_region_prot(uintptr_t start, size_t len, int restore_prot);
 size_t vroot_rewrite_region(uintptr_t start, size_t len);
 long vroot_rewriter_dispatch(long nr, long a0, long a1, long a2, long a3, long a4, long a5,
                              int *need_fallback);

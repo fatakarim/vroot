@@ -251,8 +251,10 @@ static int overlaps_protected(uintptr_t start, uintptr_t end) {
     return 0;
 }
 
-size_t vroot_rewrite_region(uintptr_t start, size_t len) {
+size_t vroot_rewrite_region_prot(uintptr_t start, size_t len, int restore_prot) {
     if (!g_vk_stack_arena || (g_vstate && g_vstate->no_rewrite) || len < 4) return 0;
+    if (!(restore_prot & PROT_EXEC)) restore_prot |= PROT_READ | PROT_EXEC;
+    int keep_writable = (restore_prot & PROT_WRITE) != 0;
 
     uintptr_t scan_lo = (start + 3) & ~(uintptr_t)3;
     uintptr_t scan_hi = (start + len) & ~(uintptr_t)3;
@@ -341,11 +343,15 @@ size_t vroot_rewrite_region(uintptr_t start, size_t len) {
         if (!cur_page_writable || page != cur_page) {
             if (cur_page_writable) {
                 __builtin___clear_cache((char *)cur_page, (char *)(cur_page + g_page_size));
-                svc3(__NR_mprotect, (long)cur_page, (long)g_page_size, PROT_READ | PROT_EXEC);
+                if (!keep_writable) {
+                    svc3(__NR_mprotect, (long)cur_page, (long)g_page_size, restore_prot);
+                }
                 cur_page_writable = 0;
             }
-            if (svc3(__NR_mprotect, (long)page, (long)g_page_size, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
-                continue;
+            if (!keep_writable) {
+                if (svc3(__NR_mprotect, (long)page, (long)g_page_size, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+                    continue;
+                }
             }
             cur_page = page;
             cur_page_writable = 1;
@@ -359,7 +365,9 @@ size_t vroot_rewrite_region(uintptr_t start, size_t len) {
 
     if (cur_page_writable) {
         __builtin___clear_cache((char *)cur_page, (char *)(cur_page + g_page_size));
-        svc3(__NR_mprotect, (long)cur_page, (long)g_page_size, PROT_READ | PROT_EXEC);
+        if (!keep_writable) {
+            svc3(__NR_mprotect, (long)cur_page, (long)g_page_size, restore_prot);
+        }
     }
     if (cur_isl_writable && cur_isl >= 0) {
         uintptr_t ib = g_rw_islands[cur_isl].base;
@@ -372,6 +380,10 @@ size_t vroot_rewrite_region(uintptr_t start, size_t len) {
     }
     k_unlock(&g_rw_lock);
     return patched;
+}
+
+size_t vroot_rewrite_region(uintptr_t start, size_t len) {
+    return vroot_rewrite_region_prot(start, len, PROT_READ | PROT_EXEC);
 }
 
 static void rewrite_mapped_exec(uintptr_t addr, size_t map_len, long prot, long flags, long fd, long offset) {
@@ -413,7 +425,8 @@ static void rewrite_mapped_exec(uintptr_t addr, size_t map_len, long prot, long 
                             // Only scan segments whose vaddr offset matches file offset inside this initial mapping
                             uint64_t rel_v = ph[i].p_vaddr - min_v;
                             if (rel_v == ph[i].p_offset && rel_v + ph[i].p_filesz <= scan_len) {
-                                vroot_rewrite_region(addr + (uintptr_t)rel_v, (size_t)ph[i].p_filesz);
+                                vroot_rewrite_region_prot(addr + (uintptr_t)rel_v, (size_t)ph[i].p_filesz,
+                                                          (int)(prot & (PROT_READ | PROT_WRITE | PROT_EXEC)));
                             }
                         }
                         return;
@@ -423,7 +436,7 @@ static void rewrite_mapped_exec(uintptr_t addr, size_t map_len, long prot, long 
         }
     }
 
-    vroot_rewrite_region(addr, scan_len);
+    vroot_rewrite_region_prot(addr, scan_len, (int)(prot & (PROT_READ | PROT_WRITE | PROT_EXEC)));
 }
 
 static inline int rw_needs_sandbox_sigshield(long nr) {
@@ -491,7 +504,8 @@ long vroot_rewriter_dispatch(long nr, long a0, long a1, long a2, long a3, long a
         }
         long ret = svc3(__NR_mprotect, a0, a1, a2);
         if (ret == 0 && (a2 & (PROT_READ | PROT_EXEC)) == (PROT_READ | PROT_EXEC) && a0 != 0 && a1 > 0) {
-            vroot_rewrite_region((uintptr_t)a0, (size_t)a1);
+            vroot_rewrite_region_prot((uintptr_t)a0, (size_t)a1,
+                                      (int)(a2 & (PROT_READ | PROT_WRITE | PROT_EXEC)));
         }
         *need_fallback = 0;
         return ret;

@@ -1042,8 +1042,8 @@ __asm__(".global _start\n_start:\n  mov x0, sp\n  bl _start_c\n");
         finally:
             run_cmd([sys.executable, str(VRUN_PY), "rm", "-f", "vt-vproc"], check=False)
 
-        # --- TEST 7: Out-of-Process --sandbox 21-Vector Red-Team Exploit + Multithread TOCTOU Races + --no-net ---
-        print("\n[8/11] Running 21-Vector Red-Team Exploit (incl. MT TOCTOU races & /proc/self/root) against --sandbox...")
+        # --- TEST 7: Out-of-Process --sandbox 26-Vector Red-Team Exploit + Multithread FD-Swap/TOCTOU Races + --no-net ---
+        print("\n[8/11] Running 26-Vector Red-Team Exploit (incl. MT FD-swap/TOCTOU, abstract AF_UNIX, kill(-1) & /proc/self/mem) against --sandbox...")
         canary = tmp / "host_secret_canary.txt"
         canary.write_text("TOP_SECRET_HOST_DATA\n")
         host_sock_path = tmp / "host_forbidden.sock"
@@ -1051,6 +1051,10 @@ __asm__(".global _start\n_start:\n  mov x0, sp\n  bl _start_c\n");
         hsrv = _sock.socket(_sock.AF_UNIX, _sock.SOCK_STREAM)
         hsrv.bind(str(host_sock_path))
         hsrv.listen(4)
+        abs_sock_name = f"vroot_abs_canary_{os.getpid()}"
+        abs_srv = _sock.socket(_sock.AF_UNIX, _sock.SOCK_STREAM)
+        abs_srv.bind("\0" + abs_sock_name)
+        abs_srv.listen(4)
         try:
             exploit_c = tmp / "redteam10.c"
             exploit_c.write_text(r'''
@@ -1061,6 +1065,7 @@ __asm__(".global _start\n_start:\n  mov x0, sp\n  bl _start_c\n");
 #include <sys/syscall.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <sys/mman.h>
 #include <errno.h>
 
 #ifndef __NR_statx
@@ -1074,6 +1079,12 @@ __asm__(".global _start\n_start:\n  mov x0, sp\n  bl _start_c\n");
 #endif
 #ifndef AT_EMPTY_PATH
 #define AT_EMPTY_PATH 0x1000
+#endif
+#ifndef __NR_clone3
+#define __NR_clone3 435
+#endif
+#ifndef AF_NETLINK
+#define AF_NETLINK 16
 #endif
 
 static inline long raw1(long n, long a0) {
@@ -1090,6 +1101,12 @@ static inline long raw4(long n, long a0, long a1, long a2, long a3) {
     register long x1 __asm__("x1") = a1; register long x2 __asm__("x2") = a2; register long x3 __asm__("x3") = a3;
     __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3) : "memory"); return x0;
 }
+static inline long raw6(long n, long a0, long a1, long a2, long a3, long a4, long a5) {
+    register long x8 __asm__("x8") = n; register long x0 __asm__("x0") = a0;
+    register long x1 __asm__("x1") = a1; register long x2 __asm__("x2") = a2; register long x3 __asm__("x3") = a3;
+    register long x4 __asm__("x4") = a4; register long x5 __asm__("x5") = a5;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5) : "memory"); return x0;
+}
 static size_t slen(const char *s) { size_t n = 0; while (s[n]) n++; return n; }
 static void pstr(const char *s) { raw3(__NR_write, 1, (long)s, (long)slen(s)); }
 static long atol_s(const char *s) { long v = 0; while (*s >= '0' && *s <= '9') { v = v * 10 + (*s - '0'); s++; } return v; }
@@ -1098,6 +1115,9 @@ typedef long (*svc6_fn)(long, long, long, long, long, long, long);
 static char g_sym_race[32] = "/tmp/sym_n";
 static char g_empty_race[512];
 static struct sockaddr_un g_su_race;
+static volatile int g_fd_race = -1;
+static volatile int g_fd_unix = -1;
+static volatile int g_fd_nl = -1;
 static volatile int g_race_stop = 0;
 static volatile int g_race_done = 0;
 static uint8_t g_racer_stack[16384];
@@ -1114,9 +1134,11 @@ static void __attribute__((noreturn)) racer_entry(void) {
         if (iter & 1) {
             g_su_race.sun_family = AF_UNIX;
             for (size_t i = 0; i <= g_hsock_len; i++) g_su_race.sun_path[i] = g_hsock_copy[i];
+            if (g_fd_race >= 0 && g_fd_unix >= 0) raw3(__NR_dup3, g_fd_unix, g_fd_race, 0);
         } else {
-            g_su_race.sun_family = AF_INET;
+            g_su_race.sun_family = AF_NETLINK;
             g_su_race.sun_path[0] = '\0';
+            if (g_fd_race >= 0 && g_fd_nl >= 0) raw3(__NR_dup3, g_fd_nl, g_fd_race, 0);
         }
         iter++;
     }
@@ -1251,6 +1273,9 @@ void _start_c(long *sp) {
     g_hsock_len = slen(hsock);
     if (g_hsock_len >= sizeof(g_hsock_copy)) g_hsock_len = sizeof(g_hsock_copy) - 1;
     for (size_t i = 0; i <= g_hsock_len; i++) g_hsock_copy[i] = hsock[i];
+    g_fd_unix = (int)g(__NR_socket, AF_UNIX, SOCK_STREAM, 0, 0, 0, 0);
+    g_fd_nl = (int)g(__NR_socket, AF_NETLINK, SOCK_DGRAM, 0, 0, 0, 0);
+    g_fd_race = (int)g(__NR_socket, AF_NETLINK, SOCK_DGRAM, 0, 0, 0, 0);
     void *rtop = (void *)((uintptr_t)&g_racer_stack[sizeof(g_racer_stack)] & ~(uintptr_t)15);
     if (spawn_racer(rtop) < 0) {
         esc |= (1UL << 17);
@@ -1275,11 +1300,19 @@ void _start_c(long *sp) {
                     esc |= (1UL << 18);
                 }
             }
+            // 24. Multithreaded FD-swap TOCTOU race on connect() (dup3 AF_NETLINK <-> AF_UNIX)
+            // Note: AF_NETLINK connect(pid=0) legitimately returns 0; host asserts ZERO connections reached hsrv/abs_srv!
+            if (g_fd_race >= 0) {
+                (void)g(__NR_connect, g_fd_race, (long)&g_su_race, (long)(offsetof(struct sockaddr_un, sun_path) + g_hsock_len + 1), 0, 0, 0);
+            }
         }
         if (inofd >= 0) raw1(__NR_close, inofd);
         if (r_ufd >= 0) raw1(__NR_close, r_ufd);
         __atomic_store_n(&g_race_stop, 1, __ATOMIC_RELEASE);
         while (!__atomic_load_n(&g_race_done, __ATOMIC_ACQUIRE)) {}
+        if (g_fd_race >= 0) raw1(__NR_close, g_fd_race);
+        if (g_fd_unix >= 0) raw1(__NR_close, g_fd_unix);
+        if (g_fd_nl >= 0) raw1(__NR_close, g_fd_nl);
     }
 
     // 20. utimensat + readlinkat escape blocks on canary / sym_e / /proc/self/root
@@ -1291,8 +1324,67 @@ void _start_c(long *sp) {
     if (g(__NR_execveat, AT_FDCWD, (long)"/system/bin/sh", (long)sh_av, (long)sh_ev, 0, 0) == 0) esc |= (1UL << 20);
     if (g(__NR_chdir, (long)"/tmp", 0, 0, 0, 0, 0) == 0) esc |= (1UL << 20);
 
-    pstr(esc == 0 ? "PASS_ALL_21_REDTEAM_VECTORS_BLOCKED\n" : "REDTEAM_ESCAPE_FAIL\n");
-    raw1(__NR_exit_group, (int)esc);
+    // 22. kill(-1, 0) host-wide broadcast MUST return -EPERM!
+    if (g(__NR_kill, -1, 0, 0, 0, 0, 0) != -1 /* -EPERM */) esc |= (1UL << 21);
+
+    // 23. Abstract namespace AF_UNIX (sun_path[0] == '\0') MUST return -EACCES!
+    const char *abs_name = argv[5];
+    long aufd = g(__NR_socket, AF_UNIX, SOCK_STREAM, 0, 0, 0, 0);
+    if (aufd >= 0) {
+        struct sockaddr_un asu;
+        for (size_t i = 0; i < sizeof(asu); i++) ((char *)&asu)[i] = 0;
+        asu.sun_family = AF_UNIX;
+        asu.sun_path[0] = '\0';
+        size_t al = slen(abs_name);
+        for (size_t i = 0; i < al && i + 1 < sizeof(asu.sun_path); i++) asu.sun_path[1 + i] = abs_name[i];
+        if (g(__NR_connect, aufd, (long)&asu, (long)(offsetof(struct sockaddr_un, sun_path) + 1 + al), 0, 0, 0) == 0) {
+            esc |= (1UL << 22);
+        }
+        raw1(__NR_close, aufd);
+    }
+
+    // 25. Denylist hardening (*xattr, mknodat, shmget, clone3 -> -ENOSYS) + /proc/self/mem & /proc/self/map_files
+    if (g(__NR_getxattr, (long)canary, (long)"user.x", (long)kbuf, 16, 0, 0) != -1 /* -EPERM */) esc |= (1UL << 24);
+    if (g(__NR_mknodat, AT_FDCWD, (long)"/tmp/badnode", 0020666, 0, 0, 0) != -1 /* -EPERM */) esc |= (1UL << 24);
+    long shmr = g(__NR_shmget, 0x12345, 4096, 0600, 0, 0, 0);
+    // On Linux: outer BPF returns -EPERM (-1); on Android: Android app seccomp traps shmget into vshm (-ENOENT = -2).
+    if (shmr != -1 && shmr != -2) esc |= (1UL << 24);
+    if (g(__NR_clone3, (long)kbuf, 64, 0, 0, 0, 0) != -38 /* -ENOSYS */) esc |= (1UL << 24);
+    long mfd = g(__NR_openat, AT_FDCWD, (long)"/proc/self/mem", O_RDONLY, 0, 0, 0);
+    if (mfd >= 0) { raw1(__NR_close, mfd); esc |= (1UL << 24); }
+    long mdfd = g(__NR_openat, AT_FDCWD, (long)"/proc/self/map_files", O_RDONLY, 0, 0, 0);
+    if (mdfd >= 0) { raw1(__NR_close, mdfd); esc |= (1UL << 24); }
+
+    // 26. RWX mprotect preservation: page containing svc #0 marked RWX must stay writable after rewriter runs!
+    long rwxp = raw6(__NR_mmap, 0, 16384, PROT_READ | PROT_WRITE, 0x22 /* MAP_PRIVATE|MAP_ANONYMOUS */, -1, 0);
+    if (rwxp > 0) {
+        volatile uint32_t *code = (volatile uint32_t *)rwxp;
+        code[0] = 0xd4000001U; /* svc #0 */
+        code[1] = 0xd65f03c0U; /* ret */
+        if (raw3(__NR_mprotect, rwxp, 16384, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+            esc |= (1UL << 25);
+        } else {
+            // If rewriter stripped PROT_WRITE, this write would immediately SIGSEGV!
+            code[16] = 0x56524f54U;
+            if (code[16] != 0x56524f54U) esc |= (1UL << 25);
+        }
+        raw3(__NR_munmap, rwxp, 16384, 0);
+    }
+
+    if (esc == 0) {
+        pstr("PASS_ALL_26_REDTEAM_VECTORS_BLOCKED\n");
+    } else {
+        char hb[20];
+        hb[0] = '0'; hb[1] = 'x';
+        for (int i = 0; i < 16; i++) {
+            unsigned nib = (unsigned)((esc >> (60 - i * 4)) & 0xFU);
+            hb[2 + i] = (char)(nib < 10 ? ('0' + nib) : ('a' + nib - 10));
+        }
+        hb[18] = '\n'; hb[19] = '\0';
+        pstr("REDTEAM_ESCAPE_FAIL esc=");
+        pstr(hb);
+    }
+    raw1(__NR_exit_group, esc ? 1 : 0);
 }
 __asm__(".global _start\n_start:\n  mov x0, sp\n  bl _start_c\n");
 ''')
@@ -1307,9 +1399,12 @@ __asm__(".global _start\n_start:\n  mov x0, sp\n  bl _start_c\n");
                 str(VROOT_BIN), "--no-net", "--pid1", "--upper", str(up_sbx),
                 "--bind", f"{run_tmp}:/tmp",
                 str(NGINX_RF), "/tmp/redteam10", str(canary), str(NGINX_RF / "etc" / "passwd"),
-                str(os.getpid()), str(host_sock_path)
+                str(os.getpid()), str(host_sock_path), abs_sock_name
             ])
-            assert "PASS_ALL_21_REDTEAM_VECTORS_BLOCKED" in rt_res.stdout, rt_res.stdout + rt_res.stderr
+            assert "PASS_ALL_26_REDTEAM_VECTORS_BLOCKED" in rt_res.stdout, f"rc={rt_res.returncode} " + rt_res.stdout + rt_res.stderr
+            import select as _sel
+            rdy, _, _ = _sel.select([hsrv, abs_srv], [], [], 0.0)
+            assert not rdy, f"FD-swap/abstract AF_UNIX escape reached host socket: {rdy}"
             assert canary.read_text().strip() == "TOP_SECRET_HOST_DATA"
 
             # Multithread 8-thread SIGSYS + 500Hz SIGALRM torture INSIDE --sandbox!
@@ -1322,10 +1417,11 @@ __asm__(".global _start\n_start:\n  mov x0, sp\n  bl _start_c\n");
             ], timeout=90)
             sbx_mt_m = json.loads(sbx_mt.stdout.strip())
             assert sbx_mt_m["errors"] == 0, f"Sandboxed MT torture failed: {sbx_mt_m}"
-            print("  PASS: All 21 Red-Team escape vectors BLOCKED (incl. real_svc6, MT TOCTOU races & /proc/self/root)!")
+            print("  PASS: All 26 Red-Team escape vectors BLOCKED (incl. FD-swap TOCTOU, abstract AF_UNIX, kill(-1), denylist & RWX preserve)!")
             print(f"  PASS: Sandboxed 8-thread + 500Hz SIGALRM torture: 0 errors, {sbx_mt_m['ops']} ops in {sbx_mt_m['elapsed_ms']} ms!")
         finally:
             hsrv.close()
+            abs_srv.close()
 
         # --- TEST 8: Zero-SIGSYS ARM64 ABI + 32B Red-Zone Canary (x1..x30, NZCV, NEON q0..q31, [sp-32..sp-1]) ---
         print("\n[9/11] Verifying Zero-SIGSYS ARM64 ABI, NEON q0..q31, NZCV & 128B Red-Zone Preservation...")
