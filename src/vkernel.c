@@ -1701,13 +1701,18 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
 void vroot_sigsys_handler(int sig, siginfo_t *info, void *uctx) {
     (void)sig; (void)info;
     ucontext_t *uc = (ucontext_t *)uctx;
-    unsigned long long *r = uc->uc_mcontext.regs;
     uint64_t orig_pc = uc->uc_mcontext.pc;
-    long ret = vroot_dispatch_core((long)r[8], (long)r[0], (long)r[1], (long)r[2],
-                                   (long)r[3], (long)r[4], (long)r[5], 0, NULL, uc);
-    // Do not clobber r[0] if execve/execveat redirected PC to in_process_execve_trampoline!
+    long ret = vroot_dispatch_core((long)uc->uc_mcontext.regs[8],
+                                   (long)uc->uc_mcontext.regs[0],
+                                   (long)uc->uc_mcontext.regs[1],
+                                   (long)uc->uc_mcontext.regs[2],
+                                   (long)uc->uc_mcontext.regs[3],
+                                   (long)uc->uc_mcontext.regs[4],
+                                   (long)uc->uc_mcontext.regs[5],
+                                   0, NULL, uc);
+    // Do not clobber x0 if execve/execveat redirected PC to in_process_execve_trampoline!
     if (uc->uc_mcontext.pc == orig_pc) {
-        r[0] = (uint64_t)ret;
+        uc->uc_mcontext.regs[0] = (uint64_t)ret;
     }
 }
 
