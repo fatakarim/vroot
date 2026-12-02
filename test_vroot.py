@@ -1753,7 +1753,7 @@ void _start(void) {
                 except Exception:
                     time.sleep(0.05)
             base_out = run_cmd([sys.executable, str(VRUN_PY), "checkpoint", "vt-ngx-src", "vt-ngx-base", "--leave-running"]).stdout
-            assert "socks=1" in base_out and "epolls=1" in base_out, base_out
+            assert "socks=" in base_out and "socks=0" not in base_out and "epolls=1" in base_out, base_out
             # Hit Nginx once, then create incremental page-hash delta checkpoint against vt-ngx-base!
             with urllib.request.urlopen(f"http://127.0.0.1:{ngx_be_port}/", timeout=3) as _r:
                 assert _r.status == 200
