@@ -3,6 +3,12 @@
 All notable changes to `vroot` / `vrun` are documented in this file.
 
 ## [Unreleased]
+### Fixed
+- **`vgpud` Hardware GPU Selection on Mali/Non-Adreno (`src/vgpud.c`)**: Switched Vulkan loader probing to a 2-pass strategy that prefers real hardware GPUs (`VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU` / `DISCRETE_GPU`) before CPU software rasterizers (`llvmpipe`), so Mali/Xclipse Termux environments skip Termux `llvmpipe` and load `/system/lib64/libvulkan.so` directly (preserving Adreno Turnip + DMA-BUF zero-copy).
+- **`vrun doctor` Mali GPU Detection (`vrun.py`)**: Detects `/dev/mali0` and `/system/lib64/libvulkan.so` in addition to `/dev/kgsl-3d0` so Mali devices report `[OK]` for Vulkan 1.1 fallback instead of a false `/dev/kgsl-3d0` warning.
+
+### Verified
+- **Second Physical Hardware Device (`2409BRN2CY`, Android 14, Linux `5.10.209`, MediaTek + Mali-G52 MC2, 4 KiB)**: Verified NDK API 26 `.deb`, Fast Mode, `--no-rewrite`, `--sandbox` 2-step `ADDFD` (`addfd_send=0`), `apk add --no-cache jq`, and Mini-CRIU v5 incremental delta (`99.9%` saved) + `--sandbox` restore (`README.md`).
 
 ## [3.2.0-rc3] - 2026-12-02 (Release Candidate — Security Hardening & Multi-Distro Verified)
 ### Security & Hardening
