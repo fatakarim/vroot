@@ -4,14 +4,15 @@ All notable changes to `vroot` / `vrun` are documented in this file.
 
 ## [Unreleased]
 
-## [3.2.0-rc2] - 2026-12-02 (Release Candidate — Universal ARM64)
+## [3.2.0-rc2] - 2026-12-02 (Release Candidate — Broader ARM64 Portability)
 ### Added
-- **Universal Linux ARM64 `-static-pie` (musl, 64 KiB ELF aligned)**: Release workflow now builds `vroot` as a `DYN` `-static-pie` musl binary with zero `PT_INTERP` and `-Wl,-z,max-page-size=65536` (running across Debian/Ubuntu/Alpine/RPi OS/Oracle/Asahi on 4K/16K/64K kernels with no `0x400000` guest collision and fewer host VMAs for Mini-CRIU restore).
-- **Broader Android Compatibility (NDK API 26 / Android 8.0+ & 16 KiB ELF Alignment)**: Lowered Android release target to `aarch64-linux-android26-clang` with `-Wl,-z,max-page-size=16384` (and `Makefile` default `LDFLAGS`), backed by automated CI hard-gates verifying every `LOAD` segment alignment (`>= 0x4000` Android, `>= 0x10000` Linux) and zero post-API-26 Bionic symbol leaks (`llvm-nm -u`).
-- **Best-Effort Vulkan 1.1 & Vendor Loader Fallback (`src/vgpud.c`)**: Lowered Vulkan instance `apiVersion` to `1.1` (matching SPIR-V 1.0 compute shaders) with automatic fallback from Termux Turnip to system `/system/lib64/libvulkan.so` / `libvulkan.so.1` while dynamically querying DMA-BUF extensions so non-Adreno GPUs degrade cleanly without `VK_ERROR_EXTENSION_NOT_PRESENT`.
+- **Linux ARM64 `-static-pie` `vroot` (musl, 64 KiB ELF aligned)**: Release workflow now builds `vroot` as a `DYN` `-static-pie` musl binary with zero `PT_INTERP` and `-Wl,-z,max-page-size=65536` (targeting ARM64 Linux distros on 4K/16K/64K kernels without glibc symbol coupling, avoiding `0x400000` static-guest collisions, and reducing host VMAs during Mini-CRIU restore; verified in CI on `ubuntu-24.04-arm` + Alpine 3.21 musl; 16K/64K kernels await field reports; optional `vgpud` remains dynamically linked for `dlopen("libvulkan.so")`).
+- **Broader Android Target (NDK API 26 / Android 8.0+ & 16 KiB ELF Alignment)**: Lowered Android release target to `aarch64-linux-android26-clang` with `-Wl,-z,max-page-size=16384` (and `Makefile` default `LDFLAGS`), backed by automated CI hard-gates verifying every `LOAD` segment alignment (`>= 0x4000` Android, `>= 0x10000` Linux) and zero strong (`U`) post-API-26 Bionic imports (`llvm-nm -u`). Physically verified on Android 16 (4K); Android 8–14 and 16K devices await field reports.
+- **Best-Effort Vulkan 1.1 & Vendor Loader Fallback (`src/vgpud.c`)**: Lowered Vulkan instance `apiVersion` to `1.1` (matching SPIR-V 1.0 compute shaders) with automatic fallback from Termux Turnip to system `/system/lib64/libvulkan.so` / `libvulkan.so.1` while dynamically querying DMA-BUF extensions so GPUs lacking DMA-BUF degrade to staged copy buffers without `VK_ERROR_EXTENSION_NOT_PRESENT` (verified on Adreno 610 + Turnip; non-Adreno GPUs untested on hardware).
 
 ### Fixed
-- **`--sandbox` 2-Step `ADDFD` Fallback & Older-Kernel Diagnostics (`src/sandbox.c`)**: Preserved `errno` before `close(sfd)` in `inject_open_fd()`, atomically cached `g_has_addfd_send` so Linux 5.9–5.13 kernels avoid repeated `EINVAL` probes on every `openat`, and printed an actionable message when kernels `< 5.9` lack `SECCOMP_FILTER_FLAG_NEW_LISTENER`.
+- **`--sandbox` 2-Step `ADDFD` Fallback & Older-Kernel Diagnostics (`src/sandbox.c`)**: Preserved `errno` before `close(sfd)` in `inject_open_fd()`, atomically cached `g_has_addfd_send` so Linux 5.9–5.13 kernels avoid repeated `EINVAL` probes on every `openat` (untested on 5.9–5.13 hardware; micro signal-race between the two ioctls is isolation-safe but may leak 1 FD if interrupted), and printed an actionable message when kernels `< 5.9` lack `SECCOMP_FILTER_FLAG_NEW_LISTENER` (Fast Mode only).
+- **Musl Compatibility (`src/vroot.h`, `src/checkpoint.c`, `src/vkernel.c`)**: Guarded `<linux/stat.h>` / `<asm/sigcontext.h>` against musl header conflicts and avoided `unsigned long long *` aliasing on `uc_mcontext.regs`.
 
 ## [3.2.0-rc1] - 2026-12-02 (Release Candidate)
 ### Added

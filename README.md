@@ -12,8 +12,8 @@
 - **Stable Core**: In-process ARM64 ELF loader (dynamic `4 KiB` / `16 KiB` / `64 KiB` page-size support incl. shared-page 16K `PT_LOAD` merging and overflow/malformed ELF hardening), `SECCOMP_RET_TRAP` virtual kernel (`--no-rewrite`), Userspace OverlayFS + zero-SQLite dynamic auto-growing persistent virtual ownership/mode store (`vmeta v2` in `upper/.vroot_meta`, up to `65,536` slots), userspace cBPF VM for guest `seccomp()` + `PR_SET_NO_NEW_PRIVS` + virtualized `rt_sigaction(SIGSYS)` / `SECCOMP_RET_TRAP` delivery (`vseccomp`, verified against 50,000 fuzzed cBPF programs), virtual `/proc` PID 1 namespace (`vproc`), SysV `vshm`, VNET, SHA-256 verified OCI layer pulls, and best-effort out-of-process `SECCOMP_RET_USER_NOTIF` hardening (`--sandbox` / `--no-net` with 42 kernel hard-denied syscalls and supervisor-executed path/Unix handling).
 - **Advanced Features (`v3.2.0-rc2` Release Candidate)**:
   1. **ARM64 `svc #0` Binary Rewriting (`src/rewriter.c`, opt-out via `--no-rewrite`)**: Rewrites guest `svc #0` instructions at load time into PC-relative branches (`b stub_i`) to bypass the `~13–25 µs` kernel `SECCOMP_RET_TRAP` → `SIGSYS` round-trip.
-  2. **Rootless Live Checkpoint, Incremental Delta, Scale-to-Zero & Live Migration (`Mini-CRIU v5` in `src/checkpoint.c`, `vrun warm`, `vrun wake`, `vrun checkpoint --parent`, `vrun migrate`)**: Cooperative multi-thread quiesce (`VROOT_CKPT_SIG` + `/proc/self/task` barrier, up to 64 threads) and `rt_sigreturn`-based restore of per-thread ARM64 GPRs, NEON `v0..v31`, `TPIDR_EL0` TLS, `uc->uc_sigmask`, guest VMAs, open regular/dir/chrdev FDs with `lseek()` offsets, **anonymous pipes with in-flight `FIONREAD`/`tee(2)` preservation**, **listening/bound sockets (`TCP_LISTEN`/UDP/`AF_UNIX`), `epoll` (`/proc/self/fdinfo` replay), and `eventfd`**, plus **page-hash incremental delta checkpoints (`--parent`, up to 99.9% smaller)** for time-travel branching, **`vrun wake` serverless scale-to-zero holding proxy (`0 B` RAM idle → `~160–200 ms` `--sandbox` wake → HTTP 200)**, sub-100 ms `vrun warm` clones, and atomic-rollback live HTTP migration without root or `CONFIG_CHECKPOINT_RESTORE`.
-  3. **Opt-In Bare-Metal Adreno GPU Passthrough & Zero-Copy `DMA-BUF` Turnip Vulkan 1.3 Compute (`--gpu` + `src/vgpud.c`)**: Blocks `/dev/kgsl-3d0` by default (`-EACCES`), enables opt-in KGSL access under `--gpu`, and provides a standalone Turnip Vulkan 1.3 compute RPC bridge (`/run/vgpu.sock`) supporting **true zero-copy kernel `DMA-BUF`** (`VK_EXT_external_memory_dma_buf` + `/dev/dma_heap/system` via `SCM_RIGHTS`, up to `4.04 GFLOP/s` `SGEMM+ReLU 512×512` on Adreno 610) with automatic `memfd` fallback.
+  2. **Rootless Live Checkpoint, Incremental Delta, Scale-to-Zero & Live Migration (`Mini-CRIU v5` in `src/checkpoint.c`, `vrun warm`, `vrun wake`, `vrun checkpoint --parent`, `vrun migrate`)**: Cooperative multi-thread quiesce (`VROOT_CKPT_SIG` + `/proc/self/task` barrier, up to 64 threads) and `rt_sigreturn`-based restore of per-thread ARM64 GPRs, NEON `v0..v31`, `TPIDR_EL0` TLS, `uc->uc_sigmask`, guest VMAs, open regular/dir/chrdev FDs with `lseek()` offsets, **anonymous pipes with in-flight `FIONREAD`/`tee(2)` preservation**, **listening/bound sockets (`TCP_LISTEN`/UDP/`AF_UNIX`), `epoll` (`/proc/self/fdinfo` replay), and `eventfd`**, plus **page-hash incremental delta checkpoints (`--parent`, up to 99.9% smaller on mostly-idle workloads)** for time-travel branching, **`vrun wake` scale-to-zero holding proxy (`0 B` container RAM while sleeping; lightweight Python proxy stays resident → `~160–200 ms` `--sandbox` wake → HTTP 200 on testbed)**, sub-100 ms `vrun warm` clones, and atomic-rollback live HTTP migration without root or `CONFIG_CHECKPOINT_RESTORE`.
+  3. **Opt-In Bare-Metal GPU Passthrough & Experimental Vulkan 1.1 / `DMA-BUF` Compute (`--gpu` + `src/vgpud.c`)**: Blocks `/dev/kgsl-3d0` by default (`-EACCES`), enables opt-in KGSL access under `--gpu`, and provides a standalone Vulkan 1.1 compute RPC bridge (`/run/vgpu.sock`) with host-to-GPU zero-copy kernel `DMA-BUF` (`VK_EXT_external_memory_dma_buf` + `/dev/dma_heap/system` via `SCM_RIGHTS`, verified on Adreno 610 + Mesa Turnip at up to `4.04 GFLOP/s` `SGEMM+ReLU 512×512`) and automatic fallback to host-staged buffers / system Vulkan loaders (best-effort; non-Adreno GPUs untested on hardware).
 
 > **Deep Technical Dive & Guides:** Read **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** for the low-level ARM64 ABI, `vma_merge()` interval subtraction, `rt_sigreturn` resurrection, `ADDFD` vs `CONTINUE` TOCTOU analysis, and OverlayFS coherence internals — or **[docs/POCKET_SERVER.md](docs/POCKET_SERVER.md)** to turn an ARM64 Android phone/SBC into a personal pocket OCI server with Compose, warm-boot scale-to-zero, and LAN live migration.
 
@@ -28,7 +28,7 @@
 
 ### Option A: Prebuilt Release (`v3.2.0-rc2`, Verified with `SHA256SUMS`)
 
-**Android / Termux ARM64 (`.deb`, Bionic NDK API 26 / Android 8.0+, 16 KiB aligned):**
+**Android / Termux ARM64 (`.deb`, Bionic NDK API 26, 16 KiB ELF aligned; Fast Mode targets Android 8.0+, `--sandbox` requires kernel `>= 5.9`):**
 ```bash
 TAG="v3.2.0-rc2"
 BASE="https://github.com/fatakarim/vroot/releases/download/${TAG}"
@@ -39,7 +39,7 @@ pkg install -y python && dpkg -i "vroot-${TAG}-termux-aarch64.deb"
 vrun --version && vrun doctor
 ```
 
-**Universal Linux ARM64 (`-static-pie` musl `.tar.gz`, 64 KiB aligned — Ubuntu, Debian, Alpine, Raspberry Pi, Asahi, Graviton):**
+**Linux ARM64 (`.tar.gz`, `-static-pie` musl `vroot` + 64 KiB ELF aligned — zero glibc dependency for `vroot`; `vgpud` remains dynamic for `dlopen("libvulkan.so")`):**
 ```bash
 TAG="v3.2.0-rc2"
 BASE="https://github.com/fatakarim/vroot/releases/download/${TAG}"
@@ -66,17 +66,17 @@ vrun bench --markdown                                                  # Reprodu
 # Zero-SIGSYS binary rewriting (omit --no-rewrite)
 vrun run -d --sandbox --name web-fast -p 8081:80 nginx:alpine
 
-# Serverless Scale-to-Zero (0 B RAM idle -> instant --sandbox wake on first HTTP request!)
+# Scale-to-Zero holding proxy (0 B container RAM while sleeping; Python proxy stays resident)
 vrun run -d --name ngx-src -p 18081:80 nginx:alpine nginx -g "daemon off; master_process off;"
 vrun checkpoint ngx-src ngx-warm && vrun rm -f ngx-src
 vrun wake ngx-warm --port 8080 --backend-port 18081 --idle 30 --sandbox
 
 # Incremental Page-Hash Delta Checkpoints & Time-Travel + Live LAN Migration
 vrun checkpoint app snap-1 --leave-running
-vrun checkpoint app snap-2 --parent snap-1 --leave-running             # Stores dirty pages only (up to 99.9% saved!)
+vrun checkpoint app snap-2 --parent snap-1 --leave-running             # Stores dirty pages only (up to 99.9% saved on idle workloads)
 vrun migrate app http://192.168.1.50:2378 --token <tok> --sandbox      # Live migration over LAN
 
-# Opt-in Adreno GPU passthrough & Zero-Copy DMA-BUF Vulkan 1.3 compute (NOT for untrusted code)
+# Opt-in GPU passthrough & experimental Vulkan 1.1 / DMA-BUF compute (NOT for untrusted code)
 vrun run --gpu --name gpu-job python:3-alpine /bin/sh -c 'ls -l /dev/kgsl-3d0 /run/vgpu.sock'
 ```
 
@@ -94,47 +94,55 @@ Guest ARM64 ELF (musl / glibc / Go / Python)
 Linux Kernel Seccomp-BPF Filters
    ├── [--sandbox outer filter]  42 hard-denied syscalls (incl. raw execve/chdir) + SECCOMP_RET_USER_NOTIF (no IP bypass)
    │                             ──▶ Out-of-Process Supervisor (0 path/AF_UNIX CONTINUE TOCTOU)
-   │                                 • ADDFD for openat; supervisor-exec + pidfd_getfd + process_vm_writev
+   │                                 • ADDFD for openat (2-step fallback on kernels 5.9–5.13); supervisor-exec + pidfd_getfd + process_vm_writev
    │                                   for unlinkat/mkdirat/renameat/statx/newfstatat/readlinkat/statfs/inotify/AF_UNIX
    └── [inner vroot safety net]  Unpatched/Fallback syscalls ──▶ SECCOMP_RET_TRAP (SIGSYS)
 ```
 
-### Modular Source Layout (`12` C/ASM modules, compiles with `-Wall -Wextra` and `0` warnings)
+### Modular Source Layout (`13` C/ASM files, compiles with `-Wall -Wextra` and `0` warnings under Clang)
 
 ```text
 src/
 ├── vroot.h         # Shared structs, freestanding k_* helpers, dynamic g_page_size, async-signal shield, ARM64 spinlocks
 ├── trampoline.S    # real_svc6, jump_to_guest, 32B near-island stub template & 64KB stack-pool bridge
 ├── rewriter.c      # Experimental ARM64 svc #0 scanner, +/-128MB islands, MOVZ X8 elision, seccomp gate & mmap/mprotect hooks
-├── checkpoint.c    # Experimental rootless Mini-CRIU v4 (multi-thread quiesce, in-flight pipes, CRC-32, VMA subtraction, clone+rt_sigreturn)
+├── checkpoint.c    # Experimental rootless Mini-CRIU v5 (multi-thread quiesce, in-flight pipes, TCP_LISTEN/epoll/eventfd, CRC-32, VMA subtraction, clone+rt_sigreturn)
 ├── overlayfs.c     # Path virtualization, CoW, whiteouts, merged getdents64, MAP_SHARED path cache
 ├── vmeta.c         # Zero-SQLite persistent virtual chown/chmod sidecar (upper/.vroot_meta MAP_SHARED hash table)
 ├── vseccomp.c      # Userspace classic BPF (cBPF) VM for guest seccomp() + PR_SET_NO_NEW_PRIVS
 ├── vproc.c         # Virtual /proc PID namespace & memfd_create stat/status synthesis
-├── sandbox.c       # Out-of-process SECCOMP_RET_USER_NOTIF supervisor (--sandbox / --no-net / --gpu gate, --probe-kernel, 42 hard-denies, TOCTOU-closed)
+├── sandbox.c       # Out-of-process SECCOMP_RET_USER_NOTIF supervisor (--sandbox / --no-net / --gpu gate, --probe-kernel, 42 hard-denies, 2-step ADDFD fallback)
 ├── elf_loader.c    # In-process ARM64 ELF loader (e_phnum <= 256, 4K/16K/64K PT_LOAD), SHF_EXECINSTR rewrite, PR_SET_NAME, de_thread()
 ├── vkernel.c       # Shared syscall dispatcher, VNET, sendmmsg/recvmmsg, vshm + GC, --trace
 ├── main.c          # CLI parser (--sandbox, --no-net, --gpu, --probe-kernel, --ckpt-ctl, --restore, --no-rewrite)
-└── vgpud.c         # Experimental Adreno Turnip Vulkan 1.3 compute RPC server (SPIR-V SAXPY & SGEMM)
+└── vgpud.c         # Experimental Vulkan 1.1 compute RPC server (SPIR-V SAXPY, SGEMM, SGEMM+ReLU, DMA-BUF zero-copy & loader fallback)
 ```
 
 Optional zero-dependency Python companion tools: `vrun.py` (core OCI CLI), `vrootd.py` (Docker Engine API v1.47 + watchdog), `vcompose.py` (`docker-compose.yml`), `vswarm.py` (LAN cluster), `vrun_ui.py` (web panel), `vbench.py` (reproducible benchmark runner).
 
 ---
 
-## Verified Environments
+## Compatibility Matrix (Verified vs. ABI-Targeted)
 
-| Environment | OS / Kernel / Libc | Suite Status | Highlight Metric |
-|---|---|---|---|
-| **Android Smartphone (`CPH2631`)** | Android 16, Linux `5.15.197`, Snapdragon `bengal` + Adreno 610, Termux (Bionic) | **11/11 PASS** + `make fuzz` (50k cBPF) + KGSL / Turnip Vulkan 1.3 | OverlayFS `newfstatat`: **`7.79 µs`** pinned (`1.13×` native, `49.3×` faster than pinned PRoot) |
-| **GitHub Actions `ubuntu-24.04-arm`** | Ubuntu 24.04 ARM64 Linux (glibc) | **CI PASS on every push** (`10/11` + 50k cBPF fuzz; Adreno GPU step skipped) | OverlayFS `newfstatat`: **`962 ns`** (`1.24×` native `776 ns`); Mini-CRIU freeze in **`22.2 ms`** |
+To avoid overstating coverage, this table explicitly separates **environments physically tested in hardware/CI** from **targets built and statically gated in CI that still await field reports**:
 
-**Verified Real-World Distros & Production Workloads (on unrooted Android 16 ARM64):**
+| Platform / Kernel | Fast Mode | `--sandbox` | Verification Status | Notes |
+|---|---|---|---|---|
+| **Android 16 (`CPH2631`)**, Linux `5.15.197`, 4 KiB page, Snapdragon + Adreno 610 (Termux) | Verified | Verified | **Physically verified** (`11/11` + 50k cBPF fuzz + Turnip DMA-BUF) | Primary hardware testbed (`newfstatat`: `7.79 µs` pinned, `1.13×` native) |
+| **Ubuntu 24.04 ARM64**, 4 KiB page (GitHub Actions `ubuntu-24.04-arm`) | Verified | Verified | **Verified in CI on every push** (`10/11` + 50k cBPF fuzz; live `-static-pie` Alpine `--sandbox` test) | `newfstatat`: `962 ns` (`1.24×` native); Mini-CRIU freeze `22.2 ms`; GPU step skipped |
+| **Android 15/16 (16 KiB page devices)** | Targeted | Targeted | **ABI-gated in CI, untested on 16K hardware** | Both `vroot` & `vgpud` verified `PT_LOAD p_align >= 0x4000`; dynamic `g_page_size` + 4K ELF overlap merging implemented |
+| **Android 11–14 (kernel `5.14+`, 4 KiB)** | Targeted | Targeted | **ABI-gated in CI, pending field reports** | Built with NDK API 26 (`llvm-nm -u` verified zero strong post-API-26 Bionic imports) |
+| **Android 9–12 / Linux (kernel `5.9–5.13`)** | Targeted | Experimental | **Code-level fallback, untested on 5.9–5.13 hardware** | Uses 2-step `ADDFD` + `NOTIF_SEND` fallback (atomic cached `g_has_addfd_send`); micro signal-race between the two ioctls is isolation-safe but may leak 1 FD if interrupted |
+| **Android 8–10 / Linux (kernel `4.14–5.8`)** | Targeted | **Unsupported** | **ABI-gated in CI, untested on 4.x hardware** | `--sandbox` requires kernel `>= 5.9` (`SECCOMP_FILTER_FLAG_NEW_LISTENER` + `ADDFD`); prints actionable error directing users to Fast Mode |
+| **Other ARM64 Linux distros (4K / 16K / 64K kernels)** | Targeted | Targeted (kernel `>= 5.9`) | **ABI-gated in CI, untested on 16K/64K hardware** | `vroot` is `-static-pie` musl (`Type: DYN`, 0 `PT_INTERP`, `p_align >= 0x10000`, zero glibc); `vgpud` remains dynamic for `dlopen("libvulkan.so")` |
+| **Non-Adreno Android GPUs (Mali / Xclipse / PowerVR)** | N/A | N/A | **Best-effort / untested on hardware** | `vgpud` targets Vulkan 1.1 with system loader fallback & dynamic DMA-BUF probing; degrades to staged copy buffers when DMA-BUF is absent |
+
+**Verified Real-World Distros & Workloads (on unrooted Android 16 ARM64):**
 - **Debian 13 (`debian:stable-slim`)**: `apt-get update && apt-get install -y --no-install-recommends jq file` (6 `.deb` packages, `dpkg`, `libc-bin` / `ldconfig` triggers, `vmeta v2` `chown 1000:1000` + `chmod 4755`) — **RC=0 in BOTH Fast Mode and `--sandbox`**!
 - **3-Tier Compose Stack (`docker-compose.yml`)**: `postgres:16-alpine` (`PostgreSQL 16.16` `initdb` + `Up (healthy)` + live SQL query), `redis:alpine` (`Up (healthy)` + `PONG`), `nginx:alpine` (`Up`).
 - **Additional Verified Runtimes**: `ubuntu:24.04` (`Ubuntu 24.04.5 LTS`), `node:alpine` (`Node.js v26.13.1 arm64`), `python:3-alpine`, `traefik:v3.2` (Go multi-thread runtime in Fast Mode + `--sandbox`).
 
-Help expand this table! Run `vroot --version`, `vroot --probe-kernel`, `vrun doctor`, and `vrun bench --markdown` on your ARM64 phone, SBC, or Linux server and open a [Device Compatibility Report](.github/ISSUE_TEMPLATE/device-report.yml).
+Help expand the verified rows! Run `vroot --version`, `vroot --probe-kernel`, `vrun doctor`, and `vrun bench --markdown` on your ARM64 phone, SBC, or Linux server and open a [Device Compatibility Report](.github/ISSUE_TEMPLATE/device-report.yml).
 
 ---
 
@@ -186,8 +194,8 @@ Cross-process `ptrace` context switches bounce both tracer and tracee across big
 6. **Virtual `/proc` & OverlayFS Coherence**: `vproc` PID 1 `nginx`/`postgres`, foreign `/proc/<host_pid>` hidden, cross-process `vrun exec` cache invalidation.
 7. **Self-Authored 21-Vector `--sandbox` / `--no-net` Regression Test**: Attempts direct `real_svc6` memory gadget jumps (host file read/unlink, RO base rootfs write, foreign `kill`, symlink escape, `O_NOCTTY` openat downgrade, `/proc/self/root` traversal, live multithreaded pointer-flip TOCTOU races across `openat`/`newfstatat`/`AT_EMPTY_PATH`/`statx`/`faccessat2`/`statfs`/`inotify_add_watch`/`connect(AF_UNIX)`, `ptrace`, host `execve`/`execveat`, host `chdir`, host `AF_UNIX`, `--no-net` `AF_INET`, `unshare`, `pidfd_getfd`, `pidfd_send_signal`, foreign `inotify_add_watch`, `process_madvise`, `utimensat`, `readlinkat`) — all 21 blocked in test.
 8. **ARM64 Binary Rewriter ABI & Red-Zone Canary**: Checks bit-exact preservation of `x1..x30`, `NZCV`, NEON `q0..q31`, and `[sp-32..sp-1]`.
-9. **Experimental Mini-CRIU v4 Freeze, Warm-Boot & Live Migration**: Single-thread Alpine container (`5.56 MB` RAM, 43 VMAs, open FD3 cursor), 3-live-thread + 2-pipe ARM64 ELF (`threads=3`, `pipes=2`, `4.09 MB` RAM, `42–80 ms` freeze, dual-resurrected in Zero-SIGSYS & `--sandbox` preserving `TPIDR_EL0`, NEON `q20`, `uc->uc_sigmask`, in-flight pipe bytes & half-closed EOF), `vrun warm` instant clone (`90.6 ms` restore), and `vrun migrate` live HTTP migration (`27.9 KB` SHA-256 bundle, `885.7 ms` end-to-end into `--sandbox`, with atomic rollback verified on auth failure).
-10. **Experimental `--gpu` Gate & Vulkan 1.3 Compute**: Confirms `/dev/kgsl-3d0` returns `-EACCES` without `--gpu`; confirms raw Adreno 610 PM4 `CP_MEM_WRITE` (`0xcafebabe 0x56524f54`) and Turnip Vulkan 1.3 `SAXPY 1M` (`6.57 ms`) + `SGEMM 512×512` (`123–138 ms`, `1.94–2.17 GFLOP/s`) against CPU reference (skipped automatically on hosts without `/dev/kgsl-3d0`).
+9. **Experimental Mini-CRIU v5 Freeze, Delta, Scale-to-Zero, Warm-Boot & Live Migration**: Single-thread Alpine container (`5.56 MB` RAM, open FD3 cursor), 3-live-thread + 2-pipe ARM64 ELF (`threads=3`, `pipes=2`, `4.09 MB` RAM, dual-resurrected in Zero-SIGSYS & `--sandbox` preserving `TPIDR_EL0`, NEON `q20`, `uc->uc_sigmask`, in-flight pipe bytes & half-closed EOF), `vrun warm` clone, `vrun migrate` live HTTP migration with atomic rollback on auth failure, plus `nginx:alpine` Mini-CRIU v5 (`TCP_LISTEN` + `epoll`), incremental page-hash delta (`10 KB` vs `14,744 KB`), and `vrun wake --sandbox` HTTP 200 scale-to-zero wake.
+10. **Experimental `--gpu` Gate & Vulkan 1.1 / `DMA-BUF` Compute**: Confirms `/dev/kgsl-3d0` returns `-EACCES` without `--gpu`; confirms Turnip Vulkan 1.1 `SGEMM 512×512` (`~124 ms`, `2.16 GFLOP/s`) and `DMA-BUF` zero-copy `SGEMM+ReLU 512×512` (`zero_copy=1 ok=1`, `~66.7 ms`, `4.02 GFLOP/s`) against CPU reference on Adreno 610 (skipped automatically on hosts without `/dev/kgsl-3d0`).
 11. **3-Tier Production Stack (`docker-compose.yml`)**: `postgres:16-alpine` (`Up (healthy)`), `redis:alpine` (`PONG`), `nginx:alpine` (`HTTP 200`).
 
 ---
@@ -220,7 +228,9 @@ vrun run --gpu --name gpu-job python:3-alpine /bin/sh -c 'ls -l /dev/kgsl-3d0 /r
 
 ## Known Limitations
 
-- **Limited Hardware Matrix**: Tested on Android 16 (`CPH2631`, Snapdragon `bengal` + Adreno 610, Linux `5.15.197`, Termux) and continuously in CI on `ubuntu-24.04-arm`. Expected to run on other ARM64 Android/Linux kernels supporting `SECCOMP_MODE_FILTER` (`SECCOMP_FILTER_FLAG_NEW_LISTENER` + `ADDFD` for `--sandbox`; Qualcomm `/dev/kgsl-3d0` + Turnip for `--gpu`), but broader Android SoC/vendor coverage (MediaTek, Exynos, Tensor, older kernels) needs community reports.
+- **Limited Hardware Matrix**: Physically verified only on Android 16 (`CPH2631`, Snapdragon `bengal` + Adreno 610, Linux `5.15.197`, 4 KiB page, Termux) and continuously in CI on `ubuntu-24.04-arm` (4 KiB page). Broader targets — Android 8–14 (NDK API 26), Android 15/16 16 KiB page devices, Linux 16 KiB/64 KiB kernels, Linux 5.9–5.13 2-step `ADDFD`, and non-Adreno GPUs (Mali/Xclipse/PowerVR) — are ABI-gated in CI but await real hardware reports. Kernels `< 5.9` support Fast Mode only (`--sandbox` requires `SECCOMP_FILTER_FLAG_NEW_LISTENER` + `ADDFD`).
+- **Linux Tarball Dynamic `vgpud`**: In `vroot-*-linux-aarch64.tar.gz`, `vroot` itself is `-static-pie` musl with zero glibc dependency, while optional `vgpud` remains dynamically linked so it can `dlopen("libvulkan.so")`.
+- **`vrun wake` Proxy Footprint**: While sleeping, the **container** consumes `0 B` RAM (process exited), but the host-side Python `vrun wake` holding proxy remains resident (typically ~12–20 MB RSS) to hold the listening socket.
 - **Experimental Binary Rewriting (`src/rewriter.c`)**:
   - May not intercept `svc #0` emitted dynamically by **self-modifying code or runtime JITs** that write into already-executable pages without a fresh `mmap`/`mprotect(PROT_EXEC)` (those instructions still fall back transparently to `SECCOMP_RET_TRAP` `SIGSYS`).
   - Binaries that verify cryptographic checksums of their own `.text` pages will observe modified bytes; pass **`--no-rewrite`** (`vrun run --no-rewrite ...`) to disable binary rewriting cleanly.

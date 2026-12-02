@@ -46,7 +46,7 @@ vrun top
 
 ## 3. Serverless Scale-to-Zero (`vrun wake`) & Incremental Delta Time-Travel (`Mini-CRIU v5`)
 
-Freeze a listening HTTP server (`nginx:alpine`, `python:3-alpine`, etc.) to `0 B` RAM, then put `vrun wake` in front of it: incoming TCP/HTTP requests are held cleanly while the container wakes inside `--sandbox` in `~160–200 ms`, served with `HTTP 200 OK`, and automatically scaled back to `0 B` RAM after idle timeout:
+Freeze a listening HTTP server (`nginx:alpine`, `python:3-alpine`, etc.) so the container sleeps at `0 B` RAM, then put `vrun wake` in front of it (the lightweight Python proxy stays resident to accept TCP connections): incoming requests are held cleanly while the container wakes inside `--sandbox` (`~160–200 ms` on the Snapdragon testbed), served with `HTTP 200 OK`, and automatically stopped back to `0 B` container RAM after idle timeout:
 
 ```bash
 # 1. Boot once & freeze listening server (captures TCP_LISTEN + epoll + RAM)
