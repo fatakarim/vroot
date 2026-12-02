@@ -45,7 +45,7 @@ jobs:
           cp vroot vgpud vrun.py vrootd.py vcompose.py vswarm.py vrun_ui.py vbench.py install.sh \
              README.md LICENSE SECURITY.md CHANGELOG.md "staging/vroot-${REL_TAG}/"
           mkdir -p "staging/vroot-${REL_TAG}/docs"
-          cp docs/ARCHITECTURE.md "staging/vroot-${REL_TAG}/docs/"
+          cp docs/*.md "staging/vroot-${REL_TAG}/docs/"
           chmod +x "staging/vroot-${REL_TAG}/vroot" "staging/vroot-${REL_TAG}/vgpud" \
                    "staging/vroot-${REL_TAG}/vrun.py" "staging/vroot-${REL_TAG}/vrootd.py" \
                    "staging/vroot-${REL_TAG}/vcompose.py" "staging/vroot-${REL_TAG}/vswarm.py" \
@@ -94,7 +94,7 @@ jobs:
           cp vroot vgpud vrun.py vrootd.py vcompose.py vswarm.py vrun_ui.py vbench.py install.sh \
              README.md LICENSE SECURITY.md CHANGELOG.md "staging/vroot-${REL_TAG}-android-termux/"
           mkdir -p "staging/vroot-${REL_TAG}-android-termux/docs"
-          cp docs/ARCHITECTURE.md "staging/vroot-${REL_TAG}-android-termux/docs/"
+          cp docs/*.md "staging/vroot-${REL_TAG}-android-termux/docs/"
           chmod +x "staging/vroot-${REL_TAG}-android-termux/vroot" \
                    "staging/vroot-${REL_TAG}-android-termux/vgpud" \
                    "staging/vroot-${REL_TAG}-android-termux/"*.py \
@@ -111,7 +111,7 @@ jobs:
           mkdir -p "${PKG_ROOT}/DEBIAN" "${TERMUX_PREFIX}/lib/vroot/docs" "${TERMUX_PREFIX}/bin"
           cp vroot vgpud vrun.py vrootd.py vcompose.py vswarm.py vrun_ui.py vbench.py \
              README.md LICENSE SECURITY.md CHANGELOG.md "${TERMUX_PREFIX}/lib/vroot/"
-          cp docs/ARCHITECTURE.md "${TERMUX_PREFIX}/lib/vroot/docs/"
+          cp docs/*.md "${TERMUX_PREFIX}/lib/vroot/docs/"
           # Rewrite Python shebangs to Termux prefix so CLI works even without termux-exec
           for pyf in "${TERMUX_PREFIX}/lib/vroot/"*.py; do
             sed -i '1s|^#!/usr/bin/env python3$|#!/data/data/com.termux/files/usr/bin/env python3|' "$pyf"
