@@ -16,7 +16,9 @@
 #include <linux/audit.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
+#if defined(__GLIBC__) || defined(__ANDROID__)
 #include <linux/stat.h>
+#endif
 #include <netinet/in.h>
 #include <sched.h>
 #include <signal.h>

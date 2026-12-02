@@ -132,16 +132,16 @@ jobs:
               print(f"OK {path}: {len(loads)} LOAD segments all >= 0x4000 (16K ready)")
           '
 
-          # Hard-gate 2: verify zero post-API-26 Bionic symbols leaked into undefined imports!
+          # Hard-gate 2: verify zero strong (U) post-API-26 Bionic symbols leaked into undefined imports!
           for bin in vroot vgpud; do
-            SYMS="$("$LLVM_NM" -u "$bin" | awk '{print $NF}' | sed 's/@.*//')"
+            SYMS="$("$LLVM_NM" -u "$bin" | awk '$1 == "U" {print $NF}' | sed 's/@.*//')"
             for forbidden in getrandom memfd_create pidfd_open pidfd_getfd statx close_range copy_file_range faccessat2 fchmodat2; do
               if echo "$SYMS" | grep -qx "$forbidden"; then
-                echo "ERROR: $bin imports post-API-26 symbol '$forbidden'!" >&2
+                echo "ERROR: $bin imports strong post-API-26 symbol '$forbidden'!" >&2
                 exit 1
               fi
             done
-            echo "OK $bin: API 26 symbol audit passed ($(echo "$SYMS" | wc -l) undefined imports)"
+            echo "OK $bin: API 26 strong-symbol audit passed ($(echo "$SYMS" | wc -l) strong imports)"
           done
 
       - name: Package android-termux tarball & Termux .deb

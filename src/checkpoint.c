@@ -6,7 +6,9 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 #include "vroot.h"
+#if defined(__GLIBC__) || defined(__ANDROID__)
 #include <asm/sigcontext.h>
+#endif
 #include <sys/epoll.h>
 
 // --- Rootless Live Process Checkpoint & Restore Engine (Mini-CRIU v5) ---
