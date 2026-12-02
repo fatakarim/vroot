@@ -72,7 +72,7 @@ int main(int argc, char **argv) {
         if (ps >= 4096 && (ps & (ps - 1)) == 0 && ps <= 65536) g_page_size = (size_t)ps;
     }
     if (argc >= 2 && (strcmp(argv[1], "--version") == 0 || strcmp(argv[1], "-V") == 0)) {
-        printf("vroot %s (aarch64, page_size=%zu, ckpt=v4, vmeta=v2, cbpf=1)\n",
+        printf("vroot %s (aarch64, page_size=%zu, ckpt=v5, vmeta=v2, cbpf=1)\n",
                VROOT_VERSION, g_page_size);
         return 0;
     }

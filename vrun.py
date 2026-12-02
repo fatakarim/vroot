@@ -17,12 +17,16 @@ import os
 import shlex
 import shutil
 import signal
+import socket
+import struct
 import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import urllib.request
+import zlib
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -1950,12 +1954,28 @@ def cmd_checkpoint(args):
     if (cdir / "rw").exists():
         safe_copytree(cdir / "rw", ckdir / "rw")
 
+    parent_id = getattr(args, "parent", None)
+    full_img_bytes = img_file.stat().st_size
+    delta_info = None
+    if parent_id:
+        pdir = CHECKPOINTS_DIR / parent_id
+        if not (pdir / "ckpt.json").exists():
+            print(f"vrun checkpoint: parent checkpoint '{parent_id}' not found", file=sys.stderr)
+            shutil.rmtree(ckdir, ignore_errors=True)
+            sys.exit(1)
+        delta_path = ckdir / "ckpt.delta"
+        delta_info = create_delta_ckpt(pdir, img_file, delta_path)
+        img_file.unlink(missing_ok=True)
+
     meta = {
         "id": ckpt_id,
         "container": cname,
         "image": st.get("image", ""),
         "created_at": time.time(),
-        "img_bytes": img_file.stat().st_size,
+        "img_bytes": delta_info["delta_bytes"] if delta_info else full_img_bytes,
+        "full_img_bytes": full_img_bytes,
+        "parent": parent_id or "",
+        "delta": delta_info,
         "total_bytes": dir_size_bytes(ckdir),
         "status": status_line,
     }
@@ -1966,13 +1986,182 @@ def cmd_checkpoint(args):
         cmd_stop(argparse.Namespace(name=cname))
 
     export_path = getattr(args, "export", None)
+    if delta_info:
+        saved_pct = (1.0 - (delta_info["delta_bytes"] / max(1, full_img_bytes))) * 100.0
+        extra = (
+            f"delta<-'{parent_id}' {delta_info['dirty_pages']}/{delta_info['total_pages']} dirty pages, "
+            f"{format_bytes(delta_info['delta_bytes'])} vs {format_bytes(full_img_bytes)} ({saved_pct:.1f}% saved)"
+        )
+    else:
+        extra = f"{format_bytes(meta['img_bytes'])} RAM"
+
     if export_path:
         bpath = Path(export_path).resolve()
         bsha = pack_checkpoint_bundle(ckdir, bpath)
-        print(f"[vrun checkpoint] Frozen '{cname}' -> '{ckpt_id}' ({format_bytes(meta['img_bytes'])} RAM, {status_line}) in {dt_ms:.1f} ms!")
+        print(f"[vrun checkpoint] Frozen '{cname}' -> '{ckpt_id}' ({extra}, {status_line}) in {dt_ms:.1f} ms!")
         print(f"[vrun checkpoint] Exported portable bundle '{bpath}' ({format_bytes(bpath.stat().st_size)}, sha256={bsha[:16]}...)")
     else:
-        print(f"[vrun checkpoint] Frozen '{cname}' -> '{ckpt_id}' ({format_bytes(meta['img_bytes'])} RAM, {status_line}) in {dt_ms:.1f} ms!")
+        print(f"[vrun checkpoint] Frozen '{cname}' -> '{ckpt_id}' ({extra}, {status_line}) in {dt_ms:.1f} ms!")
+
+
+CKPT_V5_HDR_FMT = "<Q8I6I1024s1024s65s3sI"
+CKPT_V5_HDR_SZ = struct.calcsize(CKPT_V5_HDR_FMT)  # 2184
+CKPT_V5_THREAD_SZ = 824
+CKPT_V5_PIPE_SZ = 16
+CKPT_V5_SOCK_SZ = 168
+CKPT_V5_EPOLL_SZ = 1032
+CKPT_V5_FD_SZ = 1056
+CKPT_V5_VMA_FMT = "<QQIIQ"
+CKPT_V5_VMA_SZ = struct.calcsize(CKPT_V5_VMA_FMT)  # 32
+DELTA_MAGIC = b"VRDELTA1"
+
+
+def parse_ckpt_v5_layout(img_bytes: bytes):
+    """Parse Mini-CRIU v5 image into (prefix_bytes, vmas_list[(start, end, data_bytes)], raw_vma_offset)."""
+    if len(img_bytes) < CKPT_V5_HDR_SZ:
+        raise ValueError("checkpoint image shorter than v5 header")
+    hdr = struct.unpack_from(CKPT_V5_HDR_FMT, img_bytes, 0)
+    magic, ver, thr_c, vma_c, _isl_c, fd_c, pipe_c, sock_c, epoll_c = hdr[:9]
+    if magic != 0x3154504B435256 or ver != 5:
+        raise ValueError(f"unsupported checkpoint version={ver} (expected v5)")
+    off = CKPT_V5_HDR_SZ + thr_c * CKPT_V5_THREAD_SZ
+    pipe_payload_total = 0
+    for _ in range(pipe_c):
+        _pino, pbytes, _ppad = struct.unpack_from("<QII", img_bytes, off)
+        pipe_payload_total += pbytes
+        off += CKPT_V5_PIPE_SZ
+    off += sock_c * CKPT_V5_SOCK_SZ
+    off += epoll_c * CKPT_V5_EPOLL_SZ
+    off += fd_c * CKPT_V5_FD_SZ
+    vmas = []
+    for _ in range(vma_c):
+        vs, ve, _vpr, _visl, vdb = struct.unpack_from(CKPT_V5_VMA_FMT, img_bytes, off)
+        vmas.append((vs, ve, vdb))
+        off += CKPT_V5_VMA_SZ
+    off += pipe_payload_total
+    return img_bytes[:off], vmas, off
+
+
+def load_ckpt_page_map(ckdir: Path, page_size: int) -> dict:
+    """Resolve a full or chained delta checkpoint into {vaddr: page_bytes} at exact page_size granularity."""
+    mf = ckdir / "ckpt.json"
+    if not mf.exists():
+        raise FileNotFoundError(f"Missing ckpt.json in {ckdir}")
+    meta = json.loads(mf.read_text())
+    img_path = ckdir / "ckpt.img"
+    delta_path = ckdir / "ckpt.delta"
+    if img_path.exists():
+        raw = img_path.read_bytes()
+        _pfx, vmas, off = parse_ckpt_v5_layout(raw)
+        pmap = {}
+        cur = off
+        for vs, _ve, vdb in vmas:
+            if vdb == 0:
+                continue
+            end = cur + vdb
+            pos = 0
+            while pos < vdb:
+                plen = min(page_size, vdb - pos)
+                pmap[vs + pos] = raw[cur + pos:cur + pos + plen]
+                pos += plen
+            cur = end
+        return pmap
+    if delta_path.exists():
+        parent_id = meta.get("parent", "")
+        if not parent_id:
+            raise ValueError(f"Delta checkpoint '{ckdir.name}' missing parent reference")
+        pmap = load_ckpt_page_map(CHECKPOINTS_DIR / parent_id, page_size)
+        blob = zlib.decompress(delta_path.read_bytes())
+        dmagic, dver, dpg, pfx_len, dirty_c, _tot_p, _full_sz = struct.unpack_from("<8s5IQ", blob, 0)
+        if dmagic != DELTA_MAGIC or dver != 1:
+            raise ValueError("Corrupt delta checkpoint header")
+        if dpg != page_size:
+            raise ValueError(f"Delta page_size mismatch ({dpg} != {page_size})")
+        pos = 36 + pfx_len
+        for _ in range(dirty_c):
+            vaddr, plen = struct.unpack_from("<QI", blob, pos)
+            pos += 12
+            pmap[vaddr] = blob[pos:pos + plen]
+            pos += plen
+        return pmap
+    raise FileNotFoundError(f"Neither ckpt.img nor ckpt.delta found in {ckdir}")
+
+
+def create_delta_ckpt(parent_dir: Path, child_img_path: Path, out_delta_path: Path) -> dict:
+    """Compute a page-level (g_page_size) incremental delta against parent checkpoint with zero runtime overhead."""
+    page_size = os.sysconf("SC_PAGE_SIZE")
+    parent_pages = load_ckpt_page_map(parent_dir, page_size)
+    raw = child_img_path.read_bytes()
+    prefix, vmas, off = parse_ckpt_v5_layout(raw)
+
+    dirty_chunks = []
+    total_pages = 0
+    dirty_pages = 0
+    cur = off
+    for vs, _ve, vdb in vmas:
+        if vdb == 0:
+            continue
+        pos = 0
+        while pos < vdb:
+            plen = min(page_size, vdb - pos)
+            vaddr = vs + pos
+            pbytes = raw[cur + pos:cur + pos + plen]
+            total_pages += 1
+            if parent_pages.get(vaddr) != pbytes:
+                dirty_pages += 1
+                dirty_chunks.append(struct.pack("<QI", vaddr, plen))
+                dirty_chunks.append(pbytes)
+            pos += plen
+        cur += vdb
+
+    header = struct.pack(
+        "<8s5IQ", DELTA_MAGIC, 1, page_size, len(prefix), dirty_pages, total_pages, len(raw)
+    )
+    uncompressed = b"".join([header, prefix] + dirty_chunks)
+    compressed = zlib.compress(uncompressed, level=3)
+    out_delta_path.write_bytes(compressed)
+    return {
+        "page_size": page_size,
+        "total_pages": total_pages,
+        "dirty_pages": dirty_pages,
+        "raw_delta_bytes": len(uncompressed),
+        "delta_bytes": len(compressed),
+        "full_bytes": len(raw),
+    }
+
+
+def materialize_delta_ckpt(ckdir: Path, out_img_path: Path):
+    """Reconstruct a bit-exact Mini-CRIU v5 ckpt.img from a delta chain (verified by vroot's native CRC-32!)."""
+    meta = json.loads((ckdir / "ckpt.json").read_text())
+    delta_path = ckdir / "ckpt.delta"
+    blob = zlib.decompress(delta_path.read_bytes())
+    dmagic, dver, page_size, pfx_len, dirty_c, _tot_p, _full_sz = struct.unpack_from("<8s5IQ", blob, 0)
+    if dmagic != DELTA_MAGIC or dver != 1:
+        raise ValueError("Corrupt delta checkpoint header")
+    prefix = blob[36:36 + pfx_len]
+    parent_id = meta.get("parent", "")
+    pmap = load_ckpt_page_map(CHECKPOINTS_DIR / parent_id, page_size)
+    pos = 36 + pfx_len
+    for _ in range(dirty_c):
+        vaddr, plen = struct.unpack_from("<QI", blob, pos)
+        pos += 12
+        pmap[vaddr] = blob[pos:pos + plen]
+        pos += plen
+
+    _pfx2, vmas, _off = parse_ckpt_v5_layout(prefix)
+    with open(out_img_path, "wb") as f:
+        f.write(prefix)
+        for vs, _ve, vdb in vmas:
+            if vdb == 0:
+                continue
+            p = 0
+            while p < vdb:
+                plen = min(page_size, vdb - p)
+                chunk = pmap.get(vs + p)
+                if chunk is None or len(chunk) != plen:
+                    raise ValueError(f"Missing page at 0x{vs + p:x} during delta materialization")
+                f.write(chunk)
+                p += plen
 
 
 def sha256_file(path: Path) -> str:
@@ -1987,13 +2176,26 @@ def sha256_file(path: Path) -> str:
 
 
 def pack_checkpoint_bundle(ckdir: Path, out_bundle: Path) -> str:
-    """Pack a Mini-CRIU v4 checkpoint dir (ckpt.img + metadata + upper/ + rw/) into a portable .vckpt.tar.gz bundle."""
+    """Pack a Mini-CRIU v5 checkpoint dir (materializing delta if needed) into a standalone .vckpt.tar.gz bundle."""
     out_bundle.parent.mkdir(parents=True, exist_ok=True)
-    with tarfile.open(out_bundle, "w:gz", compresslevel=3) as tf:
-        for rel in ("ckpt.json", "state.json", "ckpt.img", "upper", "rw"):
-            src = ckdir / rel
-            if src.exists():
-                tf.add(src, arcname=rel, recursive=True)
+    tmp_mat = None
+    try:
+        if not (ckdir / "ckpt.img").exists() and (ckdir / "ckpt.delta").exists():
+            fd, tpath = tempfile.mkstemp(prefix="vdelta-", suffix=".img", dir=str(ckdir))
+            os.close(fd)
+            tmp_mat = Path(tpath)
+            materialize_delta_ckpt(ckdir, tmp_mat)
+        with tarfile.open(out_bundle, "w:gz", compresslevel=3) as tf:
+            for rel in ("ckpt.json", "state.json", "ckpt.img", "upper", "rw"):
+                if rel == "ckpt.img" and tmp_mat is not None:
+                    tf.add(tmp_mat, arcname="ckpt.img")
+                    continue
+                src = ckdir / rel
+                if src.exists():
+                    tf.add(src, arcname=rel, recursive=True)
+    finally:
+        if tmp_mat is not None:
+            tmp_mat.unlink(missing_ok=True)
     return sha256_file(out_bundle)
 
 
@@ -2055,7 +2257,8 @@ def cmd_restore(args):
         ckdir = CHECKPOINTS_DIR / ckpt_id
     mf = ckdir / "ckpt.json"
     img_file = ckdir / "ckpt.img"
-    if not mf.exists() or not img_file.exists():
+    delta_file = ckdir / "ckpt.delta"
+    if not mf.exists() or (not img_file.exists() and not delta_file.exists()):
         print(f"vrun restore: checkpoint '{ckpt_id}' not found", file=sys.stderr)
         sys.exit(1)
 
@@ -2070,6 +2273,16 @@ def cmd_restore(args):
     cdir.mkdir(parents=True, exist_ok=True)
 
     t0 = time.monotonic()
+    mat_img = None
+    if not img_file.exists() and delta_file.exists():
+        mat_img = cdir / ".delta_restore.img"
+        try:
+            materialize_delta_ckpt(ckdir, mat_img)
+        except Exception as e:
+            mat_img.unlink(missing_ok=True)
+            print(f"vrun restore: failed to materialize delta checkpoint '{ckpt_id}': {e}", file=sys.stderr)
+            sys.exit(1)
+        img_file = mat_img
     vnet_ip = args.ip or (orig_st.get("ip") if cname == meta["container"] else alloc_vnet_ip(cname))
     upper_dir = cdir / "upper"
     rw_dir = cdir / "rw"
@@ -2139,11 +2352,18 @@ def cmd_restore(args):
             # once live guest stdout appears (fast warm-boot!), and fail loudly on startup errors.
             attempt_t0 = time.monotonic()
             settle_deadline = attempt_t0 + 0.6
+            ready_port = int(getattr(args, "ready_port", 0) or 0)
             rc = None
             while time.monotonic() < settle_deadline:
                 rc = proc.poll()
                 if rc is not None:
                     break
+                if ready_port > 0:
+                    try:
+                        with socket.create_connection(("127.0.0.1", ready_port), timeout=0.02):
+                            break
+                    except OSError:
+                        pass
                 if (time.monotonic() - attempt_t0) >= 0.08 and log_path.exists() and log_path.stat().st_size > 0:
                     try:
                         head = log_path.read_bytes()[:24]
@@ -2151,10 +2371,12 @@ def cmd_restore(args):
                             break
                     except OSError:
                         pass
-                time.sleep(0.02)
+                time.sleep(0.015 if ready_port > 0 else 0.02)
             if rc == 75:
                 continue
             break
+        if mat_img is not None:
+            mat_img.unlink(missing_ok=True)
         if proc is not None and rc is not None:
             log_tail = ""
             try:
@@ -2197,6 +2419,18 @@ def cmd_checkpoints(args):
         if not ckdir.exists():
             print(f"vrun checkpoints: '{args.rm}' not found", file=sys.stderr)
             sys.exit(1)
+        dependents = []
+        for d in CHECKPOINTS_DIR.iterdir():
+            mf = d / "ckpt.json"
+            if mf.exists() and d.name != args.rm:
+                try:
+                    if json.loads(mf.read_text()).get("parent") == args.rm:
+                        dependents.append(d.name)
+                except Exception:
+                    pass
+        if dependents:
+            print(f"vrun checkpoints: cannot delete '{args.rm}' while delta children depend on it: {', '.join(dependents)}", file=sys.stderr)
+            sys.exit(1)
         shutil.rmtree(ckdir, ignore_errors=True)
         print(f"[vrun checkpoints] Deleted '{args.rm}'")
         return
@@ -2214,7 +2448,12 @@ def cmd_checkpoints(args):
     print(f"{'CHECKPOINT':24s} {'SOURCE':14s} {'IMAGE':20s} {'RAM IMG':10s} {'CREATED':19s} {'DETAILS'}")
     for m in items:
         ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(m.get("created_at", 0)))
-        print(f"{m['id']:24s} {m['container']:14s} {m.get('image','-'):20s} {format_bytes(m.get('img_bytes',0)):10s} {ts:19s} {m.get('status','')}")
+        det = m.get("status", "")
+        if m.get("parent") and m.get("delta"):
+            di = m["delta"]
+            saved = (1.0 - (di["delta_bytes"] / max(1, di["full_bytes"]))) * 100.0
+            det = f"delta<-{m['parent']} ({di['dirty_pages']}/{di['total_pages']}p, {saved:.1f}% saved) {det}"
+        print(f"{m['id']:24s} {m['container']:14s} {m.get('image','-'):20s} {format_bytes(m.get('img_bytes',0)):10s} {ts:19s} {det}")
 
 
 def cmd_warm(args):
@@ -2390,6 +2629,244 @@ def cmd_migrate(args):
             tmp_bundle.unlink(missing_ok=True)
 
 
+def _wake_pump(src: socket.socket, dst: socket.socket):
+    try:
+        while True:
+            data = src.recv(65536)
+            if not data:
+                break
+            dst.sendall(data)
+    except OSError:
+        pass
+    finally:
+        try:
+            dst.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+
+def cmd_wake(args):
+    """Serverless Scale-to-Zero TCP/HTTP Holding Proxy on top of Mini-CRIU v5 (0 B RAM idle -> instant wake!)."""
+    ckpt_id = args.checkpoint
+    ckdir = CHECKPOINTS_DIR / ckpt_id
+    mf = ckdir / "ckpt.json"
+    sf = ckdir / "state.json"
+    if not mf.exists() or not sf.exists():
+        print(f"vrun wake: checkpoint '{ckpt_id}' not found", file=sys.stderr)
+        sys.exit(1)
+
+    orig_st = json.loads(sf.read_text())
+    backend_port = int(args.backend_port or 0)
+    if backend_port <= 0:
+        for pm in (orig_st.get("ports") or []):
+            if ":" in pm:
+                try:
+                    backend_port = int(pm.split(":", 1)[0])
+                    break
+                except ValueError:
+                    pass
+    if backend_port <= 0:
+        print("vrun wake: specify --backend-port <PORT> (no saved host port mapping found in checkpoint)", file=sys.stderr)
+        sys.exit(1)
+
+    listen_port = int(args.port)
+    if listen_port == backend_port:
+        print(f"vrun wake: --port ({listen_port}) must differ from --backend-port ({backend_port}) to avoid bind collision", file=sys.stderr)
+        sys.exit(1)
+
+    cname = args.name or f"wake-{ckpt_id}"
+    idle_secs = float(args.idle)
+    save_on_idle = bool(args.save_on_idle)
+    use_sandbox = bool(args.sandbox)
+    stop_event = threading.Event()
+    wake_lock = threading.Lock()
+    state = {
+        "awake": False,
+        "active": 0,
+        "last_activity": 0.0,
+        "wakes": 0,
+        "sleeps": 0,
+    }
+
+    # Ensure container starts completely asleep (0 B RAM!)
+    if (CONTAINERS_DIR / cname / "state.json").exists():
+        cmd_rm(argparse.Namespace(name=cname, force=True))
+
+    def ensure_awake():
+        with wake_lock:
+            if state["awake"]:
+                st_path = CONTAINERS_DIR / cname / "state.json"
+                if st_path.exists():
+                    try:
+                        if pid_alive(json.loads(st_path.read_text()).get("pid", 0)):
+                            state["last_activity"] = time.monotonic()
+                            return 0.0
+                    except Exception:
+                        pass
+                state["awake"] = False
+
+            t0 = time.monotonic()
+            rns = argparse.Namespace(
+                checkpoint=ckpt_id,
+                from_bundle=None,
+                sha256="",
+                name=cname,
+                ip=orig_st.get("ip"),
+                publish=orig_st.get("ports") or [],
+                detach=True,
+                sandbox=use_sandbox,
+                no_net=False,
+                gpu=False,
+                no_rewrite=bool(args.no_rewrite),
+                debug=bool(args.debug),
+                ready_port=backend_port,
+            )
+            cmd_restore(rns)
+
+            # Wait until replayed TCP_LISTEN socket accepts connections
+            deadline = time.monotonic() + 5.0
+            connected = False
+            while time.monotonic() < deadline:
+                try:
+                    with socket.create_connection(("127.0.0.1", backend_port), timeout=0.05):
+                        connected = True
+                        break
+                except OSError:
+                    time.sleep(0.005)
+            if not connected:
+                raise RuntimeError(f"backend 127.0.0.1:{backend_port} did not accept within 5s after restore")
+            wake_ms = (time.monotonic() - t0) * 1000.0
+            state["awake"] = True
+            state["last_activity"] = time.monotonic()
+            state["wakes"] += 1
+            print(
+                f"[vrun wake] COLD WAKE '{cname}' from 0 B RAM in {wake_ms:.1f} ms "
+                f"(sandbox={use_sandbox}, wakes={state['wakes']})",
+                flush=True,
+            )
+            return wake_ms
+
+    def sleep_container(reason="idle"):
+        with wake_lock:
+            if not state["awake"]:
+                return
+            if reason == "idle" and state["active"] > 0:
+                return
+            if save_on_idle:
+                t0 = time.monotonic()
+                cmd_checkpoint(argparse.Namespace(
+                    container=cname,
+                    name=ckpt_id,
+                    leave_running=False,
+                    export=None,
+                    parent=None,
+                ))
+                cmd_rm(argparse.Namespace(name=cname, force=True))
+                dt_ms = (time.monotonic() - t0) * 1000.0
+                print(
+                    f"[vrun wake] SCALED TO ZERO '{cname}' (saved live RAM -> '{ckpt_id}' in {dt_ms:.1f} ms, now 0 B RAM)",
+                    flush=True,
+                )
+            else:
+                cmd_rm(argparse.Namespace(name=cname, force=True))
+                print(
+                    f"[vrun wake] SCALED TO ZERO '{cname}' (now 0 B RAM after {reason})",
+                    flush=True,
+                )
+            state["awake"] = False
+            state["sleeps"] += 1
+
+    def reaper_loop():
+        while not stop_event.wait(0.25):
+            if idle_secs <= 0:
+                continue
+            if state["awake"] and state["active"] == 0:
+                if (time.monotonic() - state["last_activity"]) >= idle_secs:
+                    try:
+                        sleep_container(f"{idle_secs:.1f}s idle")
+                    except Exception as e:
+                        print(f"[vrun wake] idle freeze error: {e}", file=sys.stderr, flush=True)
+
+    def handle_client(cli_sock: socket.socket):
+        backend = None
+        with wake_lock:
+            state["active"] += 1
+            state["last_activity"] = time.monotonic()
+        try:
+            ensure_awake()
+            backend = socket.create_connection(("127.0.0.1", backend_port), timeout=5.0)
+            t_up = threading.Thread(target=_wake_pump, args=(cli_sock, backend), daemon=True)
+            t_dn = threading.Thread(target=_wake_pump, args=(backend, cli_sock), daemon=True)
+            t_up.start()
+            t_dn.start()
+            t_up.join()
+            t_dn.join()
+        except Exception as e:
+            try:
+                msg = f"vrun wake error: {e}\n".encode()
+                cli_sock.sendall(
+                    b"HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\n"
+                    + f"Content-Length: {len(msg)}\r\nConnection: close\r\n\r\n".encode()
+                    + msg
+                )
+            except OSError:
+                pass
+        finally:
+            try:
+                cli_sock.close()
+            except OSError:
+                pass
+            if backend is not None:
+                try:
+                    backend.close()
+                except OSError:
+                    pass
+            with wake_lock:
+                state["active"] = max(0, state["active"] - 1)
+                state["last_activity"] = time.monotonic()
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind((args.host, listen_port))
+    srv.listen(128)
+    srv.settimeout(0.25)
+
+    def _on_sig(_signum, _frame):
+        stop_event.set()
+
+    signal.signal(signal.SIGINT, _on_sig)
+    signal.signal(signal.SIGTERM, _on_sig)
+
+    reaper = threading.Thread(target=reaper_loop, daemon=True)
+    reaper.start()
+    print(
+        f"[vrun wake] Scale-to-Zero proxy listening on {args.host}:{listen_port} -> "
+        f"backend 127.0.0.1:{backend_port} (ckpt='{ckpt_id}', idle={idle_secs}s, "
+        f"sandbox={use_sandbox}, save_on_idle={save_on_idle}, currently 0 B RAM)",
+        flush=True,
+    )
+    try:
+        while not stop_event.is_set():
+            try:
+                cli, _addr = srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=handle_client, args=(cli,), daemon=True).start()
+    finally:
+        stop_event.set()
+        try:
+            srv.close()
+        except OSError:
+            pass
+        if state["awake"]:
+            try:
+                sleep_container("shutdown")
+            except Exception:
+                pass
+
+
 def main():
     p = argparse.ArgumentParser(prog="vrun", description="Rootless OCI container runner on vroot")
     p.add_argument("-V", "--version", action="store_true", help="Print vroot/vrun version and exit")
@@ -2496,10 +2973,11 @@ def main():
     sp_swarm = sub.add_parser("swarm", help="Multi-Node Phone Swarm cluster (init/join/nodes/ps/deploy/proxy/leave)")
     sp_swarm.add_argument("swarm_args", nargs=argparse.REMAINDER)
 
-    sp_ckpt = sub.add_parser("checkpoint", help="Live freeze a running container (RAM + ARM64 regs + NEON + TLS + pipes + FDs + OverlayFS)")
+    sp_ckpt = sub.add_parser("checkpoint", help="Live freeze a running container (RAM + ARM64 regs + NEON + TLS + pipes + sockets + epoll + FDs + OverlayFS)")
     sp_ckpt.add_argument("container", help="Running container name")
     sp_ckpt.add_argument("name", nargs="?", help="Checkpoint name")
     sp_ckpt.add_argument("--leave-running", action="store_true", help="Keep original container running after freeze (live clone!)")
+    sp_ckpt.add_argument("--parent", help="Create an incremental page-hash delta checkpoint against this parent checkpoint")
     sp_ckpt.add_argument("--export", help="Also export a portable compressed bundle (.vckpt.tar.gz) with SHA-256")
 
     sp_rest = sub.add_parser("restore", help="Resurrect a live checkpointed container at its exact frozen instruction & RAM state")
@@ -2541,6 +3019,18 @@ def main():
     sp_mig.add_argument("--sandbox", action="store_true", help="Resurrect inside --sandbox on destination")
     sp_mig.add_argument("--no-net", action="store_true", help="Resurrect air-gapped on destination")
     sp_mig.add_argument("--leave-running", action="store_true", help="Keep source container running after successful live migration")
+
+    sp_wake = sub.add_parser("wake", help="Serverless Scale-to-Zero TCP/HTTP holding proxy (0 B RAM idle -> instant Mini-CRIU v5 wake)")
+    sp_wake.add_argument("checkpoint", help="Saved Mini-CRIU v5 checkpoint name")
+    sp_wake.add_argument("-p", "--port", type=int, required=True, help="External listening port for holding proxy")
+    sp_wake.add_argument("--backend-port", type=int, default=0, help="Container backend host port (auto-detected from checkpoint if omitted)")
+    sp_wake.add_argument("--host", default="127.0.0.1", help="Proxy bind address (default: 127.0.0.1)")
+    sp_wake.add_argument("--idle", type=float, default=30.0, help="Idle seconds before auto-scaling back to 0 B RAM (default: 30, 0=never)")
+    sp_wake.add_argument("--name", help="Container name when woken")
+    sp_wake.add_argument("--sandbox", action="store_true", help="Wake container inside out-of-process --sandbox supervisor")
+    sp_wake.add_argument("--save-on-idle", action="store_true", help="Live-checkpoint mutated RAM state back into checkpoint before sleeping")
+    sp_wake.add_argument("--no-rewrite", action="store_true")
+    sp_wake.add_argument("--debug", action="store_true")
 
     sp_run = sub.add_parser("run", help="Run an OCI image natively via vroot")
     sp_run.add_argument("-d", "--detach", action="store_true", help="Run container in background")
@@ -2644,6 +3134,8 @@ def main():
         cmd_warm(args)
     elif args.action == "migrate":
         cmd_migrate(args)
+    elif args.action == "wake":
+        cmd_wake(args)
     elif args.action == "run":
         cmd_run(args)
 
