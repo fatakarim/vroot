@@ -7,6 +7,9 @@
 
 #include "vroot.h"
 
+_Static_assert(offsetof(struct vkernel_state, init_pid) == VKERNEL_INIT_PID_OFF,
+               "Update VKERNEL_INIT_PID_OFF in vroot.h / trampoline.S");
+
 struct vkernel_state *g_vstate = NULL;
 struct ovl_shm_state *g_ovl_shm = NULL;
 struct vshm_attach g_shm_attaches[MAX_VSHM_ATTACH];
@@ -240,6 +243,12 @@ int main(int argc, char **argv) {
     if (g_vstate == MAP_FAILED || g_altstack_mem == MAP_FAILED || g_loader_stack_mem == MAP_FAILED) {
         perror("mmap");
         return 1;
+    }
+    if (!g_ovl_shm) {
+        g_vstate->direct_ovl_shm.has_whiteouts = 0;
+        g_vstate->direct_ovl_shm.gen = 1;
+        __atomic_store_n(&g_vstate->direct_ovl_shm.magic, OVL_SHM_MAGIC, __ATOMIC_RELEASE);
+        g_ovl_shm = &g_vstate->direct_ovl_shm;
     }
     snprintf(g_vstate->hostname, sizeof(g_vstate->hostname), "%s", hostname);
     g_vstate->port_map_count = pmap_count;

@@ -154,6 +154,177 @@ static void apply_vmeta_statx(const char *gpath, struct statx *sx) {
     }
 }
 
+static __attribute__((noinline)) long vk_handle_getdents64(long a0, long a1, long a2) {
+    if (vproc_dir_is_tracked((int)a0)) {
+        return vproc_getdents64((int)a0, (void *)a1, (size_t)a2);
+    }
+    if (__atomic_load_n(&g_ovl_dir_active, __ATOMIC_ACQUIRE) <= 0) {
+        return svc3(__NR_getdents64, a0, a1, a2);
+    }
+    k_lock(&g_ovl_lock);
+    struct ovl_dir_slot *slot = NULL;
+    for (int i = 0; i < MAX_OVL_DIRS; i++) {
+        if (g_ovl_dirs[i].in_use && g_ovl_dirs[i].fd == (int)a0) {
+            slot = &g_ovl_dirs[i];
+            break;
+        }
+    }
+    if (!slot) {
+        k_unlock(&g_ovl_lock);
+        return svc3(__NR_getdents64, a0, a1, a2);
+    }
+    if (slot->phase >= 2 || a2 <= 0) {
+        k_unlock(&g_ovl_lock);
+        return 0;
+    }
+    char tmp[4096];
+    size_t chunk = ((size_t)a2 < sizeof(tmp)) ? (size_t)a2 : sizeof(tmp);
+    size_t out_pos = 0;
+    long err = 0;
+    while (out_pos == 0 && slot->phase < 2) {
+        if (slot->phase == 0) {
+            long n = svc3(__NR_getdents64, slot->fd, (long)tmp, (long)chunk);
+            if (n < 0) { err = n; break; }
+            if (n == 0) {
+                if (slot->is_opaque) {
+                    slot->phase = 2;
+                    break;
+                }
+                char lo[MAX_PATH];
+                ovl_join(g_rootfs, g_rootfs_len, slot->guest_path, lo, sizeof(lo));
+                slot->lower_fd = (int)svc4(__NR_openat, AT_FDCWD, (long)lo, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+                if (slot->lower_fd < 0) {
+                    slot->phase = 2;
+                    break;
+                }
+                slot->phase = 1;
+                continue;
+            }
+            long pos = 0;
+            while (pos < n) {
+                struct v_dirent64 *d = (struct v_dirent64 *)(tmp + pos);
+                if (k_strncmp(d->d_name, ".wh.", 4) == 0) {
+                    if (k_strncmp(d->d_name, ".wh..wh.", 8) != 0) {
+                        ovl_seen_add(slot, d->d_name + 4);
+                    }
+                } else if (k_strncmp(d->d_name, ".vroot_", 7) == 0) {
+                    // Hide internal vroot sidecar files (.vroot_meta, .vroot_ovl_shm)
+                } else {
+                    ovl_seen_add(slot, d->d_name);
+                    if (out_pos + d->d_reclen <= (size_t)a2) {
+                        k_memcpy((uint8_t *)a1 + out_pos, d, d->d_reclen);
+                        out_pos += d->d_reclen;
+                    }
+                }
+                pos += d->d_reclen;
+            }
+        } else {
+            long n = svc3(__NR_getdents64, slot->lower_fd, (long)tmp, (long)chunk);
+            if (n <= 0) {
+                if (slot->lower_fd >= 0) {
+                    svc1(__NR_close, slot->lower_fd);
+                    slot->lower_fd = -1;
+                }
+                slot->phase = 2;
+                if (n < 0) err = n;
+                break;
+            }
+            long pos = 0;
+            while (pos < n) {
+                struct v_dirent64 *d = (struct v_dirent64 *)(tmp + pos);
+                if (!ovl_seen_has(slot, d->d_name)) {
+                    ovl_seen_add(slot, d->d_name);
+                    if (out_pos + d->d_reclen <= (size_t)a2) {
+                        k_memcpy((uint8_t *)a1 + out_pos, d, d->d_reclen);
+                        out_pos += d->d_reclen;
+                    }
+                }
+                pos += d->d_reclen;
+            }
+        }
+    }
+    k_unlock(&g_ovl_lock);
+    return (err < 0) ? err : (long)out_pos;
+}
+
+static __attribute__((noinline)) long vk_linkat_copy_fallback(const char *p1, const char *p2, int follow) {
+    struct stat st;
+    int st_flags = follow ? 0 : AT_SYMLINK_NOFOLLOW;
+    if (svc4(__NR_newfstatat, AT_FDCWD, (long)p1, (long)&st, st_flags) != 0 || !S_ISREG(st.st_mode)) {
+        return -EACCES;
+    }
+    int sfd = (int)svc4(__NR_openat, AT_FDCWD, (long)p1, O_RDONLY, 0);
+    if (sfd < 0) return sfd;
+    mode_t fmode = (st.st_mode & 0777) | 0600;
+    int dfd = (int)svc4(__NR_openat, AT_FDCWD, (long)p2, O_WRONLY | O_CREAT | O_EXCL, fmode);
+    if (dfd < 0) { svc1(__NR_close, sfd); return dfd; }
+    char cbuf[4096];
+    long nr_b;
+    long copy_err = 0;
+    while ((nr_b = svc3(__NR_read, sfd, (long)cbuf, sizeof(cbuf))) > 0) {
+        long off = 0;
+        while (off < nr_b) {
+            long nw = svc3(__NR_write, dfd, (long)(cbuf + off), nr_b - off);
+            if (nw < 0) { copy_err = nw; break; }
+            off += nw;
+        }
+        if (copy_err < 0) break;
+    }
+    // Restore exact mode unaffected by host umask (e.g. Termux 0077)
+    svc2(__NR_fchmod, dfd, fmode);
+    svc1(__NR_close, dfd);
+    svc1(__NR_close, sfd);
+    return (copy_err < 0) ? copy_err : 0;
+}
+
+static __attribute__((noinline)) long vk_handle_sendmmsg(long a0, long a1, long a2, long a3) {
+    if (a1 && a2 > 0 && a2 <= 32) {
+        struct mmsghdr *vec = (struct mmsghdr *)a1;
+        struct mmsghdr copy[32];
+        struct sockaddr_in s4[32];
+        struct sockaddr_in6 s6[32];
+        int any_mod = 0;
+        unsigned int vlen = (unsigned int)a2;
+        for (unsigned int k = 0; k < vlen; k++) {
+            copy[k] = vec[k];
+            struct msghdr *m = &copy[k].msg_hdr;
+            if (m->msg_name && m->msg_namelen >= sizeof(sa_family_t)) {
+                sa_family_t fam = ((const struct sockaddr *)m->msg_name)->sa_family;
+                if (fam == AF_INET && m->msg_namelen >= sizeof(struct sockaddr_in)) {
+                    k_memcpy(&s4[k], m->msg_name, sizeof(s4[k]));
+                    uint16_t port = ntohs(s4[k].sin_port);
+                    if (port > 0 && port < 1024 && ((ntohl(s4[k].sin_addr.s_addr) >> 24) == 127)) {
+                        s4[k].sin_port = htons((uint16_t)(port + DEFAULT_PORT_OFFSET));
+                        m->msg_name = &s4[k];
+                        m->msg_namelen = sizeof(s4[k]);
+                        any_mod = 1;
+                    }
+                } else if (fam == AF_INET6 && m->msg_namelen >= sizeof(struct sockaddr_in6)) {
+                    k_memcpy(&s6[k], m->msg_name, sizeof(s6[k]));
+                    uint16_t port = ntohs(s6[k].sin6_port);
+                    int is_lo = (s6[k].sin6_addr.s6_addr[15] == 1) ||
+                                (s6[k].sin6_addr.s6_addr[10] == 0xff && s6[k].sin6_addr.s6_addr[11] == 0xff &&
+                                 s6[k].sin6_addr.s6_addr[12] == 127);
+                    if (port > 0 && port < 1024 && is_lo) {
+                        s6[k].sin6_port = htons((uint16_t)(port + DEFAULT_PORT_OFFSET));
+                        m->msg_name = &s6[k];
+                        m->msg_namelen = sizeof(s6[k]);
+                        any_mod = 1;
+                    }
+                }
+            }
+        }
+        if (any_mod) {
+            long r = svc4(__NR_sendmmsg, a0, (long)copy, a2, a3);
+            if (r > 0) {
+                for (long k = 0; k < r; k++) vec[k].msg_len = copy[k].msg_len;
+            }
+            return r;
+        }
+    }
+    return svc4(__NR_sendmmsg, a0, a1, a2, a3);
+}
+
 // --- Virtual Kernel Syscall Core (shared by Zero-SIGSYS Rewriter & SIGSYS Fallback) ---
 long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, long a5,
                          int is_fast_path, int *need_fallback, ucontext_t *uc) {
@@ -507,7 +678,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
             } else {
                 ret = svc4(__NR_openat, AT_FDCWD, (long)p1, a2, a3);
             }
-            if (ret >= 0) {
+            if (ret >= 0 && !want_write && k_strcmp(p1, up) == 0) {
                 struct stat ost, ust;
                 if (svc2(__NR_fstat, ret, (long)&ost) == 0 && S_ISDIR(ost.st_mode) &&
                     ovl_lstat_exists(up, &ust) && S_ISDIR(ust.st_mode)) {
@@ -530,100 +701,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
     }
     case __NR_getdents64: {
         if (is_fast_path) { if (need_fallback) *need_fallback = 1; return 0; }
-        if (vproc_dir_is_tracked((int)a0)) {
-            ret = vproc_getdents64((int)a0, (void *)a1, (size_t)a2);
-            break;
-        }
-        if (__atomic_load_n(&g_ovl_dir_active, __ATOMIC_ACQUIRE) <= 0) {
-            ret = svc3(__NR_getdents64, a0, a1, a2);
-            break;
-        }
-        k_lock(&g_ovl_lock);
-        struct ovl_dir_slot *slot = NULL;
-        for (int i = 0; i < MAX_OVL_DIRS; i++) {
-            if (g_ovl_dirs[i].in_use && g_ovl_dirs[i].fd == (int)a0) {
-                slot = &g_ovl_dirs[i];
-                break;
-            }
-        }
-        if (!slot) {
-            k_unlock(&g_ovl_lock);
-            ret = svc3(__NR_getdents64, a0, a1, a2);
-            break;
-        }
-        if (slot->phase >= 2 || a2 <= 0) {
-            k_unlock(&g_ovl_lock);
-            ret = 0;
-            break;
-        }
-        char tmp[4096];
-        size_t chunk = ((size_t)a2 < sizeof(tmp)) ? (size_t)a2 : sizeof(tmp);
-        size_t out_pos = 0;
-        long err = 0;
-        while (out_pos == 0 && slot->phase < 2) {
-            if (slot->phase == 0) {
-                long n = svc3(__NR_getdents64, slot->fd, (long)tmp, (long)chunk);
-                if (n < 0) { err = n; break; }
-                if (n == 0) {
-                    if (slot->is_opaque) {
-                        slot->phase = 2;
-                        break;
-                    }
-                    char lo[MAX_PATH];
-                    ovl_join(g_rootfs, g_rootfs_len, slot->guest_path, lo, sizeof(lo));
-                    slot->lower_fd = (int)svc4(__NR_openat, AT_FDCWD, (long)lo, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
-                    if (slot->lower_fd < 0) {
-                        slot->phase = 2;
-                        break;
-                    }
-                    slot->phase = 1;
-                    continue;
-                }
-                long pos = 0;
-                while (pos < n) {
-                    struct v_dirent64 *d = (struct v_dirent64 *)(tmp + pos);
-                    if (k_strncmp(d->d_name, ".wh.", 4) == 0) {
-                        if (k_strncmp(d->d_name, ".wh..wh.", 8) != 0) {
-                            ovl_seen_add(slot, d->d_name + 4);
-                        }
-                    } else if (k_strncmp(d->d_name, ".vroot_", 7) == 0) {
-                        // Hide internal vroot sidecar files (.vroot_meta, .vroot_ovl_shm)
-                    } else {
-                        ovl_seen_add(slot, d->d_name);
-                        if (out_pos + d->d_reclen <= (size_t)a2) {
-                            k_memcpy((uint8_t *)a1 + out_pos, d, d->d_reclen);
-                            out_pos += d->d_reclen;
-                        }
-                    }
-                    pos += d->d_reclen;
-                }
-            } else {
-                long n = svc3(__NR_getdents64, slot->lower_fd, (long)tmp, (long)chunk);
-                if (n <= 0) {
-                    if (slot->lower_fd >= 0) {
-                        svc1(__NR_close, slot->lower_fd);
-                        slot->lower_fd = -1;
-                    }
-                    slot->phase = 2;
-                    if (n < 0) err = n;
-                    break;
-                }
-                long pos = 0;
-                while (pos < n) {
-                    struct v_dirent64 *d = (struct v_dirent64 *)(tmp + pos);
-                    if (!ovl_seen_has(slot, d->d_name)) {
-                        ovl_seen_add(slot, d->d_name);
-                        if (out_pos + d->d_reclen <= (size_t)a2) {
-                            k_memcpy((uint8_t *)a1 + out_pos, d, d->d_reclen);
-                            out_pos += d->d_reclen;
-                        }
-                    }
-                    pos += d->d_reclen;
-                }
-            }
-        }
-        k_unlock(&g_ovl_lock);
-        ret = (err < 0) ? err : (long)out_pos;
+        ret = vk_handle_getdents64(a0, a1, a2);
         break;
     }
     case __NR_lseek: {
@@ -769,6 +847,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
             break;
         }
         ret = svc3(__NR_mkdirat, AT_FDCWD, (long)p1, a2 | 0700);
+        if (ret == 0) ovl_bump_gen();
         break;
     }
     case __NR_unlinkat: {
@@ -816,7 +895,10 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
             break;
         }
         ret = svc3(__NR_unlinkat, AT_FDCWD, (long)p1, a2);
-        if (ret == 0) vmeta_delete(gpath);
+        if (ret == 0) {
+            vmeta_delete(gpath);
+            ovl_bump_gen();
+        }
         break;
     }
     case __NR_symlinkat: {
@@ -839,12 +921,14 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
             break;
         }
         ret = svc3(__NR_symlinkat, a0, AT_FDCWD, (long)p1);
+        if (ret == 0) ovl_bump_gen();
         break;
     }
     case __NR_linkat: {
         int follow = (a4 & AT_SYMLINK_FOLLOW) != 0;
-        char g2[MAX_PATH];
-        int rc1 = resolve_path((int)a0, (const char *)a1, p1, sizeof(p1), NULL, 0, follow);
+        char g1[MAX_PATH], g2[MAX_PATH];
+        g1[0] = '\0';
+        int rc1 = resolve_path((int)a0, (const char *)a1, p1, sizeof(p1), g1, sizeof(g1), follow);
         int rc2 = resolve_path((int)a2, (const char *)a3, p2, sizeof(p2), g2, sizeof(g2), 0);
         if (rc1 < 0) { ret = rc1; break; }
         if (rc2 < 0) { ret = rc2; break; }
@@ -864,35 +948,23 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         ret = svc5(__NR_linkat, AT_FDCWD, (long)p1, AT_FDCWD, (long)p2, a4);
         // Android SELinux blocks hardlinks (EACCES/EPERM) -> fallback to copy!
         if (ret == -EACCES || ret == -EPERM) {
-            struct stat st;
-            int st_flags = follow ? 0 : AT_SYMLINK_NOFOLLOW;
-            if (svc4(__NR_newfstatat, AT_FDCWD, (long)p1, (long)&st, st_flags) == 0 && S_ISREG(st.st_mode)) {
-                int sfd = (int)svc4(__NR_openat, AT_FDCWD, (long)p1, O_RDONLY, 0);
-                if (sfd >= 0) {
-                    int dfd = (int)svc4(__NR_openat, AT_FDCWD, (long)p2, O_WRONLY | O_CREAT | O_EXCL, (st.st_mode & 0777) | 0600);
-                    if (dfd >= 0) {
-                        char cbuf[4096];
-                        long nr_b;
-                        long copy_err = 0;
-                        while ((nr_b = svc3(__NR_read, sfd, (long)cbuf, sizeof(cbuf))) > 0) {
-                            long off = 0;
-                            while (off < nr_b) {
-                                long nw = svc3(__NR_write, dfd, (long)(cbuf + off), nr_b - off);
-                                if (nw < 0) { copy_err = nw; break; }
-                                off += nw;
-                            }
-                            if (copy_err < 0) break;
-                        }
-                        svc1(__NR_close, dfd);
-                        ret = copy_err < 0 ? copy_err : 0;
-                    } else {
-                        ret = dfd;
-                    }
-                    svc1(__NR_close, sfd);
-                }
-            }
+            ret = vk_linkat_copy_fallback(p1, p2, follow);
         }
-        if (ret == 0 && g_upper_len > 0 && is_overlay_path(g2)) ovl_bump_gen();
+        if (ret == 0) {
+            uint32_t vu = 0, vg = 0, vm = 0, vfl = 0;
+            if (g1[0] && vmeta_lookup(g1, &vu, &vg, &vm, &vfl)) {
+                if ((vfl & (VMETA_HAS_UID | VMETA_HAS_GID)) == (VMETA_HAS_UID | VMETA_HAS_GID)) {
+                    vmeta_set_owner(g2, (uid_t)vu, (gid_t)vg);
+                } else if (vfl & VMETA_HAS_UID) {
+                    vmeta_set_owner(g2, (uid_t)vu, g_virt_egid);
+                } else if (vfl & VMETA_HAS_GID) {
+                    vmeta_set_owner(g2, g_virt_euid, (gid_t)vg);
+                }
+                if (vfl & VMETA_HAS_MODE) vmeta_set_mode(g2, vm);
+            }
+            if (g_upper_len > 0 && is_overlay_path(g2)) ovl_bump_gen();
+            else if (g_upper_len == 0) ovl_bump_gen();
+        }
         break;
     }
     case __NR_renameat:
@@ -947,7 +1019,10 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
             break;
         }
         ret = svc5(nr, AT_FDCWD, (long)p1, AT_FDCWD, (long)p2, a4);
-        if (ret == 0) vmeta_rename(g1, g2);
+        if (ret == 0) {
+            vmeta_rename(g1, g2);
+            ovl_bump_gen();
+        }
         break;
     }
     case __NR_fchmodat: {
@@ -970,7 +1045,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         if (ret == -EPERM) ret = 0;
         if (ret == 0) {
             char gpath[MAX_PATH];
-            if (get_dirfd_guest_path((int)a0, gpath, sizeof(gpath)) == 0) {
+            if (get_dirfd_guest_path((int)a0, gpath, sizeof(gpath))) {
                 vmeta_set_mode(gpath, (uint32_t)(a1 & 07777));
             }
         }
@@ -980,7 +1055,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         char gpath[MAX_PATH];
         int follow = !((a4 & AT_SYMLINK_NOFOLLOW) != 0);
         if ((a4 & AT_EMPTY_PATH) && (!a1 || ((const char *)a1)[0] == '\0')) {
-            if (get_dirfd_guest_path((int)a0, gpath, sizeof(gpath)) == 0) {
+            if (get_dirfd_guest_path((int)a0, gpath, sizeof(gpath))) {
                 vmeta_set_owner(gpath, (uid_t)a2, (gid_t)a3);
             }
             ret = 0;
@@ -999,7 +1074,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
     }
     case __NR_fchown: {
         char gpath[MAX_PATH];
-        if (get_dirfd_guest_path((int)a0, gpath, sizeof(gpath)) == 0) {
+        if (get_dirfd_guest_path((int)a0, gpath, sizeof(gpath))) {
             vmeta_set_owner(gpath, (uid_t)a1, (gid_t)a2);
         }
         ret = 0;
@@ -1349,52 +1424,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         break;
     }
     case __NR_sendmmsg: {
-        // Remap UDP :53 -> :10053 across mmsghdr batches (used by glibc/Rust/Go resolvers!)
-        if (a1 && a2 > 0 && a2 <= 32) {
-            struct mmsghdr *vec = (struct mmsghdr *)a1;
-            struct mmsghdr copy[32];
-            struct sockaddr_in s4[32];
-            struct sockaddr_in6 s6[32];
-            int any_mod = 0;
-            unsigned int vlen = (unsigned int)a2;
-            for (unsigned int k = 0; k < vlen; k++) {
-                copy[k] = vec[k];
-                struct msghdr *m = &copy[k].msg_hdr;
-                if (m->msg_name && m->msg_namelen >= sizeof(sa_family_t)) {
-                    sa_family_t fam = ((const struct sockaddr *)m->msg_name)->sa_family;
-                    if (fam == AF_INET && m->msg_namelen >= sizeof(struct sockaddr_in)) {
-                        k_memcpy(&s4[k], m->msg_name, sizeof(s4[k]));
-                        uint16_t port = ntohs(s4[k].sin_port);
-                        if (port > 0 && port < 1024 && ((ntohl(s4[k].sin_addr.s_addr) >> 24) == 127)) {
-                            s4[k].sin_port = htons((uint16_t)(port + DEFAULT_PORT_OFFSET));
-                            m->msg_name = &s4[k];
-                            m->msg_namelen = sizeof(s4[k]);
-                            any_mod = 1;
-                        }
-                    } else if (fam == AF_INET6 && m->msg_namelen >= sizeof(struct sockaddr_in6)) {
-                        k_memcpy(&s6[k], m->msg_name, sizeof(s6[k]));
-                        uint16_t port = ntohs(s6[k].sin6_port);
-                        int is_lo = (s6[k].sin6_addr.s6_addr[15] == 1) ||
-                                    (s6[k].sin6_addr.s6_addr[10] == 0xff && s6[k].sin6_addr.s6_addr[11] == 0xff &&
-                                     s6[k].sin6_addr.s6_addr[12] == 127);
-                        if (port > 0 && port < 1024 && is_lo) {
-                            s6[k].sin6_port = htons((uint16_t)(port + DEFAULT_PORT_OFFSET));
-                            m->msg_name = &s6[k];
-                            m->msg_namelen = sizeof(s6[k]);
-                            any_mod = 1;
-                        }
-                    }
-                }
-            }
-            if (any_mod) {
-                ret = svc4(__NR_sendmmsg, a0, (long)copy, a2, a3);
-                if (ret > 0) {
-                    for (long k = 0; k < ret; k++) vec[k].msg_len = copy[k].msg_len;
-                }
-                break;
-            }
-        }
-        ret = svc4(__NR_sendmmsg, a0, a1, a2, a3);
+        ret = vk_handle_sendmmsg(a0, a1, a2, a3);
         break;
     }
     case __NR_recvmmsg: {

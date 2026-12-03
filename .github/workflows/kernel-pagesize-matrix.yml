@@ -30,7 +30,7 @@ jobs:
           docker run --rm -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" -v "${PWD}:/work" -w /work alpine:3.21 sh -c '
             set -e
             apk add --no-cache gcc musl-dev linux-headers
-            gcc -O2 -fno-stack-protector -ffixed-x28 -Wall -Wextra -Isrc \
+            gcc -O2 -fno-stack-protector -ffixed-x28 -mgeneral-regs-only -fno-builtin -Wall -Wextra -Isrc \
                 -fPIE -static-pie -Wl,-z,max-page-size=65536 \
                 src/main.c src/vkernel.c src/overlayfs.c src/vproc.c src/vmeta.c \
                 src/vseccomp.c src/sandbox.c src/rewriter.c src/checkpoint.c \

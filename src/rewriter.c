@@ -100,20 +100,28 @@ void vroot_rewriter_init(void) {
         g_vk_stack_arena = (uintptr_t)(m + guard);
     }
 
+    static const uint32_t leaf_syscalls[] = {
+        __NR_getpid,
+        __NR_getuid, __NR_geteuid, __NR_getgid, __NR_getegid,
+        __NR_mount, __NR_umount2, __NR_chroot,
+        __NR_brk, __NR_setgroups, __NR_capset,
+    };
+    uint8_t leaf_cls = (g_vstate && g_vstate->trace) ? RW_CLASS_FAST : RW_CLASS_LEAF;
+    for (size_t i = 0; i < sizeof(leaf_syscalls) / sizeof(leaf_syscalls[0]); i++) {
+        if (leaf_syscalls[i] < 512) g_syscall_class[leaf_syscalls[i]] = leaf_cls;
+    }
+
     // Mark all 100% reentrant virtualized syscalls as RW_CLASS_FAST (Zero-SIGSYS!)
     // Deliberately keep clone, clone3, execve, execveat, rt_sigreturn, rt_sigaction,
     // rt_sigprocmask, getdents64, shmget/shmat/shmdt/shmctl as RW_CLASS_FALLBACK (0)
     // so they run via kernel-masked SIGSYS with 100% untouched sp/ucontext.
     static const uint32_t fast_syscalls[] = {
-        __NR_getpid, __NR_getppid, __NR_kill, __NR_tgkill,
-        __NR_getuid, __NR_geteuid, __NR_getgid, __NR_getegid,
+        __NR_getppid, __NR_kill, __NR_tgkill,
         __NR_getresuid, __NR_getresgid,
         __NR_setuid, __NR_setgid, __NR_setreuid, __NR_setregid,
         __NR_setresuid, __NR_setresgid, __NR_setfsuid, __NR_setfsgid,
-        __NR_getgroups, __NR_setgroups, __NR_capget, __NR_capset,
+        __NR_getgroups, __NR_capget,
         __NR_uname, __NR_sethostname,
-        __NR_mount, __NR_umount2, __NR_chroot,
-        __NR_brk,
         __NR_openat, __NR_faccessat, __NR_faccessat2,
         __NR_newfstatat, __NR_fstat, __NR_statx, __NR_readlinkat,
         __NR_mkdirat, __NR_unlinkat, __NR_symlinkat, __NR_linkat,
@@ -151,8 +159,11 @@ void vroot_rewriter_on_guest_seccomp(void) {
             nr == __NR_shmdt || nr == __NR_shmctl) {
             continue;
         }
-        if (__atomic_load_n(&g_syscall_class[nr], __ATOMIC_ACQUIRE) == RW_CLASS_FALLBACK) {
+        uint8_t cls = __atomic_load_n(&g_syscall_class[nr], __ATOMIC_ACQUIRE);
+        if (cls == RW_CLASS_FALLBACK) {
             __atomic_store_n(&g_syscall_class[nr], RW_CLASS_SECCOMP_GATE, __ATOMIC_RELEASE);
+        } else if (cls == RW_CLASS_LEAF) {
+            __atomic_store_n(&g_syscall_class[nr], RW_CLASS_FAST, __ATOMIC_RELEASE);
         }
     }
     __atomic_store_n(&g_syscall_class[__NR_mmap], RW_CLASS_FAST, __ATOMIC_RELEASE);
@@ -277,6 +288,17 @@ size_t vroot_rewrite_region_prot(uintptr_t start, size_t len, int restore_prot) 
     int cur_isl_writable = 0;
 
     for (uintptr_t pc = scan_lo; pc < scan_hi; pc += 4) {
+        // Fast batch pre-scan: skip 32-byte (8-insn) blocks with zero svc #0 instructions
+        while (pc + 32 <= scan_hi) {
+            const uint32_t *w = (const uint32_t *)pc;
+            uint32_t hit = (w[0] == ARM64_INSN_SVC0) | (w[1] == ARM64_INSN_SVC0) |
+                           (w[2] == ARM64_INSN_SVC0) | (w[3] == ARM64_INSN_SVC0) |
+                           (w[4] == ARM64_INSN_SVC0) | (w[5] == ARM64_INSN_SVC0) |
+                           (w[6] == ARM64_INSN_SVC0) | (w[7] == ARM64_INSN_SVC0);
+            if (__builtin_expect(hit, 0)) break;
+            pc += 32;
+        }
+        if (pc >= scan_hi) break;
         uint32_t insn = *(const uint32_t *)pc;
         if (insn != ARM64_INSN_SVC0) continue;
 

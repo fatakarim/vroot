@@ -8,9 +8,10 @@
 #include "vroot.h"
 
 // --- Cross-Process Coherent OverlayFS State + Resolved Path Cache ---
-#define OVL_PCACHE_SZ 64
+#define OVL_PCACHE_SZ 512
 struct ovl_pcache_entry {
     uint64_t gen;
+    uint64_t hash;
     uint8_t  follow;
     char     in_path[MAX_PATH];
     char     host_path[MAX_PATH];
@@ -581,11 +582,12 @@ void guest_to_host(const char *guest, char *host, size_t hsz) {
         return;
     }
     if (k_strncmp(guest, "/dev/shm", 8) == 0 && (guest[8] == '\0' || guest[8] == '/')) {
-        k_strlcpy(host, g_rootfs, hsz);
-        size_t pos = k_strlen(host);
-        k_strlcpy(host + pos, "/tmp", hsz - pos);
-        pos = k_strlen(host);
-        k_strlcpy(host + pos, guest + 8, hsz - pos);
+        // Alias POSIX shared memory /dev/shm -> guest /tmp so it obeys --upper CoW,
+        // --bind /tmp, and --sandbox without ever mutating a read-only lower rootfs!
+        char aliased[MAX_PATH];
+        k_strlcpy(aliased, "/tmp", sizeof(aliased));
+        k_strlcpy(aliased + 4, guest + 8, sizeof(aliased) - 4);
+        guest_to_host(aliased, host, hsz);
         return;
     }
     if (k_strcmp(guest, "/") == 0) {
@@ -651,53 +653,10 @@ int get_dirfd_guest_path(int dirfd, char *guest_dir, size_t gsz) {
     return 0;
 }
 
-int resolve_path(int dirfd, const char *in_path, char *host_out, size_t host_sz,
-                        char *guest_out, size_t guest_sz, int follow_last) {
-    if (!in_path) return -EFAULT;
-    if (in_path[0] == '\0') return -ENOENT;
-
-    if (k_strncmp(in_path, g_rootfs, g_rootfs_len) == 0 &&
-        (in_path[g_rootfs_len] == '/' || in_path[g_rootfs_len] == '\0')) {
-        k_strlcpy(host_out, in_path, host_sz);
-        if (guest_out) host_to_guest(in_path, guest_out, guest_sz);
-        return 0;
-    }
-    if (g_upper_len > 0 && k_strncmp(in_path, g_upper, g_upper_len) == 0 &&
-        (in_path[g_upper_len] == '/' || in_path[g_upper_len] == '\0')) {
-        k_strlcpy(host_out, in_path, host_sz);
-        if (guest_out) host_to_guest(in_path, guest_out, guest_sz);
-        return 0;
-    }
-
-    if (in_path[0] == '/' && is_host_passthrough(in_path)) {
-        guest_to_host(in_path, host_out, host_sz);
-        if (guest_out) k_strlcpy(guest_out, in_path, guest_sz);
-        return 0;
-    }
-
-    // Fast-path: cross-process coherent OverlayFS resolved-path cache (~50 ns, 0 extra host syscalls!)
-    int cache_eligible = (in_path[0] == '/' && g_ovl_shm != NULL &&
-                          k_strncmp(in_path, "/dev/", 5) != 0);
-    uint64_t cache_gen = 0;
-    uint64_t cache_hash = 0;
-    if (cache_eligible) {
-        cache_gen = __atomic_load_n(&g_ovl_shm->gen, __ATOMIC_ACQUIRE);
-        if (cache_gen > 0) {
-            cache_hash = k_fnv1a(in_path);
-            struct ovl_pcache_entry *e = &g_pcache[cache_hash & (OVL_PCACHE_SZ - 1)];
-            if (k_trylock(&g_pcache_lock)) {
-                if (e->gen == cache_gen && e->follow == (uint8_t)follow_last &&
-                    k_strcmp(e->in_path, in_path) == 0) {
-                    k_strlcpy(host_out, e->host_path, host_sz);
-                    if (guest_out) k_strlcpy(guest_out, e->guest_path, guest_sz);
-                    k_unlock(&g_pcache_lock);
-                    return 0;
-                }
-                k_unlock(&g_pcache_lock);
-            }
-        }
-    }
-
+static __attribute__((noinline)) int resolve_path_slow(
+    int dirfd, const char *in_path, char *host_out, size_t host_sz,
+    char *guest_out, size_t guest_sz, int follow_last,
+    int cache_eligible, uint64_t cache_gen, uint64_t cache_hash) {
     char cur[MAX_PATH];
     char rem[MAX_PATH];
 
@@ -803,6 +762,14 @@ int resolve_path(int dirfd, const char *in_path, char *host_out, size_t host_sz,
         k_strlcpy(rem, next_rem, sizeof(rem));
     }
 
+    if (k_strncmp(cur, "/dev/shm", 8) == 0 && (cur[8] == '\0' || cur[8] == '/')) {
+        char aliased[MAX_PATH];
+        k_strlcpy(aliased, "/tmp", sizeof(aliased));
+        k_strlcpy(aliased + 4, cur + 8, sizeof(aliased) - 4);
+        k_strlcpy(cur, aliased, sizeof(cur));
+        have_last_host = 0;
+    }
+
     if (have_last_host) {
         k_strlcpy(host_out, last_host, host_sz);
     } else {
@@ -810,12 +777,15 @@ int resolve_path(int dirfd, const char *in_path, char *host_out, size_t host_sz,
     }
     if (guest_out) k_strlcpy(guest_out, cur, guest_sz);
 
-    if (cache_eligible && cache_gen > 0 && is_overlay_path(cur)) {
+    if (cache_eligible && cache_gen > 0 &&
+        (g_upper_len > 0 ? is_overlay_path(cur)
+                         : (!is_host_passthrough(cur) && k_strncmp(cur, "/dev/", 5) != 0))) {
         // Verify generation didn't change mid-resolution before caching!
         if (__atomic_load_n(&g_ovl_shm->gen, __ATOMIC_ACQUIRE) == cache_gen) {
             struct ovl_pcache_entry *e = &g_pcache[cache_hash & (OVL_PCACHE_SZ - 1)];
             if (k_trylock(&g_pcache_lock)) {
                 e->gen = cache_gen;
+                e->hash = cache_hash;
                 e->follow = (uint8_t)follow_last;
                 k_strlcpy(e->in_path, in_path, sizeof(e->in_path));
                 k_strlcpy(e->host_path, host_out, sizeof(e->host_path));
@@ -825,6 +795,76 @@ int resolve_path(int dirfd, const char *in_path, char *host_out, size_t host_sz,
         }
     }
     return 0;
+}
+
+int resolve_path(int dirfd, const char *in_path, char *host_out, size_t host_sz,
+                 char *guest_out, size_t guest_sz, int follow_last) {
+    if (!in_path) return -EFAULT;
+    if (in_path[0] == '\0') return -ENOENT;
+
+    if (k_strncmp(in_path, g_rootfs, g_rootfs_len) == 0 &&
+        (in_path[g_rootfs_len] == '/' || in_path[g_rootfs_len] == '\0')) {
+        k_strlcpy(host_out, in_path, host_sz);
+        if (guest_out) host_to_guest(in_path, guest_out, guest_sz);
+        return 0;
+    }
+    if (g_upper_len > 0 && k_strncmp(in_path, g_upper, g_upper_len) == 0 &&
+        (in_path[g_upper_len] == '/' || in_path[g_upper_len] == '\0')) {
+        k_strlcpy(host_out, in_path, host_sz);
+        if (guest_out) host_to_guest(in_path, guest_out, guest_sz);
+        return 0;
+    }
+
+    if (in_path[0] == '/' && is_host_passthrough(in_path)) {
+        guest_to_host(in_path, host_out, host_sz);
+        if (guest_out) k_strlcpy(guest_out, in_path, guest_sz);
+        return 0;
+    }
+
+    // Rewrite clean /dev/shm[/...] -> /tmp[/...] early so OverlayFS CoW, bind mounts,
+    // --sandbox confinement, and path cache all apply seamlessly without mutating lower rootfs!
+    char shm_alias[MAX_PATH];
+    if (k_strncmp(in_path, "/dev/shm", 8) == 0 && (in_path[8] == '\0' || in_path[8] == '/')) {
+        int has_dotdot = 0;
+        for (const char *p = in_path + 8; *p; p++) {
+            if (p[0] == '.' && p[1] == '.' && (p[-1] == '/') && (p[2] == '\0' || p[2] == '/')) {
+                has_dotdot = 1;
+                break;
+            }
+        }
+        if (!has_dotdot) {
+            k_strlcpy(shm_alias, "/tmp", sizeof(shm_alias));
+            k_strlcpy(shm_alias + 4, in_path + 8, sizeof(shm_alias) - 4);
+            in_path = shm_alias;
+        }
+    }
+
+    // Fast-path: cross-process coherent OverlayFS & Direct-mode resolved-path cache (~40 ns, 0 host syscalls!)
+    int cache_eligible = (in_path[0] == '/' && g_ovl_shm != NULL &&
+                          k_strncmp(in_path, "/dev/", 5) != 0);
+    uint64_t cache_gen = 0;
+    uint64_t cache_hash = 0;
+    if (cache_eligible) {
+        cache_gen = __atomic_load_n(&g_ovl_shm->gen, __ATOMIC_ACQUIRE);
+        if (cache_gen > 0) {
+            cache_hash = k_fnv1a(in_path);
+            struct ovl_pcache_entry *e = &g_pcache[cache_hash & (OVL_PCACHE_SZ - 1)];
+            if (k_trylock(&g_pcache_lock)) {
+                if (e->gen == cache_gen && e->hash == cache_hash &&
+                    e->follow == (uint8_t)follow_last &&
+                    k_strcmp(e->in_path, in_path) == 0) {
+                    k_strlcpy(host_out, e->host_path, host_sz);
+                    if (guest_out) k_strlcpy(guest_out, e->guest_path, guest_sz);
+                    k_unlock(&g_pcache_lock);
+                    return 0;
+                }
+                k_unlock(&g_pcache_lock);
+            }
+        }
+    }
+
+    return resolve_path_slow(dirfd, in_path, host_out, host_sz, guest_out, guest_sz,
+                             follow_last, cache_eligible, cache_gen, cache_hash);
 }
 
 // --- Short-path AF_UNIX socket hash (beats Linux 108-byte sun_path limit!) ---

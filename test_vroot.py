@@ -932,7 +932,72 @@ __asm__(".global _start\n_start:\n  mov x0, sp\n  bl _start_c\n");
         fch_r = run_cmd([str(VROOT_BIN), "--sandbox", "--pid1", "--upper", str(up_rw_abi), str(NGINX_RF),
                          "/bin/sh", "-c", "touch /var/tmp_fch && chmod 0644 /var/tmp_fch && chmod 0755 /var/tmp_fch && stat -c %a /var/tmp_fch"])
         assert fch_r.stdout.strip().endswith("755"), f"--sandbox fchmodat failed: {fch_r.stdout} {fch_r.stderr}"
-        print("  PASS: Real-world ABI regressions (musl popen/posix_spawn altstack & --sandbox fchmodat 3-arg ABI)!")
+        # Regressions: tar -xpf FD metadata (fchmod/fchown), /dev/shm CoW isolation (Fast + --sandbox), and ln vmeta inheritance
+        fdm_c = tmp / "fd_meta_reg.c"
+        fdm_c.write_text(r'''
+#include <stdint.h>
+#include <linux/fcntl.h>
+#include <linux/stat.h>
+#include <sys/syscall.h>
+#include <sys/stat.h>
+static inline long sc1(long n, long a0) {
+    register long x8 __asm__("x8") = n;
+    register long x0 __asm__("x0") = a0;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8) : "memory");
+    return x0;
+}
+static inline long sc2(long n, long a0, long a1) {
+    register long x8 __asm__("x8") = n;
+    register long x0 __asm__("x0") = a0, x1 __asm__("x1") = a1;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1) : "memory");
+    return x0;
+}
+static inline long sc3(long n, long a0, long a1, long a2) {
+    register long x8 __asm__("x8") = n;
+    register long x0 __asm__("x0") = a0, x1 __asm__("x1") = a1, x2 __asm__("x2") = a2;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2) : "memory");
+    return x0;
+}
+static inline long sc4(long n, long a0, long a1, long a2, long a3) {
+    register long x8 __asm__("x8") = n;
+    register long x0 __asm__("x0") = a0, x1 __asm__("x1") = a1, x2 __asm__("x2") = a2, x3 __asm__("x3") = a3;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3) : "memory");
+    return x0;
+}
+static inline long sc5(long n, long a0, long a1, long a2, long a3, long a4) {
+    register long x8 __asm__("x8") = n;
+    register long x0 __asm__("x0") = a0, x1 __asm__("x1") = a1, x2 __asm__("x2") = a2, x3 __asm__("x3") = a3, x4 __asm__("x4") = a4;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4) : "memory");
+    return x0;
+}
+void _start(void) {
+    long fd = sc4(__NR_openat, AT_FDCWD, (long)"/tmp/fdm_probe", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) sc1(__NR_exit_group, 1);
+    if (sc3(__NR_fchown, fd, 1234, 5678) != 0) sc1(__NR_exit_group, 2);
+    if (sc2(__NR_fchmod, fd, 04755) != 0) sc1(__NR_exit_group, 3);
+    sc1(__NR_close, fd);
+    struct stat st;
+    if (sc4(__NR_newfstatat, AT_FDCWD, (long)"/tmp/fdm_probe", (long)&st, 0) != 0) sc1(__NR_exit_group, 4);
+    if (st.st_uid != 1234 || st.st_gid != 5678 || (st.st_mode & 07777) != 04755) sc1(__NR_exit_group, 5);
+    if (sc5(__NR_linkat, AT_FDCWD, (long)"/tmp/fdm_probe", AT_FDCWD, (long)"/tmp/fdm_link", 0) != 0) sc1(__NR_exit_group, 6);
+    if (sc4(__NR_newfstatat, AT_FDCWD, (long)"/tmp/fdm_link", (long)&st, 0) != 0) sc1(__NR_exit_group, 7);
+    if (st.st_uid != 1234 || st.st_gid != 5678 || (st.st_mode & 07777) != 04755) sc1(__NR_exit_group, 8);
+    sc1(__NR_exit_group, 0);
+}
+''')
+        (up_rw_abi / "tmp").mkdir(parents=True, exist_ok=True)
+        fdm_bin = up_rw_abi / "tmp" / "fdm_reg_bin"
+        run_cmd(["clang", "-O2", "-nostdlib", "-static", "-fno-stack-protector", "-ffreestanding", "-mno-outline-atomics",
+                 str(fdm_c), "-o", str(fdm_bin)])
+        fdm_bin.chmod(0o755)
+        fdm_r = run_cmd([str(VROOT_BIN), "--pid1", "--upper", str(up_rw_abi), str(NGINX_RF), "/tmp/fdm_reg_bin"])
+        assert fdm_r.returncode == 0, f"FD fchown/fchmod/link regression failed: {fdm_r.returncode} {fdm_r.stderr}"
+        for sfx, flgs in [("fast", []), ("sbx", ["--sandbox"])]:
+            shm_r = run_cmd([str(VROOT_BIN)] + flgs + ["--pid1", "--upper", str(up_rw_abi), str(NGINX_RF),
+                             "/bin/sh", "-c", f"echo SHM_{sfx} > /dev/shm/vt_{sfx} && cat /dev/shm/vt_{sfx}"])
+            assert f"SHM_{sfx}" in shm_r.stdout, f"/dev/shm {sfx} failed: {shm_r.stdout} {shm_r.stderr}"
+            assert not (NGINX_RF / "tmp" / f"vt_{sfx}").exists(), f"/dev/shm {sfx} leaked into lower rootfs!"
+        print("  PASS: Real-world ABI regressions (musl popen/posix_spawn altstack, --sandbox fchmodat, fchown/fchmod/link, /dev/shm CoW)!")
 
         # Verify --cores affinity & vrun top (use 0-3 on >=4-core hosts, or first online core on smaller CI runners)
         online_cpus = sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else list(range(os.cpu_count() or 2))

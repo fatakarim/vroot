@@ -101,6 +101,8 @@ vroot_rewriter_bridge:
     add  x15, x15, :lo12:g_syscall_class
     ldrb w17, [x15, x8]
     cbz  w17, .L_fast_fallback
+    cmp  w17, #2                        // RW_CLASS_LEAF (pure-ASM leaf fast-path)
+    b.eq .L_leaf_asm
     cmp  w17, #3                        // RW_CLASS_EXEC_HOOK (mmap / mprotect)
     b.ne .L_enter_vkernel
     tbz  x2, #2, .L_fast_fallback       // !(prot & PROT_EXEC) -> instant fallback (~10 ns)!
@@ -137,14 +139,67 @@ vroot_rewriter_bridge:
     add  x16, x16, #8                   // x16 = stub_fallback
     br   x16
 
+// Pure-ARM64 Leaf Syscall Fast-Path (0 stack pivot, 0 slot lock, 0 NEON spill):
+// Handles trivial read/stub syscalls directly when !vseccomp_active() && !trace.
+.L_leaf_asm:
+    cmp  x8, #172                       // __NR_getpid
+    b.eq .L_leaf_getpid
+    cmp  x8, #174                       // __NR_getuid
+    b.eq .L_leaf_getuid
+    cmp  x8, #175                       // __NR_geteuid
+    b.eq .L_leaf_geteuid
+    cmp  x8, #176                       // __NR_getgid
+    b.eq .L_leaf_getgid
+    cmp  x8, #177                       // __NR_getegid
+    b.eq .L_leaf_getegid
+    mov  x0, #0                         // brk, mount, umount2, chroot, setgroups, capset
+.L_leaf_ret:
+    msr  nzcv, x14
+    ldp  x14, x15, [sp], #16
+    br   x16
+.L_leaf_getuid:
+    adrp x15, g_virt_uid
+    ldr  w0, [x15, :lo12:g_virt_uid]
+    b    .L_leaf_ret
+.L_leaf_geteuid:
+    adrp x15, g_virt_euid
+    ldr  w0, [x15, :lo12:g_virt_euid]
+    b    .L_leaf_ret
+.L_leaf_getgid:
+    adrp x15, g_virt_gid
+    ldr  w0, [x15, :lo12:g_virt_gid]
+    b    .L_leaf_ret
+.L_leaf_getegid:
+    adrp x15, g_virt_egid
+    ldr  w0, [x15, :lo12:g_virt_egid]
+    b    .L_leaf_ret
+.L_leaf_getpid:
+    mov  x17, x30
+    adr  x30, .L_after_leaf_getpid
+    b    real_svc_start
+.L_after_leaf_getpid:
+    mov  x30, x17
+    adrp x15, g_vstate
+    ldr  x15, [x15, :lo12:g_vstate]
+    cbz  x15, .L_leaf_ret
+    ldrsw x17, [x15, #68]               // VKERNEL_INIT_PID_OFF (checked via _Static_assert)
+    cmp  x17, #0
+    b.le .L_leaf_ret
+    cmp  x0, x17
+    b.ne .L_leaf_ret
+    mov  x0, #1
+    b    .L_leaf_ret
+
 .L_got_slot:
     // Pivot to 64 KB private vkernel stack slot: arena + (idx + 1) * 65536
+    // All vroot C code is compiled with -mgeneral-regs-only -fno-builtin (0 NEON q0..q31 touches),
+    // eliminating 384 bytes (48 SIMD stp/ldp ops) per handled syscall!
     add  x17, x12, #1
     add  x17, x10, x17, lsl #16
     mov  x15, sp                        // save guest sp
     mov  sp, x17
 
-    sub  sp, sp, #544
+    sub  sp, sp, #160
     stp  x0,  x1,  [sp, #0]
     stp  x2,  x3,  [sp, #16]
     stp  x4,  x5,  [sp, #32]
@@ -154,35 +209,23 @@ vroot_rewriter_bridge:
     stp  x20, x21, [sp, #96]
     stp  x22, x23, [sp, #112]
     stp  x29, x30, [sp, #128]
-    stp  q0,  q1,  [sp, #144]
-    stp  q2,  q3,  [sp, #176]
-    stp  q4,  q5,  [sp, #208]
-    stp  q6,  q7,  [sp, #240]
-    stp  q16, q17, [sp, #272]
-    stp  q18, q19, [sp, #304]
-    stp  q20, q21, [sp, #336]
-    stp  q22, q23, [sp, #368]
-    stp  q24, q25, [sp, #400]
-    stp  q26, q27, [sp, #432]
-    stp  q28, q29, [sp, #464]
-    stp  q30, q31, [sp, #496]
 
     mov  x19, x15                       // saved guest sp
     mov  x20, x13                       // &g_vk_stack_used[idx]
     mov  x21, x16                       // stub_ret
     mov  x22, x14                       // guest NZCV
     mov  x29, #0
-    str  wzr, [sp, #528]                // need_fallback = 0
+    str  wzr, [sp, #144]                // need_fallback = 0
 
     // Call C: vroot_rewriter_dispatch(nr, a0, a1, a2, a3, a4, a5, &need_fallback)
     ldr  x0,  [sp, #64]                 // nr (guest x8)
     ldp  x1,  x2, [sp, #0]              // a0, a1
     ldp  x3,  x4, [sp, #16]             // a2, a3
     ldp  x5,  x6, [sp, #32]             // a4, a5
-    add  x7,  sp, #528                  // &need_fallback
+    add  x7,  sp, #144                  // &need_fallback
     bl   vroot_rewriter_dispatch
 
-    ldr  w9,  [sp, #528]
+    ldr  w9,  [sp, #144]
     cbnz w9,  .L_c_wants_fallback
     str  x0,  [sp, #0]                  // store syscall return value into saved x0
 .L_c_wants_fallback:
@@ -192,19 +235,6 @@ vroot_rewriter_bridge:
     mov  x14, x22                       // guest NZCV
     mov  x15, x19                       // guest sp
     mov  x13, x20                       // &g_vk_stack_used[idx]
-
-    ldp  q0,  q1,  [sp, #144]
-    ldp  q2,  q3,  [sp, #176]
-    ldp  q4,  q5,  [sp, #208]
-    ldp  q6,  q7,  [sp, #240]
-    ldp  q16, q17, [sp, #272]
-    ldp  q18, q19, [sp, #304]
-    ldp  q20, q21, [sp, #336]
-    ldp  q22, q23, [sp, #368]
-    ldp  q24, q25, [sp, #400]
-    ldp  q26, q27, [sp, #432]
-    ldp  q28, q29, [sp, #464]
-    ldp  q30, q31, [sp, #496]
 
     ldp  x0,  x1,  [sp, #0]
     ldp  x2,  x3,  [sp, #16]

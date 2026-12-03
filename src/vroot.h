@@ -216,23 +216,33 @@ struct vshm_entry {
     char backing_path[256];
 };
 
+struct ovl_shm_state {
+    uint64_t magic;
+    volatile uint64_t gen;           // Incremented atomically on ANY OverlayFS mutation across ALL processes
+    volatile uint32_t has_whiteouts; // 0 = zero .wh.* whiteout/opaque files exist in upper/
+    uint32_t _pad;
+};
+#define OVL_SHM_MAGIC 0x56524F544F564C31ULL
+
 struct vkernel_state {
     char hostname[65];
+    pid_t init_pid;
     int port_map_count;
     struct port_map port_maps[MAX_PORT_MAPS];
     int bind_count;
     struct bind_mount binds[MAX_BIND_MOUNTS];
     uint32_t vnet_ip;
-    pid_t init_pid;
     volatile int shm_lock;
     int next_shmid;
     struct vshm_entry shms[MAX_VSHM];
+    struct ovl_shm_state direct_ovl_shm;
     int debug;
     int trace;
     int no_rewrite;
     int gpu;
     int sandbox;
 };
+#define VKERNEL_INIT_PID_OFF 68
 
 struct vshm_attach {
     void *addr;
@@ -258,14 +268,6 @@ struct ovl_dir_slot {
     int seen_count;
     uint64_t seen_hashes[MAX_OVL_SEEN];
 };
-
-struct ovl_shm_state {
-    uint64_t magic;
-    volatile uint64_t gen;           // Incremented atomically on ANY OverlayFS mutation across ALL processes
-    volatile uint32_t has_whiteouts; // 0 = zero .wh.* whiteout/opaque files exist in upper/
-    uint32_t _pad;
-};
-#define OVL_SHM_MAGIC 0x56524F544F564C31ULL
 
 struct guest_map {
     void *addr;
@@ -395,6 +397,7 @@ int vseccomp_check(long nr, long a0, long a1, long a2, long a3, long a4, long a5
 // --- src/rewriter.c (ARM64 Dynamic Binary Syscall Rewriting / Zero-SIGSYS) ---
 #define RW_CLASS_FALLBACK     0
 #define RW_CLASS_FAST         1
+#define RW_CLASS_LEAF         2
 #define RW_CLASS_EXEC_HOOK    3
 #define RW_CLASS_SECCOMP_GATE 4
 

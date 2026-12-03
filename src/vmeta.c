@@ -116,7 +116,7 @@ static int vmeta_rehash_or_grow_locked(void) {
         for (uint32_t p = 0; p < new_cap; p++) {
             uint32_t pos = (idx + p) & mask;
             if (ns[pos].hash == 0) {
-                ns[pos] = g_vmeta_slots[i];
+                k_memcpy(&ns[pos], &g_vmeta_slots[i], sizeof(ns[pos]));
                 live++;
                 break;
             }
