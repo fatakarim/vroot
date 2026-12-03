@@ -62,21 +62,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - label: Android 15 16KiB (API 35)
-            key: 16k
-            api_level: 35
-            target: google_apis_ps16k
-            expect_page: 16384
-          - label: Android 9 Legacy (API 28)
-            key: legacy
-            api_level: 28
-            target: google_apis
-            expect_page: 4096
-    if: >-
-      (inputs.mode == 'both' || inputs.mode == '') ||
-      (inputs.mode == '16k-only' && matrix.key == '16k') ||
-      (inputs.mode == 'legacy-only' && matrix.key == 'legacy')
+        include: ${{ fromJSON(inputs.mode == '16k-only' && '[{"label":"Android 15 16KiB (API 35)","api_level":35,"target":"google_apis_ps16k","expect_page":16384}]' || inputs.mode == 'legacy-only' && '[{"label":"Android 9 Legacy (API 28)","api_level":28,"target":"google_apis","expect_page":4096}]' || '[{"label":"Android 15 16KiB (API 35)","api_level":35,"target":"google_apis_ps16k","expect_page":16384},{"label":"Android 9 Legacy (API 28)","api_level":28,"target":"google_apis","expect_page":4096}]') }}
     steps:
       - uses: actions/download-artifact@v4
         with:
