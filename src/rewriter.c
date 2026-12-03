@@ -408,8 +408,60 @@ size_t vroot_rewrite_region(uintptr_t start, size_t len) {
     return vroot_rewrite_region_prot(start, len, PROT_READ | PROT_EXEC);
 }
 
+static __attribute__((noinline)) int rw_rewrite_elf_shdr_exec(uintptr_t addr, size_t scan_len, int restore_prot,
+                                                              long fd, size_t file_sz, size_t map_off,
+                                                              const Elf64_Ehdr *eh) {
+    if (eh->e_ident[0] != ELFMAG0 || eh->e_ident[1] != ELFMAG1 ||
+        eh->e_ident[2] != ELFMAG2 || eh->e_ident[3] != ELFMAG3 ||
+        eh->e_ident[EI_CLASS] != ELFCLASS64 || eh->e_machine != EM_AARCH64) {
+        return 0;
+    }
+    if (eh->e_shoff == 0 || eh->e_shnum == 0 || eh->e_shnum > 4096 ||
+        eh->e_shentsize != sizeof(Elf64_Shdr)) {
+        return 0;
+    }
+    uint64_t sh_bytes = (uint64_t)eh->e_shnum * sizeof(Elf64_Shdr);
+    if (eh->e_shoff >= file_sz || sh_bytes > file_sz - eh->e_shoff) return 0;
+
+    // Scan ONLY SHF_EXECINSTR | SHF_ALLOC sections (e.g. .init, .plt, .text, .fini).
+    // Modern musl/Clang/LLD shared objects (e.g. libpython3.14.so) merge .text + .rodata + .eh_frame
+    // into a single R+E PT_LOAD; rewriting .rodata corrupts frozen Python bytecode containing 0xd4000001!
+    uint64_t win_lo = (uint64_t)map_off;
+    uint64_t win_hi = win_lo + (uint64_t)scan_len;
+    int saw_exec_shdr = 0;
+
+    for (uint16_t base = 0; base < eh->e_shnum; base += 32) {
+        Elf64_Shdr chunk[32];
+        uint16_t cnt = (uint16_t)(eh->e_shnum - base);
+        if (cnt > 32) cnt = 32;
+        size_t bytes = (size_t)cnt * sizeof(Elf64_Shdr);
+        long off = (long)(eh->e_shoff + (uint64_t)base * sizeof(Elf64_Shdr));
+        long r = svc4(__NR_pread64, fd, (long)chunk, (long)bytes, off);
+        if (r != (long)bytes) return 0;
+
+        for (uint16_t s = 0; s < cnt; s++) {
+            if (!(chunk[s].sh_flags & SHF_EXECINSTR) || !(chunk[s].sh_flags & SHF_ALLOC) ||
+                chunk[s].sh_type == SHT_NOBITS || chunk[s].sh_size < 4) {
+                continue;
+            }
+            saw_exec_shdr = 1;
+            uint64_t sec_lo = chunk[s].sh_offset;
+            uint64_t sec_hi = sec_lo + chunk[s].sh_size;
+            if (sec_hi <= sec_lo) continue;
+            uint64_t ov_lo = (sec_lo > win_lo) ? sec_lo : win_lo;
+            uint64_t ov_hi = (sec_hi < win_hi) ? sec_hi : win_hi;
+            if (ov_hi > ov_lo && (ov_hi - ov_lo) >= 4) {
+                vroot_rewrite_region_prot(addr + (uintptr_t)(ov_lo - win_lo),
+                                          (size_t)(ov_hi - ov_lo), restore_prot);
+            }
+        }
+    }
+    return saw_exec_shdr;
+}
+
 static void rewrite_mapped_exec(uintptr_t addr, size_t map_len, long prot, long flags, long fd, long offset) {
     if (!(prot & PROT_EXEC) || !(prot & PROT_READ) || map_len < 4) return;
+    int restore_prot = (int)(prot & (PROT_READ | PROT_WRITE | PROT_EXEC));
     size_t scan_len = map_len;
     int is_file = !(flags & MAP_ANONYMOUS) && fd >= 0;
     size_t file_sz = 0;
@@ -423,8 +475,23 @@ static void rewrite_mapped_exec(uintptr_t addr, size_t map_len, long prot, long 
         if (avail < scan_len) scan_len = avail;
         if (scan_len < 4) return;
 
-        // If this is an ELF mapping starting at file offset 0 (e.g. ld-musl map_library()),
-        // scan ONLY PF_X PT_LOAD p_filesz segments — never touching .rodata, gaps, or past EOF!
+        if (file_sz >= sizeof(Elf64_Ehdr)) {
+            Elf64_Ehdr eh_buf;
+            int have_eh = 0;
+            if (offset == 0 && scan_len >= sizeof(Elf64_Ehdr)) {
+                k_memcpy(&eh_buf, (const void *)addr, sizeof(eh_buf));
+                have_eh = 1;
+            } else {
+                long rr = svc4(__NR_pread64, fd, (long)&eh_buf, sizeof(eh_buf), 0);
+                if (rr == (long)sizeof(eh_buf)) have_eh = 1;
+            }
+            if (have_eh && rw_rewrite_elf_shdr_exec(addr, scan_len, restore_prot,
+                                                    fd, file_sz, (size_t)offset, &eh_buf)) {
+                return;
+            }
+        }
+
+        // Stripped ELF without section headers at file offset 0: fall back to PF_X PT_LOAD p_filesz!
         if (offset == 0 && scan_len >= sizeof(Elf64_Ehdr)) {
             const uint8_t *base = (const uint8_t *)addr;
             if (base[0] == ELFMAG0 && base[1] == ELFMAG1 && base[2] == ELFMAG2 && base[3] == ELFMAG3 &&
@@ -447,8 +514,7 @@ static void rewrite_mapped_exec(uintptr_t addr, size_t map_len, long prot, long 
                             // Only scan segments whose vaddr offset matches file offset inside this initial mapping
                             uint64_t rel_v = ph[i].p_vaddr - min_v;
                             if (rel_v == ph[i].p_offset && rel_v + ph[i].p_filesz <= scan_len) {
-                                vroot_rewrite_region_prot(addr + (uintptr_t)rel_v, (size_t)ph[i].p_filesz,
-                                                          (int)(prot & (PROT_READ | PROT_WRITE | PROT_EXEC)));
+                                vroot_rewrite_region_prot(addr + (uintptr_t)rel_v, (size_t)ph[i].p_filesz, restore_prot);
                             }
                         }
                         return;
@@ -458,7 +524,7 @@ static void rewrite_mapped_exec(uintptr_t addr, size_t map_len, long prot, long 
         }
     }
 
-    vroot_rewrite_region_prot(addr, scan_len, (int)(prot & (PROT_READ | PROT_WRITE | PROT_EXEC)));
+    vroot_rewrite_region_prot(addr, scan_len, restore_prot);
 }
 
 static inline int rw_needs_sandbox_sigshield(long nr) {

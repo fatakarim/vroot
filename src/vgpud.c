@@ -1245,6 +1245,14 @@ int main(int argc, char **argv) {
     const char *sock_path = NULL;
     int self_test = 0;
     for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+            printf("Usage: vgpud [--socket PATH] [--self-test] [--help]\n"
+                   "Host Vulkan Compute Bridge for vroot containers (Adreno/Mali).\n"
+                   "  --socket PATH   Unix socket path (default: $TMPDIR/vroot-vgpu.sock or /tmp/vroot-vgpu.sock)\n"
+                   "  --self-test     Run standalone Vulkan SAXPY_1M & SGEMM_512 verification and exit\n"
+                   "  -h, --help      Show this help message and exit\n");
+            return 0;
+        }
         if (strcmp(argv[i], "--socket") == 0 && i + 1 < argc) sock_path = argv[++i];
         else if (strcmp(argv[i], "--self-test") == 0) self_test = 1;
     }

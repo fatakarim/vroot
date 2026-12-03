@@ -76,7 +76,7 @@ jobs:
           REL_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           mkdir -p dist "staging/vroot-${REL_TAG}"
-          cp vroot vgpud vrun.py vrootd.py vcompose.py vswarm.py vrun_ui.py vbench.py install.sh \
+          cp vroot vgpud vrun.py vrootd.py vcompose.py vswarm.py vrun_ui.py vbench.py test_vroot.py install.sh \
              README.md LICENSE SECURITY.md CHANGELOG.md "staging/vroot-${REL_TAG}/"
           mkdir -p "staging/vroot-${REL_TAG}/docs"
           cp docs/*.md "staging/vroot-${REL_TAG}/docs/"
@@ -166,7 +166,7 @@ jobs:
           REL_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           mkdir -p dist "staging/vroot-${REL_TAG}-android-termux"
-          cp vroot vgpud vrun.py vrootd.py vcompose.py vswarm.py vrun_ui.py vbench.py install.sh \
+          cp vroot vgpud vrun.py vrootd.py vcompose.py vswarm.py vrun_ui.py vbench.py test_vroot.py install.sh \
              README.md LICENSE SECURITY.md CHANGELOG.md "staging/vroot-${REL_TAG}-android-termux/"
           mkdir -p "staging/vroot-${REL_TAG}-android-termux/docs"
           cp docs/*.md "staging/vroot-${REL_TAG}-android-termux/docs/"
@@ -184,7 +184,7 @@ jobs:
           PKG_ROOT="debpkg/vroot"
           TERMUX_PREFIX="${PKG_ROOT}/data/data/com.termux/files/usr"
           mkdir -p "${PKG_ROOT}/DEBIAN" "${TERMUX_PREFIX}/lib/vroot/docs" "${TERMUX_PREFIX}/bin"
-          cp vroot vgpud vrun.py vrootd.py vcompose.py vswarm.py vrun_ui.py vbench.py \
+          cp vroot vgpud vrun.py vrootd.py vcompose.py vswarm.py vrun_ui.py vbench.py test_vroot.py \
              README.md LICENSE SECURITY.md CHANGELOG.md "${TERMUX_PREFIX}/lib/vroot/"
           cp docs/*.md "${TERMUX_PREFIX}/lib/vroot/docs/"
           for pyf in "${TERMUX_PREFIX}/lib/vroot/"*.py; do

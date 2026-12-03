@@ -940,6 +940,8 @@ __asm__(".global _start\n_start:\n  mov x0, sp\n  bl _start_c\n");
 #include <linux/stat.h>
 #include <sys/syscall.h>
 #include <sys/stat.h>
+#include <sys/mman.h>
+#include <stdint.h>
 static inline long sc1(long n, long a0) {
     register long x8 __asm__("x8") = n;
     register long x0 __asm__("x0") = a0;
@@ -982,10 +984,36 @@ void _start(void) {
     if (sc5(__NR_linkat, AT_FDCWD, (long)"/tmp/fdm_probe", AT_FDCWD, (long)"/tmp/fdm_link", 0) != 0) sc1(__NR_exit_group, 6);
     if (sc4(__NR_newfstatat, AT_FDCWD, (long)"/tmp/fdm_link", (long)&st, 0) != 0) sc1(__NR_exit_group, 7);
     if (st.st_uid != 1234 || st.st_gid != 5678 || (st.st_mode & 07777) != 04755) sc1(__NR_exit_group, 8);
+    // Regression: ELF mapped R+E (e.g. libpython3.14 .rodata inside PF_X) must NOT rewrite 0xd4000001 in .rodata!
+    long sfd = sc4(__NR_openat, AT_FDCWD, (long)"/tmp/rodata_svc.so", O_RDONLY, 0);
+    if (sfd < 0) sc1(__NR_exit_group, 9);
+    register long x8 __asm__("x8") = __NR_mmap;
+    register long x0 __asm__("x0") = 0, x1 __asm__("x1") = 16384, x2 __asm__("x2") = PROT_READ | PROT_EXEC;
+    register long x3 __asm__("x3") = MAP_PRIVATE, x4 __asm__("x4") = sfd, x5 __asm__("x5") = 0;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5) : "memory");
+    sc1(__NR_close, sfd);
+    if (x0 < 0 && x0 > -4096) sc1(__NR_exit_group, 10);
+    const volatile uint32_t *w = (const volatile uint32_t *)(uintptr_t)x0;
+    int found_marker = 0;
+    for (int i = 0; i < 1020; i++) {
+        if (w[i] == 0x11223344U && w[i + 2] == 0xaabbccddU) {
+            if (w[i + 1] != 0xd4000001U) sc1(__NR_exit_group, 11);
+            found_marker = 1;
+            break;
+        }
+    }
+    if (!found_marker) sc1(__NR_exit_group, 12);
     sc1(__NR_exit_group, 0);
 }
 ''')
         (up_rw_abi / "tmp").mkdir(parents=True, exist_ok=True)
+        rodata_c = tmp / "rodata_svc.c"
+        rodata_c.write_text('#include <stdint.h>\nconst uint32_t fro[4] = {0x11223344U, 0xd4000001U, 0xaabbccddU, 0U};\n'
+                            'long f(void){register long x8 __asm__("x8")=172;register long x0 __asm__("x0")=0;'
+                            '__asm__ volatile("svc #0":"=r"(x0):"r"(x8):"memory");return x0 + (long)fro[0];}\n')
+        rodata_so = up_rw_abi / "tmp" / "rodata_svc.so"
+        run_cmd(["clang", "-O2", "-shared", "-fPIC", "-nostdlib", "-Wl,-z,noseparate-code",
+                 str(rodata_c), "-o", str(rodata_so)])
         fdm_bin = up_rw_abi / "tmp" / "fdm_reg_bin"
         run_cmd(["clang", "-O2", "-nostdlib", "-static", "-fno-stack-protector", "-ffreestanding", "-mno-outline-atomics",
                  str(fdm_c), "-o", str(fdm_bin)])
@@ -1029,14 +1057,27 @@ void _start(void) {
         pid_start = st_life.get("pid")
         assert pid_start and Path(f"/proc/{pid_start}").exists(), f"vt-life start-after-stop failed: {st_life}"
         time.sleep(1.5)
-        try:
-            import urllib.request as _ur
-            with _ur.urlopen("http://127.0.0.1:18099/", timeout=5) as _r:
-                life_http = f"HTTP {_r.status}"
-        except Exception:
-            life_http = "HTTP probe skipped"
+        import urllib.request as _ur
+        with _ur.urlopen("http://127.0.0.1:18099/", timeout=5) as _r:
+            life_http = f"HTTP {_r.status}"
+            assert _r.status == 200, life_http
         print(f"  PASS: lifecycle run->stop->start verified (pid {pid_run} -> {pid_start}, {life_http})!")
         run_cmd([sys.executable, str(VRUN_PY), "rm", "-f", "vt-life"], check=False)
+
+        # Port-forward + child-process stop/start regression (catches orphaned children holding ports after vrun stop!)
+        run_cmd([sys.executable, str(VRUN_PY), "rm", "-f", "vt-nc-life"], check=False)
+        run_cmd([sys.executable, str(VRUN_PY), "run", "-d", "--name", "vt-nc-life", "-p", "18098:8080", "nginx:alpine",
+                 "/bin/sh", "-c", "while true; do printf 'HTTP/1.1 200 OK\\r\\nContent-Length: 3\\r\\n\\r\\nOK\\n' | nc -l -p 8080; done"])
+        time.sleep(1.0)
+        with _ur.urlopen("http://127.0.0.1:18098/", timeout=5) as _r1:
+            assert _r1.status == 200
+        run_cmd([sys.executable, str(VRUN_PY), "stop", "vt-nc-life"])
+        run_cmd([sys.executable, str(VRUN_PY), "start", "vt-nc-life"])
+        time.sleep(1.0)
+        with _ur.urlopen("http://127.0.0.1:18098/", timeout=5) as _r2:
+            assert _r2.status == 200
+        print("  PASS: child-process port forwarding survives vrun stop -> start cleanly (HTTP 200)!")
+        run_cmd([sys.executable, str(VRUN_PY), "rm", "-f", "vt-nc-life"], check=False)
 
         # Test vrootd --restart always watchdog!
         wd_sock = tmp / "wd.sock"
@@ -1990,6 +2031,9 @@ void _start(void) {
         # --- TEST 10: Bare-Metal Adreno GPU (--gpu) Sandbox Gate + Turnip Vulkan 1.3 Compute ---
         print("\n[11/11] Verifying --gpu Sandbox Gate & Adreno Turnip Vulkan 1.3 Compute (vgpud)...")
         vgpud_bin = BASE_DIR / "vgpud"
+        if vgpud_bin.exists():
+            vg_help = run_cmd([str(vgpud_bin), "--help"], timeout=5)
+            assert "Usage: vgpud" in vg_help.stdout, vg_help.stdout + vg_help.stderr
         if os.path.exists("/dev/kgsl-3d0") and os.access("/dev/kgsl-3d0", os.R_OK | os.W_OK) and vgpud_bin.exists():
             # Verify /dev/kgsl-3d0 is DENIED without --gpu, ALLOWED with --gpu inside --sandbox!
             deny_r = subprocess.run([str(VROOT_BIN), "--sandbox", "--pid1", "--upper", str(up_abi),

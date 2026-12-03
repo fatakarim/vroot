@@ -317,15 +317,20 @@ static int load_elf_file(const char *host_path, struct loaded_elf *out) {
     if (!(g_vstate && g_vstate->no_rewrite)) {
         // Inline helper block: split [r_lo, r_hi) across host-page boundaries that overlap any PF_W PT_LOAD
         int rewrote_via_shdr = 0;
-        if (eh.e_shoff > 0 && eh.e_shnum > 0 && eh.e_shnum <= 128 &&
+        if (eh.e_shoff > 0 && eh.e_shnum > 0 && eh.e_shnum <= 4096 &&
             eh.e_shentsize == sizeof(Elf64_Shdr)) {
-            Elf64_Shdr shdrs[128];
-            size_t sh_bytes = (size_t)eh.e_shnum * sizeof(Elf64_Shdr);
-            if (pread_all(fd, shdrs, sh_bytes, (off_t)eh.e_shoff) == (long)sh_bytes) {
+            for (uint16_t base = 0; base < eh.e_shnum; base += 32) {
+                Elf64_Shdr shdrs[32];
+                uint16_t cnt = (uint16_t)(eh.e_shnum - base);
+                if (cnt > 32) cnt = 32;
+                size_t sh_bytes = (size_t)cnt * sizeof(Elf64_Shdr);
+                off_t sh_off = (off_t)(eh.e_shoff + (uint64_t)base * sizeof(Elf64_Shdr));
+                if (pread_all(fd, shdrs, sh_bytes, sh_off) != (long)sh_bytes) break;
                 rewrote_via_shdr = 1;
-                for (int s = 0; s < eh.e_shnum; s++) {
+                for (uint16_t s = 0; s < cnt; s++) {
                     if ((shdrs[s].sh_flags & SHF_EXECINSTR) &&
                         (shdrs[s].sh_flags & SHF_ALLOC) &&
+                        shdrs[s].sh_type != SHT_NOBITS &&
                         shdrs[s].sh_size >= 4) {
                         uintptr_t cur = load_bias + shdrs[s].sh_addr;
                         uintptr_t end = cur + (size_t)shdrs[s].sh_size;

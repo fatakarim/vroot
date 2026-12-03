@@ -67,6 +67,22 @@
 - **Fix (`src/sandbox.c`):** Added `sup_signal_deny()`: when an unverified target (`target > 1 || target < -1`, never `-1` or `1`) fails `kill(chk_id, 0)` with `ESRCH`, return `-ESRCH` cleanly without false `BLOCKED` logs; live foreign PIDs, `pid <= 1`, and `kill(-1)` still log `[vroot-sandbox BLOCKED]` and return `-EPERM`.
 - **Verified:** `kill $XC` after `wait $XC` exits silently with `ESRCH`; Red-Team Vectors 4 (`kill(hpid)`) & 22 (`kill(-1)`, `kill(1)`) remain `-EPERM`.
 
+### Bug #6 — Python `3.14` Frozen Module Crash (`libpython3.14.so` Merged `R+E` `.rodata` Rewritten)
+- **Symptom:** Running `python3` (`3.14.10`, Alpine `v3.24`) under default Zero-SIGSYS mode crashed on startup (`ImportError: Frozen object named 'site' is invalid`), while `--no-rewrite` succeeded (`123`).
+- **Root Cause:** `readelf` confirmed `libpython3.14.so.1.0` merges `.init`, `.plt`, `.text`, `.fini`, **`.rodata` (`0x2c0600..0x3ca015`)**, and `.eh_frame` into a single `R E` `PT_LOAD`, containing literal bytes `0xd4000001` at `0x32ec18` inside `.rodata` (`_Py_M__site` frozen bytecode). `rewrite_mapped_exec()` (`src/rewriter.c`) scanned the whole `PF_X` `PT_LOAD`, corrupting frozen bytecode.
+- **Fix (`src/rewriter.c`, `src/elf_loader.c`):** Added `rw_rewrite_elf_shdr_exec()` to intersect mapped ELF ranges strictly with `SHF_EXECINSTR | SHF_ALLOC` sections via `pread64()` (chunked `32` headers up to `4096` sections, never touching `.rodata`, falling back to `PF_X` `PT_LOAD` only for section-stripped ELFs), and removed the 128-section cap in `src/elf_loader.c`.
+- **Verified:** Alpine `3.24` `python3.14.10` passes in both Fast Mode (`PY314_FAST_OK`) and `--sandbox` (`PY314_SBX_OK`), plus merged `R+E` `0xd4000001` `.rodata` canary test in `[5/11]`.
+
+### Bug #7 — Port Forwarding Broken Across `vrun stop` -> `vrun start` (`Orphan Child Process`)
+- **Symptom:** Container with child server (`nc -l -p 8080`) and `-p 18081:8080` succeeded before `stop`, but failed after `vrun stop` -> `vrun start` (`nc: bind: Address in use` / `CURL_NC_ERR`).
+- **Root Cause:** `cmd_stop()` (`vrun.py`) exited its wait loop as soon as `PID 1` died on `SIGTERM`, skipping `SIGKILL` for surviving child/grandchild processes still bound to the mapped host port.
+- **Fix (`vrun.py`):** Added `_collect_container_pids()` (full `/proc` descendant tree before signal + exact container `upper`/`ckpt.ctl` match) and updated `cmd_stop()` to signal and wait on the **entire** tree, sending `SIGKILL` cleanly to any survivor before returning.
+- **Verified:** `vt-nc-fix` (`-p 18085:8080`) survives `stop -> start -> curl HTTP 200`, verified in `[5/11]`.
+
+### Bug #8 — `.deb` Missing `test_vroot` for `vrun bench` & `vgpud --help` Ignored
+- **Root Cause:** `.github/workflows/release.yml` omitted `test_vroot.py` needed by `vbench.py`, and `src/vgpud.c` had no `-h`/`--help` handler before `init_vulkan_adreno()`.
+- **Fix (`.github/workflows/release.yml`, `src/vgpud.c`):** Packaged `test_vroot.py` into release tarballs + `.deb`, and added `-h`/`--help` usage exit (`rc=0`) in `src/vgpud.c`.
+
 ---
 
 ## 3. Hot-Path Optimization Experiments

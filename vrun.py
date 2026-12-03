@@ -304,8 +304,60 @@ def cmd_logs(args):
         sys.stdout.write(lf.read_text(errors="replace"))
 
 
+def _collect_container_pids(root_pid: int, container_dir: Path) -> list:
+    """Collect root_pid, all descendants via /proc/<pid>/stat PPID, and any orphans matching container_dir."""
+    children = {}
+    upper_marker = str(container_dir / "upper").encode()
+    ckpt_marker = str(container_dir / "ckpt.ctl").encode()
+    self_pid = os.getpid()
+    extra_pids = set()
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        entries = []
+    for ent in entries:
+        if not ent.isdigit():
+            continue
+        p = int(ent)
+        if p <= 1 or p == self_pid:
+            continue
+        try:
+            st_raw = Path(f"/proc/{p}/stat").read_text(errors="replace")
+            rp = st_raw.rfind(")")
+            if rp > 0:
+                ppid = int(st_raw[rp + 2:].split()[1])
+                children.setdefault(ppid, []).append(p)
+        except Exception:
+            pass
+        try:
+            cmd = Path(f"/proc/{p}/cmdline").read_bytes()
+            if upper_marker in cmd or ckpt_marker in cmd:
+                parts = cmd.split(b"\x00")
+                if upper_marker in parts or ckpt_marker in parts:
+                    extra_pids.add(p)
+        except Exception:
+            pass
+    ordered = []
+    seen = set()
+    if root_pid > 1 and pid_alive(root_pid):
+        queue = [root_pid]
+        while queue:
+            cur = queue.pop(0)
+            if cur in seen:
+                continue
+            seen.add(cur)
+            ordered.append(cur)
+            queue.extend(children.get(cur, []))
+    for p in sorted(extra_pids):
+        if p not in seen and pid_alive(p):
+            seen.add(p)
+            ordered.append(p)
+    return ordered
+
+
 def cmd_stop(args):
-    sf = CONTAINERS_DIR / args.name / "state.json"
+    cdir = CONTAINERS_DIR / args.name
+    sf = cdir / "state.json"
     if not sf.exists():
         print(f"vrun: container '{args.name}' not found", file=sys.stderr)
         sys.exit(1)
@@ -313,23 +365,43 @@ def cmd_stop(args):
     st["stopped_by_user"] = True
     sf.write_text(json.dumps(st, indent=2))
     pid = st.get("pid", 0)
-    if pid_alive(pid):
-        try:
-            os.killpg(pid, signal.SIGTERM)
-        except OSError:
+    tree = _collect_container_pids(pid, cdir)
+    if tree:
+        pgid = None
+        if pid_alive(pid):
             try:
-                os.kill(pid, signal.SIGTERM)
+                pgid = os.getpgid(pid)
+            except OSError:
+                pgid = None
+        if pgid and pgid > 1:
+            try:
+                os.killpg(pgid, signal.SIGTERM)
+            except OSError:
+                pass
+        for tp in reversed(tree):
+            try:
+                os.kill(tp, signal.SIGTERM)
             except OSError:
                 pass
         for _ in range(30):
-            if not pid_alive(pid):
+            if not any(pid_alive(tp) for tp in tree):
                 break
             time.sleep(0.1)
-        if pid_alive(pid):
-            try:
-                os.killpg(pid, signal.SIGKILL)
-            except OSError:
-                pass
+        if any(pid_alive(tp) for tp in tree):
+            if pgid and pgid > 1:
+                try:
+                    os.killpg(pgid, signal.SIGKILL)
+                except OSError:
+                    pass
+            for tp in reversed(tree):
+                try:
+                    os.kill(tp, signal.SIGKILL)
+                except OSError:
+                    pass
+            for _ in range(10):
+                if not any(pid_alive(tp) for tp in tree):
+                    break
+                time.sleep(0.05)
         print(f"Stopped {args.name} (pid {pid})")
     else:
         print(f"{args.name} is already stopped")
