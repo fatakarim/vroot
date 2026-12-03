@@ -196,7 +196,7 @@ jobs:
             -append "console=ttyAMA0 panic=-1 rdinit=/init" \
             | tee qemu-16k.log
           grep -q '"page_size":16384' qemu-16k.log
-          grep -q "TEST4K_OK ps=16384 data=42" qemu-16k.log
+          [ "$(grep -c 'TEST4K_OK ps=16384 data=42' qemu-16k.log)" -eq 3 ]
           grep -q "QEMU_FAST_OK uid=0 pid=1 arch=aarch64 meta=1000:1000:4755" qemu-16k.log
           grep -q "BASE_ROOTFS_UNTOUCHED_OK" qemu-16k.log
           grep -q "QEMU_NOREWRITE_OK uid=0 pid=1" qemu-16k.log
@@ -217,7 +217,7 @@ jobs:
             -append "console=ttyAMA0 panic=-1 rdinit=/init" \
             | tee qemu-64k.log
           grep -q '"page_size":65536' qemu-64k.log
-          grep -q "TEST4K_OK ps=65536 data=42" qemu-64k.log
+          [ "$(grep -c 'TEST4K_OK ps=65536 data=42' qemu-64k.log)" -eq 3 ]
           grep -q "QEMU_FAST_OK uid=0 pid=1 arch=aarch64 meta=1000:1000:4755" qemu-64k.log
           grep -q "BASE_ROOTFS_UNTOUCHED_OK" qemu-64k.log
           grep -q "QEMU_NOREWRITE_OK uid=0 pid=1" qemu-64k.log

@@ -143,6 +143,7 @@ static int load_elf_file(const char *host_path, struct loaded_elf *out) {
     uintptr_t phdr_vaddr = 0;
     uintptr_t prev_hi = 0;
     int prev_prot = 0;
+    int has_page_overlap = 0;
     for (int i = 0; i < eh.e_phnum; i++) {
         if (phdrs[i].p_type == PT_PHDR) phdr_vaddr = load_bias + phdrs[i].p_vaddr;
         if (phdrs[i].p_type != PT_LOAD) continue;
@@ -158,6 +159,7 @@ static int load_elf_file(const char *host_path, struct loaded_elf *out) {
         uintptr_t mem_hi  = k_page_up(vaddr + phdrs[i].p_memsz);
         uintptr_t pmask = (uintptr_t)(g_page_size - 1);
         int overlap = (prev_hi > seg_lo);
+        if (overlap) has_page_overlap = 1;
 
         if (!overlap && ((phdrs[i].p_offset & pmask) == (phdrs[i].p_vaddr & pmask)) && phdrs[i].p_filesz > 0) {
             // File-backed mmap directly with final prot (avoids RW->RX execmem & shares clean code pages!)
@@ -226,6 +228,85 @@ static int load_elf_file(const char *host_path, struct loaded_elf *out) {
         if (!phdr_vaddr && eh.e_phoff >= phdrs[i].p_offset &&
             eh.e_phoff < phdrs[i].p_offset + phdrs[i].p_filesz) {
             phdr_vaddr = load_bias + phdrs[i].p_vaddr + (eh.e_phoff - phdrs[i].p_offset);
+        }
+    }
+
+    // 4K-ELF on 16 KiB / 64 KiB host-page compatibility sanitizer:
+    // When two PT_LOAD segments share a host page (e.g. a 4K-aligned guest binary on a 16K/64K kernel),
+    // two dynamic-linker invariants break unless the in-memory copy of AT_PHDR is adjusted:
+    //   1. musl's reclaim_gaps() assumes [p_vaddr & -PAGE_SIZE, p_vaddr) of a PF_R|PF_W PT_LOAD is unused
+    //      padding and donates it to malloc(), overwriting .text/.dynstr on the shared host page!
+    //   2. Dynamic linker PT_GNU_RELRO mprotect(..., PROT_READ) strips PROT_EXEC from .text or PROT_WRITE
+    //      from non-RELRO .data/.bss residing on the same 16K/64K host page!
+    // Patch ONLY the private mapped copy at phdr_vaddr when has_page_overlap is true (zero effect on 4K hosts
+    // or properly 16K/64K-aligned binaries).
+    if (has_page_overlap && phdr_vaddr != 0) {
+#ifndef PT_GNU_RELRO
+#define PT_GNU_RELRO 0x6474e552U
+#endif
+        uintptr_t ph_lo = k_page_down(phdr_vaddr);
+        uintptr_t ph_hi = k_page_up(phdr_vaddr + ph_bytes);
+        int ph_prot = 0;
+        for (int j = 0; j < eh.e_phnum; j++) {
+            if (phdrs[j].p_type != PT_LOAD || phdrs[j].p_memsz == 0) continue;
+            uintptr_t slo = k_page_down(load_bias + phdrs[j].p_vaddr);
+            uintptr_t shi = k_page_up(load_bias + phdrs[j].p_vaddr + phdrs[j].p_memsz);
+            if (shi > ph_lo && slo < ph_hi) {
+                if (phdrs[j].p_flags & PF_R) ph_prot |= PROT_READ;
+                if (phdrs[j].p_flags & PF_W) ph_prot |= PROT_WRITE;
+                if (phdrs[j].p_flags & PF_X) ph_prot |= PROT_EXEC;
+            }
+        }
+        if (ph_prot == 0) ph_prot = PROT_READ;
+        if (!(ph_prot & PROT_WRITE)) {
+            svc3(__NR_mprotect, (long)ph_lo, (long)(ph_hi - ph_lo), PROT_READ | PROT_WRITE);
+        }
+        Elf64_Phdr *mem_ph = (Elf64_Phdr *)phdr_vaddr;
+        for (int i = 0; i < eh.e_phnum; i++) {
+            if (mem_ph[i].p_type == PT_LOAD && (mem_ph[i].p_flags & PF_W) && mem_ph[i].p_memsz > 0) {
+                uintptr_t slo = k_page_down(mem_ph[i].p_vaddr);
+                uintptr_t shi = k_page_up(mem_ph[i].p_vaddr + mem_ph[i].p_memsz);
+                int collides = 0;
+                for (int j = 0; j < eh.e_phnum; j++) {
+                    if (j == i || phdrs[j].p_type != PT_LOAD || phdrs[j].p_memsz == 0) continue;
+                    uintptr_t olo = k_page_down(phdrs[j].p_vaddr);
+                    uintptr_t ohi = k_page_up(phdrs[j].p_vaddr + phdrs[j].p_memsz);
+                    if (ohi > slo && olo < shi) { collides = 1; break; }
+                }
+                if (collides) {
+                    // Align reported RW PT_LOAD span to host page boundaries so musl reclaim_gaps()
+                    // sees a 0-byte gap and never donates .text/.dynstr/ELF-header to malloc()!
+                    mem_ph[i].p_vaddr = slo;
+                    mem_ph[i].p_paddr = slo;
+                    mem_ph[i].p_memsz = shi - slo;
+                    mem_ph[i].p_filesz = shi - slo;
+                }
+            } else if (mem_ph[i].p_type == PT_GNU_RELRO && mem_ph[i].p_memsz > 0) {
+                uintptr_t rlo = k_page_down(mem_ph[i].p_vaddr);
+                uintptr_t rhi = k_page_up(mem_ph[i].p_vaddr + mem_ph[i].p_memsz);
+                int unsafe_relro = 0;
+                for (int j = 0; j < eh.e_phnum; j++) {
+                    if (phdrs[j].p_type != PT_LOAD || phdrs[j].p_memsz == 0) continue;
+                    uintptr_t olo = k_page_down(phdrs[j].p_vaddr);
+                    uintptr_t ohi = k_page_up(phdrs[j].p_vaddr + phdrs[j].p_memsz);
+                    if (ohi <= rlo || olo >= rhi) continue;
+                    if (phdrs[j].p_flags & PF_X) { unsafe_relro = 1; break; }
+                    if ((phdrs[j].p_flags & PF_W) &&
+                        (phdrs[j].p_vaddr < mem_ph[i].p_vaddr ||
+                         phdrs[j].p_vaddr + phdrs[j].p_memsz > mem_ph[i].p_vaddr + mem_ph[i].p_memsz)) {
+                        unsafe_relro = 1;
+                        break;
+                    }
+                }
+                if (unsafe_relro) {
+                    mem_ph[i].p_filesz = 0;
+                    mem_ph[i].p_memsz = 0;
+                }
+            }
+        }
+        if (!(ph_prot & PROT_WRITE)) {
+            if (ph_prot & PROT_EXEC) __builtin___clear_cache((char *)ph_lo, (char *)ph_hi);
+            svc3(__NR_mprotect, (long)ph_lo, (long)(ph_hi - ph_lo), ph_prot);
         }
     }
 

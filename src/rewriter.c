@@ -16,10 +16,10 @@
 // SECCOMP_RET_USER_NOTIF supervisor still inspects every real host syscall via real_svc6().
 
 #define ARM64_INSN_SVC0       0xD4000001U
-#define RW_ISLAND_SZ          16384U
+#define RW_ISLAND_SZ          65536U
 #define RW_ISLAND_HDR_SZ      32U
 #define RW_STUB_SZ            32U
-#define RW_MAX_STUBS_PER_ISL  ((RW_ISLAND_SZ - RW_ISLAND_HDR_SZ) / RW_STUB_SZ) // 511 stubs
+#define RW_MAX_STUBS_PER_ISL  ((RW_ISLAND_SZ - RW_ISLAND_HDR_SZ) / RW_STUB_SZ) // 2047 stubs
 #define RW_MAX_ISLANDS        64
 #define RW_VK_STACK_SLOTS     64
 #define RW_VK_STACK_SZ        65536U
