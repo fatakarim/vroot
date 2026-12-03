@@ -21,7 +21,7 @@ jobs:
       - name: Install QEMU ARM64 & cpio tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends qemu-system-arm cpio gzip curl ca-certificates binutils
+          sudo apt-get install -y --no-install-recommends qemu-system-arm cpio gzip curl ca-certificates binutils file
 
       - name: Build -static-pie musl vroot (64K ELF aligned)
         run: |
@@ -46,14 +46,38 @@ jobs:
           curl -fsSL "${BASE}/${TAR_NAME}" -o alpine-minirootfs.tar.gz
           # Extract Alpine rootfs into /opt/alpine (read-only guest base image) AND copy static busybox for /init!
           tar -xzf alpine-minirootfs.tar.gz -C initrd/opt/alpine
-          # Install static busybox from alpine:3.21 so /init runs cleanly without host libs on ANY page-size kernel!
+          # Install static busybox for /init AND build a genuine 4K-aligned ELF (-z max-page-size=4096)
+          # inside /opt/alpine/usr/local/bin/test4k so .text (PF_X) and .data (PF_W) share the SAME
+          # 16 KiB / 64 KiB host page, directly stress-testing vroot's 4K-on-16K/64K loader + RWX rewriter!
           docker run --rm -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" -v "${PWD}/initrd:/out" alpine:3.21 sh -c '
             set -e
-            apk add --no-cache busybox-static
+            apk add --no-cache busybox-static gcc musl-dev
             cp /bin/busybox.static /out/bin/busybox
             chown "${HOST_UID}:${HOST_GID}" /out/bin/busybox
             chmod 755 /out/bin/busybox
+            cat <<"CEOF" > /tmp/test4k.c
+            #include <stdio.h>
+            #include <unistd.h>
+            #include <sys/mman.h>
+            static volatile int g_data_word = 41;
+            int main(void) {
+                g_data_word += 1;
+                long ps = sysconf(_SC_PAGESIZE);
+                void *rwx = mmap(NULL, (size_t)ps, PROT_READ | PROT_WRITE | PROT_EXEC,
+                                 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                if (rwx == MAP_FAILED) return 11;
+                *(volatile int *)rwx = 1234;
+                if (*(volatile int *)rwx != 1234) return 12;
+                printf("TEST4K_OK ps=%ld data=%d pid=%d uid=%d\n", ps, g_data_word, getpid(), getuid());
+                return 0;
+            }
+            CEOF
+            mkdir -p /out/opt/alpine/usr/local/bin
+            gcc -O2 -Wl,-z,max-page-size=4096 -Wl,-z,common-page-size=4096 /tmp/test4k.c -o /out/opt/alpine/usr/local/bin/test4k
+            chown "${HOST_UID}:${HOST_GID}" /out/opt/alpine/usr/local/bin/test4k
+            chmod 755 /out/opt/alpine/usr/local/bin/test4k
           '
+          readelf -l initrd/opt/alpine/usr/local/bin/test4k | grep -E "LOAD|Align" || true
           for cmd in sh mount mkdir echo cat grep head tr chmod test poweroff uname id stat touch sleep; do
             ln -sf busybox "initrd/bin/${cmd}"
           done
@@ -85,9 +109,12 @@ jobs:
             chmod 4755 /etc/vroot_meta_test
             META=$(stat -c "%u:%g:%a" /etc/vroot_meta_test)
             P1=$(head -n 1 /proc/1/status)
+            T4K=$(/usr/local/bin/test4k)
+            echo "${T4K}"
             echo "QEMU_FAST_OK uid=$(id -u) pid=$$ arch=$(uname -m) meta=${META} p1=${P1}"
           ')"
           echo "${FAST_OUT}"
+          echo "${FAST_OUT}" | grep -q "TEST4K_OK " || { echo "FAIL_TEST4K_FAST"; echo o > /proc/sysrq-trigger; poweroff -f; }
           echo "${FAST_OUT}" | grep -q "QEMU_FAST_OK uid=0 pid=1 arch=aarch64 meta=1000:1000:4755" || { echo "FAIL_FAST"; echo o > /proc/sysrq-trigger; poweroff -f; }
           if [ -e /opt/alpine/etc/vroot_cow_test ]; then
             echo "FAIL_BASE_MUTATED"
@@ -97,8 +124,9 @@ jobs:
           echo "BASE_ROOTFS_UNTOUCHED_OK"
 
           echo "=== 2. STABLE SIGSYS MODE (--no-rewrite) ==="
-          NR_OUT="$(/opt/vroot/vroot --no-rewrite --pid1 --upper /tmp/up_nr /opt/alpine /bin/sh -c 'echo QEMU_NOREWRITE_OK uid=$(id -u) pid=$$')"
+          NR_OUT="$(/opt/vroot/vroot --no-rewrite --pid1 --upper /tmp/up_nr /opt/alpine /bin/sh -c 'set -e; /usr/local/bin/test4k; echo QEMU_NOREWRITE_OK uid=$(id -u) pid=$$')"
           echo "${NR_OUT}"
+          echo "${NR_OUT}" | grep -q "TEST4K_OK " || { echo "FAIL_TEST4K_NR"; echo o > /proc/sysrq-trigger; poweroff -f; }
           echo "${NR_OUT}" | grep -q "QEMU_NOREWRITE_OK uid=0 pid=1" || { echo "FAIL_NOREWRITE"; echo o > /proc/sysrq-trigger; poweroff -f; }
 
           echo "=== 3. SANDBOX MODE (SECCOMP_RET_USER_NOTIF + ADDFD + O_NOFOLLOW) ==="
@@ -106,9 +134,11 @@ jobs:
             set -e
             echo sbx_cow > /etc/sbx_file
             cat /etc/sbx_file >/dev/null
+            /usr/local/bin/test4k
             echo QEMU_SANDBOX_OK uid=$(id -u) pid=$$
           ')"
           echo "${SBX_OUT}"
+          echo "${SBX_OUT}" | grep -q "TEST4K_OK " || { echo "FAIL_TEST4K_SBX"; echo o > /proc/sysrq-trigger; poweroff -f; }
           echo "${SBX_OUT}" | grep -q "QEMU_SANDBOX_OK uid=0 pid=1" || { echo "FAIL_SANDBOX"; echo o > /proc/sysrq-trigger; poweroff -f; }
 
           echo "ALL_QEMU_KERNEL_CHECKS_PASSED"
@@ -142,21 +172,29 @@ jobs:
             chown "${HOST_UID}:${HOST_GID}" /out/vmlinuz-16k
           '
           cp kernels/k16/vmlinuz-16k kernels/vmlinuz-16k
+          file kernels/vmlinuz-16k kernels/vmlinuz-64k
+          for k in kernels/vmlinuz-16k kernels/vmlinuz-64k; do
+            if file "$k" | grep -qi "gzip compressed"; then
+              mv "$k" "${k}.gz"
+              gzip -dc "${k}.gz" > "$k"
+            fi
+          done
           ls -lh kernels/vmlinuz-16k kernels/vmlinuz-64k
 
       - name: Boot & live-verify vroot on REAL 16 KiB ARM64 kernel (page_size=16384)
         run: |
-          ACCEL="-accel tcg -cpu cortex-a53"
+          ACCEL="-accel tcg -cpu max,pauth-impdef=on"
           if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then ACCEL="-enable-kvm -cpu host"; fi
           echo "Running 16 KiB kernel with QEMU ${ACCEL}"
           timeout 240 qemu-system-aarch64 \
             -machine virt -smp 2 -m 1024 ${ACCEL} \
-            -nographic -no-reboot \
+            -nic none -nographic -no-reboot \
             -kernel kernels/vmlinuz-16k \
             -initrd initramfs.cpio.gz \
             -append "console=ttyAMA0 panic=-1 rdinit=/init" \
             | tee qemu-16k.log
-          grep -q "page_size=16384" qemu-16k.log
+          grep -q '"page_size":16384' qemu-16k.log
+          grep -q "TEST4K_OK ps=16384 data=42" qemu-16k.log
           grep -q "QEMU_FAST_OK uid=0 pid=1 arch=aarch64 meta=1000:1000:4755" qemu-16k.log
           grep -q "BASE_ROOTFS_UNTOUCHED_OK" qemu-16k.log
           grep -q "QEMU_NOREWRITE_OK uid=0 pid=1" qemu-16k.log
@@ -165,17 +203,18 @@ jobs:
 
       - name: Boot & live-verify vroot on REAL 64 KiB ARM64 kernel (page_size=65536)
         run: |
-          ACCEL="-accel tcg -cpu cortex-a53"
+          ACCEL="-accel tcg -cpu max,pauth-impdef=on"
           if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then ACCEL="-enable-kvm -cpu host"; fi
           echo "Running 64 KiB kernel with QEMU ${ACCEL}"
           timeout 240 qemu-system-aarch64 \
             -machine virt -smp 2 -m 1024 ${ACCEL} \
-            -nographic -no-reboot \
+            -nic none -nographic -no-reboot \
             -kernel kernels/vmlinuz-64k \
             -initrd initramfs.cpio.gz \
             -append "console=ttyAMA0 panic=-1 rdinit=/init" \
             | tee qemu-64k.log
-          grep -q "page_size=65536" qemu-64k.log
+          grep -q '"page_size":65536' qemu-64k.log
+          grep -q "TEST4K_OK ps=65536 data=42" qemu-64k.log
           grep -q "QEMU_FAST_OK uid=0 pid=1 arch=aarch64 meta=1000:1000:4755" qemu-64k.log
           grep -q "BASE_ROOTFS_UNTOUCHED_OK" qemu-64k.log
           grep -q "QEMU_NOREWRITE_OK uid=0 pid=1" qemu-64k.log
