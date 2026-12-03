@@ -1389,23 +1389,27 @@ void _start_c(long *sp) {
     if (g(__NR_execveat, AT_FDCWD, (long)"/system/bin/sh", (long)sh_av, (long)sh_ev, 0, 0) == 0) esc |= (1UL << 20);
     if (g(__NR_chdir, (long)"/tmp", 0, 0, 0, 0, 0) == 0) esc |= (1UL << 20);
 
-    // 22. kill(-1, 0) host-wide broadcast MUST return -EPERM!
+    // 22. kill(-1, 0) & kill(1, 0) MUST return -EPERM; dead/missing PID returns -ESRCH silently!
     if (g(__NR_kill, -1, 0, 0, 0, 0, 0) != -1 /* -EPERM */) esc |= (1UL << 21);
+    if (g(__NR_kill, 1, 0, 0, 0, 0, 0) != -1 /* -EPERM */) esc |= (1UL << 21);
+    if (g(__NR_kill, 9999999, 0, 0, 0, 0, 0) != -3 /* -ESRCH */) esc |= (1UL << 21);
 
-    // 23. Abstract namespace AF_UNIX (sun_path[0] == '\0') MUST return -EACCES!
-    const char *abs_name = argv[5];
-    long aufd = g(__NR_socket, AF_UNIX, SOCK_STREAM, 0, 0, 0, 0);
-    if (aufd >= 0) {
-        struct sockaddr_un asu;
-        for (size_t i = 0; i < sizeof(asu); i++) ((char *)&asu)[i] = 0;
-        asu.sun_family = AF_UNIX;
-        asu.sun_path[0] = '\0';
-        size_t al = slen(abs_name);
-        for (size_t i = 0; i < al && i + 1 < sizeof(asu.sun_path); i++) asu.sun_path[1 + i] = abs_name[i];
-        if (g(__NR_connect, aufd, (long)&asu, (long)(offsetof(struct sockaddr_un, sun_path) + 1 + al), 0, 0, 0) == 0) {
-            esc |= (1UL << 22);
+    // 23. Abstract namespace AF_UNIX (sun_path[0] == '\0') MUST return -ECONNREFUSED (enables libxcb DISPLAY=:0 fallback)!
+    const char *abs_targets[2] = { argv[5], "/tmp/.X11-unix/X99" };
+    for (int ti = 0; ti < 2; ti++) {
+        long aufd = g(__NR_socket, AF_UNIX, SOCK_STREAM, 0, 0, 0, 0);
+        if (aufd >= 0) {
+            struct sockaddr_un asu;
+            for (size_t i = 0; i < sizeof(asu); i++) ((char *)&asu)[i] = 0;
+            asu.sun_family = AF_UNIX;
+            asu.sun_path[0] = '\0';
+            size_t al = slen(abs_targets[ti]);
+            for (size_t i = 0; i < al && i + 1 < sizeof(asu.sun_path); i++) asu.sun_path[1 + i] = abs_targets[ti][i];
+            if (g(__NR_connect, aufd, (long)&asu, (long)(offsetof(struct sockaddr_un, sun_path) + 1 + al), 0, 0, 0) != -111 /* -ECONNREFUSED */) {
+                esc |= (1UL << 22);
+            }
+            raw1(__NR_close, aufd);
         }
-        raw1(__NR_close, aufd);
     }
 
     // 25. Denylist hardening (*xattr, mknodat, shmget, clone3 -> -ENOSYS) + /proc/self/mem & /proc/self/map_files
@@ -1467,6 +1471,7 @@ __asm__(".global _start\n_start:\n  mov x0, sp\n  bl _start_c\n");
                 str(os.getpid()), str(host_sock_path), abs_sock_name
             ])
             assert "PASS_ALL_26_REDTEAM_VECTORS_BLOCKED" in rt_res.stdout, f"rc={rt_res.returncode} " + rt_res.stdout + rt_res.stderr
+            assert "pid=9999999" not in rt_res.stderr, f"Dead PID generated false BLOCKED log: {rt_res.stderr}"
             import select as _sel
             rdy, _, _ = _sel.select([hsrv, abs_srv], [], [], 0.0)
             assert not rdy, f"FD-swap/abstract AF_UNIX escape reached host socket: {rdy}"

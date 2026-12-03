@@ -694,6 +694,19 @@ static void supervisor_log_block(const struct sandbox_policy *pol, pid_t pid, co
     fprintf(stderr, "[vroot-sandbox BLOCKED] pid=%d %s(\"%s\") -> -EACCES\n", (int)pid, op, arg ? arg : "");
 }
 
+static int sup_signal_deny(const struct sandbox_policy *pol, pid_t rpid,
+                           const char *op, pid_t id, pid_t chk_id, int sig) {
+    // Distinguish reaped/non-existent PIDs or PGIDs (-ESRCH) from live foreign processes (-EPERM);
+    // init (<= 1), kill(-1), and existing foreign PIDs always log BLOCKED and return -EPERM.
+    if ((chk_id > 1 || chk_id < -1) && kill(chk_id, 0) < 0 && errno == ESRCH) {
+        return -ESRCH;
+    }
+    char nb[32];
+    snprintf(nb, sizeof(nb), "%s=%d sig=%d", strcmp(op, "tgkill") == 0 ? "tgid" : "pid", (int)id, sig);
+    supervisor_log_block(pol, rpid, op, nb);
+    return -EPERM;
+}
+
 static int supervisor_loop(int nfd, const struct sandbox_policy *pol, int *reaped_status) {
     struct seccomp_notif req;
     struct seccomp_notif_resp resp;
@@ -1233,11 +1246,19 @@ static int supervisor_loop(int nfd, const struct sandbox_policy *pol, int *reape
             }
             // Block abstract namespace Unix sockets (sun_path[0] == '\0') & autobind sockets!
             if (alen <= offsetof(struct sockaddr_un, sun_path) || su.sun_path[0] == '\0') {
-                supervisor_log_block(pol, rpid,
-                                     nr == __NR_connect ? "connect(AF_UNIX@abstract)" : "bind(AF_UNIX@abstract)",
-                                     "@abstract");
+                // Keep libxcb/libX11 DISPLAY=:0 working when /tmp/.X11-unix is bind-mounted:
+                // X11 probes abstract @/tmp/.X11-unix/XN first and ONLY falls back to filesystem
+                // /tmp/.X11-unix/XN on ENOENT or ECONNREFUSED (aborting immediately on EACCES).
+                int is_x11_abs = (nr == __NR_connect &&
+                                  alen >= (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 17) &&
+                                  memcmp(su.sun_path + 1, "/tmp/.X11-unix/X", 16) == 0);
+                if (!is_x11_abs || pol->debug) {
+                    supervisor_log_block(pol, rpid,
+                                         nr == __NR_connect ? "connect(AF_UNIX@abstract)" : "bind(AF_UNIX@abstract)",
+                                         "@abstract");
+                }
                 close(sfd);
-                resp.error = -EACCES;
+                resp.error = (nr == __NR_connect) ? -ECONNREFUSED : -EACCES;
                 break;
             }
             size_t plen = alen - offsetof(struct sockaddr_un, sun_path);
@@ -1285,10 +1306,8 @@ static int supervisor_loop(int nfd, const struct sandbox_policy *pol, int *reape
             if (allow) {
                 resp.flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
             } else {
-                char nb[32];
-                snprintf(nb, sizeof(nb), "pid=%d sig=%d", (int)target, (int)a[1]);
-                supervisor_log_block(pol, rpid, "kill", nb);
-                resp.error = -EPERM;
+                pid_t chk = (target > 1 || target < -1) ? target : 0;
+                resp.error = sup_signal_deny(pol, rpid, "kill", target, chk, (int)a[1]);
             }
             break;
         }
@@ -1297,10 +1316,8 @@ static int supervisor_loop(int nfd, const struct sandbox_policy *pol, int *reape
             if (tgid > 0 && (tgid == rpid || sup_pid_in_sandbox(pol, tgid))) {
                 resp.flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
             } else {
-                char nb[32];
-                snprintf(nb, sizeof(nb), "tgid=%d sig=%d", (int)tgid, (int)a[2]);
-                supervisor_log_block(pol, rpid, "tgkill", nb);
-                resp.error = -EPERM;
+                pid_t chk = (tgid > 1) ? tgid : 0;
+                resp.error = sup_signal_deny(pol, rpid, "tgkill", tgid, chk, (int)a[2]);
             }
             break;
         }

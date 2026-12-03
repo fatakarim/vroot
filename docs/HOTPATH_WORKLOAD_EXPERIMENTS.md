@@ -55,6 +55,18 @@
 - **Fix (`src/vkernel.c`):** Resolved `g1` for the source path, added `fchmod(dfd, fmode)` on the fallback copy before close, and propagated `vmeta` owner + mode bits from `g1` to `g2` whenever `linkat` succeeds.
 - **Verified:** Ubuntu `mv` + `ln` -> `1001:1002:2755` on both `new_u2` and `new_u3`.
 
+### Bug #4 — `--sandbox` Broke `libxcb`/`libX11` `DISPLAY=:0` Fallback on Bind-Mounted `/tmp/.X11-unix/X0`
+- **Symptom:** Running real X11 apps (`xdpyinfo`, `xeyes`, `xclock`, `xterm`) inside `vrun run --gui --sandbox` (`DISPLAY=:0`, `/tmp/.X11-unix` bind-mounted from Termux:X11) failed immediately with `connect(AF_UNIX@abstract) -> -EACCES` (`Can't open display: :0`), whereas `DISPLAY=/tmp/.X11-unix/X0` succeeded.
+- **Root Cause:** Disassembling `libxcb.so` (`xcb_connect_to_display_with_auth_info`) confirmed X11 probes abstract socket `@/tmp/.X11-unix/X0` first and **only** falls back to filesystem `/tmp/.X11-unix/X0` when `connect()` fails with `ENOENT` or `ECONNREFUSED` (`0x6f`), aborting immediately on `EACCES`.
+- **Fix (`src/sandbox.c`):** Kept all abstract `AF_UNIX` (`sun_path[0] == '\0'`) strictly blocked (`bind()` still returns `-EACCES`), but returned `-ECONNREFUSED` for `connect(AF_UNIX@abstract)` (matching an isolated Linux network namespace) and suppressed noisy non-debug `[vroot-sandbox BLOCKED]` logs specifically on `@/tmp/.X11-unix/X*` probes.
+- **Verified:** Real GUI `vrun run --gui --sandbox` on Termux:X11 (`DISPLAY=:0`) mapped live `xclock` (`0x120000a`), `xeyes`, and `xterm` (`X.Org 21.1.99`) with zero stderr block noise; Red-Team Vector 23 confirms `-ECONNREFUSED` and 0 host bytes transferred.
+
+### Bug #5 — `--sandbox` `kill()` / `tgkill()` Returned `-EPERM` & Spammed `BLOCKED` on Dead/Reaped Child PIDs
+- **Symptom:** Routine shell cleanup (`kill $XP 2>/dev/null || true` after child `$XP` exited) in `--sandbox` triggered `[vroot-sandbox BLOCKED] pid=... kill("pid=... sig=15") -> -EACCES` and returned `-EPERM` instead of `-ESRCH`.
+- **Root Cause:** `sup_pid_in_sandbox()` returned `0` when `/proc/<pid>/stat` did not exist (`ENOENT`), conflating already-reaped sandbox children with live foreign host processes.
+- **Fix (`src/sandbox.c`):** Added `sup_signal_deny()`: when an unverified target (`target > 1 || target < -1`, never `-1` or `1`) fails `kill(chk_id, 0)` with `ESRCH`, return `-ESRCH` cleanly without false `BLOCKED` logs; live foreign PIDs, `pid <= 1`, and `kill(-1)` still log `[vroot-sandbox BLOCKED]` and return `-EPERM`.
+- **Verified:** `kill $XC` after `wait $XC` exits silently with `ESRCH`; Red-Team Vectors 4 (`kill(hpid)`) & 22 (`kill(-1)`, `kill(1)`) remain `-EPERM`.
+
 ---
 
 ## 3. Hot-Path Optimization Experiments
