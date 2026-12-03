@@ -1,0 +1,183 @@
+name: Kernel Page-Size Matrix (16KiB & 64KiB Live QEMU)
+
+# Manual workflow running on ubuntu-24.04-arm (fast, 1x Linux quota, zero macOS queue)
+# that boots REAL ARM64 16 KiB (Debian 13 arm64-16k) and 64 KiB (Ubuntu generic-64k)
+# Linux kernels in headless qemu-system-aarch64 to live-verify vroot's dynamic page-size,
+# 4K-on-16K/64K PT_LOAD merging, RWX rewriter fix, OverlayFS, vmeta v2, vproc & --sandbox!
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify-16k-64k-kernels:
+    name: Live QEMU ARM64 Kernel Matrix (16 KiB & 64 KiB)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install QEMU ARM64 & cpio tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-system-arm cpio gzip curl ca-certificates binutils
+
+      - name: Build -static-pie musl vroot (64K ELF aligned)
+        run: |
+          docker run --rm -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" -v "${PWD}:/work" -w /work alpine:3.21 sh -c '
+            set -e
+            apk add --no-cache gcc musl-dev linux-headers
+            gcc -O2 -fno-stack-protector -ffixed-x28 -Wall -Wextra -Isrc \
+                -fPIE -static-pie -Wl,-z,max-page-size=65536 \
+                src/main.c src/vkernel.c src/overlayfs.c src/vproc.c src/vmeta.c \
+                src/vseccomp.c src/sandbox.c src/rewriter.c src/checkpoint.c \
+                src/elf_loader.c src/trampoline.S -o vroot
+            chown "${HOST_UID}:${HOST_GID}" vroot
+            chmod 755 vroot
+          '
+          ./vroot --version
+
+      - name: Build minimal initramfs containing vroot + Alpine 4K-ELF rootfs
+        run: |
+          mkdir -p initrd/bin initrd/opt/vroot initrd/opt/alpine initrd/proc initrd/sys initrd/dev initrd/tmp
+          BASE="https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/aarch64"
+          TAR_NAME="$(curl -fsSL "${BASE}/latest-releases.yaml" | grep -oE 'alpine-minirootfs-[0-9.]+-aarch64\.tar\.gz' | head -n 1)"
+          curl -fsSL "${BASE}/${TAR_NAME}" -o alpine-minirootfs.tar.gz
+          # Extract Alpine rootfs into /opt/alpine (read-only guest base image) AND copy static busybox for /init!
+          tar -xzf alpine-minirootfs.tar.gz -C initrd/opt/alpine
+          # Install static busybox from alpine:3.21 so /init runs cleanly without host libs on ANY page-size kernel!
+          docker run --rm -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" -v "${PWD}/initrd:/out" alpine:3.21 sh -c '
+            set -e
+            apk add --no-cache busybox-static
+            cp /bin/busybox.static /out/bin/busybox
+            chown "${HOST_UID}:${HOST_GID}" /out/bin/busybox
+            chmod 755 /out/bin/busybox
+          '
+          for cmd in sh mount mkdir echo cat grep head tr chmod test poweroff uname id stat touch sleep; do
+            ln -sf busybox "initrd/bin/${cmd}"
+          done
+          cp vroot initrd/opt/vroot/vroot
+          chmod 755 initrd/opt/vroot/vroot
+
+          cat <<'EOF' > initrd/init
+          #!/bin/sh
+          export PATH=/bin
+          mount -t proc proc /proc
+          mount -t sysfs sysfs /sys
+          mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+          mount -t tmpfs tmpfs /tmp
+          mkdir -p /tmp/up_fast /tmp/up_nr /tmp/up_sbx
+
+          echo "=== KERNEL BOOT INFO ==="
+          uname -a
+          VER="$(/opt/vroot/vroot --version)"
+          echo "VROOT_VERSION: ${VER}"
+          PROBE="$(/opt/vroot/vroot --probe-kernel)"
+          echo "VROOT_PROBE: ${PROBE}"
+
+          echo "=== 1. FAST MODE (REWRITER ON + 4K ELF ON BIG-PAGE + COW + VMETA V2 + VPROC) ==="
+          FAST_OUT="$(/opt/vroot/vroot --pid1 --upper /tmp/up_fast /opt/alpine /bin/sh -c '
+            set -e
+            echo cow_ok > /etc/vroot_cow_test
+            touch /etc/vroot_meta_test
+            chown 1000:1000 /etc/vroot_meta_test
+            chmod 4755 /etc/vroot_meta_test
+            META=$(stat -c "%u:%g:%a" /etc/vroot_meta_test)
+            P1=$(head -n 1 /proc/1/status)
+            echo "QEMU_FAST_OK uid=$(id -u) pid=$$ arch=$(uname -m) meta=${META} p1=${P1}"
+          ')"
+          echo "${FAST_OUT}"
+          echo "${FAST_OUT}" | grep -q "QEMU_FAST_OK uid=0 pid=1 arch=aarch64 meta=1000:1000:4755" || { echo "FAIL_FAST"; echo o > /proc/sysrq-trigger; poweroff -f; }
+          if [ -e /opt/alpine/etc/vroot_cow_test ]; then
+            echo "FAIL_BASE_MUTATED"
+            echo o > /proc/sysrq-trigger
+            poweroff -f
+          fi
+          echo "BASE_ROOTFS_UNTOUCHED_OK"
+
+          echo "=== 2. STABLE SIGSYS MODE (--no-rewrite) ==="
+          NR_OUT="$(/opt/vroot/vroot --no-rewrite --pid1 --upper /tmp/up_nr /opt/alpine /bin/sh -c 'echo QEMU_NOREWRITE_OK uid=$(id -u) pid=$$')"
+          echo "${NR_OUT}"
+          echo "${NR_OUT}" | grep -q "QEMU_NOREWRITE_OK uid=0 pid=1" || { echo "FAIL_NOREWRITE"; echo o > /proc/sysrq-trigger; poweroff -f; }
+
+          echo "=== 3. SANDBOX MODE (SECCOMP_RET_USER_NOTIF + ADDFD + O_NOFOLLOW) ==="
+          SBX_OUT="$(/opt/vroot/vroot --sandbox --pid1 --upper /tmp/up_sbx /opt/alpine /bin/sh -c '
+            set -e
+            echo sbx_cow > /etc/sbx_file
+            cat /etc/sbx_file >/dev/null
+            echo QEMU_SANDBOX_OK uid=$(id -u) pid=$$
+          ')"
+          echo "${SBX_OUT}"
+          echo "${SBX_OUT}" | grep -q "QEMU_SANDBOX_OK uid=0 pid=1" || { echo "FAIL_SANDBOX"; echo o > /proc/sysrq-trigger; poweroff -f; }
+
+          echo "ALL_QEMU_KERNEL_CHECKS_PASSED"
+          echo o > /proc/sysrq-trigger 2>/dev/null || true
+          poweroff -f
+          EOF
+          chmod 755 initrd/init
+          (cd initrd && find . | cpio -o -H newc --quiet | gzip -1 > ../initramfs.cpio.gz)
+          ls -lh initramfs.cpio.gz
+
+      - name: Fetch real 16 KiB (Debian 13 arm64-16k) & 64 KiB (Ubuntu generic-64k) ARM64 kernels
+        run: |
+          mkdir -p kernels/k16 kernels/k64
+          # 1. Real 64 KiB ARM64 kernel from Ubuntu 24.04 official repo
+          PKG64="$(apt-cache depends linux-image-generic-64k | awk '/Depends: linux-image-[0-9]/{print $2; exit}')"
+          echo "Downloading 64K kernel package: ${PKG64}"
+          (cd kernels/k64 && apt-get download "${PKG64}" && dpkg-deb -x *.deb extracted)
+          K64="$(ls kernels/k64/extracted/boot/vmlinuz-* | head -n 1)"
+          cp "${K64}" kernels/vmlinuz-64k
+
+          # 2. Real 16 KiB ARM64 kernel from Debian 13 (trixie) official repo
+          docker run --rm -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" -v "${PWD}/kernels/k16:/out" debian:trixie-slim sh -c '
+            set -e
+            apt-get update -qq
+            PKG16="$(apt-cache depends linux-image-arm64-16k | awk "/Depends: linux-image-[0-9]/{print \$2; exit}")"
+            echo "Downloading 16K kernel package: ${PKG16}"
+            cd /tmp && apt-get download "${PKG16}"
+            dpkg-deb -x *.deb /tmp/ext16
+            K16="$(ls /tmp/ext16/boot/vmlinuz-* | head -n 1)"
+            cp "${K16}" /out/vmlinuz-16k
+            chown "${HOST_UID}:${HOST_GID}" /out/vmlinuz-16k
+          '
+          cp kernels/k16/vmlinuz-16k kernels/vmlinuz-16k
+          ls -lh kernels/vmlinuz-16k kernels/vmlinuz-64k
+
+      - name: Boot & live-verify vroot on REAL 16 KiB ARM64 kernel (page_size=16384)
+        run: |
+          ACCEL="-accel tcg -cpu cortex-a53"
+          if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then ACCEL="-enable-kvm -cpu host"; fi
+          echo "Running 16 KiB kernel with QEMU ${ACCEL}"
+          timeout 240 qemu-system-aarch64 \
+            -machine virt -smp 2 -m 1024 ${ACCEL} \
+            -nographic -no-reboot \
+            -kernel kernels/vmlinuz-16k \
+            -initrd initramfs.cpio.gz \
+            -append "console=ttyAMA0 panic=-1 rdinit=/init" \
+            | tee qemu-16k.log
+          grep -q "page_size=16384" qemu-16k.log
+          grep -q "QEMU_FAST_OK uid=0 pid=1 arch=aarch64 meta=1000:1000:4755" qemu-16k.log
+          grep -q "BASE_ROOTFS_UNTOUCHED_OK" qemu-16k.log
+          grep -q "QEMU_NOREWRITE_OK uid=0 pid=1" qemu-16k.log
+          grep -q "QEMU_SANDBOX_OK uid=0 pid=1" qemu-16k.log
+          grep -q "ALL_QEMU_KERNEL_CHECKS_PASSED" qemu-16k.log
+
+      - name: Boot & live-verify vroot on REAL 64 KiB ARM64 kernel (page_size=65536)
+        run: |
+          ACCEL="-accel tcg -cpu cortex-a53"
+          if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then ACCEL="-enable-kvm -cpu host"; fi
+          echo "Running 64 KiB kernel with QEMU ${ACCEL}"
+          timeout 240 qemu-system-aarch64 \
+            -machine virt -smp 2 -m 1024 ${ACCEL} \
+            -nographic -no-reboot \
+            -kernel kernels/vmlinuz-64k \
+            -initrd initramfs.cpio.gz \
+            -append "console=ttyAMA0 panic=-1 rdinit=/init" \
+            | tee qemu-64k.log
+          grep -q "page_size=65536" qemu-64k.log
+          grep -q "QEMU_FAST_OK uid=0 pid=1 arch=aarch64 meta=1000:1000:4755" qemu-64k.log
+          grep -q "BASE_ROOTFS_UNTOUCHED_OK" qemu-64k.log
+          grep -q "QEMU_NOREWRITE_OK uid=0 pid=1" qemu-64k.log
+          grep -q "QEMU_SANDBOX_OK uid=0 pid=1" qemu-64k.log
+          grep -q "ALL_QEMU_KERNEL_CHECKS_PASSED" qemu-64k.log
