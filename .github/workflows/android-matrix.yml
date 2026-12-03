@@ -1,0 +1,151 @@
+name: Android Emulator Matrix (Manual)
+
+# Manual-only workflow (zero CI cost on normal pushes!) to verify NDK API 26
+# ARM64 binaries across real Android ARM64 AVD kernels (including Android 15 16 KiB
+# page size and Android 9 kernel 4.x) using Apple Silicon native HVF acceleration.
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Preset matrix: both (API 35 16K + API 28), 16k-only (API 35 16K), or legacy-only (API 28)'
+        required: false
+        default: 'both'
+        type: choice
+        options:
+          - both
+          - 16k-only
+          - legacy-only
+
+permissions:
+  contents: read
+
+jobs:
+  build-android-payload:
+    name: Build Android NDK API 26 binary & fetch Alpine minirootfs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cross-compile vroot & vgpud (NDK API 26, 16K aligned)
+        run: |
+          NDK_DIR="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}}"
+          if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
+            NDK_DIR="$(ls -d /usr/local/lib/android/sdk/ndk/* 2>/dev/null | sort -V | tail -n 1)"
+          fi
+          CC_ANDROID="${NDK_DIR}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang"
+          test -x "$CC_ANDROID"
+          make clean
+          make CC="$CC_ANDROID" LDFLAGS="-Wl,-z,max-page-size=16384" vroot vgpud
+          mkdir -p avd_payload
+          cp vroot vgpud avd_payload/
+
+      - name: Download Alpine ARM64 minirootfs (~3 MB)
+        run: |
+          BASE="https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/aarch64"
+          TAR_NAME="$(curl -fsSL "${BASE}/latest-releases.yaml" | grep -oE 'alpine-minirootfs-[0-9.]+-aarch64\.tar\.gz' | head -n 1)"
+          test -n "$TAR_NAME"
+          echo "Downloading ${BASE}/${TAR_NAME}"
+          curl -fsSL "${BASE}/${TAR_NAME}" -o avd_payload/alpine-minirootfs.tar.gz
+          ls -lh avd_payload/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: avd-payload
+          path: avd_payload/
+          retention-days: 1
+
+  verify-android-avd:
+    name: Live AVD (${{ matrix.label }})
+    needs: build-android-payload
+    runs-on: macos-15
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Android 15 16KiB (API 35)
+            key: 16k
+            api_level: 35
+            target: google_apis_ps16k
+            expect_page: 16384
+          - label: Android 9 Legacy (API 28)
+            key: legacy
+            api_level: 28
+            target: google_apis
+            expect_page: 4096
+    if: >-
+      (inputs.mode == 'both' || inputs.mode == '') ||
+      (inputs.mode == '16k-only' && matrix.key == '16k') ||
+      (inputs.mode == 'legacy-only' && matrix.key == 'legacy')
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: avd-payload
+          path: avd_payload
+
+      - name: Boot ARM64 AVD & live-verify vroot
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: ${{ matrix.api_level }}
+          target: ${{ matrix.target }}
+          arch: arm64-v8a
+          profile: pixel_6
+          ram-size: 2048M
+          disk-size: 2048M
+          disable-animations: true
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -camera-front none
+          script: |
+            set -euo pipefail
+            EXPECT_PAGE="${{ matrix.expect_page }}"
+            adb shell "rm -rf /data/local/tmp/vrtest && mkdir -p /data/local/tmp/vrtest/rootfs /data/local/tmp/vrtest/up_fast /data/local/tmp/vrtest/up_nr /data/local/tmp/vrtest/up_sbx"
+            adb push avd_payload/vroot /data/local/tmp/vrtest/vroot
+            adb push avd_payload/vgpud /data/local/tmp/vrtest/vgpud
+            adb push avd_payload/alpine-minirootfs.tar.gz /data/local/tmp/vrtest/alpine-minirootfs.tar.gz
+            adb shell "chmod 0755 /data/local/tmp/vrtest/vroot /data/local/tmp/vrtest/vgpud"
+            adb shell "tar -xzf /data/local/tmp/vrtest/alpine-minirootfs.tar.gz -C /data/local/tmp/vrtest/rootfs"
+
+            echo "=== 1. Android Device, Kernel & Page Size ==="
+            adb shell 'echo "Android=$(getprop ro.build.version.release) SDK=$(getprop ro.build.version.sdk) ABI=$(getprop ro.product.cpu.abi)"; uname -a'
+            VER_OUT="$(adb shell '/data/local/tmp/vrtest/vroot --version' | tr -d '\r')"
+            echo "$VER_OUT"
+            echo "$VER_OUT" | grep -q "page_size=${EXPECT_PAGE}"
+
+            echo "=== 2. Kernel Capability Probe ==="
+            PROBE_OUT="$(adb shell '/data/local/tmp/vrtest/vroot --probe-kernel' | tr -d '\r')"
+            echo "$PROBE_OUT"
+
+            echo "=== 3. Fast Mode (Binary Rewriter ON + OverlayFS CoW + vmeta v2 + vproc) ==="
+            FAST_OUT="$(adb shell '/data/local/tmp/vrtest/vroot --pid1 --upper /data/local/tmp/vrtest/up_fast /data/local/tmp/vrtest/rootfs /bin/sh -c "
+              set -e
+              echo cow_ok > /etc/vroot_cow_test
+              touch /etc/vroot_meta_test
+              chown 1000:1000 /etc/vroot_meta_test
+              chmod 4755 /etc/vroot_meta_test
+              META=\$(stat -c \"%u:%g:%a\" /etc/vroot_meta_test)
+              P1=\$(head -n 2 /proc/1/status | tr \"\\n\" \" \")
+              echo \"AVD_FAST_OK uid=\$(id -u) pid=\$\$ arch=\$(uname -m) meta=\${META} proc=\${P1}\"
+            "' | tr -d '\r')"
+            echo "$FAST_OUT"
+            echo "$FAST_OUT" | grep -q "AVD_FAST_OK uid=0 pid=1 arch=aarch64 meta=1000:1000:4755"
+            # Verify base read-only rootfs was NEVER mutated!
+            adb shell 'test ! -e /data/local/tmp/vrtest/rootfs/etc/vroot_cow_test && echo BASE_ROOTFS_UNTOUCHED_OK'
+
+            echo "=== 4. Stable SIGSYS Mode (--no-rewrite) ==="
+            NR_OUT="$(adb shell '/data/local/tmp/vrtest/vroot --no-rewrite --pid1 --upper /data/local/tmp/vrtest/up_nr /data/local/tmp/vrtest/rootfs /bin/sh -c "echo AVD_NOREWRITE_OK uid=\$(id -u) pid=\$\$"' | tr -d '\r')"
+            echo "$NR_OUT"
+            echo "$NR_OUT" | grep -q "AVD_NOREWRITE_OK uid=0 pid=1"
+
+            echo "=== 5. --sandbox Verification (or Graceful <5.9 Diagnostic) ==="
+            if echo "$PROBE_OUT" | grep -q '"user_notif":1' && echo "$PROBE_OUT" | grep -q '"addfd":1'; then
+              SBX_OUT="$(adb shell '/data/local/tmp/vrtest/vroot --sandbox --pid1 --upper /data/local/tmp/vrtest/up_sbx /data/local/tmp/vrtest/rootfs /bin/sh -c "echo AVD_SANDBOX_OK uid=\$(id -u) pid=\$\$"' | tr -d '\r')"
+              echo "$SBX_OUT"
+              echo "$SBX_OUT" | grep -q "AVD_SANDBOX_OK uid=0 pid=1"
+            else
+              echo "Host kernel lacks USER_NOTIF+ADDFD (< 5.9); verifying graceful diagnostic..."
+              SBX_ERR="$(adb shell '/data/local/tmp/vrtest/vroot --sandbox --pid1 --upper /data/local/tmp/vrtest/up_sbx /data/local/tmp/vrtest/rootfs /bin/sh -c "echo SHOULD_NOT_RUN" 2>&1 || true' | tr -d '\r')"
+              echo "$SBX_ERR"
+              echo "$SBX_ERR" | grep -qi "requires Linux 5.9"
+              echo "GRACEFUL_OLD_KERNEL_DIAG_OK"
+            fi
+
+            echo "=== ALL LIVE AVD CHECKS PASSED (${{ matrix.label }}) ==="
