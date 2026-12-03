@@ -4,10 +4,13 @@ All notable changes to `vroot` / `vrun` are documented in this file.
 
 ## [Unreleased]
 ### Fixed
+- **4K-Aligned Guest ELFs on Real 16 KiB & 64 KiB Kernels (`src/elf_loader.c`)**: When a 4K-aligned guest binary (`-z max-page-size=4096`) shares a 16 KiB/64 KiB host page across `PT_LOAD` segments (`has_page_overlap == 1`), `load_elf_file()` now sanitizes its private in-memory `AT_PHDR` copy so `musl`'s `reclaim_gaps()` never donates shared `.text`/`.dynstr` bytes to `malloc()` and `PT_GNU_RELRO` never strips `PROT_EXEC`/`.text` or `PROT_WRITE`/`.data` on the shared page (zero effect on 4K hosts or 16K/64K-aligned binaries).
+- **64 KiB Trampoline Island Alignment (`src/rewriter.c`)**: Raised `RW_ISLAND_SZ` from `16384U` to `65536U` (universal multiple of 4K, 16K, and 64K; `2,047` stubs/island) so `overlaps_protected()`, `mprotect()`, and Mini-CRIU v5 island save/restore cover full 64 KiB pages.
 - **`vgpud` Hardware GPU Selection on Mali/Non-Adreno (`src/vgpud.c`)**: Switched Vulkan loader probing to a 2-pass strategy that prefers real hardware GPUs (`VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU` / `DISCRETE_GPU`) before CPU software rasterizers (`llvmpipe`), so Mali/Xclipse Termux environments skip Termux `llvmpipe` and load `/system/lib64/libvulkan.so` directly (preserving Adreno Turnip + DMA-BUF zero-copy).
 - **`vrun doctor` Mali GPU Detection (`vrun.py`)**: Detects `/dev/mali0` and `/system/lib64/libvulkan.so` in addition to `/dev/kgsl-3d0` so Mali devices report `[OK]` for Vulkan 1.1 fallback instead of a false `/dev/kgsl-3d0` warning.
 
 ### Verified
+- **Real 16 KiB & 64 KiB ARM64 Linux Kernels (`.github/workflows/kernel-pagesize-matrix.yml`, run `47031043245`)**: Live-booted official Debian 13 `6.12.118+deb13-arm64-16k` (`"page_size":16384`) and Ubuntu `6.8.0-151-generic-64k` (`"page_size":65536`) kernels in headless `qemu-system-aarch64` on `ubuntu-24.04-arm`, passing Fast Mode, `--no-rewrite`, `--sandbox`, OverlayFS CoW, `vmeta v2`, `vproc`, and a 4K-aligned (`-z max-page-size=4096`) RWX `test4k` ELF across all 3 modes on both kernels (`README.md`).
 - **Second Physical Hardware Device (`2409BRN2CY`, Android 14, Linux `5.10.209`, MediaTek + Mali-G52 MC2, 4 KiB)**: Verified NDK API 26 `.deb`, Fast Mode, `--no-rewrite`, `--sandbox` 2-step `ADDFD` (`addfd_send=0`), `apk add --no-cache jq`, and Mini-CRIU v5 incremental delta (`99.9%` saved) + `--sandbox` restore (`README.md`).
 
 ## [3.2.0-rc3] - 2026-12-02 (Release Candidate — Security Hardening & Multi-Distro Verified)
