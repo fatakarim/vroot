@@ -1,9 +1,11 @@
-name: Kernel Page-Size Matrix (16KiB & 64KiB Live QEMU)
+name: Kernel Matrix (16KiB, 64KiB & Legacy <5.9 Live QEMU)
 
 # Manual workflow running on ubuntu-24.04-arm (fast, 1x Linux quota, zero macOS queue)
-# that boots REAL ARM64 16 KiB (Debian 13 arm64-16k) and 64 KiB (Ubuntu generic-64k)
-# Linux kernels in headless qemu-system-aarch64 to live-verify vroot's dynamic page-size,
-# 4K-on-16K/64K PT_LOAD merging, RWX rewriter fix, OverlayFS, vmeta v2, vproc & --sandbox!
+# that boots REAL ARM64 Linux kernels in headless qemu-system-aarch64:
+#   1. 16 KiB (Debian 13 6.12 arm64-16k) — 4K-ELF overlap merging, RWX rewriter, --sandbox
+#   2. 64 KiB (Ubuntu 24.04 6.8 generic-64k) — 64K page alignment & 64K islands, --sandbox
+#   3. Legacy 5.4 (Ubuntu 20.04 focal, user_notif=1 addfd=0) — Fast Mode + --sandbox fail-fast
+#   4. Legacy 4.19 (Debian 10 buster, user_notif=0 pidfd=0) — Fast Mode + --sandbox fail-fast
 on:
   workflow_dispatch:
 
@@ -132,16 +134,32 @@ jobs:
           echo "${NR_OUT}" | grep -q "QEMU_NOREWRITE_OK uid=0 pid=1" || { echo "FAIL_NOREWRITE"; echo o > /proc/sysrq-trigger; poweroff -f; }
 
           echo "=== 3. SANDBOX MODE (SECCOMP_RET_USER_NOTIF + ADDFD + O_NOFOLLOW) ==="
-          SBX_OUT="$(/opt/vroot/vroot --sandbox --pid1 --upper /tmp/up_sbx /opt/alpine /bin/sh -c '
+          if echo "${PROBE}" | grep -q '"addfd":1' && echo "${PROBE}" | grep -q '"pidfd_getfd":1'; then
+            SBX_OUT="$(/opt/vroot/vroot --sandbox --pid1 --upper /tmp/up_sbx /opt/alpine /bin/sh -c '
+              set -e
+              echo sbx_cow > /etc/sbx_file
+              cat /etc/sbx_file >/dev/null
+              echo QEMU_SANDBOX_OK uid=$(id -u) pid=$$
+              echo "--- running 4K-aligned test4k (Sandbox) ---"
+              /usr/local/bin/test4k 2>&1 || echo "TEST4K_SBX_RC=$?"
+            ' 2>&1)"
+            echo "${SBX_OUT}"
+            echo "${SBX_OUT}" | grep -q "QEMU_SANDBOX_OK uid=0 pid=1" || { echo "FAIL_SANDBOX"; echo o > /proc/sysrq-trigger; poweroff -f; }
+          else
+            set +e
+            SBX_OUT="$(/opt/vroot/vroot --sandbox --pid1 --upper /tmp/up_sbx /opt/alpine /bin/sh -c 'echo SHOULD_NOT_RUN' 2>&1)"
+            SBX_RC=$?
             set -e
-            echo sbx_cow > /etc/sbx_file
-            cat /etc/sbx_file >/dev/null
-            echo QEMU_SANDBOX_OK uid=$(id -u) pid=$$
-            echo "--- running 4K-aligned test4k (Sandbox) ---"
-            /usr/local/bin/test4k 2>&1 || echo "TEST4K_SBX_RC=$?"
-          ' 2>&1)"
-          echo "${SBX_OUT}"
-          echo "${SBX_OUT}" | grep -q "QEMU_SANDBOX_OK uid=0 pid=1" || { echo "FAIL_SANDBOX"; echo o > /proc/sysrq-trigger; poweroff -f; }
+            echo "${SBX_OUT}"
+            echo "LEGACY_SANDBOX_RC=${SBX_RC}"
+            if [ "${SBX_RC}" -eq 125 ] && echo "${SBX_OUT}" | grep -q "Linux 5.9+"; then
+              echo "QEMU_LEGACY_SANDBOX_FAILFAST_OK rc=125"
+            else
+              echo "FAIL_LEGACY_SANDBOX_FAILFAST rc=${SBX_RC}"
+              echo o > /proc/sysrq-trigger
+              poweroff -f
+            fi
+          fi
 
           echo "ALL_QEMU_KERNEL_CHECKS_PASSED"
           echo o > /proc/sysrq-trigger 2>/dev/null || true
@@ -151,9 +169,9 @@ jobs:
           (cd initrd && find . | cpio -o -H newc --quiet | gzip -1 > ../initramfs.cpio.gz)
           ls -lh initramfs.cpio.gz
 
-      - name: Fetch real 16 KiB (Debian 13 arm64-16k) & 64 KiB (Ubuntu generic-64k) ARM64 kernels
+      - name: Fetch real 16 KiB, 64 KiB, Legacy 5.4 & Legacy 4.19 ARM64 kernels
         run: |
-          mkdir -p kernels/k16 kernels/k64
+          mkdir -p kernels/k16 kernels/k64 kernels/k54 kernels/k419
           # 1. Real 64 KiB ARM64 kernel from Ubuntu 24.04 official repo
           PKG64="$(apt-cache depends linux-image-generic-64k | awk '/Depends: linux-image-[0-9]/{print $2; exit}')"
           echo "Downloading 64K kernel package: ${PKG64}"
@@ -174,14 +192,45 @@ jobs:
             chown "${HOST_UID}:${HOST_GID}" /out/vmlinuz-16k
           '
           cp kernels/k16/vmlinuz-16k kernels/vmlinuz-16k
-          file kernels/vmlinuz-16k kernels/vmlinuz-64k
-          for k in kernels/vmlinuz-16k kernels/vmlinuz-64k; do
+
+          # 3. Real Legacy 5.4 ARM64 kernel from Ubuntu 20.04 (focal) official repo (user_notif=1, addfd=0)
+          docker run --rm -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" -v "${PWD}/kernels/k54:/out" ubuntu:20.04 sh -c '
+            set -e
+            apt-get update -qq
+            PKG54="$(apt-cache depends linux-image-generic | awk "/Depends: linux-image-[0-9]/{print \$2; exit}")"
+            echo "Downloading 5.4 kernel package: ${PKG54}"
+            cd /tmp && apt-get download "${PKG54}"
+            dpkg-deb -x *.deb /tmp/ext54
+            K54="$(ls /tmp/ext54/boot/vmlinuz-* | head -n 1)"
+            cp "${K54}" /out/vmlinuz-5.4
+            chown "${HOST_UID}:${HOST_GID}" /out/vmlinuz-5.4
+          '
+          cp kernels/k54/vmlinuz-5.4 kernels/vmlinuz-5.4
+
+          # 4. Real Legacy 4.19 ARM64 kernel from Debian 10 (buster) archive (user_notif=0, pidfd=0)
+          docker run --rm -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" -v "${PWD}/kernels/k419:/out" debian:buster-slim sh -c '
+            set -e
+            sed -i "s|deb.debian.org|archive.debian.org|g; s|security.debian.org|archive.debian.org|g" /etc/apt/sources.list
+            sed -i "/buster-updates/d" /etc/apt/sources.list
+            apt-get -o Acquire::Check-Valid-Until=false update -qq
+            PKG419="$(apt-cache depends linux-image-arm64 | awk "/Depends: linux-image-[0-9]/{print \$2; exit}")"
+            echo "Downloading 4.19 kernel package: ${PKG419}"
+            cd /tmp && apt-get -o Acquire::Check-Valid-Until=false download "${PKG419}"
+            dpkg-deb -x *.deb /tmp/ext419
+            K419="$(ls /tmp/ext419/boot/vmlinuz-* | head -n 1)"
+            cp "${K419}" /out/vmlinuz-4.19
+            chown "${HOST_UID}:${HOST_GID}" /out/vmlinuz-4.19
+          '
+          cp kernels/k419/vmlinuz-4.19 kernels/vmlinuz-4.19
+
+          file kernels/vmlinuz-16k kernels/vmlinuz-64k kernels/vmlinuz-5.4 kernels/vmlinuz-4.19
+          for k in kernels/vmlinuz-16k kernels/vmlinuz-64k kernels/vmlinuz-5.4 kernels/vmlinuz-4.19; do
             if file "$k" | grep -qi "gzip compressed"; then
               mv "$k" "${k}.gz"
               gzip -dc "${k}.gz" > "$k"
             fi
           done
-          ls -lh kernels/vmlinuz-16k kernels/vmlinuz-64k
+          ls -lh kernels/vmlinuz-16k kernels/vmlinuz-64k kernels/vmlinuz-5.4 kernels/vmlinuz-4.19
 
       - name: Boot & live-verify vroot on REAL 16 KiB ARM64 kernel (page_size=16384)
         run: |
@@ -223,3 +272,49 @@ jobs:
           grep -q "QEMU_NOREWRITE_OK uid=0 pid=1" qemu-64k.log
           grep -q "QEMU_SANDBOX_OK uid=0 pid=1" qemu-64k.log
           grep -q "ALL_QEMU_KERNEL_CHECKS_PASSED" qemu-64k.log
+
+      - name: Boot & live-verify vroot on REAL Legacy 5.4 ARM64 kernel (<5.9, user_notif=1 addfd=0)
+        run: |
+          ACCEL="-accel tcg -cpu cortex-a53"
+          if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then ACCEL="-enable-kvm -cpu host"; fi
+          echo "Running Legacy 5.4 kernel with QEMU ${ACCEL}"
+          timeout 240 qemu-system-aarch64 \
+            -machine virt -smp 2 -m 1024 ${ACCEL} \
+            -nic none -nographic -no-reboot \
+            -kernel kernels/vmlinuz-5.4 \
+            -initrd initramfs.cpio.gz \
+            -append "console=ttyAMA0 panic=-1 rdinit=/init" \
+            | tee qemu-5.4.log
+          grep -q '"trap":1' qemu-5.4.log
+          grep -q '"user_notif":1' qemu-5.4.log
+          grep -q '"addfd":0' qemu-5.4.log
+          grep -q '"pidfd_getfd":0' qemu-5.4.log
+          [ "$(grep -c 'TEST4K_OK ps=4096 data=42' qemu-5.4.log)" -eq 2 ]
+          grep -q "QEMU_FAST_OK uid=0 pid=1 arch=aarch64 meta=1000:1000:4755" qemu-5.4.log
+          grep -q "BASE_ROOTFS_UNTOUCHED_OK" qemu-5.4.log
+          grep -q "QEMU_NOREWRITE_OK uid=0 pid=1" qemu-5.4.log
+          grep -q "QEMU_LEGACY_SANDBOX_FAILFAST_OK rc=125" qemu-5.4.log
+          grep -q "ALL_QEMU_KERNEL_CHECKS_PASSED" qemu-5.4.log
+
+      - name: Boot & live-verify vroot on REAL Legacy 4.19 ARM64 kernel (<5.0, user_notif=0 pidfd=0)
+        run: |
+          ACCEL="-accel tcg -cpu cortex-a53"
+          if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then ACCEL="-enable-kvm -cpu host"; fi
+          echo "Running Legacy 4.19 kernel with QEMU ${ACCEL}"
+          timeout 240 qemu-system-aarch64 \
+            -machine virt -smp 2 -m 1024 ${ACCEL} \
+            -nic none -nographic -no-reboot \
+            -kernel kernels/vmlinuz-4.19 \
+            -initrd initramfs.cpio.gz \
+            -append "console=ttyAMA0 panic=-1 rdinit=/init" \
+            | tee qemu-4.19.log
+          grep -q '"trap":1' qemu-4.19.log
+          grep -q '"user_notif":0' qemu-4.19.log
+          grep -q '"pidfd_open":0' qemu-4.19.log
+          grep -q '"addfd":0' qemu-4.19.log
+          [ "$(grep -c 'TEST4K_OK ps=4096 data=42' qemu-4.19.log)" -eq 2 ]
+          grep -q "QEMU_FAST_OK uid=0 pid=1 arch=aarch64 meta=1000:1000:4755" qemu-4.19.log
+          grep -q "BASE_ROOTFS_UNTOUCHED_OK" qemu-4.19.log
+          grep -q "QEMU_NOREWRITE_OK uid=0 pid=1" qemu-4.19.log
+          grep -q "QEMU_LEGACY_SANDBOX_FAILFAST_OK rc=125" qemu-4.19.log
+          grep -q "ALL_QEMU_KERNEL_CHECKS_PASSED" qemu-4.19.log

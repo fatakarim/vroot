@@ -1416,10 +1416,37 @@ static int install_sandbox_unotif_filter(int no_net) {
     return (int)syscall(__NR_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_NEW_LISTENER, &prog);
 }
 
+static int probe_isolated(int (*fn)(void));
+static int probe_pidfd_getfd_fn(void);
+static void probe_user_notif_all(int *has_unotif, int *has_addfd, int *has_addfd_send);
+
 // Called in main() right before install_vroot_seccomp() when --sandbox is enabled!
 // Forks an out-of-process supervisor; parent NEVER returns (waits for child exit code),
 // child returns 0 with the kernel-enforced SECCOMP_RET_USER_NOTIF filter armed!
 int enter_sandbox_supervisor(int no_net) {
+    // Fast fail-fast guard on kernels < 5.9 (e.g. Linux 4.19 / 5.4 on Android 8-10):
+    // Linux 5.0-5.8 accepts SECCOMP_FILTER_FLAG_NEW_LISTENER, so probing ADDFD + pidfd_getfd
+    // up front avoids entering the supervisor only to fail cryptically on the first openat().
+    {
+        struct utsname u;
+        int maj = 0, min = 0;
+        if (uname(&u) == 0 && sscanf(u.release, "%d.%d", &maj, &min) == 2 &&
+            (maj < 5 || (maj == 5 && min < 9))) {
+            int has_unotif = 0, has_addfd = 0, has_addfd_send = 0;
+            probe_user_notif_all(&has_unotif, &has_addfd, &has_addfd_send);
+            int has_pgetfd = probe_isolated(probe_pidfd_getfd_fn);
+            if (!has_unotif || !has_addfd || !has_pgetfd) {
+                fprintf(stderr,
+                        "[vroot --sandbox] Host kernel %s lacks required --sandbox features "
+                        "(user_notif=%d addfd=%d pidfd_getfd=%d).\n"
+                        "[vroot --sandbox] --sandbox requires Linux 5.9+ (USER_NOTIF+ADDFD+pidfd_getfd); "
+                        "run 'vrun doctor' or omit --sandbox for Fast Mode.\n",
+                        u.release, has_unotif, has_addfd, has_pgetfd);
+                _exit(125);
+            }
+        }
+    }
+
     struct sandbox_policy pol;
     memset(&pol, 0, sizeof(pol));
     pol.rootfs_fd = -1;
