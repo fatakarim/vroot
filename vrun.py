@@ -11,6 +11,8 @@ Supports: pull, images, run (-d, -p, -v, -e, --name, --ip), ps, logs, stop, rm.
 Runs real ARM64 Linux Docker Hub images natively without root, PRoot, or QEMU.
 """
 import argparse
+import base64
+import getpass
 import hashlib
 import json
 import os
@@ -26,6 +28,8 @@ import tarfile
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 import zlib
 from pathlib import Path
@@ -63,15 +67,96 @@ BLOBS_DIR = STORE_DIR / "blobs"
 IMAGES_DIR = STORE_DIR / "images"
 CONTAINERS_DIR = STORE_DIR / "containers"
 SNAPSHOTS_DIR = STORE_DIR / "snapshots"
+AUTH_FILE = STORE_DIR / "auth.json"
+DEFAULT_REGISTRY = "registry-1.docker.io"
+
+
+def _normalize_registry(reg: str) -> str:
+    r = (reg or "").strip()
+    if "://" in r:
+        r = r.split("://", 1)[1]
+    r = r.strip("/").lower()
+    if not r or r in ("docker.io", "index.docker.io", "registry-1.docker.io", "registry.hub.docker.com"):
+        return DEFAULT_REGISTRY
+    return r
+
+
+def _load_auth_store() -> dict:
+    if not AUTH_FILE.exists():
+        return {"auths": {}}
+    try:
+        data = json.loads(AUTH_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("auths"), dict):
+            return data
+    except Exception:
+        pass
+    return {"auths": {}}
+
+
+def _save_auth_store(data: dict):
+    STORE_DIR.mkdir(parents=True, exist_ok=True)
+    auths = data.get("auths") or {}
+    if not auths:
+        AUTH_FILE.unlink(missing_ok=True)
+        return
+    payload = json.dumps({"auths": auths}, indent=2).encode("utf-8")
+    fd = os.open(str(AUTH_FILE), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, payload)
+    finally:
+        os.close(fd)
+    try:
+        os.chmod(AUTH_FILE, 0o600)
+    except OSError:
+        pass
+
+
+def _get_registry_creds(registry: str):
+    reg = _normalize_registry(registry)
+    entry = _load_auth_store().get("auths", {}).get(reg)
+    if isinstance(entry, dict) and entry.get("username") and entry.get("password") is not None:
+        return entry["username"], entry["password"]
+    return None
+
+
+def _basic_auth_header(username: str, password: str) -> str:
+    raw = f"{username}:{password}".encode("utf-8")
+    return "Basic " + base64.b64encode(raw).decode("ascii")
+
+
+def _parse_www_authenticate(header: str):
+    if not header:
+        return "", {}
+    parts = header.strip().split(" ", 1)
+    scheme = parts[0].strip()
+    params = {}
+    if len(parts) > 1:
+        for k, v in re.findall(r'([A-Za-z0-9_-]+)="([^"]*)"', parts[1]):
+            params[k.lower()] = v
+    return scheme, params
+
+
+def parse_image_ref_full(ref: str):
+    if ":" in ref.split("/")[-1]:
+        repo_part, tag = ref.rsplit(":", 1)
+    else:
+        repo_part, tag = ref, "latest"
+    registry = DEFAULT_REGISTRY
+    repo = repo_part
+    if "/" in repo_part:
+        first, rest = repo_part.split("/", 1)
+        if "." in first or ":" in first or first == "localhost":
+            registry = _normalize_registry(first)
+            repo = rest
+    if registry == DEFAULT_REGISTRY and "/" not in repo:
+        repo = f"library/{repo}"
+    return registry, repo, tag
 
 
 def parse_image_ref(ref: str):
-    if ":" in ref.split("/")[-1]:
-        repo, tag = ref.rsplit(":", 1)
-    else:
-        repo, tag = ref, "latest"
-    if "/" not in repo:
-        repo = f"library/{repo}"
+    registry, repo, tag = parse_image_ref_full(ref)
+    if registry != DEFAULT_REGISTRY:
+        return f"{registry}/{repo}", tag
     return repo, tag
 
 
@@ -81,18 +166,62 @@ def http_json(url: str, headers=None):
         return json.loads(resp.read().decode("utf-8"))
 
 
-def get_token(repo: str) -> str:
-    url = f"https://auth.docker.io/token?service=registry.docker.io&scope=repository:{repo}:pull"
-    return http_json(url)["token"]
+def get_token(repo: str, registry: str = DEFAULT_REGISTRY, www_auth: str = "") -> str:
+    reg = _normalize_registry(registry)
+    creds = _get_registry_creds(reg)
+    auth_hdrs = {"Authorization": _basic_auth_header(*creds)} if creds else {}
+
+    if www_auth:
+        scheme, params = _parse_www_authenticate(www_auth)
+        if scheme.lower() == "bearer" and params.get("realm"):
+            q = {}
+            if params.get("service"):
+                q["service"] = params["service"]
+            q["scope"] = params.get("scope") or f"repository:{repo}:pull"
+            sep = "&" if "?" in params["realm"] else "?"
+            url = params["realm"] + sep + urllib.parse.urlencode(q)
+            data = http_json(url, auth_hdrs)
+            return data.get("token") or data.get("access_token") or ""
+        if scheme.lower() == "basic":
+            return ""
+
+    if reg == DEFAULT_REGISTRY:
+        url = f"https://auth.docker.io/token?service=registry.docker.io&scope=repository:{repo}:pull"
+        data = http_json(url, auth_hdrs)
+        return data.get("token") or data.get("access_token") or ""
+
+    # Discover WWW-Authenticate challenge from custom OCI registry
+    try:
+        urllib.request.urlopen(urllib.request.Request(f"https://{reg}/v2/"), timeout=15)
+        return ""
+    except urllib.error.HTTPError as e:
+        chal = e.headers.get("WWW-Authenticate", "") if e.headers else ""
+        if chal:
+            return get_token(repo, reg, chal)
+        return ""
 
 
-def download_blob(repo: str, digest: str, token: str, dest: Path):
+def _registry_auth_header(repo: str, registry: str = DEFAULT_REGISTRY, www_auth: str = "") -> str:
+    tok = get_token(repo, registry, www_auth)
+    if tok:
+        return f"Bearer {tok}"
+    creds = _get_registry_creds(registry)
+    if creds:
+        return _basic_auth_header(*creds)
+    return ""
+
+
+def download_blob(repo: str, digest: str, auth_header: str, dest: Path, registry: str = DEFAULT_REGISTRY):
     if dest.exists() and dest.stat().st_size > 0:
         return
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_suffix(".tmp")
-    url = f"https://registry-1.docker.io/v2/{repo}/blobs/{digest}"
-    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
+    reg = _normalize_registry(registry)
+    url = f"https://{reg}/v2/{repo}/blobs/{digest}"
+    hdrs = {}
+    if auth_header:
+        hdrs["Authorization"] = auth_header if (" " in auth_header) else f"Bearer {auth_header}"
+    req = urllib.request.Request(url, headers=hdrs)
     with urllib.request.urlopen(req, timeout=120) as resp, open(tmp, "wb") as f:
         shutil.copyfileobj(resp, f, length=256 * 1024)
     # Content-addressed integrity: the registry digest is the blob's identity —
@@ -196,22 +325,35 @@ def extract_oci_layer(blob_path: Path, rootfs: Path):
 
 
 def pull_image(ref: str):
-    repo, tag = parse_image_ref(ref)
-    key = image_key(repo, tag)
+    registry, repo, tag = parse_image_ref_full(ref)
+    store_repo = repo if registry == DEFAULT_REGISTRY else f"{registry}/{repo}"
+    key = image_key(store_repo, tag)
     img_dir = IMAGES_DIR / key
     meta_file = img_dir / "meta.json"
     rootfs_dir = img_dir / "rootfs"
 
-    print(f"[vrun] Pulling {repo}:{tag} (linux/arm64)...")
-    token = get_token(repo)
+    print(f"[vrun] Pulling {store_repo}:{tag} (linux/arm64)...")
+    auth_hdr = _registry_auth_header(repo, registry)
     accept = ", ".join([
         "application/vnd.oci.image.index.v1+json",
         "application/vnd.docker.distribution.manifest.list.v2+json",
         "application/vnd.oci.image.manifest.v1+json",
         "application/vnd.docker.distribution.manifest.v2+json",
     ])
-    headers = {"Authorization": f"Bearer {token}", "Accept": accept}
-    manifest = http_json(f"https://registry-1.docker.io/v2/{repo}/manifests/{tag}", headers)
+    headers = {"Accept": accept}
+    if auth_hdr:
+        headers["Authorization"] = auth_hdr
+    manifest_url = f"https://{registry}/v2/{repo}/manifests/{tag}"
+    try:
+        manifest = http_json(manifest_url, headers)
+    except urllib.error.HTTPError as e:
+        if e.code == 401 and e.headers and e.headers.get("WWW-Authenticate"):
+            auth_hdr = _registry_auth_header(repo, registry, e.headers.get("WWW-Authenticate", ""))
+            if auth_hdr:
+                headers["Authorization"] = auth_hdr
+            manifest = http_json(manifest_url, headers)
+        else:
+            raise
 
     if "manifests" in manifest:
         chosen = None
@@ -221,12 +363,12 @@ def pull_image(ref: str):
                 chosen = m["digest"]
                 break
         if not chosen:
-            raise RuntimeError(f"No linux/arm64 manifest found for {repo}:{tag}")
-        manifest = http_json(f"https://registry-1.docker.io/v2/{repo}/manifests/{chosen}", headers)
+            raise RuntimeError(f"No linux/arm64 manifest found for {store_repo}:{tag}")
+        manifest = http_json(f"https://{registry}/v2/{repo}/manifests/{chosen}", headers)
 
     cfg_digest = manifest["config"]["digest"]
     cfg_blob = BLOBS_DIR / cfg_digest.replace(":", "_")
-    download_blob(repo, cfg_digest, token, cfg_blob)
+    download_blob(repo, cfg_digest, auth_hdr, cfg_blob, registry=registry)
     cfg = json.loads(cfg_blob.read_text(encoding="utf-8"))
 
     layers = manifest.get("layers", [])
@@ -236,7 +378,7 @@ def pull_image(ref: str):
         sz_mb = layer.get("size", 0) / (1024 * 1024)
         blob = BLOBS_DIR / d.replace(":", "_")
         print(f"  layer {idx}/{len(layers)}: {d[:19]}... ({sz_mb:.2f} MB)")
-        download_blob(repo, d, token, blob)
+        download_blob(repo, d, auth_hdr, blob, registry=registry)
         layer_paths.append(blob)
 
     if rootfs_dir.exists():
@@ -250,10 +392,45 @@ def pull_image(ref: str):
     for d in ("tmp", "etc", "root", "proc", "sys", "dev", "run"):
         (rootfs_dir / d).mkdir(parents=True, exist_ok=True)
 
-    meta = {"ref": f"{repo}:{tag}", "config": cfg.get("config", {})}
+    meta = {"ref": f"{store_repo}:{tag}", "config": cfg.get("config", {})}
     meta_file.write_text(json.dumps(meta, indent=2), encoding="utf-8")
-    print(f"[vrun] Ready: {repo}:{tag}")
+    print(f"[vrun] Ready: {store_repo}:{tag}")
     return img_dir, meta
+
+
+def cmd_login(args):
+    reg = _normalize_registry(getattr(args, "registry", None) or DEFAULT_REGISTRY)
+    username = getattr(args, "username", None)
+    if not username:
+        try:
+            username = input("Username: ").strip()
+        except EOFError:
+            username = ""
+    password = getattr(args, "password", None)
+    if getattr(args, "password_stdin", False):
+        password = sys.stdin.read().rstrip("\r\n")
+    elif password is None:
+        try:
+            password = getpass.getpass("Password: ")
+        except EOFError:
+            password = ""
+    if not username or not password:
+        print("vrun login: username and password are required", file=sys.stderr)
+        sys.exit(1)
+    store = _load_auth_store()
+    store.setdefault("auths", {})[reg] = {"username": username, "password": password}
+    _save_auth_store(store)
+    print(f"Login Succeeded ({reg})")
+
+
+def cmd_logout(args):
+    reg = _normalize_registry(getattr(args, "registry", None) or DEFAULT_REGISTRY)
+    store = _load_auth_store()
+    auths = store.get("auths", {})
+    if reg in auths:
+        del auths[reg]
+        _save_auth_store(store)
+    print(f"Removing login credentials for {reg}")
 
 
 def pid_alive(pid: int) -> bool:
@@ -288,9 +465,11 @@ def cmd_images():
             print(f"{m['ref']:30s}  {(ep + ' ' + cm).strip()}")
 
 
-def cmd_ps():
+def cmd_ps(args=None):
     CONTAINERS_DIR.mkdir(parents=True, exist_ok=True)
-    print(f"{'NAME':16s} {'IMAGE':24s} {'STATUS':10s} {'VNET IP':15s} {'PORTS':18s} {'PID'}")
+    quiet = bool(getattr(args, "quiet", False)) if args is not None else False
+    if not quiet:
+        print(f"{'NAME':16s} {'IMAGE':24s} {'STATUS':10s} {'VNET IP':15s} {'PORTS':18s} {'PID'}")
     found = False
     for d in sorted(CONTAINERS_DIR.iterdir()):
         sf = d / "state.json"
@@ -298,13 +477,16 @@ def cmd_ps():
             continue
         found = True
         st = json.loads(sf.read_text())
+        if quiet:
+            print(st["name"])
+            continue
         alive = pid_alive(st.get("pid", 0))
         status = "Up" if alive else "Exited"
         if alive and st.get("health"):
             status = f"Up ({st['health']})"
         ports = ",".join(st.get("ports") or []) or "-"
         print(f"{st['name']:16s} {st['image']:24s} {status:16s} {st.get('ip','-'):15s} {ports:18s} {st.get('pid', '-')}")
-    if not found:
+    if not found and not quiet:
         print("(no containers)")
 
 
@@ -383,13 +565,13 @@ def _collect_container_pids(root_pid: int, container_dir: Path) -> list:
     return ordered
 
 
-def cmd_stop(args):
-    validate_safe_name(args.name, "container name")
-    cdir = CONTAINERS_DIR / args.name
+def _stop_one_container(cname: str) -> bool:
+    validate_safe_name(cname, "container name")
+    cdir = CONTAINERS_DIR / cname
     sf = cdir / "state.json"
     if not sf.exists():
-        print(f"vrun: container '{args.name}' not found", file=sys.stderr)
-        sys.exit(1)
+        print(f"vrun: container '{cname}' not found", file=sys.stderr)
+        return False
     st = json.loads(sf.read_text())
     st["stopped_by_user"] = True
     sf.write_text(json.dumps(st, indent=2))
@@ -431,28 +613,51 @@ def cmd_stop(args):
                 if not any(pid_alive(tp) for tp in tree):
                     break
                 time.sleep(0.05)
-        print(f"Stopped {args.name} (pid {pid})")
+        print(f"Stopped {cname} (pid {pid})")
     else:
-        print(f"{args.name} is already stopped")
+        print(f"{cname} is already stopped")
+    return True
 
 
-def cmd_rm(args):
-    validate_safe_name(args.name, "container name")
-    cdir = CONTAINERS_DIR / args.name
-    if not cdir.exists():
-        print(f"vrun: container '{args.name}' not found", file=sys.stderr)
+def cmd_stop(args):
+    names = list(getattr(args, "names", None) or [args.name])
+    failed = False
+    for cname in names:
+        if not _stop_one_container(cname):
+            failed = True
+    if failed:
         sys.exit(1)
+
+
+def _rm_one_container(cname: str, force: bool) -> bool:
+    validate_safe_name(cname, "container name")
+    cdir = CONTAINERS_DIR / cname
+    if not cdir.exists():
+        print(f"vrun: container '{cname}' not found", file=sys.stderr)
+        return False
     sf = cdir / "state.json"
     if sf.exists():
         st = json.loads(sf.read_text())
         if pid_alive(st.get("pid", 0)):
-            if args.force:
-                cmd_stop(args)
+            if force:
+                _stop_one_container(cname)
             else:
-                print(f"vrun: container '{args.name}' is still running (use -f or stop first)", file=sys.stderr)
-                sys.exit(1)
+                print(f"vrun: container '{cname}' is still running (use -f or stop first)", file=sys.stderr)
+                return False
     shutil.rmtree(cdir, ignore_errors=True)
-    print(f"Removed {args.name}")
+    print(f"Removed {cname}")
+    return True
+
+
+def cmd_rm(args):
+    names = list(getattr(args, "names", None) or [args.name])
+    force = bool(getattr(args, "force", False))
+    failed = False
+    for cname in names:
+        if not _rm_one_container(cname, force):
+            failed = True
+    if failed:
+        sys.exit(1)
 
 
 def cmd_prune(args):
@@ -2591,26 +2796,45 @@ def cmd_restore(args):
 
 def cmd_checkpoints(args):
     CHECKPOINTS_DIR.mkdir(parents=True, exist_ok=True)
-    if args.rm:
-        validate_safe_name(args.rm, "checkpoint name")
-        ckdir = CHECKPOINTS_DIR / args.rm
-        if not ckdir.exists():
-            print(f"vrun checkpoints: '{args.rm}' not found", file=sys.stderr)
+    rm_targets = []
+    if getattr(args, "rm", None):
+        rm_targets.append(args.rm)
+    ck_args = list(getattr(args, "ck_args", None) or [])
+    if ck_args:
+        if ck_args[0] in ("rm", "delete"):
+            if len(ck_args) < 2:
+                print("vrun checkpoints: usage: vrun checkpoints rm <name> [name ...]", file=sys.stderr)
+                sys.exit(1)
+            rm_targets.extend(ck_args[1:])
+        elif ck_args[0] not in ("ls", "list"):
+            print(f"vrun checkpoints: unknown subcommand '{ck_args[0]}' (use 'ls' or 'rm <name>')", file=sys.stderr)
             sys.exit(1)
-        dependents = []
-        for d in CHECKPOINTS_DIR.iterdir():
-            mf = d / "ckpt.json"
-            if mf.exists() and d.name != args.rm:
-                try:
-                    if json.loads(mf.read_text()).get("parent") == args.rm:
-                        dependents.append(d.name)
-                except Exception:
-                    pass
-        if dependents:
-            print(f"vrun checkpoints: cannot delete '{args.rm}' while delta children depend on it: {', '.join(dependents)}", file=sys.stderr)
+    if rm_targets:
+        failed = False
+        for target in rm_targets:
+            validate_safe_name(target, "checkpoint name")
+            ckdir = CHECKPOINTS_DIR / target
+            if not ckdir.exists():
+                print(f"vrun checkpoints: '{target}' not found", file=sys.stderr)
+                failed = True
+                continue
+            dependents = []
+            for d in CHECKPOINTS_DIR.iterdir():
+                mf = d / "ckpt.json"
+                if mf.exists() and d.name != target:
+                    try:
+                        if json.loads(mf.read_text()).get("parent") == target:
+                            dependents.append(d.name)
+                    except Exception:
+                        pass
+            if dependents:
+                print(f"vrun checkpoints: cannot delete '{target}' while delta children depend on it: {', '.join(dependents)}", file=sys.stderr)
+                failed = True
+                continue
+            shutil.rmtree(ckdir, ignore_errors=True)
+            print(f"[vrun checkpoints] Deleted '{target}'")
+        if failed:
             sys.exit(1)
-        shutil.rmtree(ckdir, ignore_errors=True)
-        print(f"[vrun checkpoints] Deleted '{args.rm}'")
         return
     items = []
     for d in sorted(CHECKPOINTS_DIR.iterdir()):
@@ -3050,11 +3274,22 @@ def main():
     p.add_argument("-V", "--version", action="store_true", help="Print vroot/vrun version and exit")
     sub = p.add_subparsers(dest="action")
 
-    sp_pull = sub.add_parser("pull", help="Pull an ARM64 OCI image from Docker Hub")
+    sp_pull = sub.add_parser("pull", help="Pull an ARM64 OCI image from Docker Hub or a custom registry")
     sp_pull.add_argument("image")
 
+    sp_login = sub.add_parser("login", help="Log in to an OCI registry (saved with 0600 permissions)")
+    sp_login.add_argument("registry", nargs="?", default=DEFAULT_REGISTRY, help="Registry hostname (default: Docker Hub)")
+    sp_login.add_argument("-u", "--username", help="Registry username")
+    sp_login.add_argument("-p", "--password", help="Registry password or personal access token")
+    sp_login.add_argument("--password-stdin", action="store_true", help="Read password from stdin")
+
+    sp_logout = sub.add_parser("logout", help="Remove stored credentials for an OCI registry")
+    sp_logout.add_argument("registry", nargs="?", default=DEFAULT_REGISTRY, help="Registry hostname (default: Docker Hub)")
+
     sub.add_parser("images", help="List pulled images")
-    sub.add_parser("ps", help="List containers")
+    sp_ps = sub.add_parser("ps", help="List containers")
+    sp_ps.add_argument("-a", "--all", action="store_true", help="Show all containers (default in vrun)")
+    sp_ps.add_argument("-q", "--quiet", action="store_true", help="Only display container names")
     sub.add_parser("top", help="Live CPU%%, RSS RAM, threads, and OverlayFS delta of running containers")
     sub.add_parser("doctor", help="Run host/kernel/vroot/OverlayFS/vrootd self-diagnostics")
 
@@ -3071,15 +3306,15 @@ def main():
     sp_logs.add_argument("-f", "--follow", action="store_true")
     sp_logs.add_argument("name")
 
-    sp_stop = sub.add_parser("stop", help="Stop a running container")
-    sp_stop.add_argument("name")
+    sp_stop = sub.add_parser("stop", help="Stop one or more running containers")
+    sp_stop.add_argument("names", nargs="+", help="Container name(s)")
 
     sp_start = sub.add_parser("start", help="Start a stopped container")
     sp_start.add_argument("name")
 
-    sp_rm = sub.add_parser("rm", help="Remove a container")
+    sp_rm = sub.add_parser("rm", help="Remove one or more containers")
     sp_rm.add_argument("-f", "--force", action="store_true")
-    sp_rm.add_argument("name")
+    sp_rm.add_argument("names", nargs="+", help="Container name(s)")
 
     sp_prune = sub.add_parser("prune", help="Reclaim storage (OCI blob cache, stopped containers, optional snapshots)")
     sp_prune.add_argument("--snapshots", action="store_true", help="Also delete all saved snapshots")
@@ -3174,6 +3409,7 @@ def main():
 
     sp_ckpts = sub.add_parser("checkpoints", help="List or delete saved live checkpoints")
     sp_ckpts.add_argument("--rm", help="Delete checkpoint by name")
+    sp_ckpts.add_argument("ck_args", nargs="*", help="Optional subcommand: ls | rm <name> [name ...]")
 
     sp_warm = sub.add_parser("warm", help="Boot an image once until warm and freeze a reusable instant-clone snapshot")
     sp_warm.add_argument("image", help="OCI image (e.g. nginx:alpine)")
@@ -3244,10 +3480,14 @@ def main():
         sys.exit(2)
     if args.action == "pull":
         pull_image(args.image)
+    elif args.action == "login":
+        cmd_login(args)
+    elif args.action == "logout":
+        cmd_logout(args)
     elif args.action == "images":
         cmd_images()
     elif args.action == "ps":
-        cmd_ps()
+        cmd_ps(args)
     elif args.action == "top":
         cmd_top(args)
     elif args.action == "doctor":

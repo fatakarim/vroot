@@ -2,6 +2,17 @@
 
 All notable changes to `vroot` / `vrun` are documented in this file.
 
+## [Unreleased]
+### Added
+- **Non-Root `/proc/stat` CPU Telemetry (`src/vproc.c`, `src/vkernel.c`)**: Automatically prefers real kernel `/proc/stat` when readable (native Linux/CI) and synthesizes per-core `USER_HZ=100` busy/idle jiffies from `/sys/devices/system/cpu/cpu*/cpuidle/state*/time` + `CLOCK_MONOTONIC` when Android SELinux blocks `/proc/stat` with `-EACCES` (including `faccessat`/`newfstatat`/`statx` fallbacks so `htop`, `top`, `procps`, and `psutil` work in both Fast Mode and `--sandbox`).
+- **Docker-Compatible CLI Ergonomics & Private Registry Auth (`vrun.py`)**:
+  - Multi-container arguments for `vrun stop name [name ...]` and `vrun rm [-f] name [name ...]`.
+  - Added `vrun ps [-a|--all] [-q|--quiet]` and `vrun checkpoints rm <name> [name ...]` (alongside `--rm`).
+  - Added `vrun login [registry] -u <user> [-p <pass> | --password-stdin]` and `vrun logout [registry]`, storing credentials with `0600` permissions in `oci-store/auth.json` and wiring Basic/Bearer `WWW-Authenticate` + custom registry prefixes (e.g. `ghcr.io/org/app:tag`) into `vrun pull`.
+
+### Fixed
+- **`mprotect(PROT_EXEC)` `.rodata` Guard (`src/rewriter.c`)**: Added cold `noinline` helper `rw_rewrite_mprotect_exec()` that resolves file-backed ELF VMAs via `/proc/self/maps` and delegates to section-bounded `rw_rewrite_elf_shdr_exec()` (`SHF_EXECINSTR | SHF_ALLOC`), preventing `mprotect(PROT_READ | PROT_EXEC)` on merged `R+E` ELFs from patching literal `0xd4000001` bytes in `.rodata` while keeping anonymous JIT buffers unaffected.
+
 ## [3.2.0] - 2026-12-07 (Stable Release — Hardened, Multi-Kernel & Multi-Device Verified)
 ### Performance
 - **Hot-Path Optimizations (`docs/HOTPATH_WORKLOAD_EXPERIMENTS.md`)**:

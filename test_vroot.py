@@ -1005,6 +1005,26 @@ void _start(void) {
         }
     }
     if (!found_marker) sc1(__NR_exit_group, 12);
+    // Regression (v3.2.1): ELF mapped PROT_READ then mprotect(PROT_READ|PROT_EXEC) must also preserve .rodata 0xd4000001!
+    long sfd2 = sc4(__NR_openat, AT_FDCWD, (long)"/tmp/rodata_svc.so", O_RDONLY, 0);
+    if (sfd2 < 0) sc1(__NR_exit_group, 13);
+    register long mx8 __asm__("x8") = __NR_mmap;
+    register long mx0 __asm__("x0") = 0, mx1 __asm__("x1") = 16384, mx2 __asm__("x2") = PROT_READ;
+    register long mx3 __asm__("x3") = MAP_PRIVATE, mx4 __asm__("x4") = sfd2, mx5 __asm__("x5") = 0;
+    __asm__ volatile("svc #0" : "+r"(mx0) : "r"(mx8), "r"(mx1), "r"(mx2), "r"(mx3), "r"(mx4), "r"(mx5) : "memory");
+    sc1(__NR_close, sfd2);
+    if (mx0 < 0 && mx0 > -4096) sc1(__NR_exit_group, 14);
+    if (sc3(__NR_mprotect, mx0, 16384, PROT_READ | PROT_EXEC) != 0) sc1(__NR_exit_group, 15);
+    const volatile uint32_t *w2 = (const volatile uint32_t *)(uintptr_t)mx0;
+    int found_m2 = 0;
+    for (int i = 0; i < 1020; i++) {
+        if (w2[i] == 0x11223344U && w2[i + 2] == 0xaabbccddU) {
+            if (w2[i + 1] != 0xd4000001U) sc1(__NR_exit_group, 16);
+            found_m2 = 1;
+            break;
+        }
+    }
+    if (!found_m2) sc1(__NR_exit_group, 17);
     sc1(__NR_exit_group, 0);
 }
 ''')
@@ -1024,10 +1044,36 @@ void _start(void) {
         assert fdm_r.returncode == 0, f"FD fchown/fchmod/link regression failed: {fdm_r.returncode} {fdm_r.stderr}"
         for sfx, flgs in [("fast", []), ("sbx", ["--sandbox"])]:
             shm_r = run_cmd([str(VROOT_BIN)] + flgs + ["--pid1", "--upper", str(up_rw_abi), str(NGINX_RF),
-                             "/bin/sh", "-c", f"echo SHM_{sfx} > /dev/shm/vt_{sfx} && cat /dev/shm/vt_{sfx}"])
+                             "/bin/sh", "-c",
+                             f"echo SHM_{sfx} > /dev/shm/vt_{sfx} && cat /dev/shm/vt_{sfx} && "
+                             f"test -r /proc/stat && grep -q '^cpu ' /proc/stat && grep -q '^cpu0 ' /proc/stat && echo PSTAT_{sfx}"])
             assert f"SHM_{sfx}" in shm_r.stdout, f"/dev/shm {sfx} failed: {shm_r.stdout} {shm_r.stderr}"
+            assert f"PSTAT_{sfx}" in shm_r.stdout, f"/proc/stat {sfx} failed: {shm_r.stdout} {shm_r.stderr}"
             assert not (NGINX_RF / "tmp" / f"vt_{sfx}").exists(), f"/dev/shm {sfx} leaked into lower rootfs!"
-        print("  PASS: Real-world ABI regressions (musl popen/posix_spawn altstack, --sandbox fchmodat, fchown/fchmod/link, /dev/shm CoW)!")
+        print("  PASS: Real-world ABI regressions (musl popen/posix_spawn, --sandbox fchmodat, fchown/fchmod/link, mprotect .rodata, /proc/stat, /dev/shm)!")
+
+        # Verify v3.2.1 Docker-compatible CLI ergonomics (multi-arg stop/rm, ps -a -q, login/logout 0600)
+        cli_env = dict(os.environ, VROOT_STORE_DIR=str(tmp / "cli_auth_store"))
+        r_li = subprocess.run([sys.executable, str(VRUN_PY), "login", "ghcr.io", "-u", "octocat", "-p", "tok_test_123"],
+                              env=cli_env, capture_output=True, text=True, check=True)
+        assert "Login Succeeded (ghcr.io)" in r_li.stdout, r_li.stdout
+        auth_f = tmp / "cli_auth_store" / "auth.json"
+        assert auth_f.exists() and (auth_f.stat().st_mode & 0o777) == 0o600, oct(auth_f.stat().st_mode)
+        r_lo = subprocess.run([sys.executable, str(VRUN_PY), "logout", "ghcr.io"],
+                              env=cli_env, capture_output=True, text=True, check=True)
+        assert "Removing login credentials for ghcr.io" in r_lo.stdout and not auth_f.exists(), r_lo.stdout
+        try:
+            run_cmd([sys.executable, str(VRUN_PY), "run", "-d", "--name", "vt-cli1", "nginx:alpine", "/bin/sleep", "60"])
+            run_cmd([sys.executable, str(VRUN_PY), "run", "-d", "--name", "vt-cli2", "nginx:alpine", "/bin/sleep", "60"])
+            ps_q = run_cmd([sys.executable, str(VRUN_PY), "ps", "-a", "-q"]).stdout.splitlines()
+            assert "vt-cli1" in ps_q and "vt-cli2" in ps_q, ps_q
+            stop_m = run_cmd([sys.executable, str(VRUN_PY), "stop", "vt-cli1", "vt-cli2"]).stdout
+            assert "vt-cli1" in stop_m and "vt-cli2" in stop_m, stop_m
+            rm_m = run_cmd([sys.executable, str(VRUN_PY), "rm", "-f", "vt-cli1", "vt-cli2"]).stdout
+            assert "Removed vt-cli1" in rm_m and "Removed vt-cli2" in rm_m, rm_m
+            print("  PASS: Docker-style CLI ergonomics (ps -a -q, multi-arg stop/rm, login/logout 0600)!")
+        finally:
+            run_cmd([sys.executable, str(VRUN_PY), "rm", "-f", "vt-cli1", "vt-cli2"], check=False)
 
         # Verify --cores affinity & vrun top (use 0-3 on >=4-core hosts, or first online core on smaller CI runners)
         online_cpus = sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else list(range(os.cpu_count() or 2))
@@ -2049,7 +2095,8 @@ void _start(void) {
             for cn in ("vt-mt-src", "vt-mt-r1", "vt-mt-r2", "vt-warm-c1", "vt-mig-src", "vt-mig-dst",
                        "vt-ngx-src", "vt-ngx-wake", "vt-ngx-delta"):
                 run_cmd([sys.executable, str(VRUN_PY), "rm", "-f", cn], check=False)
-            for ck in ("vt-mt-img", "vt-warm-snap", "vt-ngx-d1", "vt-ngx-base"):
+            run_cmd([sys.executable, str(VRUN_PY), "checkpoints", "rm", "vt-ngx-d1", "vt-ngx-base"], check=False)
+            for ck in ("vt-mt-img", "vt-warm-snap"):
                 run_cmd([sys.executable, str(VRUN_PY), "checkpoints", "--rm", ck], check=False)
 
         # --- TEST 10: Bare-Metal Adreno GPU (--gpu) Sandbox Gate + Turnip Vulkan 1.3 Compute ---

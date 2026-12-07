@@ -527,6 +527,121 @@ static void rewrite_mapped_exec(uintptr_t addr, size_t map_len, long prot, long 
     vroot_rewrite_region_prot(addr, scan_len, restore_prot);
 }
 
+static uintptr_t rw_parse_hex(const char **pp) {
+    const char *p = *pp;
+    uintptr_t v = 0;
+    while (*p) {
+        char c = *p;
+        unsigned int d;
+        if (c >= '0' && c <= '9') d = (unsigned int)(c - '0');
+        else if (c >= 'a' && c <= 'f') d = (unsigned int)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') d = (unsigned int)(c - 'A' + 10);
+        else break;
+        v = (v << 4) | (uintptr_t)d;
+        p++;
+    }
+    *pp = p;
+    return v;
+}
+
+static __attribute__((noinline)) void rw_rewrite_mprotect_exec(uintptr_t addr, size_t len, int restore_prot) {
+    uintptr_t req_lo = addr;
+    uintptr_t req_hi = addr + len;
+    if (req_hi <= req_lo) return;
+
+    int mfd = (int)svc4(__NR_openat, AT_FDCWD, (long)"/proc/self/maps", O_RDONLY | O_CLOEXEC, 0);
+    if (mfd < 0) {
+        vroot_rewrite_region_prot(addr, len, restore_prot);
+        return;
+    }
+
+    uintptr_t covered_end = req_lo;
+    char rbuf[2048];
+    char line[512];
+    size_t lpos = 0;
+    int overflow = 0;
+    int done = 0;
+
+    while (!done) {
+        long nr = svc3(__NR_read, mfd, (long)rbuf, sizeof(rbuf));
+        if (nr <= 0) break;
+        for (long i = 0; i < nr && !done; i++) {
+            char ch = rbuf[i];
+            if (ch != '\n') {
+                if (!overflow) {
+                    if (lpos + 1 < sizeof(line)) line[lpos++] = ch;
+                    else overflow = 1;
+                }
+                continue;
+            }
+            line[lpos] = '\0';
+            int was_ovf = overflow;
+            lpos = 0;
+            overflow = 0;
+            if (was_ovf) continue;
+
+            const char *p = line;
+            uintptr_t vma_lo = rw_parse_hex(&p);
+            if (*p != '-') continue;
+            p++;
+            uintptr_t vma_hi = rw_parse_hex(&p);
+            if (*p != ' ' || vma_hi <= vma_lo) continue;
+            if (vma_hi <= req_lo) continue;
+            if (vma_lo >= req_hi) { done = 1; break; }
+
+            // Skip spaces + perms + spaces
+            while (*p == ' ') p++;
+            while (*p && *p != ' ') p++;
+            while (*p == ' ') p++;
+            uintptr_t vma_off = rw_parse_hex(&p);
+            // Skip dev + inode
+            for (int f = 0; f < 2; f++) {
+                while (*p == ' ') p++;
+                while (*p && *p != ' ') p++;
+            }
+            while (*p == ' ') p++;
+
+            uintptr_t ov_lo = (req_lo > vma_lo) ? req_lo : vma_lo;
+            uintptr_t ov_hi = (req_hi < vma_hi) ? req_hi : vma_hi;
+            if (ov_lo > covered_end) {
+                vroot_rewrite_region_prot(covered_end, (size_t)(ov_lo - covered_end), restore_prot);
+            }
+
+            int handled = 0;
+            if (*p == '/') {
+                int fd = (int)svc4(__NR_openat, AT_FDCWD, (long)p, O_RDONLY | O_CLOEXEC, 0);
+                if (fd >= 0) {
+                    struct stat st;
+                    if (svc2(__NR_fstat, fd, (long)&st) == 0 && st.st_size >= (off_t)sizeof(Elf64_Ehdr)) {
+                        size_t file_sz = (size_t)st.st_size;
+                        size_t map_off = (size_t)vma_off + (size_t)(ov_lo - vma_lo);
+                        if (map_off < file_sz) {
+                            size_t scan_len = (size_t)(ov_hi - ov_lo);
+                            size_t avail = file_sz - map_off;
+                            if (avail < scan_len) scan_len = avail;
+                            Elf64_Ehdr eh_buf;
+                            if (svc4(__NR_pread64, fd, (long)&eh_buf, sizeof(eh_buf), 0) == (long)sizeof(eh_buf)) {
+                                handled = rw_rewrite_elf_shdr_exec(ov_lo, scan_len, restore_prot,
+                                                                   fd, file_sz, map_off, &eh_buf);
+                            }
+                        }
+                    }
+                    svc1(__NR_close, fd);
+                }
+            }
+            if (!handled) {
+                vroot_rewrite_region_prot(ov_lo, (size_t)(ov_hi - ov_lo), restore_prot);
+            }
+            if (ov_hi > covered_end) covered_end = ov_hi;
+        }
+    }
+
+    svc1(__NR_close, mfd);
+    if (covered_end < req_hi) {
+        vroot_rewrite_region_prot(covered_end, (size_t)(req_hi - covered_end), restore_prot);
+    }
+}
+
 static inline int rw_needs_sandbox_sigshield(long nr) {
     switch (nr) {
     case __NR_openat:
@@ -592,8 +707,8 @@ long vroot_rewriter_dispatch(long nr, long a0, long a1, long a2, long a3, long a
         }
         long ret = svc3(__NR_mprotect, a0, a1, a2);
         if (ret == 0 && (a2 & (PROT_READ | PROT_EXEC)) == (PROT_READ | PROT_EXEC) && a0 != 0 && a1 > 0) {
-            vroot_rewrite_region_prot((uintptr_t)a0, (size_t)a1,
-                                      (int)(a2 & (PROT_READ | PROT_WRITE | PROT_EXEC)));
+            rw_rewrite_mprotect_exec((uintptr_t)a0, (size_t)a1,
+                                     (int)(a2 & (PROT_READ | PROT_WRITE | PROT_EXEC)));
         }
         *need_fallback = 0;
         return ret;

@@ -629,10 +629,12 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
             if (need_fallback) *need_fallback = 1;
             return 0;
         }
-        // Virtual /proc PID namespace access check & synthetic files (/proc/<pid>/stat, status, hostname)
-        if (g_vstate && g_vstate->init_pid > 0 && k_strncmp(gpath, "/proc", 5) == 0) {
-            int vprc = vproc_check_guest_path(gpath);
-            if (vprc < 0) { ret = vprc; break; }
+        // Virtual /proc PID namespace access check & synthetic files (/proc/stat, /proc/<pid>/stat, status, hostname)
+        if (k_strncmp(gpath, "/proc", 5) == 0) {
+            if (g_vstate && g_vstate->init_pid > 0) {
+                int vprc = vproc_check_guest_path(gpath);
+                if (vprc < 0) { ret = vprc; break; }
+            }
             int vfd = vproc_try_open_virtual(gpath, p1, a2);
             if (vfd >= 0) { ret = vfd; break; }
         }
@@ -743,6 +745,9 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         int rc = resolve_path((int)a0, (const char *)a1, p1, sizeof(p1), gpath, sizeof(gpath), follow);
         if (rc == 0) rc = vproc_check_guest_path(gpath);
         ret = (rc < 0) ? rc : svc3(__NR_faccessat, AT_FDCWD, (long)p1, a2);
+        if (ret == -EACCES && k_strcmp(gpath, "/proc/stat") == 0 && (a2 & (W_OK | X_OK)) == 0) {
+            ret = 0;
+        }
         break;
     }
     case __NR_newfstatat: {
@@ -758,6 +763,14 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
             int rc = resolve_path((int)a0, (const char *)a1, p1, sizeof(p1), gpath, sizeof(gpath), follow);
             if (rc == 0) rc = vproc_check_guest_path(gpath);
             ret = (rc < 0) ? rc : svc4(__NR_newfstatat, AT_FDCWD, (long)p1, a2, a3);
+        }
+        if (ret == -EACCES && a2 && k_strcmp(gpath, "/proc/stat") == 0) {
+            struct stat *st = (struct stat *)a2;
+            k_memset(st, 0, sizeof(*st));
+            st->st_mode = S_IFREG | 0444;
+            st->st_nlink = 1;
+            st->st_blksize = 4096;
+            ret = 0;
         }
         if (ret == 0 && a2) {
             apply_vmeta_stat(gpath, (struct stat *)a2);
@@ -786,6 +799,15 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
             int rc = resolve_path((int)a0, (const char *)a1, p1, sizeof(p1), gpath, sizeof(gpath), follow);
             if (rc == 0) rc = vproc_check_guest_path(gpath);
             ret = (rc < 0) ? rc : svc5(__NR_statx, AT_FDCWD, (long)p1, a2, a3, a4);
+        }
+        if (ret == -EACCES && a4 && k_strcmp(gpath, "/proc/stat") == 0) {
+            struct statx *sx = (struct statx *)a4;
+            k_memset(sx, 0, sizeof(*sx));
+            sx->stx_mask = 0x000007ffU; // STATX_BASIC_STATS
+            sx->stx_blksize = 4096;
+            sx->stx_nlink = 1;
+            sx->stx_mode = S_IFREG | 0444;
+            ret = 0;
         }
         if (ret == 0 && a4) {
             apply_vmeta_statx(gpath, (struct statx *)a4);

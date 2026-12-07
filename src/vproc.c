@@ -245,6 +245,139 @@ static void buf_append_long(char *dst, size_t dsz, size_t *pos, long v) {
     buf_append_str(dst, dsz, pos, nb);
 }
 
+static void buf_append_u64(char *dst, size_t dsz, size_t *pos, uint64_t v) {
+    char nb[32];
+    k_utoa((unsigned long)v, nb);
+    buf_append_str(dst, dsz, pos, nb);
+}
+
+struct v_timespec {
+    long tv_sec;
+    long tv_nsec;
+};
+
+static uint64_t vproc_read_u64_file(const char *path, int *ok_out) {
+    int fd = (int)svc4(__NR_openat, AT_FDCWD, (long)path, O_RDONLY | O_CLOEXEC, 0);
+    if (fd < 0) {
+        if (ok_out) *ok_out = 0;
+        return 0;
+    }
+    char buf[64];
+    long n = svc3(__NR_read, fd, (long)buf, sizeof(buf) - 1);
+    svc1(__NR_close, fd);
+    if (n <= 0) {
+        if (ok_out) *ok_out = 0;
+        return 0;
+    }
+    buf[n] = '\0';
+    uint64_t v = 0;
+    int any = 0;
+    for (long i = 0; i < n; i++) {
+        char c = buf[i];
+        if (c >= '0' && c <= '9') {
+            v = v * 10ULL + (uint64_t)(c - '0');
+            any = 1;
+        } else if (any) {
+            break;
+        }
+    }
+    if (ok_out) *ok_out = any;
+    return v;
+}
+
+static __attribute__((noinline)) int vproc_synth_proc_stat(long open_flags) {
+    // Prefer real kernel /proc/stat when readable (native Linux / CI / rooted devices).
+    int real_of = O_RDONLY | ((open_flags & O_CLOEXEC) ? O_CLOEXEC : 0);
+    int real_fd = (int)svc4(__NR_openat, AT_FDCWD, (long)"/proc/stat", real_of, 0);
+    if (real_fd >= 0) return real_fd;
+
+    // On non-root Android (SELinux blocks /proc/stat with -EACCES), synthesize per-core
+    // USER_HZ=100 jiffies from /sys/devices/system/cpu/cpu*/cpuidle/state*/time + CLOCK_MONOTONIC.
+    struct v_timespec mono = {0, 0}, real = {0, 0};
+    svc2(__NR_clock_gettime, 1 /* CLOCK_MONOTONIC */, (long)&mono);
+    svc2(__NR_clock_gettime, 0 /* CLOCK_REALTIME */, (long)&real);
+    uint64_t up_us = (mono.tv_sec > 0 ? (uint64_t)mono.tv_sec * 1000000ULL : 0ULL) +
+                     (mono.tv_nsec > 0 ? (uint64_t)(mono.tv_nsec / 1000L) : 0ULL);
+    uint64_t up_j = up_us / 10000ULL;
+    uint64_t btime = (real.tv_sec > mono.tv_sec) ? (uint64_t)(real.tv_sec - mono.tv_sec) : 0ULL;
+
+    uint64_t core_user[64];
+    uint64_t core_idle[64];
+    uint64_t tot_user = 0, tot_idle = 0;
+    int ncpu = 0;
+
+    for (int c = 0; c < 64; c++) {
+        char cpath[96];
+        size_t cp = 0;
+        cpath[0] = '\0';
+        buf_append_str(cpath, sizeof(cpath), &cp, "/sys/devices/system/cpu/cpu");
+        buf_append_long(cpath, sizeof(cpath), &cp, (long)c);
+        int dfd = (int)svc4(__NR_openat, AT_FDCWD, (long)cpath, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+        if (dfd < 0) break;
+        svc1(__NR_close, dfd);
+
+        uint64_t idle_us = 0;
+        int found_idle = 0;
+        for (int s = 0; s < 8; s++) {
+            char spath[128];
+            size_t sp = 0;
+            spath[0] = '\0';
+            buf_append_str(spath, sizeof(spath), &sp, cpath);
+            buf_append_str(spath, sizeof(spath), &sp, "/cpuidle/state");
+            buf_append_long(spath, sizeof(spath), &sp, (long)s);
+            buf_append_str(spath, sizeof(spath), &sp, "/time");
+            int ok = 0;
+            uint64_t t_us = vproc_read_u64_file(spath, &ok);
+            if (!ok) break;
+            idle_us += t_us;
+            found_idle = 1;
+        }
+
+        uint64_t idle_j = found_idle ? (idle_us / 10000ULL) : up_j;
+        if (idle_j > up_j) idle_j = up_j;
+        uint64_t busy_j = up_j - idle_j;
+        core_user[ncpu] = busy_j;
+        core_idle[ncpu] = idle_j;
+        tot_user += busy_j;
+        tot_idle += idle_j;
+        ncpu++;
+    }
+
+    if (ncpu == 0) {
+        ncpu = 1;
+        core_user[0] = 0;
+        core_idle[0] = up_j;
+        tot_user = 0;
+        tot_idle = up_j;
+    }
+
+    char out[4096];
+    size_t opos = 0;
+    out[0] = '\0';
+    buf_append_str(out, sizeof(out), &opos, "cpu  ");
+    buf_append_u64(out, sizeof(out), &opos, tot_user);
+    buf_append_str(out, sizeof(out), &opos, " 0 0 ");
+    buf_append_u64(out, sizeof(out), &opos, tot_idle);
+    buf_append_str(out, sizeof(out), &opos, " 0 0 0 0 0 0\n");
+
+    for (int c = 0; c < ncpu; c++) {
+        buf_append_str(out, sizeof(out), &opos, "cpu");
+        buf_append_long(out, sizeof(out), &opos, (long)c);
+        buf_append_str(out, sizeof(out), &opos, " ");
+        buf_append_u64(out, sizeof(out), &opos, core_user[c]);
+        buf_append_str(out, sizeof(out), &opos, " 0 0 ");
+        buf_append_u64(out, sizeof(out), &opos, core_idle[c]);
+        buf_append_str(out, sizeof(out), &opos, " 0 0 0 0 0 0\n");
+    }
+
+    buf_append_str(out, sizeof(out), &opos, "intr 0\nctxt 0\nbtime ");
+    buf_append_u64(out, sizeof(out), &opos, btime);
+    buf_append_str(out, sizeof(out), &opos,
+                   "\nprocesses 1\nprocs_running 1\nprocs_blocked 0\nsoftirq 0 0 0 0 0 0 0 0 0 0 0\n");
+
+    return vproc_make_memfd(out, opos, open_flags);
+}
+
 static int vproc_synth_stat(const char *host_path, long open_flags) {
     int fd = (int)svc4(__NR_openat, AT_FDCWD, (long)host_path, O_RDONLY | O_CLOEXEC, 0);
     if (fd < 0) return -1;
@@ -355,8 +488,14 @@ static int vproc_synth_status(const char *host_path, long open_flags) {
 }
 
 int vproc_try_open_virtual(const char *guest_path, const char *host_path, long open_flags) {
-    if (!g_vstate || g_vstate->init_pid <= 0 || !guest_path) return -1;
+    if (!guest_path) return -1;
     if ((open_flags & (O_WRONLY | O_RDWR)) != 0) return -1;
+
+    if (k_strcmp(guest_path, "/proc/stat") == 0) {
+        return vproc_synth_proc_stat(open_flags);
+    }
+
+    if (!g_vstate || g_vstate->init_pid <= 0) return -1;
 
     if (k_strcmp(guest_path, "/proc/sys/kernel/hostname") == 0) {
         char hb[80];
