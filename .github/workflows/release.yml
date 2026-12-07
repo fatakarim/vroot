@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag for dry-run verification (e.g. v3.2.0-rc3)'
+        description: 'Release tag for dry-run verification (e.g. v3.2.0)'
         required: true
 
 permissions:

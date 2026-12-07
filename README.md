@@ -3,7 +3,7 @@
 [![CI](https://github.com/fatakarim/vroot/actions/workflows/ci.yml/badge.svg)](https://github.com/fatakarim/vroot/actions/workflows/ci.yml)
 ![Arch](https://img.shields.io/badge/arch-ARM64%20(aarch64)-blue)
 ![License](https://img.shields.io/badge/license-MPL--2.0-green)
-![Release](https://img.shields.io/badge/release-v3.2.0--rc3-blue)
+![Release](https://img.shields.io/badge/release-v3.2.0-blue)
 
 > **Run ARM64 Linux OCI containers (`debian`, `ubuntu`, `postgres`, `redis`, `nginx`, `node`, `traefik`) without root, Linux user/mount namespaces, PRoot (`ptrace`), QEMU, or external Python `pip` dependencies.**
 
@@ -14,7 +14,7 @@
   1. **Out-of-Process `--sandbox` / `--no-net` Hardening (`src/sandbox.c`)**: Best-effort defense-in-depth `SECCOMP_RET_USER_NOTIF` supervisor (62 kernel hard-denied syscalls + `clone3 -> ENOSYS`, supervisor-executed path/`connect`/`bind` with 0 `CONTINUE` FD-swap TOCTOU, abstract `AF_UNIX` & `kill(-1)` blocks, component-by-component `O_NOFOLLOW` walks, and `PR_SET_DUMPABLE=0`). Not formally audited.
   2. **ARM64 `svc #0` Binary Rewriting (`src/rewriter.c`, opt-out via `--no-rewrite`)**: Rewrites guest `svc #0` instructions at load time into PC-relative branches (`b stub_i`, preserving `RWX` merged pages) to bypass the `~13–25 µs` kernel `SECCOMP_RET_TRAP` → `SIGSYS` round-trip.
   3. **Rootless Live Checkpoint, Incremental Delta, Scale-to-Zero & LAN Migration (`Mini-CRIU v5` in `src/checkpoint.c`, `vrun warm`, `vrun wake`, `vrun checkpoint --parent`, `vrun migrate`, `vswarm`)**: Cooperative multi-thread quiesce (up to 64 threads) + `rt_sigreturn` restore of GPRs, NEON `v0..v31`, `TPIDR_EL0`, `uc_sigmask`, VMAs, FDs, pipes (`<= 64 KiB`), `TCP_LISTEN`/bound sockets, `epoll`, and `eventfd`; post-freeze page-hash deltas (`--parent`, up to 99.9% smaller on mostly-idle workloads); `vrun wake` holding proxy (`0 B` container RAM while sleeping; Python proxy ~12–20 MB RSS stays resident); and LAN migration (`vswarm` requires `X-Swarm-Token`, LAN-only without TLS, fail-fast `VA_BITS` guard).
-  4. **Opt-In Bare-Metal GPU Passthrough & Vulkan 1.1 / `DMA-BUF` Compute (`--gpu` + `src/vgpud.c`)**: Blocks `/dev/kgsl-3d0` by default (`-EACCES`), enables opt-in KGSL access under `--gpu`, and provides a standalone Vulkan 1.1 compute RPC bridge (`/run/vgpu.sock`) with host-to-GPU zero-copy `DMA-BUF` (verified on Adreno 610 + Turnip up to `4.04 GFLOP/s`; non-Adreno Mali/Xclipse/PowerVR fallback untested on hardware).
+  4. **Opt-In Bare-Metal GPU Passthrough & Vulkan 1.1 / `DMA-BUF` Compute (`--gpu` + `src/vgpud.c`)**: Blocks `/dev/kgsl-3d0` by default (`-EACCES`), enables opt-in KGSL access under `--gpu`, and provides a standalone Vulkan 1.1 compute RPC bridge (`/run/vgpu.sock`) with host-to-GPU zero-copy `DMA-BUF` (physically verified on Adreno 610 + Turnip up to `4.04 GFLOP/s` zero-copy and MediaTek Mali-G52 MC2 Vulkan 1.1 up to `1.36 GFLOP/s`; Xclipse/PowerVR fallback untested on hardware).
 
 > **Deep Technical Dive & Guides:** Read **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** for the low-level ARM64 ABI, `vma_merge()` interval subtraction, `rt_sigreturn` resurrection, `ADDFD` vs `CONTINUE` TOCTOU analysis, and OverlayFS coherence internals — or **[docs/POCKET_SERVER.md](docs/POCKET_SERVER.md)** to turn an ARM64 Android phone/SBC into a personal pocket OCI server with Compose, warm-boot scale-to-zero, and LAN live migration.
 
@@ -27,11 +27,11 @@
 
 ## Quickstart (ARM64 Android Termux or Linux)
 
-### Option A: Prebuilt Release (`v3.2.0-rc3`, Verified with `SHA256SUMS`)
+### Option A: Prebuilt Release (`v3.2.0`, Verified with `SHA256SUMS`)
 
 **Android / Termux ARM64 (`.deb`, Bionic NDK API 26, 16 KiB ELF aligned; Fast Mode targets Android 8.0+, `--sandbox` requires kernel `>= 5.9`):**
 ```bash
-TAG="v3.2.0-rc3"
+TAG="v3.2.0"
 BASE="https://github.com/fatakarim/vroot/releases/download/${TAG}"
 curl -fsSLO "${BASE}/vroot-${TAG}-termux-aarch64.deb"
 curl -fsSLO "${BASE}/SHA256SUMS"
@@ -42,7 +42,7 @@ vrun --version && vrun doctor
 
 **Linux ARM64 (`.tar.gz`, `-static-pie` musl `vroot` + 64 KiB ELF aligned — zero glibc dependency for `vroot`; `vgpud` remains dynamic for `dlopen("libvulkan.so")`):**
 ```bash
-TAG="v3.2.0-rc3"
+TAG="v3.2.0"
 BASE="https://github.com/fatakarim/vroot/releases/download/${TAG}"
 curl -fsSLO "${BASE}/vroot-${TAG}-linux-aarch64.tar.gz"
 curl -fsSLO "${BASE}/SHA256SUMS"
@@ -61,7 +61,7 @@ vrun exec web ps -o pid,ppid,comm                                      # Virtual
 vrun bench --markdown                                                  # Reproduce Native vs vroot benchmark locally
 ```
 
-### Advanced Workflows (`v3.2.0-rc3`)
+### Advanced Workflows (`v3.2.0`)
 
 ```bash
 # Zero-SIGSYS binary rewriting (omit --no-rewrite)
@@ -130,19 +130,20 @@ To avoid overstating coverage, this table explicitly separates **environments ph
 | Platform / Kernel | Fast Mode | `--sandbox` | Verification Status | Notes |
 |---|---|---|---|---|
 | **Android 16 (`CPH2631`)**, Linux `5.15.197`, 4 KiB page, Snapdragon + Adreno 610 (Termux) | Verified | Verified (`addfd_send=1`) | **Physically verified** (`11/11` + 26 Red-Team vectors + 50k cBPF fuzz + Turnip DMA-BUF) | Primary hardware testbed (`newfstatat`: `7.79 µs` pinned, `1.13×` native) |
-| **Android 14 (`2409BRN2CY`)**, Linux `5.10.209`, 4 KiB page, MediaTek + Mali-G52 MC2 (Termux) | Verified | Verified (`addfd_send=0`, 2-step `ADDFD`) | **Physically verified** (`vrun doctor` `25.9 ms`, 5,000× `stat` Fast/`--no-rewrite`/`--sandbox`, `apk add jq`, Mini-CRIU v5 delta `99.9%` + `--sandbox` restore) | Proves NDK API 26, non-Snapdragon MediaTek, and kernel `5.9–5.13` 2-step `ADDFD` on real hardware |
+| **Android 14 (`2409BRN2CY`)**, Linux `5.10.209`, 4 KiB page, MediaTek + Mali-G52 MC2 (Termux) | Verified | Verified (`addfd_send=0`, 2-step `ADDFD`) | **Physically verified** (`vrun doctor` `10 OK` incl. Mali ready & `25.9–29.9 ms`, 5,000× `stat` Fast/`--no-rewrite`/`--sandbox`, `apk add jq`, `/dev/shm`, Mini-CRIU v5 delta `99.9%` + `--sandbox` restore) | Proves NDK API 26, non-Snapdragon MediaTek, and kernel `5.9–5.13` 2-step `ADDFD` on real hardware |
+| **Android 13 (`21121119SG` / Redmi 10 2022)**, Linux `4.14.186`, 4 KiB page, MediaTek Helio G88 + Mali-G52 MC2 (Termux) | Verified | **Unsupported** (fail-fast exit `125`) | **Physically verified** (`vrun doctor` `24.2 ms`, `apk`, `curl HTTP/2`, `commit`, `snapshot`, `clone`, `build`, Mini-CRIU v5 `77.6 ms` freeze / `96.0 ms` restore, `warm`, `daemon`, clean `SBX_RC=125`, and **`vgpud` Mali-G52 Vulkan 1.1 `ok=1` (`1.36 GFLOP/s`)**) | Proves real Android kernel `< 5.0` (`4.14.186`) Fast Mode + Mini-CRIU v5 and hardware ARM Mali Vulkan 1.1 compute |
 | **Ubuntu 24.04 ARM64**, **Debian 12 (`debian:12-slim`)**, & **Alpine 3.21 (musl)**, 4 KiB page (GitHub Actions `ubuntu-24.04-arm`) | Verified | Verified | **Verified in CI** (`10/11` + 26 Red-Team vectors + live `-static-pie` `--sandbox` smoke tests in Ubuntu 24.04, Debian 12 & Alpine 3.21) | `newfstatat`: `962 ns` (`1.24×` native); Mini-CRIU freeze `22.2 ms`; GPU step skipped |
-| **ARM64 Linux 16 KiB & 64 KiB Kernels** (`Debian 13 6.12.118 arm64-16k`, `Ubuntu 6.8.0 generic-64k`) via headless `qemu-system-aarch64` | Verified | Verified (`addfd_send=1`) | **Verified in QEMU CI** (run `47031043245`: Fast Mode, `--no-rewrite`, `--sandbox`, CoW, `vmeta v2`, `vproc` + 4K-aligned `test4k` ELF in all 3 modes) | Live-verified `page_size=16384` & `65536`, 4K-on-16K/64K `PT_LOAD` merging, overlapping `AT_PHDR`/`RELRO` sanitization, and `64 KiB` rewriter islands (`-static-pie` musl `vroot`, 0 glibc) |
+| **ARM64 Linux 16 KiB & 64 KiB Kernels** (`Debian 13 6.12.118 arm64-16k`, `Ubuntu 6.8.0 generic-64k`) via headless `qemu-system-aarch64` | Verified | Verified (`addfd_send=1`) | **Verified in QEMU CI** (run `47798620356`: Fast Mode, `--no-rewrite`, `--sandbox`, CoW, `vmeta v2`, `vproc` + 4K-aligned `test4k` ELF in all 3 modes) | Live-verified `page_size=16384` & `65536`, 4K-on-16K/64K `PT_LOAD` merging, overlapping `AT_PHDR`/`RELRO` sanitization, and `64 KiB` rewriter islands (`-static-pie` musl `vroot`, 0 glibc) |
 | **Android 15/16 (16 KiB page devices)** | Targeted (16K Linux verified) | Targeted (16K Linux verified) | **ABI-gated in CI + 16K Linux kernel verified in QEMU; physical Android 16K hardware pending** | Both `vroot` & `vgpud` verified `PT_LOAD p_align >= 0x4000`; dynamic `g_page_size`, 4K-on-16K overlap merging & `AT_PHDR`/`RELRO` fix verified on real 16K Linux kernel |
 | **Android 11–13 (kernel `5.9–5.14+`, 4 KiB)** | Targeted | Verified on `5.10.209` | **Kernel `5.10` verified; other OEMs pending reports** | Built with NDK API 26 (`llvm-nm -u` verified zero strong post-API-26 Bionic imports); 2-step `ADDFD` verified on `5.10.209` |
-| **ARM64 Linux `< 5.9` Legacy Kernels** (`Ubuntu 20.04 5.4.0-216-generic`, `Debian 10 4.19.0-27-arm64`) via headless `qemu-system-aarch64` | Verified | **Unsupported** (fail-fast exit `125`) | **Verified in QEMU CI** (run `47056108515`: Fast Mode, `--no-rewrite`, CoW, `vmeta v2`, `vproc`, `test4k` + clean `--sandbox` fail-fast) | `5.4` (`user_notif=1 addfd=0 pidfd_getfd=0`) & `4.19` (`user_notif=0 pidfd=0`) both run Fast Mode cleanly and fail fast on `--sandbox` with Linux 5.9+ diagnostic |
-| **Android 8–10 (kernel `4.4–5.8`)** | Targeted (Linux `4.19`/`5.4` verified) | **Unsupported** | **ABI-gated in CI + `4.19`/`5.4` Linux verified in QEMU; physical Android 8–10 hardware pending** | Built with NDK API 26 (`llvm-nm -u` clean); `vproc.c` falls back to `open()+unlink()` if Android 8–9 OEM blocks `memfd_create` |
-| **Non-Adreno Android GPUs (Mali / Xclipse / PowerVR)** | N/A | N/A | **In progress (hw loader skip-`llvmpipe` fix landed)** | `vgpud` prefers HW GPU (`INTEGRATED`/`DISCRETE`) over `llvmpipe`, targeting `/system/lib64/libvulkan.so` Vulkan 1.1 with dynamic DMA-BUF probing |
+| **ARM64 Linux `< 5.9` Legacy Kernels** (`Ubuntu 20.04 5.4.0-216-generic`, `Debian 10 4.19.0-27-arm64`) via headless `qemu-system-aarch64` | Verified | **Unsupported** (fail-fast exit `125`) | **Verified in QEMU CI** (run `47798620356`: Fast Mode, `--no-rewrite`, CoW, `vmeta v2`, `vproc`, `test4k` + clean `--sandbox` fail-fast) | `5.4` (`user_notif=1 addfd=0 pidfd_getfd=0`) & `4.19` (`user_notif=0 pidfd=0`) both run Fast Mode cleanly and fail fast on `--sandbox` with Linux 5.9+ diagnostic |
+| **Android 8–10 (kernel `4.4–5.8`)** | Verified on Android `4.14.186` & QEMU `4.19`/`5.4` | **Unsupported** | **Kernel `4.14.186` verified on Android 13; physical Android 8–10 OEMs pending** | Built with NDK API 26 (`llvm-nm -u` clean); `vproc.c` falls back to `open()+unlink()` if Android 8–9 OEM blocks `memfd_create` |
+| **Non-Adreno Android GPUs (Mali / Xclipse / PowerVR)** | N/A | N/A | **Mali-G52 MC2 physically verified (`1.36 GFLOP/s`); Xclipse/PowerVR untested** | `vgpud` 2-pass HW GPU probe skips Termux `llvmpipe` and loads `/system/lib64/libvulkan.so` Vulkan 1.1 (`SAXPY_1M` & `SGEMM_512` `ok=1` on Mali-G52) |
 
 **Verified Real-World Distros & Workloads (on unrooted Android 16 ARM64):**
 - **Debian 13 (`debian:stable-slim`)**: `apt-get update && apt-get install -y --no-install-recommends jq file` (6 `.deb` packages, `dpkg`, `libc-bin` / `ldconfig` triggers, `vmeta v2` `chown 1000:1000` + `chmod 4755`) — **RC=0 in BOTH Fast Mode and `--sandbox`**!
 - **3-Tier Compose Stack (`docker-compose.yml`)**: `postgres:16-alpine` (`PostgreSQL 16.16` `initdb` + `Up (healthy)` + live SQL query), `redis:alpine` (`Up (healthy)` + `PONG`), `nginx:alpine` (`Up`).
-- **Additional Verified Runtimes**: `ubuntu:24.04` (`Ubuntu 24.04.5 LTS`), `node:alpine` (`Node.js v26.13.1 arm64`), `python:3-alpine`, `traefik:v3.2` (Go multi-thread runtime in Fast Mode + `--sandbox`).
+- **Additional Verified Runtimes**: `ubuntu:24.04` (`Ubuntu 24.04.5 LTS`), `node:alpine` (`Node.js v26.13.1 arm64`), `python:3-alpine` & Alpine `v3.24` `python3.14.10` (Fast Mode + `--sandbox`), `golang:alpine` (`go build`), `traefik:v3.2` (Go multi-thread runtime in Fast Mode + `--sandbox`), and real Termux:X11 GUI (`DISPLAY=:0`, `xclock`/`xeyes`/`xterm` in Fast Mode + `--sandbox`).
 
 Help expand the verified rows! Run `vroot --version`, `vroot --probe-kernel`, `vrun doctor`, and `vrun bench --markdown` on your ARM64 phone, SBC, or Linux server and open a [Device Compatibility Report](.github/ISSUE_TEMPLATE/device-report.yml).
 

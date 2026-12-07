@@ -2,7 +2,7 @@
 
 All notable changes to `vroot` / `vrun` are documented in this file.
 
-## [Unreleased]
+## [3.2.0] - 2026-12-07 (Stable Release — Hardened, Multi-Kernel & Multi-Device Verified)
 ### Performance
 - **Hot-Path Optimizations (`docs/HOTPATH_WORKLOAD_EXPERIMENTS.md`)**:
   - **Pure-ARM64 Leaf Fast-Path (`src/trampoline.S`, `src/rewriter.c`, `src/vroot.h`)**: Added `RW_CLASS_LEAF` (`getpid`, `getuid`, `geteuid`, `getgid`, `getegid`, `brk`, `setgroups`, `capset`, `mount`, `umount2`, `chroot`) directly inside `vroot_rewriter_bridge` with zero 64 KB stack pivot, zero atomic slot scan, and zero C stack frame (automatically promoted to `RW_CLASS_FAST` if a guest installs `seccomp()`; cuts `getpid` bridge ratio from `1.80×` to `1.28–1.35×` Native).
@@ -30,8 +30,9 @@ All notable changes to `vroot` / `vrun` are documented in this file.
 - **`vrun doctor` Mali GPU Detection (`vrun.py`)**: Detects `/dev/mali0` and `/system/lib64/libvulkan.so` in addition to `/dev/kgsl-3d0` so Mali devices report `[OK]` for Vulkan 1.1 fallback instead of a false `/dev/kgsl-3d0` warning.
 
 ### Verified
-- **Real 16 KiB, 64 KiB & Legacy `< 5.9` ARM64 Linux Kernels (`.github/workflows/kernel-pagesize-matrix.yml`, runs `47031043245` & `47056108515`)**: Live-booted official Debian 13 `6.12.118+deb13-arm64-16k` (`"page_size":16384`), Ubuntu `6.8.0-151-generic-64k` (`"page_size":65536`), Ubuntu `5.4.0-216-generic` (`user_notif=1, addfd=0`), and Debian 10 `4.19.0-27-arm64` (`user_notif=0, pidfd=0`) in headless `qemu-system-aarch64` on `ubuntu-24.04-arm`, passing Fast Mode, `--no-rewrite`, OverlayFS CoW, `vmeta v2`, `vproc`, and `test4k` on all 4 kernels — plus `--sandbox` on 16K/64K and clean `rc=125` fail-fast on `5.4`/`4.19` (`README.md`).
-- **Second Physical Hardware Device (`2409BRN2CY`, Android 14, Linux `5.10.209`, MediaTek + Mali-G52 MC2, 4 KiB)**: Verified NDK API 26 `.deb`, Fast Mode, `--no-rewrite`, `--sandbox` 2-step `ADDFD` (`addfd_send=0`), `apk add --no-cache jq`, and Mini-CRIU v5 incremental delta (`99.9%` saved) + `--sandbox` restore (`README.md`).
+- **Real 16 KiB, 64 KiB & Legacy `< 5.9` ARM64 Linux Kernels (`.github/workflows/kernel-pagesize-matrix.yml`, run `47798620356`)**: Live-booted official Debian 13 `6.12.118+deb13-arm64-16k` (`"page_size":16384`), Ubuntu `6.8.0-151-generic-64k` (`"page_size":65536`), Ubuntu `5.4.0-216-generic` (`user_notif=1, addfd=0`), and Debian 10 `4.19.0-27-arm64` (`user_notif=0, pidfd=0`) in headless `qemu-system-aarch64` on `ubuntu-24.04-arm`, passing Fast Mode, `--no-rewrite`, OverlayFS CoW, `vmeta v2`, `vproc`, and `test4k` on all 4 kernels — plus `--sandbox` on 16K/64K and clean `rc=125` fail-fast on `5.4`/`4.19` (`README.md`).
+- **Physical Hardware #2 (`2409BRN2CY`, Android 14, Linux `5.10.209`, MediaTek + Mali-G52 MC2, 4 KiB)**: Verified NDK API 26 `.deb`, `vrun doctor` (`10 OK` incl. Mali Vulkan ready), Fast Mode, `--no-rewrite`, `--sandbox` 2-step `ADDFD` (`addfd_send=0`), `apk add --no-cache jq`, `/dev/shm`, and Mini-CRIU v5 incremental delta (`99.9%` saved) + `--sandbox` restore (`README.md`).
+- **Physical Hardware #3 (`21121119SG` / Redmi 10 2022, Android 13, Linux `4.14.186`, MediaTek Helio G88 + Mali-G52 MC2, 4 KiB)**: Verified real Android `< 5.0` kernel Fast Mode (`vrun doctor` `24.2 ms`), `apk`, `curl HTTP/2`, `commit`, `snapshot`, `clone`, `Dockerfile build`, Mini-CRIU v5 (`77.6 ms` freeze / `96.0 ms` restore), `warm`, `daemon`, clean `--sandbox` fail-fast (`rc=125`), and hardware Mali-G52 Vulkan 1.1 compute (`SAXPY_1M rc=0 ok=1`, `SGEMM_512 rc=0 ok=1`, `1.36 GFLOP/s`) (`README.md`).
 
 ## [3.2.0-rc3] - 2026-12-02 (Release Candidate — Security Hardening & Multi-Distro Verified)
 ### Security & Hardening
