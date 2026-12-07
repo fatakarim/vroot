@@ -21,7 +21,19 @@
 > **Security Boundary (Read [SECURITY.md](SECURITY.md) First):**
 > - **Default Fast Mode (`vrun run`)**: In-process virtualizer for **trusted developer workloads only** — **NOT** a security sandbox.
 > - **Hardened Mode (`vrun run --sandbox` / `--no-net`)**: **Best-effort defense-in-depth hardening** using an out-of-process `SECCOMP_RET_USER_NOTIF` supervisor. **Not formally audited, not guaranteed immune to escape** (see [SECURITY.md](SECURITY.md) for the exact breakdown of hard-denied vs supervisor-executed syscalls).
-> - **GPU Warning (`--gpu`)**: Combining `--gpu` with `--sandbox` exposes `/dev/kgsl-3d0` kernel GPU driver IOCTLs directly to guest code and **significantly weakens `--sandbox` isolation**.
+> - **GPU Warning (`--gpu`)**: Combining `--gpu` with `--sandbox` exposes `/dev/kgsl-3d0` kernel GPU driver IOCTLs directly to guest code (on Adreno hosts) alongside the `/run/vgpu.sock` host Vulkan RPC bridge and **significantly weakens `--sandbox` isolation**.
+
+---
+
+## At a Glance: `vroot` vs PRoot vs Docker
+
+| Capability | **`vroot` (v3.2.0)** | **PRoot / `proot-distro`** | **Docker / `runc`** |
+|---|---|---|---|
+| **Works on non-root Android (Termux)** | **Yes** (no root, no namespaces) | **Yes** | No (requires root & kernel namespaces) |
+| **Syscall interception** | In-process `SECCOMP_RET_TRAP` + ARM64 `svc #0` binary rewriting | Out-of-process `ptrace` (2 context switches/syscall) | Native kernel namespaces |
+| **OCI images, OverlayFS CoW & Compose** | **Built-in** (`vrun pull`/`run`/`build`/`compose`/`daemon`) | Rootfs tarballs only | **Built-in** |
+| **Optional confinement (`--sandbox`)** | **Yes** (out-of-process `SECCOMP_RET_USER_NOTIF`, Linux `5.9+`, best-effort) | No | Kernel namespaces + cgroups + seccomp |
+| **Live checkpoint / Scale-to-Zero / GPU** | **Experimental** (`Mini-CRIU v5`, `vrun wake`, `vgpud` Adreno/Mali Vulkan) | No | CRIU (root only) / NVIDIA Container Toolkit |
 
 ---
 
@@ -38,6 +50,11 @@ curl -fsSLO "${BASE}/SHA256SUMS"
 grep "vroot-${TAG}-termux-aarch64.deb" SHA256SUMS | sha256sum -c -
 pkg install -y python && dpkg -i "vroot-${TAG}-termux-aarch64.deb"
 vrun --version && vrun doctor
+
+# Run your first OCI container in 10 seconds:
+vrun run --name hello alpine:latest /bin/sh -c 'echo "Hello from vroot! uid=$(id -u) pid=$$ arch=$(uname -m)"'
+# Or start a background Nginx server (add --sandbox on Linux 5.9+):
+vrun run -d --name web -p 8080:80 nginx:alpine && curl -sI http://127.0.0.1:8080/ | head -n 1
 ```
 
 **Linux ARM64 (`.tar.gz`, `-static-pie` musl `vroot` + 64 KiB ELF aligned — zero glibc dependency for `vroot`; `vgpud` remains dynamic for `dlopen("libvulkan.so")`):**
@@ -49,6 +66,7 @@ curl -fsSLO "${BASE}/SHA256SUMS"
 grep "vroot-${TAG}-linux-aarch64.tar.gz" SHA256SUMS | sha256sum -c -
 tar -xzf "vroot-${TAG}-linux-aarch64.tar.gz" && cd "vroot-${TAG}"
 ./vroot --version && python3 vrun.py doctor
+python3 vrun.py run --sandbox --name hello alpine:latest /bin/sh -c 'echo "Hello from vroot! uid=$(id -u) pid=$$"'
 ```
 
 ### Option B: Build from Source (`clang` + `make` + `python3`)
@@ -154,7 +172,8 @@ Help expand the verified rows! Run `vroot --version`, `vroot --probe-kernel`, `v
 Run `taskset -c 4-7 vrun bench --markdown` or `python3 test_vroot.py` to reproduce on your own device.
 
 **Android Testbed:** `CPH2631` (Android 16, Snapdragon `bengal` + Adreno 610, `cpu0-3@1.90GHz` + `cpu4-7@2.40GHz`, Kernel `5.15.197`, 7.4 GiB RAM).  
-**Methodology:** Same-session **5 runs** executing an identical freestanding static ARM64 ELF (`50k` iterations for `getuid`/`getpid`, `5k` iterations for `newfstatat`/`pipe` against `/etc/hostname`) across Native Termux, `vroot v3.0` (Rewritten + OverlayFS), `vroot --no-rewrite` (`SIGSYS` + OverlayFS), and Termux `proot 5.1.107.102` (`proot -0`), tested both **pinned to big cores (`taskset -c 4-7`)** and **unpinned**. Values show **median `[min–max]`**.
+**Methodology:** Same-session **5 runs** executing an identical freestanding static ARM64 ELF (`50k` iterations for `getuid`/`getpid`, `5k` iterations for `newfstatat`/`pipe` against `/etc/hostname`) across Native Termux, `vroot v3.0` (Rewritten + OverlayFS), `vroot --no-rewrite` (`SIGSYS` + OverlayFS), and Termux `proot 5.1.107.102` (`proot -0`), tested both **pinned to big cores (`taskset -c 4-7`)** and **unpinned**. Values show **median `[min–max]`**.  
+*(5-run PRoot comparison baseline measured on `v3.0`; `v3.2.0` adds `E1–E4` hot-path improvements including pure-ARM64 `RW_CLASS_LEAF`, zero-NEON C bridge, and 512-slot coherent Direct-Mode path caching — see [docs/HOTPATH_WORKLOAD_EXPERIMENTS.md](docs/HOTPATH_WORKLOAD_EXPERIMENTS.md) for `v3.2.0` deltas.)*
 
 ### Pinned Big Cores (`taskset -c 4-7` @ 2.40 GHz — 5 Runs)
 
@@ -182,6 +201,7 @@ Cross-process `ptrace` context switches bounce both tracer and tracee across big
 - **`v1.2–v1.4` (`~62–91 µs`)**: `SIGSYS` trap (`~13–20 µs`) + per-component `lstat()`/`readlinkat()` + `.wh.*` whiteout checks (~8–14 host syscalls per `stat`).
 - **`v2.0` (`~15–20 µs`)**: Added `MAP_SHARED` `<upper>/.wh..wh..shm` generation counter + 64-slot path cache, collapsing repeated lookups to `SIGSYS` + `1` host `stat`.
 - **`v3.0` (`~6–8 µs` pinned on Android, `962 ns` on Ubuntu 24.04 ARM CI)**: Added ARM64 `svc #0` binary rewriting, removing the `SIGSYS` signal round-trip and leaving `~0.2–0.9 µs` userspace dispatch + `1` real host `newfstatat`.
+- **`v3.2.0` (`docs/HOTPATH_WORKLOAD_EXPERIMENTS.md`)**: Added pure-ARM64 leaf fast-path (`RW_CLASS_LEAF`), zero-NEON C bridge (`-mgeneral-regs-only -fno-builtin`, `544 B -> 160 B` pivot frame), coherent Direct-Mode `512`-slot path cache (`5.14×` faster Direct-Mode Python `20k stat`), and `SHF_EXECINSTR`-bounded ELF rewriting.
 
 ---
 
@@ -217,21 +237,21 @@ vrun daemon & && vrun compose -f docker-compose.yml up -d
 vrun strace nginx:alpine /bin/sh -c 'cat /etc/hosts >/dev/null'
 vrun doctor && vrun bench --markdown
 
-# Advanced v3.2 features (Mini-CRIU v5, incremental deltas, vrun wake Scale-to-Zero, live migration & Adreno --gpu)
+# Advanced v3.2 features (Mini-CRIU v5, incremental deltas, vrun wake Scale-to-Zero, live migration & Adreno/Mali --gpu)
 vrun checkpoint web web-ckpt-1 [--leave-running] [--parent base-ckpt] [--export web.vckpt.tar.gz]
 vrun checkpoints
 vrun restore web-ckpt-1 --name web-clone -d [--from-bundle web.vckpt.tar.gz]
 vrun wake web-ckpt-1 --port 8080 --backend-port 18081 --idle 30 --sandbox [--save-on-idle]
 vrun warm --as web-warm --ready-log READY nginx:alpine /bin/sh -c 'echo READY; sleep 300'
 vrun migrate web http://<peer>:2378 --token <tok> --sandbox
-vrun run --gpu --name gpu-job python:3-alpine /bin/sh -c 'ls -l /dev/kgsl-3d0 /run/vgpu.sock'
+vrun run --gpu --name gpu-job python:3-alpine /bin/sh -c 'ls -l /run/vgpu.sock /dev/kgsl-3d0 2>/dev/null || true'
 ```
 
 ---
 
 ## Known Limitations
 
-- **Limited Hardware Matrix**: Physically verified only on Android 16 (`CPH2631`, Snapdragon `bengal` + Adreno 610, Linux `5.15.197`, 4 KiB page, Termux) and continuously in CI on `ubuntu-24.04-arm` (4 KiB page). Broader targets — Android 8–14 (NDK API 26), Android 15/16 16 KiB page devices, Linux 16 KiB/64 KiB kernels, Linux 5.9–5.13 2-step `ADDFD`, and non-Adreno GPUs (Mali/Xclipse/PowerVR) — are ABI-gated in CI but await real hardware reports. Kernels `< 5.9` support Fast Mode only (`--sandbox` requires `SECCOMP_FILTER_FLAG_NEW_LISTENER` + `ADDFD`).
+- **Hardware Matrix Coverage**: Physically verified across **3 Android ARM64 devices** — Android 16 (`CPH2631`, Snapdragon + Adreno 610, Linux `5.15.197`, `addfd_send=1`), Android 14 (`2409BRN2CY`, MediaTek + Mali-G52 MC2, Linux `5.10.209`, 2-step `ADDFD`), and Android 13 (`21121119SG` / Redmi 10 2022, MediaTek Helio G88 + Mali-G52 MC2, Linux `4.14.186`, Fast Mode + Mini-CRIU v5 + Mali Vulkan 1.1 `1.36 GFLOP/s` + clean `--sandbox` fail-fast `rc=125`) — plus continuously in CI on `ubuntu-24.04-arm` (`Ubuntu 24.04` / `Debian 12` / `Alpine 3.21`) and live QEMU ARM64 kernels (`16 KiB` `6.12`, `64 KiB` `6.8`, `5.4`, `4.19`). Remaining targets **still awaiting physical hardware reports**: physical Android 15/16 **16 KiB page-size phones**, physical Android 8–10 OEM devices, and **Xclipse / PowerVR** GPUs. Kernels `< 5.9` support Fast Mode only (`--sandbox` requires `SECCOMP_FILTER_FLAG_NEW_LISTENER` + `ADDFD` + `pidfd_getfd`).
 - **Linux Tarball Dynamic `vgpud`**: In `vroot-*-linux-aarch64.tar.gz`, `vroot` itself is `-static-pie` musl with zero glibc dependency, while optional `vgpud` remains dynamically linked so it can `dlopen("libvulkan.so")`.
 - **`vrun wake` Proxy Footprint**: While sleeping, the **container** consumes `0 B` RAM (process exited), but the host-side Python `vrun wake` holding proxy remains resident (typically ~12–20 MB RSS) to hold the listening socket.
 - **Experimental Binary Rewriting (`src/rewriter.c`)**:
