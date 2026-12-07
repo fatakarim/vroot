@@ -2306,7 +2306,7 @@ void _start(void) {
             print("  PASS: /dev/kgsl-3d0 blocked by default, authorized under --gpu --sandbox!")
             print(f"  PASS: Adreno Vulkan 1.3 Compute verified ({sg_line})!")
 
-            # Verify v4.0 M1 Compute-Only Vulkan ICD (zero-libc libvulkan_vroot.so + vgpud RPC v2)
+            # Verify v4.0 M1 + M2a Compute-Only Vulkan ICD (zero-libc libvulkan_vroot.so + vgpud RPC v2)
             # inside --sandbox WITHOUT --gpu (/dev/kgsl-3d0 stays 100% DENIED -EACCES!)
             icd_so = BASE_DIR / "libvulkan_vroot.so"
             if icd_so.exists():
@@ -2344,8 +2344,11 @@ int main(void) {
     if (*(uintptr_t *)inst != VGPU_ICD_LOADER_MAGIC) return 6;
     int32_t (*epd)(void *, uint32_t *, void **) = gipa(inst, "vkEnumeratePhysicalDevices");
     void (*gp2)(void *, void *) = gipa(inst, "vkGetPhysicalDeviceProperties2");
+    void (*gpm)(void *, void *) = gipa(inst, "vkGetPhysicalDeviceMemoryProperties");
     void (*gqf)(void *, uint32_t *, void *) = gipa(inst, "vkGetPhysicalDeviceQueueFamilyProperties");
     int32_t (*ede)(void *, const char *, uint32_t *, void *) = gipa(inst, "vkEnumerateDeviceExtensionProperties");
+    int32_t (*cd)(void *, const void *, const void *, void **) = gipa(inst, "vkCreateDevice");
+    void *(*gdpa)(void *, const char *) = gipa(inst, "vkGetDeviceProcAddr");
     void (*di)(void *, const void *) = gipa(inst, "vkDestroyInstance");
     uint32_t cnt = 1; void *pd = NULL;
     if (epd(inst, &cnt, &pd) != 0 || cnt != 1 || !pd || *(uintptr_t *)pd != VGPU_ICD_LOADER_MAGIC) return 7;
@@ -2361,13 +2364,68 @@ int main(void) {
     for (uint32_t i = 0; i < ecnt; i++) {
         if (strstr(exts[i].name, "swapchain") || strstr(exts[i].name, "surface")) return 9;
     }
-    printf("M1_SANDBOX_ICD_OK gpu='%s' drv='%s' qf0=0x%x exts=%u\n", (const char *)(p2.raw + 20), drvp.name, qs[0].flags, ecnt);
+    // M2a: Device -> Queue -> Buffer -> MemReq -> AllocateMemory (SCM_RIGHTS memfd) -> 0xDEADBEEF VRAM round-trip!
+    float prio = 1.0f;
+    struct { uint32_t sType; void *pNext; uint32_t flags; uint32_t qfi; uint32_t qc; float *p; } dqci = { 2, 0, 0, 0, 1, &prio };
+    struct { uint32_t sType; void *pNext; uint32_t flags; uint32_t qcc; void *qci; uint32_t lc; void *ll; uint32_t ec; void *ee; void *ft; } dci = { 3, 0, 0, 1, &dqci, 0, 0, 0, 0, 0 };
+    void *dev = NULL;
+    if (!cd || !gdpa || cd(pd, &dci, NULL, &dev) != 0 || !dev || *(uintptr_t *)dev != VGPU_ICD_LOADER_MAGIC) return 10;
+    void (*gdq)(void *, uint32_t, uint32_t, void **) = gdpa(dev, "vkGetDeviceQueue");
+    int32_t (*cb)(void *, const void *, const void *, uint64_t *) = gdpa(dev, "vkCreateBuffer");
+    void (*db)(void *, uint64_t, const void *) = gdpa(dev, "vkDestroyBuffer");
+    void (*gbmr)(void *, uint64_t, void *) = gdpa(dev, "vkGetBufferMemoryRequirements");
+    int32_t (*am)(void *, const void *, const void *, uint64_t *) = gdpa(dev, "vkAllocateMemory");
+    void (*fm)(void *, uint64_t, const void *) = gdpa(dev, "vkFreeMemory");
+    int32_t (*bbm)(void *, uint64_t, uint64_t, uint64_t) = gdpa(dev, "vkBindBufferMemory");
+    int32_t (*mm)(void *, uint64_t, uint64_t, uint64_t, uint32_t, void **) = gdpa(dev, "vkMapMemory");
+    void (*um)(void *, uint64_t) = gdpa(dev, "vkUnmapMemory");
+    int32_t (*fmmr)(void *, uint32_t, const void *) = gdpa(dev, "vkFlushMappedMemoryRanges");
+    int32_t (*immr)(void *, uint32_t, const void *) = gdpa(dev, "vkInvalidateMappedMemoryRanges");
+    int32_t (*dwi)(void *) = gdpa(dev, "vkDeviceWaitIdle");
+    int32_t (*qwi)(void *) = gdpa(dev, "vkQueueWaitIdle");
+    void (*dd)(void *, const void *) = gdpa(dev, "vkDestroyDevice");
+    void *q = NULL;
+    gdq(dev, 0, 0, &q);
+    if (!q || *(uintptr_t *)q != VGPU_ICD_LOADER_MAGIC) return 11;
+    struct { uint32_t sType; void *pNext; uint32_t flags; uint64_t size; uint32_t usage; uint32_t sharing; uint32_t qfc; void *qfi; } bci = { 12, 0, 0, 4096, 0x20, 0, 0, 0 };
+    uint64_t buf = 0;
+    if (cb(dev, &bci, NULL, &buf) != 0 || !buf) return 12;
+    struct { uint64_t size; uint64_t align; uint32_t bits; uint32_t pad; } mr = { 0, 0, 0, 0 };
+    gbmr(dev, buf, &mr);
+    struct { uint32_t mtc; struct { uint32_t flags; uint32_t heap; } mt[32]; uint32_t mhc; struct { uint64_t sz; uint32_t fl; uint32_t pad; } mh[16]; } mp;
+    memset(&mp, 0, sizeof(mp));
+    gpm(pd, &mp);
+    uint32_t midx = 0xFFFFFFFFU;
+    for (uint32_t i = 0; i < mp.mtc; i++) {
+        if ((mr.bits & (1U << i)) && ((mp.mt[i].flags & 0x2U) == 0x2U)) { midx = i; break; }
+    }
+    if (midx == 0xFFFFFFFFU) return 13;
+    struct { uint32_t sType; void *pNext; uint64_t sz; uint32_t idx; uint32_t pad; } mai = { 5, 0, mr.size, midx, 0 };
+    uint64_t mem = 0;
+    if (am(dev, &mai, NULL, &mem) != 0 || !mem) return 14;
+    if (bbm(dev, buf, mem, 0) != 0) return 15;
+    void *ptr = NULL;
+    if (mm(dev, mem, 0, mr.size, 0, &ptr) != 0 || !ptr) return 16;
+    volatile uint32_t *w = (volatile uint32_t *)ptr;
+    w[0] = 0xDEADBEEFU; w[1] = 0xCAFEBABEU;
+    struct { uint32_t sType; void *pNext; uint64_t mem; uint64_t off; uint64_t sz; } rng = { 6, 0, mem, 0, UINT64_MAX };
+    if (fmmr(dev, 1, &rng) != 0) return 17;
+    w[0] = 0; w[1] = 0;
+    if (immr(dev, 1, &rng) != 0) return 18;
+    if (w[0] != 0xDEADBEEFU || w[1] != 0xCAFEBABEU) return 19;
+    uint32_t readback = w[0];
+    um(dev, mem);
+    if (qwi(q) != 0 || dwi(dev) != 0) return 20;
+    db(dev, buf, NULL);
+    fm(dev, mem, NULL);
+    dd(dev, NULL);
+    printf("M1_M2A_SANDBOX_ICD_OK gpu='%s' drv='%s' qf0=0x%x exts=%u deadbeef=0x%X\n",
+           (const char *)(p2.raw + 20), drvp.name, qs[0].flags, ecnt, readback);
     di(inst, NULL);
     return 0;
 }
 ''')
                     m1_bin = icd_dir / "m1_probe"
-                    run_cmd(["clang", "-O2", f"-I{BASE_DIR / 'src'}", str(m1_c), "-ldl", "-o", str(m1_bin)])
                     # 1. Host dlopen() test directly against zero-libc libvulkan_vroot.so + vgpud RPC v2
                     m1_c_host = m1_c.read_text().replace("/run/vgpu-icd/libvulkan_vroot.so", str(icd_dir / "libvulkan_vroot.so"))
                     m1_c.write_text(m1_c_host)
@@ -2377,7 +2435,7 @@ int main(void) {
                         env=dict(os.environ, VROOT_VGPU_SOCK=str(icd_sock)),
                         capture_output=True, text=True, timeout=15,
                     )
-                    assert m1_r.returncode == 0 and "M1_SANDBOX_ICD_OK" in m1_r.stdout, m1_r.stdout + m1_r.stderr
+                    assert m1_r.returncode == 0 and "M1_M2A_SANDBOX_ICD_OK" in m1_r.stdout, m1_r.stdout + m1_r.stderr
                     # 2. In-sandbox (NO --gpu! /dev/kgsl-3d0 100% blocked!) freestanding RPC v2 HELLO+PROPS probe
                     sbx_m1_c = tmp / "sbx_m1_rpc.c"
                     sbx_m1_c.write_text(r'''
@@ -2419,7 +2477,7 @@ void _start(void) {
                         "--bind", f"{icd_dir}:/run/vgpu-icd", str(NGINX_RF), "/run/vgpu-icd/sbx_m1_rpc"
                     ])
                     assert sbx_m1_r.returncode == 0, sbx_m1_r.stdout + sbx_m1_r.stderr
-                    print(f"  PASS: v4.0 M1 Compute-Only Vulkan ICD inside --sandbox (no /dev/kgsl-3d0!): {m1_r.stdout.strip()}!")
+                    print(f"  PASS: v4.0 M1+M2a Compute-Only Vulkan ICD inside --sandbox (no /dev/kgsl-3d0!): {m1_r.stdout.strip()}!")
                 finally:
                     vg_p.terminate()
                     vg_p.wait(timeout=5)

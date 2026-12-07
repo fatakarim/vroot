@@ -78,18 +78,30 @@
 #define VGPU_VK_OP_ENUM_DEV_EXTS         0x0108U
 #define VGPU_VK_OP_GET_PHYS_FORMAT_PROPS 0x0109U
 
-// M2 (Reserved): Compute Device, Memory (SCM_RIGHTS), Pipelines & Batched Submit (0x0200..0x02FF)
+// M2a: Compute Device, Queue, Buffer, Memory (SCM_RIGHTS memfd/DMA-BUF) (0x0200..0x021F)
 #define VGPU_VK_OP_CREATE_DEVICE         0x0200U
 #define VGPU_VK_OP_DESTROY_DEVICE        0x0201U
-#define VGPU_VK_OP_ALLOC_MEMORY          0x0202U
-#define VGPU_VK_OP_FREE_MEMORY           0x0203U
-#define VGPU_VK_OP_CREATE_BUFFER         0x0204U
-#define VGPU_VK_OP_DESTROY_BUFFER        0x0205U
-#define VGPU_VK_OP_BIND_BUFFER_MEM       0x0206U
-#define VGPU_VK_OP_CREATE_SHADER         0x0207U
-#define VGPU_VK_OP_CREATE_PIPELINE       0x0208U
-#define VGPU_VK_OP_QUEUE_SUBMIT          0x0209U
-#define VGPU_VK_OP_WAIT_FENCE            0x020AU
+#define VGPU_VK_OP_GET_DEVICE_QUEUE      0x0202U
+#define VGPU_VK_OP_CREATE_BUFFER         0x0203U
+#define VGPU_VK_OP_DESTROY_BUFFER        0x0204U
+#define VGPU_VK_OP_GET_BUFFER_MEM_REQ    0x0205U
+#define VGPU_VK_OP_ALLOCATE_MEMORY       0x0206U /* Host reply attaches SCM_RIGHTS fd if HOST_VISIBLE */
+#define VGPU_VK_OP_FREE_MEMORY           0x0207U
+#define VGPU_VK_OP_BIND_BUFFER_MEMORY    0x0208U
+#define VGPU_VK_OP_FLUSH_MEMORY          0x0209U /* memfd -> GPU (no-op on true DMA-BUF zero-copy) */
+#define VGPU_VK_OP_INVALIDATE_MEMORY     0x020AU /* GPU -> memfd (no-op on true DMA-BUF zero-copy) */
+#define VGPU_VK_OP_DEVICE_WAIT_IDLE      0x020BU
+#define VGPU_VK_OP_QUEUE_WAIT_IDLE       0x020CU
+
+// M2b (Reserved): Shaders, Descriptors, Pipelines & Batched QueueSubmit (0x0220..0x023F)
+#define VGPU_VK_OP_CREATE_SHADER         0x0220U
+#define VGPU_VK_OP_CREATE_PIPELINE       0x0221U
+#define VGPU_VK_OP_QUEUE_SUBMIT          0x0222U
+#define VGPU_VK_OP_WAIT_FENCE            0x0223U
+
+// Memory allocation response flags
+#define VGPU_MEM_FLAG_HAS_FD             (1U << 0) /* Host sent shm/dma-buf fd via SCM_RIGHTS */
+#define VGPU_MEM_FLAG_ZERO_COPY          (1U << 1) /* FD is native DMA-BUF (no staging memcpy) */
 
 // Fixed 16-byte RPC frame header (identical size to vgpud v1 struct vgpu_req!)
 struct vgpu_vk_hdr {
@@ -209,6 +221,82 @@ struct vgpu_vk_format_props_resp {
     uint32_t optimal_tiling;
     uint32_t buffer_features;
     uint32_t reserved;
+};
+
+// --- M2a Payloads (8-byte aligned, zero hidden padding) ---
+struct vgpu_vk_create_dev_req {
+    uint64_t phys_dev_id;
+    uint32_t queue_family_index;
+    uint32_t queue_count;
+    uint32_t enabled_ext_count; /* followed by null-terminated ext strings if > 0 */
+    uint32_t flags;
+};
+
+struct vgpu_vk_create_dev_resp {
+    uint64_t device_id;
+};
+
+struct vgpu_vk_get_queue_req {
+    uint64_t device_id;
+    uint32_t queue_family_index;
+    uint32_t queue_index;
+};
+
+struct vgpu_vk_get_queue_resp {
+    uint64_t queue_id;
+};
+
+struct vgpu_vk_create_buf_req {
+    uint64_t device_id;
+    uint64_t size;
+    uint32_t usage;
+    uint32_t sharing_mode;
+    uint32_t flags;
+    uint32_t _pad;
+};
+
+struct vgpu_vk_create_buf_resp {
+    uint64_t buffer_id;
+};
+
+struct vgpu_vk_handle_req {
+    uint64_t device_id;
+    uint64_t handle_id; /* buffer_id or mem_id */
+};
+
+struct vgpu_vk_mem_req_resp {
+    uint64_t size;
+    uint64_t alignment;
+    uint32_t memory_type_bits;
+    uint32_t _pad;
+};
+
+struct vgpu_vk_alloc_mem_req {
+    uint64_t device_id;
+    uint64_t allocation_size;
+    uint32_t memory_type_index;
+    uint32_t _pad;
+};
+
+struct vgpu_vk_alloc_mem_resp {
+    uint64_t mem_id;
+    uint64_t mapped_size; /* page-aligned backing memfd/dma-buf size */
+    uint32_t mem_flags;   /* VGPU_MEM_FLAG_* */
+    uint32_t _pad;
+};
+
+struct vgpu_vk_bind_buf_mem_req {
+    uint64_t device_id;
+    uint64_t buffer_id;
+    uint64_t mem_id;
+    uint64_t memory_offset;
+};
+
+struct vgpu_vk_mem_range_req {
+    uint64_t device_id;
+    uint64_t mem_id;
+    uint64_t offset;
+    uint64_t size; /* UINT64_MAX = VK_WHOLE_SIZE */
 };
 
 #endif // VGPU_PROTO_H
