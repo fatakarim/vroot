@@ -2,6 +2,25 @@
 
 All notable changes to `vroot` / `vrun` are documented in this file.
 
+## [4.0.0] - 2026-12-08 (Zero-Libc Compute-Only Vulkan ICD, True Zero-Copy `DMA-BUF`, Safe `--sandbox --gpu` & `llama.cpp` `ggml-vulkan`)
+### Added
+- **Zero-Libc Compute-Only Khronos Vulkan ICD v5 (`src/libvulkan_vroot.c`, `src/vgpu_proto.h`, `Makefile`, `install.sh`, `.github/workflows/release.yml`)**:
+  - Built with `-nostdlib -fno-stack-protector -fno-builtin -mno-outline-atomics` (`57 KB` shared library, hard-gated at **`0 DT_NEEDED`** and **`0` undefined dynamic symbols (`U`)** in CI and Release workflows), allowing the exact same `.so` to load seamlessly under Alpine musl, Debian/Ubuntu glibc, and Termux Bionic `libvulkan.so.1`.
+  - Implements full compute Vulkan 1.1/1.2/1.3 entrypoints required by `vulkaninfo` and `llama.cpp` (`ggml-vulkan` / `vulkan.hpp`): instance/device discovery with honest host capability pass-through (`VK_KHR_16bit_storage`, `VK_KHR_8bit_storage`, `VK_KHR_shader_float16_int8`, `VK_EXT_memory_budget`, `Maintenance3`/`4`, `Vulkan11`/`12`/`13` properties), device/queue/buffer/memory allocation, shaders, descriptor sets, compute pipelines (incl. `VkSpecializationInfo`), zero-RPC local command buffer recorder (`vkCmdBindPipeline`, `vkCmdBindDescriptorSets`, `vkCmdPushConstants`, `vkCmdDispatch`, `vkCmdPipelineBarrier`/`2`, `vkCmdCopyBuffer`/`2`, `vkCmdFillBuffer`, `vkCmdUpdateBuffer`), fences, timeline/binary semaphores, pipeline cache, events, query pools, and batched `vkQueueSubmit`/`2`.
+- **Multi-Client `vgpud` RPC v2 & True Zero-Copy Memory (`src/vgpud.c`)**:
+  - Added multi-client per-session Vulkan resource tables (up to `2048` shaders/pipelines/buffers/memory allocations/descriptor sets, `16 MiB` max payload) with automatic leak-free teardown on client disconnect or `SIGKILL`, while keeping `vgpud` RPC v1 (`--self-test`) 100% backward-compatible.
+  - Added three-tier `SCM_RIGHTS` memory transport: (1) true zero-copy kernel **`DMA-BUF`** (`/dev/dma_heap/system` + `VkImportMemoryFdInfoKHR` + `DMA_BUF_IOCTL_SYNC` on Adreno Turnip), (2) true zero-copy **`VK_EXT_external_memory_host`** over `memfd` (Mesa `llvmpipe` / desktop Vulkan), and (3) universal staged `memfd` fallback (with pure `DEVICE_LOCAL` allocations skipping `memfd`/staging completely).
+  - Added `VGPU_FORCE_SW=1` (opt-in software Vulkan testing), `VGPU_TRACE_RPC=1`, and `VGPU_TRACE_MISSING=1` diagnostics.
+- **Safe `--sandbox --gpu` Auto-Wiring (`vrun.py`)**:
+  - `vrun run --gpu --sandbox` and `vrun wake --image ... --gpu --sandbox` now auto-start `vgpud`, stage `/run/vgpu-icd/vroot_icd.json` + `libvulkan_vroot.so`, inject `VK_DRIVER_FILES` / `VK_ICD_FILENAMES` / `VROOT_VGPU_SOCK`, and keep raw **`/dev/kgsl-3d0` blocked (`-EACCES`)** (opening `/dev/kgsl-3d0` only when `--gui` is also passed for 3D Turnip+Zink graphics or via low-level `vroot --gpu`).
+
+### Verified
+- **Hardware Adreno 610 (Android 16 `CPH2631`, Alpine musl `--sandbox`, `/dev/kgsl-3d0` blocked `-EACCES`)**:
+  - Stock Alpine `vulkaninfo --summary` and `llama-cli --list-devices` detect `Turnip Adreno (TM) 610 (5680 MiB)` cleanly over `/run/vgpu.sock`.
+  - Real `vk_saxpy` (`N=65536`, 2 passes + `vkCmdPipelineBarrier` + `vkCmdCopyBuffer` + `vkResetFences`) passes with **`max_err=0`** over true zero-copy `DMA-BUF` (`DMA_BUF_IOCTL_SYNC`).
+- **End-to-End `llama.cpp` (`ggml-vulkan`) inside Alpine musl `vrun run --gpu --sandbox`**:
+  - Stock `apk add llama.cpp llama.cpp-vulkan llama.cpp-extras` running `llama-completion -m stories260K.gguf -ngl 99 --device Vulkan0` generates coherent tokens (`", there was a little girl named Lily. She loved to play outsid"`, `43.70 tok/s`) with `/dev/kgsl-3d0` blocked `-EACCES` (verified via `VGPU_FORCE_SW=1` Vulkan 1.4 `llvmpipe`, since Adreno 610 silicon lacks hardware `VK_KHR_16bit_storage`).
+
 ## [3.3.0] - 2026-12-07 (Native C `vwake` Scale-to-Zero, Loopback Hardening, `--read-only`, `--pids-limit` & 110k ASan/UBSan Fuzzing)
 ### Security & Hardening
 - **`--sandbox` Host Loopback Isolation (`src/sandbox.c`, `src/main.c`, `vrun.py`)**: Enforced out-of-process loopback connect filtering in `SECCOMP_RET_USER_NOTIF` (`127.0.0.0/8`, `0.0.0.0`, `::1`, `::`, `::ffff:127.0.0.0/104`) so sandboxed containers cannot probe unrelated local host services (`vrun_ui`, `vswarm`, Termux daemons) — returning `-EACCES` while automatically allowing container self-bound ports (recorded on `bind()` via `getsockname()`), published `--map-port` ports, `127.0.0.53:53` systemd-resolved DNS, and explicit `--allow-loopback <port>` allowlists.

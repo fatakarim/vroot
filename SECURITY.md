@@ -1,4 +1,4 @@
-# Security Policy & Threat Model (`v3.3`)
+# Security Policy & Threat Model (`v4.0`)
 
 `vroot` provides two execution modes with distinct trust boundaries. Because non-root Android does not grant Linux user/mount/network namespaces or cgroups v2, **neither mode should be treated as a formally audited, VM-grade sandbox for hostile untrusted binaries.**
 
@@ -49,10 +49,11 @@ Linux `seccomp_unotify(2)` warns that inspecting guest memory and replying with 
 - **OCI Layer Blob Verification (`vrun.py`)**: `download_blob()` recomputes the SHA-256 digest of every downloaded layer and rejects mismatches before extraction (deleting temporary files on failure).
 - **Mini-CRIU Checkpoint Integrity (`src/checkpoint.c`, format v5)**: Every checkpoint image carries a whole-file reflected CRC-32 (`0xEDB88320`) verified before any FD/VMA descriptor table or memory page is trusted at restore time (detects corruption/truncation; not cryptographic authentication).
 
-### Hardware GPU Warning (`--gpu`)
+### Hardware GPU Security Boundary (`--gpu`)
 
-- By default, `/dev/kgsl-3d0` is **denied (`-EACCES`)** in both Fast Mode and `--sandbox`.
-- Passing **`--gpu` explicitly weakens `--sandbox` isolation**: granting direct `O_RDWR` access to `/dev/kgsl-3d0` exposes the entire Qualcomm KGSL kernel GPU driver IOCTL attack surface directly to guest code (and prints a warning to `stderr` when combined with `--sandbox`). Do **not** pass `--gpu` to untrusted workloads.
+- By default (without `--gpu`), `/dev/kgsl-3d0` is **denied (`-EACCES`)** in both Fast Mode and `--sandbox`.
+- **`vrun run --sandbox --gpu` (Compute-Only Vulkan ICD — Safe Default in `v4.0`)**: Automatically starts host `vgpud`, mounts `/run/vgpu.sock` and the zero-libc Compute-Only Vulkan ICD (`/run/vgpu-icd/libvulkan_vroot.so` + `vroot_icd.json`, injected via `VK_DRIVER_FILES` / `VK_ICD_FILENAMES`), and keeps raw **`/dev/kgsl-3d0` 100% blocked (`-EACCES`)** inside `--sandbox`. Guest Vulkan compute workloads (`vulkaninfo`, `vk_saxpy`, `llama.cpp` `ggml-vulkan`) communicate strictly over the bounded `/run/vgpu.sock` RPC v2 + `SCM_RIGHTS` `DMA-BUF`/`memfd` channel — never touching raw kernel GPU driver IOCTLs.
+- **When raw `/dev/kgsl-3d0` IS opened (`--gui --gpu --sandbox` or low-level `vroot --gpu --sandbox`)**: Combining `--gui` with `--gpu` (for 3D Turnip+Zink graphics) or passing `--gpu` directly to the low-level `vroot` binary grants `O_RDWR` access to `/dev/kgsl-3d0`, exposing Qualcomm KGSL kernel GPU driver IOCTLs to guest code and **weakening `--sandbox` isolation** (a warning is printed to `stderr`). Do **not** pass `--gui --gpu` or raw `vroot --gpu` to untrusted workloads.
 
 ### Other Non-Root Android Limitations
 
