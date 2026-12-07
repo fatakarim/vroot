@@ -9,7 +9,7 @@
 vbench.py - Signature Reproducible Benchmark & Device Compatibility Report Generator (`vrun bench`)!
 Compiles & runs an IDENTICAL freestanding ARM64 Linux ELF binary across:
   1. Native Termux (baseline)
-  2. vroot v1.4 (SECCOMP_RET_TRAP + True Userspace OverlayFS)
+  2. vroot (Zero-SIGSYS ARM64 Binary Rewriting + True Userspace OverlayFS)
   3. PRoot (auto-detected if installed in PATH!)
 Plus runs the 8-thread SIGSYS + 500Hz SIGALRM concurrency torture check and optionally emits
 a ready-to-paste GitHub Markdown report (`--markdown`) for multi-device compatibility matrices!
@@ -26,12 +26,12 @@ from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
 VROOT_BIN = BASE_DIR / "vroot"
-STORE_DIR = BASE_DIR / "oci-store"
+sys.path.insert(0, str(BASE_DIR))
+from vrun import STORE_DIR, VROOT_VERSION  # noqa: E402
 IMAGES_DIR = STORE_DIR / "images"
 
 # Reuse the exact standalone ARM64 benchmark & torture source from test_vroot.py!
-sys.path.insert(0, str(BASE_DIR))
-import test_vroot
+import test_vroot  # noqa: E402
 
 
 def getprop(key: str) -> str:
@@ -171,14 +171,14 @@ def main():
         ]
 
         if args.markdown:
-            print(f"### `vroot v3.0` Benchmark & Compatibility Report — `{info['model']}`")
+            print(f"### `vroot v{VROOT_VERSION}` Benchmark & Compatibility Report — `{info['model']}`")
             print(f"- **OS / Kernel**: Android {info['android']} | `{info['kernel']}` (`{info['arch']}`)")
             print(f"- **SoC / CPU**: `{info['soc']}` ({info['cpu_topo']}) | **RAM**: `{info['ram_mb']} MB`")
             print(f"- **Multithread Torture** (8 threads + 500Hz `SIGALRM` + 2,400 OverlayFS ops): "
                   f"**{'PASS' if mt['errors'] == 0 else 'FAIL'}** ({mt['errors']} errors, {mt['sigalrm_hits']} signal hits, {mt['elapsed_ms']} ms)")
             print("")
             if pr:
-                print("| Benchmark | Native Termux | `vroot v3.0` Zero-SIGSYS | `vroot` SIGSYS | PRoot (`ptrace`) | v3 vs Native | v3 vs PRoot |")
+                print(f"| Benchmark | Native Termux | `vroot v{VROOT_VERSION}` Zero-SIGSYS | `vroot` SIGSYS | PRoot (`ptrace`) | vroot vs Native | vroot vs PRoot |")
                 print("|---|---:|---:|---:|---:|---:|---:|")
                 for label, k, unit in rows:
                     nv, vv, sv, pv = nat[k], vr[k], vr_sig[k], pr[k]
@@ -186,7 +186,7 @@ def main():
                     r_pr = f"{pv / vv:.2f}x faster" if vv and pv > vv else (f"{vv / pv:.2f}x slower" if pv else "-")
                     print(f"| {label} | `{nv} {unit}` | **`{vv} {unit}`** | `{sv} {unit}` | `{pv} {unit}` | `{r_nat}` | **{r_pr}** |")
             else:
-                print("| Benchmark | Native Termux | `vroot v3.0` Zero-SIGSYS | `vroot` SIGSYS (`--no-rewrite`) | v3 vs SIGSYS | v3 vs Native |")
+                print(f"| Benchmark | Native Termux | `vroot v{VROOT_VERSION}` Zero-SIGSYS | `vroot` SIGSYS (`--no-rewrite`) | vroot vs SIGSYS | vroot vs Native |")
                 print("|---|---:|---:|---:|---:|---:|")
                 for label, k, unit in rows:
                     nv, vv, sv = nat[k], vr[k], vr_sig[k]
@@ -196,7 +196,7 @@ def main():
                 print("\n> *Tip: install `proot` (`pkg install proot`) and re-run `vrun bench --markdown` for automatic 4-way comparison.*")
             return
 
-        print(f"=== vrun bench v3.0 ({info['model']} | Android {info['android']} | {info['soc']} | {info['cpu_topo']}) ===")
+        print(f"=== vrun bench v{VROOT_VERSION} ({info['model']} | Android {info['android']} | {info['soc']} | {info['cpu_topo']}) ===")
         if pr:
             print(f"  {'Benchmark':39s} | {'Native':12s} | {'v3 Zero-SIG':12s} | {'SIGSYS':12s} | {'PRoot':12s} | {'v3/Nat'}")
             print("  " + "-" * 106)

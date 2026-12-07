@@ -108,7 +108,7 @@ void ovl_init_shm(void) {
 // --- Path Virtualization ---
 int is_host_passthrough(const char *guest_path) {
     if (k_strcmp(guest_path, "/dev") == 0 || k_strncmp(guest_path, "/dev/", 5) == 0) {
-        if (k_strncmp(guest_path, "/dev/shm", 8) == 0) return 0;
+        if (k_strncmp(guest_path, "/dev/shm", 8) == 0 && (guest_path[8] == '\0' || guest_path[8] == '/')) return 0;
         if (k_strcmp(guest_path, "/dev/stdin") == 0) return 0;
         if (k_strcmp(guest_path, "/dev/stdout") == 0) return 0;
         if (k_strcmp(guest_path, "/dev/stderr") == 0) return 0;
@@ -179,7 +179,7 @@ int is_overlay_path(const char *guest) {
     if (is_host_passthrough(guest)) return 0;
     if (k_strcmp(guest, "/dev/stdin") == 0 || k_strcmp(guest, "/dev/stdout") == 0 ||
         k_strcmp(guest, "/dev/stderr") == 0 || k_strncmp(guest, "/dev/fd/", 8) == 0 ||
-        k_strncmp(guest, "/dev/shm", 8) == 0) return 0;
+        (k_strncmp(guest, "/dev/shm", 8) == 0 && (guest[8] == '\0' || guest[8] == '/'))) return 0;
     if (is_bind_mounted(guest)) return 0;
     return 1;
 }

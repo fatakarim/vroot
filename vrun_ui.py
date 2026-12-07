@@ -24,7 +24,9 @@ from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
 VRUN_PY = BASE_DIR / "vrun.py"
-STORE_DIR = BASE_DIR / "oci-store"
+if str(BASE_DIR) not in sys.path:
+    sys.path.insert(0, str(BASE_DIR))
+from vrun import STORE_DIR  # noqa: E402
 IMAGES_DIR = STORE_DIR / "images"
 CONTAINERS_DIR = STORE_DIR / "containers"
 SNAPSHOTS_DIR = STORE_DIR / "snapshots"

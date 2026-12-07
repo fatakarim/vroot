@@ -31,7 +31,9 @@ from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
 VRUN_PY = BASE_DIR / "vrun.py"
-STORE_DIR = BASE_DIR / "oci-store"
+if str(BASE_DIR) not in sys.path:
+    sys.path.insert(0, str(BASE_DIR))
+from vrun import STORE_DIR, VROOT_VERSION, is_safe_name  # noqa: E402
 IMAGES_DIR = STORE_DIR / "images"
 CONTAINERS_DIR = STORE_DIR / "containers"
 
@@ -380,7 +382,7 @@ class DockerAPIHandler(http.server.BaseHTTPRequestHandler):
         if p == "/version":
             self.send_json({
                 "Platform": {"Name": "vroot Engine (Android Non-Root Virtual Kernel)"},
-                "Version": "0.7.0-vroot",
+                "Version": f"{VROOT_VERSION}-vroot",
                 "ApiVersion": API_VERSION,
                 "MinAPIVersion": MIN_API_VERSION,
                 "Os": "linux",
@@ -416,7 +418,7 @@ class DockerAPIHandler(http.server.BaseHTTPRequestHandler):
                 "MemTotal": mem_total,
                 "KernelVersion": os.uname().release,
                 "Name": "vroot-android",
-                "ServerVersion": "0.7.0-vroot",
+                "ServerVersion": f"{VROOT_VERSION}-vroot",
             })
             return
 
@@ -505,6 +507,9 @@ class DockerAPIHandler(http.server.BaseHTTPRequestHandler):
 
         if p == "/containers/create":
             name = (q.get("name") or [f"c-{int(time.time()) % 100000}"])[0]
+            if not is_safe_name(name):
+                self.send_json({"message": f"vrootd: invalid container name '{name}'"}, 400)
+                return
             image = body.get("Image", "alpine:latest")
             hc = body.get("HostConfig") or {}
             ports = []

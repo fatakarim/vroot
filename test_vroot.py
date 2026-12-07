@@ -32,7 +32,9 @@ VROOT_BIN = BASE_DIR / "vroot"
 VRUN_PY = BASE_DIR / "vrun.py"
 VSWARM_PY = BASE_DIR / "vswarm.py"
 VROOTD_PY = BASE_DIR / "vrootd.py"
-STORE_DIR = BASE_DIR / "oci-store"
+if str(BASE_DIR) not in sys.path:
+    sys.path.insert(0, str(BASE_DIR))
+from vrun import STORE_DIR  # noqa: E402
 NGINX_RF = STORE_DIR / "images" / "library_nginx__alpine" / "rootfs"
 TRAEFIK_RF = STORE_DIR / "images" / "library_traefik__v3.2" / "rootfs"
 
@@ -1078,6 +1080,28 @@ void _start(void) {
             assert _r2.status == 200
         print("  PASS: child-process port forwarding survives vrun stop -> start cleanly (HTTP 200)!")
         run_cmd([sys.executable, str(VRUN_PY), "rm", "-f", "vt-nc-life"], check=False)
+
+        # Security regressions: --sandbox/--no-net persistence across stop->start & exec + name traversal guard
+        run_cmd([sys.executable, str(VRUN_PY), "rm", "-f", "vt-sbx-keep"], check=False)
+        run_cmd([sys.executable, str(VRUN_PY), "run", "-d", "--sandbox", "--no-net",
+                 "--name", "vt-sbx-keep", "nginx:alpine", "/bin/sleep", "60"])
+        st_sk = json.loads((STORE_DIR / "containers" / "vt-sbx-keep" / "state.json").read_text())
+        assert st_sk.get("sandbox") is True and st_sk.get("no_net") is True, st_sk
+        ex_deny1 = run_cmd([sys.executable, str(VRUN_PY), "exec", "vt-sbx-keep",
+                            "/bin/sh", "-c", "head -c 1 /proc/self/mem"], check=False)
+        assert ex_deny1.returncode != 0, f"vrun exec lost --sandbox confinement! {ex_deny1.stdout}"
+        run_cmd([sys.executable, str(VRUN_PY), "stop", "vt-sbx-keep"])
+        run_cmd([sys.executable, str(VRUN_PY), "start", "vt-sbx-keep"])
+        st_sk2 = json.loads((STORE_DIR / "containers" / "vt-sbx-keep" / "state.json").read_text())
+        assert st_sk2.get("sandbox") is True and st_sk2.get("no_net") is True, st_sk2
+        ex_deny2 = run_cmd([sys.executable, str(VRUN_PY), "exec", "vt-sbx-keep",
+                            "/bin/sh", "-c", "head -c 1 /proc/self/mem"], check=False)
+        assert ex_deny2.returncode != 0, f"vrun start dropped --sandbox confinement! {ex_deny2.stdout}"
+        run_cmd([sys.executable, str(VRUN_PY), "rm", "-f", "vt-sbx-keep"], check=False)
+        for bad_argv in (["rm", "-f", "../evil"], ["run", "--name", "../../evil", "nginx:alpine", "/bin/true"]):
+            bad_r = run_cmd([sys.executable, str(VRUN_PY)] + bad_argv, check=False)
+            assert bad_r.returncode != 0 and "invalid" in bad_r.stderr.lower(), f"Traversal not blocked: {bad_argv} -> {bad_r}"
+        print("  PASS: --sandbox/--no-net persisted across stop->start & exec + path-traversal names rejected!")
 
         # Test vrootd --restart always watchdog!
         wd_sock = tmp / "wd.sock"

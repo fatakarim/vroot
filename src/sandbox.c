@@ -207,6 +207,9 @@ static int safe_resolve_confined(const struct sandbox_policy *pol, const char *c
     }
 }
 
+#define MAX_CONNECT_WORKERS 64
+static volatile int g_connect_workers = 0;
+
 struct connect_task {
     int nfd;
     uint64_t id;
@@ -226,6 +229,7 @@ static void *connect_worker_thread(void *arg) {
     close(t->sfd);
     (void)ioctl(t->nfd, SECCOMP_IOCTL_NOTIF_SEND, &resp);
     free(t);
+    __atomic_sub_fetch(&g_connect_workers, 1, __ATOMIC_RELEASE);
     return NULL;
 }
 
@@ -1206,10 +1210,21 @@ static int supervisor_loop(int nfd, const struct sandbox_policy *pol, int *reape
                     close(sfd);
                     break;
                 }
-                // Blocking TCP connect: offload to a tiny detached supervisor thread so other guest
-                // syscalls keep flowing while STILL holding sfd (zero FD-swap TOCTOU!).
+                // Blocking TCP connect: offload to a bounded detached supervisor thread so other guest
+                // syscalls keep flowing while STILL holding sfd (zero FD-swap TOCTOU, bounded DoS!).
+                if (__atomic_add_fetch(&g_connect_workers, 1, __ATOMIC_ACQ_REL) > MAX_CONNECT_WORKERS) {
+                    __atomic_sub_fetch(&g_connect_workers, 1, __ATOMIC_RELEASE);
+                    close(sfd);
+                    resp.error = -EAGAIN;
+                    break;
+                }
                 struct connect_task *ct = (struct connect_task *)malloc(sizeof(*ct));
-                if (!ct) { close(sfd); resp.error = -ENOMEM; break; }
+                if (!ct) {
+                    __atomic_sub_fetch(&g_connect_workers, 1, __ATOMIC_RELEASE);
+                    close(sfd);
+                    resp.error = -ENOMEM;
+                    break;
+                }
                 ct->nfd = nfd;
                 ct->id = req.id;
                 ct->sfd = sfd;
@@ -1219,9 +1234,17 @@ static int supervisor_loop(int nfd, const struct sandbox_policy *pol, int *reape
                 pthread_attr_t attr;
                 pthread_attr_init(&attr);
                 pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+                {
+                    size_t stksz = 65536;
+#ifdef PTHREAD_STACK_MIN
+                    if (stksz < (size_t)PTHREAD_STACK_MIN) stksz = (size_t)PTHREAD_STACK_MIN;
+#endif
+                    (void)pthread_attr_setstacksize(&attr, stksz);
+                }
                 int prc = pthread_create(&th, &attr, connect_worker_thread, ct);
                 pthread_attr_destroy(&attr);
                 if (prc != 0) {
+                    __atomic_sub_fetch(&g_connect_workers, 1, __ATOMIC_RELEASE);
                     close(sfd);
                     free(ct);
                     resp.error = -EAGAIN;

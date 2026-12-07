@@ -14,6 +14,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -31,7 +32,33 @@ from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
 VROOT_BIN = BASE_DIR / "vroot"
-STORE_DIR = BASE_DIR / "oci-store"
+VROOT_VERSION = "3.2.0-rc3"
+
+
+def resolve_store_dir(base_dir: Path) -> Path:
+    env_dir = os.environ.get("VROOT_STORE_DIR")
+    if env_dir:
+        return Path(env_dir).expanduser().resolve()
+    local = base_dir / "oci-store"
+    if (local.exists() and os.access(local, os.W_OK)) or (not local.exists() and os.access(base_dir, os.W_OK)):
+        return local
+    return Path.home() / ".local" / "share" / "vroot" / "oci-store"
+
+
+def is_safe_name(name: str) -> bool:
+    if not name or len(name) > 128 or name in (".", "..") or ".." in name or "/" in name or "\\" in name or "\x00" in name:
+        return False
+    return bool(re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", name))
+
+
+def validate_safe_name(name: str, kind: str = "name") -> str:
+    if not is_safe_name(name):
+        print(f"vrun: invalid {kind} '{name}' (allowed: A-Za-z0-9_.-, no path separators or '..')", file=sys.stderr)
+        sys.exit(1)
+    return name
+
+
+STORE_DIR = resolve_store_dir(BASE_DIR)
 BLOBS_DIR = STORE_DIR / "blobs"
 IMAGES_DIR = STORE_DIR / "images"
 CONTAINERS_DIR = STORE_DIR / "containers"
@@ -282,6 +309,7 @@ def cmd_ps():
 
 
 def cmd_logs(args):
+    validate_safe_name(args.name, "container name")
     lf = CONTAINERS_DIR / args.name / "container.log"
     if not lf.exists():
         print(f"vrun: no logs for container '{args.name}'", file=sys.stderr)
@@ -356,6 +384,7 @@ def _collect_container_pids(root_pid: int, container_dir: Path) -> list:
 
 
 def cmd_stop(args):
+    validate_safe_name(args.name, "container name")
     cdir = CONTAINERS_DIR / args.name
     sf = cdir / "state.json"
     if not sf.exists():
@@ -408,6 +437,7 @@ def cmd_stop(args):
 
 
 def cmd_rm(args):
+    validate_safe_name(args.name, "container name")
     cdir = CONTAINERS_DIR / args.name
     if not cdir.exists():
         print(f"vrun: container '{args.name}' not found", file=sys.stderr)
@@ -463,6 +493,7 @@ def cmd_prune(args):
 
 
 def cmd_start(args):
+    validate_safe_name(args.name, "container name")
     sf = CONTAINERS_DIR / args.name / "state.json"
     if not sf.exists():
         print(f"vrun: container '{args.name}' not found", file=sys.stderr)
@@ -485,6 +516,10 @@ def cmd_start(args):
         detach=True,
         debug=False,
         trace=False,
+        sandbox=bool(st.get("sandbox", False)),
+        no_net=bool(st.get("no_net", False)),
+        gpu=bool(st.get("gpu", False)),
+        gui=bool(st.get("gui", False)),
         no_rewrite=bool(st.get("no_rewrite", False)),
         cores=st.get("cores"),
         restart=st.get("restart") or "no",
@@ -696,6 +731,7 @@ def cmd_build(args):
 
 
 def cmd_exec(args):
+    validate_safe_name(args.name, "container name")
     sf = CONTAINERS_DIR / args.name / "state.json"
     if not sf.exists():
         print(f"vrun: container '{args.name}' not found", file=sys.stderr)
@@ -724,11 +760,11 @@ def cmd_exec(args):
         vroot_cmd.append("--debug")
     if getattr(args, "trace", False):
         vroot_cmd.append("--trace")
-    if getattr(args, "sandbox", False):
+    if getattr(args, "sandbox", False) or st.get("sandbox", False):
         vroot_cmd.append("--sandbox")
-    if getattr(args, "no_net", False):
+    if getattr(args, "no_net", False) or st.get("no_net", False):
         vroot_cmd.append("--no-net")
-    if getattr(args, "gpu", False):
+    if getattr(args, "gpu", False) or st.get("gpu", False):
         vroot_cmd.append("--gpu")
     if getattr(args, "no_rewrite", False) or st.get("no_rewrite", False):
         vroot_cmd.append("--no-rewrite")
@@ -1201,6 +1237,7 @@ def cmd_snapshot(args):
         if not sid:
             print("vrun snapshot rm: snapshot name required", file=sys.stderr)
             sys.exit(1)
+        validate_safe_name(sid, "snapshot name")
         sdir = SNAPSHOTS_DIR / sid
         if not sdir.exists():
             print(f"vrun snapshot: '{sid}' not found", file=sys.stderr)
@@ -1214,6 +1251,7 @@ def cmd_snapshot(args):
         if not cname:
             print("vrun snapshot create: container name required", file=sys.stderr)
             sys.exit(1)
+        validate_safe_name(cname, "container name")
         cdir = CONTAINERS_DIR / cname
         sf = cdir / "state.json"
         if not sf.exists():
@@ -1222,6 +1260,7 @@ def cmd_snapshot(args):
         t0 = time.monotonic()
         st = json.loads(sf.read_text())
         snap_id = args.name or f"{cname}-{time.strftime('%Y%m%d-%H%M%S')}"
+        validate_safe_name(snap_id, "snapshot name")
         sdir = SNAPSHOTS_DIR / snap_id
         if sdir.exists():
             shutil.rmtree(sdir, ignore_errors=True)
@@ -1269,6 +1308,8 @@ def cmd_snapshot(args):
         if not cname or not snap_id:
             print("Usage: vrun snapshot restore <container> <snapshot_name> [--start]", file=sys.stderr)
             sys.exit(1)
+        validate_safe_name(cname, "container name")
+        validate_safe_name(snap_id, "snapshot name")
         sdir = SNAPSHOTS_DIR / snap_id
         mf = sdir / "snap.json"
         if not mf.exists():
@@ -1331,8 +1372,8 @@ def cmd_snapshot(args):
 
 
 def cmd_clone(args):
-    src_name = args.source
-    dst_name = args.target
+    src_name = validate_safe_name(args.source, "source container name")
+    dst_name = validate_safe_name(args.target, "target container name")
     src_dir = CONTAINERS_DIR / src_name
     src_sf = src_dir / "state.json"
     if not src_sf.exists():
@@ -1397,7 +1438,7 @@ def cmd_clone(args):
 
 
 def cmd_commit(args):
-    cname = args.container
+    cname = validate_safe_name(args.container, "container name")
     cdir = CONTAINERS_DIR / cname
     sf = cdir / "state.json"
     if not sf.exists():
@@ -1595,7 +1636,7 @@ def cmd_strace(args):
 def cmd_doctor():
     """Run comprehensive self-diagnostics on host kernel, vroot binary, OverlayFS, vrootd, GPU, RAM, and disk."""
     import platform
-    print("=== vrun doctor (vroot v3.2.0-rc3 diagnostics) ===")
+    print(f"=== vrun doctor (vroot v{VROOT_VERSION} diagnostics) ===")
     ok_cnt = 0
     warn_cnt = 0
 
@@ -1745,7 +1786,7 @@ def cmd_run(args):
     rootfs = img_dir / "rootfs"
     cfg = meta.get("config", {})
 
-    cname = args.name or f"{repo.split('/')[-1]}-{int(time.time()) % 10000}"
+    cname = validate_safe_name(args.name or f"{repo.split('/')[-1]}-{int(time.time()) % 10000}", "container name")
     vnet_ip = args.ip or alloc_vnet_ip(cname)
 
     upper_dir, overlay_binds = prepare_container_overlay(
@@ -1932,6 +1973,10 @@ def cmd_run(args):
             "stopped_by_user": False,
             "cmd": cmd_parts,
             "ckpt_ctl": str(ckpt_ctl),
+            "sandbox": bool(getattr(args, "sandbox", False) or getattr(args, "no_net", False)),
+            "no_net": bool(getattr(args, "no_net", False)),
+            "gpu": bool(getattr(args, "gpu", False)),
+            "gui": bool(getattr(args, "gui", False)),
             "no_rewrite": bool(getattr(args, "no_rewrite", False)),
             "started_at": time.time(),
         }
@@ -1970,7 +2015,7 @@ VROOT_CKPT_SIG = 63
 def cmd_checkpoint(args):
     """Freeze a live running container (ARM64 regs + NEON + TLS + full RAM + open FDs + OverlayFS) without root!"""
     CHECKPOINTS_DIR.mkdir(parents=True, exist_ok=True)
-    cname = args.container
+    cname = validate_safe_name(args.container, "container name")
     cdir = CONTAINERS_DIR / cname
     sf = cdir / "state.json"
     if not sf.exists():
@@ -1984,7 +2029,7 @@ def cmd_checkpoint(args):
 
     ckpt_ctl = Path(st.get("ckpt_ctl") or (cdir / "ckpt.ctl"))
     ckpt_done = Path(str(ckpt_ctl) + ".done")
-    ckpt_id = args.name or f"{cname}-ckpt-{time.strftime('%Y%m%d-%H%M%S')}"
+    ckpt_id = validate_safe_name(args.name or f"{cname}-ckpt-{time.strftime('%Y%m%d-%H%M%S')}", "checkpoint name")
     ckdir = CHECKPOINTS_DIR / ckpt_id
     if ckdir.exists():
         shutil.rmtree(ckdir, ignore_errors=True)
@@ -2372,6 +2417,7 @@ def cmd_restore(args):
         if not ckpt_id:
             print("vrun restore: specify a checkpoint name or --from-bundle <file>", file=sys.stderr)
             sys.exit(1)
+        validate_safe_name(ckpt_id, "checkpoint name")
         ckdir = CHECKPOINTS_DIR / ckpt_id
     mf = ckdir / "ckpt.json"
     img_file = ckdir / "ckpt.img"
@@ -2382,7 +2428,7 @@ def cmd_restore(args):
 
     meta = json.loads(mf.read_text())
     orig_st = json.loads((ckdir / "state.json").read_text())
-    cname = args.name or f"{meta['container']}-r{int(time.time()) % 10000}"
+    cname = validate_safe_name(args.name or f"{meta['container']}-r{int(time.time()) % 10000}", "container name")
     cdir = CONTAINERS_DIR / cname
     if (cdir / "state.json").exists():
         cur_st = json.loads((cdir / "state.json").read_text())
@@ -2440,11 +2486,14 @@ def cmd_restore(args):
         "--pid1",
         "--inherit-env",
     ]
-    if getattr(args, "sandbox", False):
+    use_sandbox = bool(getattr(args, "sandbox", False) or orig_st.get("sandbox", False))
+    use_no_net = bool(getattr(args, "no_net", False) or orig_st.get("no_net", False))
+    use_gpu = bool(getattr(args, "gpu", False) or orig_st.get("gpu", False))
+    if use_sandbox:
         vroot_cmd.append("--sandbox")
-    if getattr(args, "no_net", False):
+    if use_no_net:
         vroot_cmd.append("--no-net")
-    if getattr(args, "gpu", False):
+    if use_gpu:
         vroot_cmd.append("--gpu")
     if getattr(args, "no_rewrite", False) or orig_st.get("no_rewrite", False):
         vroot_cmd.append("--no-rewrite")
@@ -2521,6 +2570,9 @@ def cmd_restore(args):
             "ports": ports,
             "volumes": binds,
             "ckpt_ctl": str(ckpt_ctl),
+            "sandbox": bool(use_sandbox or use_no_net),
+            "no_net": use_no_net,
+            "gpu": use_gpu,
             "stopped_by_user": False,
             "restored_from": ckpt_id,
             "started_at": time.time(),
@@ -2540,6 +2592,7 @@ def cmd_restore(args):
 def cmd_checkpoints(args):
     CHECKPOINTS_DIR.mkdir(parents=True, exist_ok=True)
     if args.rm:
+        validate_safe_name(args.rm, "checkpoint name")
         ckdir = CHECKPOINTS_DIR / args.rm
         if not ckdir.exists():
             print(f"vrun checkpoints: '{args.rm}' not found", file=sys.stderr)
@@ -3184,7 +3237,7 @@ def main():
     if args.version:
         if VROOT_BIN.exists():
             os.execv(str(VROOT_BIN), [str(VROOT_BIN), "--version"])
-        print("vrun 3.2.0-rc3")
+        print(f"vrun {VROOT_VERSION}")
         return
     if not args.action:
         p.print_help()
