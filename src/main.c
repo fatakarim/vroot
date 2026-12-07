@@ -99,6 +99,8 @@ int main(int argc, char **argv) {
     int no_net = 0;
     struct port_map pmaps[MAX_PORT_MAPS];
     int pmap_count = 0;
+    uint16_t allow_lb[MAX_LOOPBACK_PORTS];
+    int allow_lb_count = 0;
     struct bind_mount binds[MAX_BIND_MOUNTS];
     int bind_count = 0;
 
@@ -135,6 +137,12 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--no-net") == 0) {
             no_net = 1;
             enable_sandbox = 1; // --no-net enforces air-gap via kernel outer filter!
+        } else if (strcmp(argv[i], "--allow-loopback") == 0 && i + 1 < argc) {
+            unsigned int lp = 0;
+            if (sscanf(argv[++i], "%u", &lp) == 1 && lp >= 1 && lp <= 65535 &&
+                allow_lb_count < MAX_LOOPBACK_PORTS) {
+                allow_lb[allow_lb_count++] = (uint16_t)lp;
+            }
         } else if (strcmp(argv[i], "--map-port") == 0 && i + 1 < argc) {
             // format: GUEST:HOST (e.g. 80:8080)
             unsigned int gp = 0, hp = 0;
@@ -253,6 +261,8 @@ int main(int argc, char **argv) {
     snprintf(g_vstate->hostname, sizeof(g_vstate->hostname), "%s", hostname);
     g_vstate->port_map_count = pmap_count;
     for (int k = 0; k < pmap_count; k++) g_vstate->port_maps[k] = pmaps[k];
+    g_vstate->allow_loopback_count = allow_lb_count;
+    for (int k = 0; k < allow_lb_count; k++) g_vstate->allow_loopback[k] = allow_lb[k];
     g_vstate->bind_count = bind_count;
     for (int k = 0; k < bind_count; k++) g_vstate->binds[k] = binds[k];
     if (vnet_ip_str) {

@@ -38,6 +38,12 @@ from vrun import STORE_DIR  # noqa: E402
 NGINX_RF = STORE_DIR / "images" / "library_nginx__alpine" / "rootfs"
 TRAEFIK_RF = STORE_DIR / "images" / "library_traefik__v3.2" / "rootfs"
 
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
 # Standalone freestanding ARM64 Linux ELF (zero libc!) that runs IDENTICALLY on Native Termux AND inside vroot!
 BENCH_AND_TORTURE_C = r'''
 #include <stdint.h>
@@ -1600,6 +1606,47 @@ __asm__(".global _start\n_start:\n  mov x0, sp\n  bl _start_c\n");
             assert sbx_mt_m["errors"] == 0, f"Sandboxed MT torture failed: {sbx_mt_m}"
             print("  PASS: All 26 Red-Team escape vectors BLOCKED (incl. FD-swap TOCTOU, abstract AF_UNIX, kill(-1), denylist & RWX preserve)!")
             print(f"  PASS: Sandboxed 8-thread + 500Hz SIGALRM torture: 0 errors, {sbx_mt_m['ops']} ops in {sbx_mt_m['elapsed_ms']} ms!")
+
+            # Verify --sandbox loopback isolation (blocks unrelated host 127.0.0.1 ports by default,
+            # allows explicit --allow-loopback <port>, and allows container self-bound loopback ports!)
+            lb_srv = _sock.socket(_sock.AF_INET, _sock.SOCK_STREAM)
+            lb_srv.setsockopt(_sock.SOL_SOCKET, _sock.SO_REUSEADDR, 1)
+            lb_srv.bind(("127.0.0.1", 0))
+            lb_port = lb_srv.getsockname()[1]
+            lb_srv.listen(4)
+            import threading as _th
+            def _lb_accept():
+                while True:
+                    try:
+                        c, _ = lb_srv.accept()
+                        c.sendall(b"HOST_LB_SECRET\n")
+                        c.close()
+                    except OSError:
+                        break
+            _th.Thread(target=_lb_accept, daemon=True).start()
+            try:
+                lb_blk = subprocess.run(
+                    [str(VROOT_BIN), "--sandbox", "--upper", str(up_sbx), str(NGINX_RF),
+                     "/bin/sh", "-c", f"nc -w 2 127.0.0.1 {lb_port}"],
+                    capture_output=True, text=True,
+                )
+                assert lb_blk.returncode != 0 and "HOST_LB_SECRET" not in lb_blk.stdout, lb_blk.stdout + lb_blk.stderr
+                assert "connect(loopback)" in lb_blk.stderr, lb_blk.stderr
+                lb_ok = run_cmd([
+                    str(VROOT_BIN), "--sandbox", "--allow-loopback", str(lb_port), "--upper", str(up_sbx),
+                    str(NGINX_RF), "/bin/sh", "-c", f"nc -w 2 127.0.0.1 {lb_port}"
+                ])
+                assert "HOST_LB_SECRET" in lb_ok.stdout, lb_ok.stdout + lb_ok.stderr
+                self_port = _free_port()
+                lb_self = run_cmd([
+                    str(VROOT_BIN), "--sandbox", "--upper", str(up_sbx), str(NGINX_RF),
+                    "/bin/sh", "-c",
+                    f"nc -l -p {self_port} -e /bin/echo SELF_LB_OK & sleep 0.2; nc -w 2 127.0.0.1 {self_port}; wait"
+                ])
+                assert "SELF_LB_OK" in lb_self.stdout, lb_self.stdout + lb_self.stderr
+                print("  PASS: --sandbox loopback hardening (host 127.0.0.1 blocked -EACCES, --allow-loopback & self-bind allowed)!")
+            finally:
+                lb_srv.close()
         finally:
             hsrv.close()
             abs_srv.close()
@@ -2054,7 +2101,12 @@ void _start(void) {
             assert got_delta_http, "Delta-restored Nginx did not serve HTTP 200!"
             run_cmd([sys.executable, str(VRUN_PY), "rm", "-f", "vt-ngx-delta"], check=False)
 
-            # Verify vrun wake Scale-to-Zero Holding Proxy (0 B RAM -> cold wake inside --sandbox -> idle sleep -> 2nd wake!)
+            # Verify native C vwake Scale-to-Zero Holding Proxy (0 B container RAM, < 4 MB native C RSS ->
+            # cold wake inside --sandbox -> idle sleep -> 2nd wake without Python startup!)
+            vwake_bin = BASE_DIR / "vwake"
+            if vwake_bin.exists():
+                vw_help = run_cmd([str(vwake_bin), "--help"], timeout=5)
+                assert "Usage: vwake" in vw_help.stdout, vw_help.stdout + vw_help.stderr
             wake_p = subprocess.Popen(
                 [sys.executable, str(VRUN_PY), "wake", "vt-ngx-d1",
                  "--port", str(ngx_fe_port), "--backend-port", str(ngx_be_port),
@@ -2069,6 +2121,26 @@ void _start(void) {
                             break
                     except OSError:
                         time.sleep(0.05)
+                # Confirm execv() replaced Python with tiny native C vwake binary (< 2 MB private RssAnon!)
+                vw_rss_kb = 0
+                vw_anon_kb = 0
+                vw_name = ""
+                if vwake_bin.exists():
+                    try:
+                        st_txt = Path(f"/proc/{wake_p.pid}/status").read_text(errors="replace")
+                        for ln in st_txt.splitlines():
+                            if ln.startswith("Name:"):
+                                vw_name = ln.split(":", 1)[1].strip()
+                            elif ln.startswith("VmRSS:"):
+                                vw_rss_kb = int(ln.split()[1])
+                            elif ln.startswith("RssAnon:"):
+                                vw_anon_kb = int(ln.split()[1])
+                    except OSError:
+                        pass
+                    assert vw_name == "vwake", f"Expected execv() into vwake, got Name={vw_name!r}"
+                    assert 0 < vw_rss_kb < 8192, f"Expected tiny native C vwake VmRSS < 8192 kB, got {vw_rss_kb} kB"
+                    if vw_anon_kb > 0:
+                        assert vw_anon_kb < 2048, f"Expected native C vwake RssAnon < 2048 kB, got {vw_anon_kb} kB"
                 # Note: probe connection above triggers cold wake; issue real HTTP GET + wait idle sleep + 2nd cold wake!
                 with urllib.request.urlopen(f"http://127.0.0.1:{ngx_fe_port}/", timeout=10) as _r:
                     body1 = _r.read()
@@ -2083,7 +2155,7 @@ void _start(void) {
                 print(
                     f"  PASS: Mini-CRIU v5 (TCP_LISTEN+epoll, delta {saved_pct:.1f}% saved "
                     f"[{d1_meta['img_bytes'] // 1024} KB vs {d1_meta['full_img_bytes'] // 1024} KB], "
-                    f"vrun wake --sandbox Scale-to-Zero 2nd cold wake HTTP 200 in {w2_ms:.1f} ms)!"
+                    f"native vwake anon={vw_anon_kb} kB rss={vw_rss_kb} kB --sandbox 2nd cold wake HTTP 200 in {w2_ms:.1f} ms)!"
                 )
             finally:
                 wake_p.terminate()
@@ -2091,9 +2163,39 @@ void _start(void) {
                     wake_p.wait(timeout=8)
                 except Exception:
                     wake_p.kill()
+
+            # Also verify vrun wake --image on-demand cold-start mode (e.g. Pocket AI / llama-server without CRIU)
+            if vwake_bin.exists():
+                od_fe = _free_port()
+                od_be = _free_port()
+                od_p = subprocess.Popen(
+                    [sys.executable, str(VRUN_PY), "wake", "--image", "nginx:alpine",
+                     "--port", str(od_fe), "--backend-port", str(od_be), "--guest-port", "80",
+                     "--idle", "1.0", "--sandbox", "--name", "vt-wake-img",
+                     "--", "nginx", "-g", "daemon off; master_process off;"],
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                )
+                try:
+                    for _ in range(40):
+                        try:
+                            with socket.create_connection(("127.0.0.1", od_fe), timeout=0.05):
+                                break
+                        except OSError:
+                            time.sleep(0.05)
+                    t_od = time.monotonic()
+                    with urllib.request.urlopen(f"http://127.0.0.1:{od_fe}/", timeout=10) as _r:
+                        assert _r.status == 200 and b"Welcome to nginx" in _r.read()
+                    od_ms = (time.monotonic() - t_od) * 1000.0
+                    print(f"  PASS: vrun wake --image on-demand cold-start (--sandbox) served HTTP 200 in {od_ms:.1f} ms!")
+                finally:
+                    od_p.terminate()
+                    try:
+                        od_p.wait(timeout=8)
+                    except Exception:
+                        od_p.kill()
         finally:
             for cn in ("vt-mt-src", "vt-mt-r1", "vt-mt-r2", "vt-warm-c1", "vt-mig-src", "vt-mig-dst",
-                       "vt-ngx-src", "vt-ngx-wake", "vt-ngx-delta"):
+                       "vt-ngx-src", "vt-ngx-wake", "vt-ngx-delta", "vt-wake-img"):
                 run_cmd([sys.executable, str(VRUN_PY), "rm", "-f", cn], check=False)
             run_cmd([sys.executable, str(VRUN_PY), "checkpoints", "rm", "vt-ngx-d1", "vt-ngx-base"], check=False)
             for ck in ("vt-mt-img", "vt-warm-snap"):

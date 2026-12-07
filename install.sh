@@ -50,7 +50,7 @@ make -C "$SCRIPT_DIR" clean
 make -C "$SCRIPT_DIR"
 
 # 3. Install executable permissions & `vrun` CLI symlink
-chmod +x "$SCRIPT_DIR/vroot" "$SCRIPT_DIR/vgpud" "$SCRIPT_DIR/vrun.py" "$SCRIPT_DIR/vrootd.py" \
+chmod +x "$SCRIPT_DIR/vroot" "$SCRIPT_DIR/vgpud" "$SCRIPT_DIR/vwake" "$SCRIPT_DIR/vrun.py" "$SCRIPT_DIR/vrootd.py" \
          "$SCRIPT_DIR/vcompose.py" "$SCRIPT_DIR/vswarm.py" "$SCRIPT_DIR/vrun_ui.py" \
          "$SCRIPT_DIR/vbench.py" "$SCRIPT_DIR/test_vroot.py"
 

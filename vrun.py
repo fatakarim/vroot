@@ -36,6 +36,7 @@ from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
 VROOT_BIN = BASE_DIR / "vroot"
+VWAKE_BIN = BASE_DIR / "vwake"
 VROOT_VERSION = "3.2.1"
 
 
@@ -723,6 +724,7 @@ def cmd_start(args):
         trace=False,
         sandbox=bool(st.get("sandbox", False)),
         no_net=bool(st.get("no_net", False)),
+        allow_loopback=st.get("allow_loopback") or [],
         gpu=bool(st.get("gpu", False)),
         gui=bool(st.get("gui", False)),
         no_rewrite=bool(st.get("no_rewrite", False)),
@@ -969,6 +971,8 @@ def cmd_exec(args):
         vroot_cmd.append("--sandbox")
     if getattr(args, "no_net", False) or st.get("no_net", False):
         vroot_cmd.append("--no-net")
+    for lp in st.get("allow_loopback") or []:
+        vroot_cmd.extend(["--allow-loopback", str(lp)])
     if getattr(args, "gpu", False) or st.get("gpu", False):
         vroot_cmd.append("--gpu")
     if getattr(args, "no_rewrite", False) or st.get("no_rewrite", False):
@@ -2042,6 +2046,8 @@ def cmd_run(args):
         vroot_cmd.append("--sandbox")
     if getattr(args, "no_net", False):
         vroot_cmd.append("--no-net")
+    for lp in getattr(args, "allow_loopback", None) or []:
+        vroot_cmd.extend(["--allow-loopback", str(lp)])
     if getattr(args, "gpu", False):
         vroot_cmd.append("--gpu")
     if getattr(args, "no_rewrite", False):
@@ -2180,6 +2186,7 @@ def cmd_run(args):
             "ckpt_ctl": str(ckpt_ctl),
             "sandbox": bool(getattr(args, "sandbox", False) or getattr(args, "no_net", False)),
             "no_net": bool(getattr(args, "no_net", False)),
+            "allow_loopback": [int(p) for p in (getattr(args, "allow_loopback", None) or [])],
             "gpu": bool(getattr(args, "gpu", False)),
             "gui": bool(getattr(args, "gui", False)),
             "no_rewrite": bool(getattr(args, "no_rewrite", False)),
@@ -2698,6 +2705,9 @@ def cmd_restore(args):
         vroot_cmd.append("--sandbox")
     if use_no_net:
         vroot_cmd.append("--no-net")
+    allow_lb = [int(p) for p in (getattr(args, "allow_loopback", None) or orig_st.get("allow_loopback") or [])]
+    for lp in allow_lb:
+        vroot_cmd.extend(["--allow-loopback", str(lp)])
     if use_gpu:
         vroot_cmd.append("--gpu")
     if getattr(args, "no_rewrite", False) or orig_st.get("no_rewrite", False):
@@ -3048,8 +3058,112 @@ def _wake_pump(src: socket.socket, dst: socket.socket):
 
 
 def cmd_wake(args):
-    """Serverless Scale-to-Zero TCP/HTTP Holding Proxy on top of Mini-CRIU v5 (0 B RAM idle -> instant wake!)."""
+    """Serverless Scale-to-Zero TCP/HTTP Holding Proxy (native C vwake < 1 MB RSS, 0 Python overhead!)."""
+    listen_port = int(args.port)
+    idle_secs = float(args.idle)
+    ready_timeout = float(getattr(args, "ready_timeout", 15.0) or 15.0)
+    use_sandbox = bool(args.sandbox)
+    save_on_idle = bool(args.save_on_idle)
+
+    # Mode A: On-demand cold-start from OCI image (ideal for GPU/AI servers like llama-server!)
+    if getattr(args, "image", None):
+        if not VWAKE_BIN.exists():
+            print(f"vrun wake: native proxy binary not found at {VWAKE_BIN} (run 'make vwake')", file=sys.stderr)
+            sys.exit(1)
+        backend_port = int(args.backend_port or 0)
+        guest_port = int(getattr(args, "guest_port", 0) or 0)
+        if backend_port <= 0:
+            print("vrun wake --image: specify --backend-port <HOST_PORT>", file=sys.stderr)
+            sys.exit(1)
+        if listen_port == backend_port:
+            print(f"vrun wake: --port ({listen_port}) must differ from --backend-port ({backend_port})", file=sys.stderr)
+            sys.exit(1)
+        repo, tag = parse_image_ref(args.image)
+        key = image_key(repo, tag)
+        img_dir = IMAGES_DIR / key
+        meta_file = img_dir / "meta.json"
+        if not meta_file.exists():
+            img_dir, meta = pull_image(args.image)
+        else:
+            meta = json.loads(meta_file.read_text(encoding="utf-8"))
+        rootfs = img_dir / "rootfs"
+        cfg = meta.get("config", {})
+        cname = validate_safe_name(args.name or f"wake-{repo.split('/')[-1]}", "container name")
+        vnet_ip = alloc_vnet_ip(cname)
+        upper_dir, overlay_binds = prepare_container_overlay(cname, rootfs, vnet_ip)
+        env = {
+            "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            "HOME": "/root",
+            "USER": "root",
+            "TERM": "xterm-256color",
+        }
+        for kv in cfg.get("Env") or []:
+            if "=" in kv:
+                k, v = kv.split("=", 1)
+                env[k] = v
+        for kv in getattr(args, "env", None) or []:
+            if "=" in kv:
+                k, v = kv.split("=", 1)
+                env[k] = v
+        user_cmd = ([args.checkpoint] if args.checkpoint else []) + list(getattr(args, "cmd", None) or [])
+        if user_cmd and user_cmd[0] == "--":
+            user_cmd = user_cmd[1:]
+        cmd_parts = list(cfg.get("Entrypoint") or []) + (user_cmd if user_cmd else list(cfg.get("Cmd") or []))
+        if not cmd_parts:
+            cmd_parts = ["/bin/sh"]
+        workdir = cfg.get("WorkingDir") or "/"
+        cdir = CONTAINERS_DIR / cname
+        cdir.mkdir(parents=True, exist_ok=True)
+        vroot_cmd = [
+            str(VROOT_BIN),
+            "--hostname", cname,
+            "--workdir", workdir,
+            "--ip", vnet_ip,
+            "--upper", str(upper_dir),
+            "--pid1",
+            "--inherit-env",
+        ]
+        if use_sandbox:
+            vroot_cmd.append("--sandbox")
+        if getattr(args, "gpu", False):
+            vroot_cmd.append("--gpu")
+        for lp in getattr(args, "allow_loopback", None) or []:
+            vroot_cmd.extend(["--allow-loopback", str(lp)])
+        if args.no_rewrite:
+            vroot_cmd.append("--no-rewrite")
+        if args.debug:
+            vroot_cmd.append("--debug")
+        if guest_port > 0:
+            vroot_cmd.extend(["--map-port", f"{guest_port}:{backend_port}"])
+        else:
+            vroot_cmd.extend(["--map-port", f"{backend_port}:{backend_port}"])
+        for b in overlay_binds:
+            vroot_cmd.extend(["--bind", b])
+        for vol in getattr(args, "volume", None) or []:
+            if ":" in vol:
+                hp, gp = vol.split(":", 1)
+                vroot_cmd.extend(["--bind", f"{os.path.abspath(os.path.expanduser(hp))}:{gp}"])
+        vroot_cmd.append(str(rootfs))
+        vroot_cmd.extend(cmd_parts)
+        vwake_argv = [
+            str(VWAKE_BIN),
+            "--host", args.host,
+            "--port", str(listen_port),
+            "--backend-port", str(backend_port),
+            "--idle", str(idle_secs),
+            "--ready-timeout", str(ready_timeout),
+            "--name", cname,
+            "--log", str(cdir / "container.log"),
+            "--",
+        ] + vroot_cmd
+        os.execve(str(VWAKE_BIN), vwake_argv, env)
+
+    # Mode B: Mini-CRIU v5 checkpoint wake
     ckpt_id = args.checkpoint
+    if not ckpt_id:
+        print("vrun wake: provide a <checkpoint> name or --image <IMAGE>", file=sys.stderr)
+        sys.exit(1)
+    validate_safe_name(ckpt_id, "checkpoint name")
     ckdir = CHECKPOINTS_DIR / ckpt_id
     mf = ckdir / "ckpt.json"
     sf = ckdir / "state.json"
@@ -3071,15 +3185,91 @@ def cmd_wake(args):
         print("vrun wake: specify --backend-port <PORT> (no saved host port mapping found in checkpoint)", file=sys.stderr)
         sys.exit(1)
 
-    listen_port = int(args.port)
     if listen_port == backend_port:
         print(f"vrun wake: --port ({listen_port}) must differ from --backend-port ({backend_port}) to avoid bind collision", file=sys.stderr)
         sys.exit(1)
 
-    cname = args.name or f"wake-{ckpt_id}"
-    idle_secs = float(args.idle)
-    save_on_idle = bool(args.save_on_idle)
-    use_sandbox = bool(args.sandbox)
+    cname = validate_safe_name(args.name or f"wake-{ckpt_id}", "container name")
+
+    # Fast native C vwake path (default when --save-on-idle is off): materialize once, then execv() into
+    # vwake (< 1 MB RSS) so Python exits completely and every cold wake forks vroot in milliseconds!
+    if not save_on_idle and VWAKE_BIN.exists():
+        if (CONTAINERS_DIR / cname / "state.json").exists():
+            cmd_rm(argparse.Namespace(name=cname, force=True))
+        cdir = CONTAINERS_DIR / cname
+        cdir.mkdir(parents=True, exist_ok=True)
+        img_file = ckdir / "ckpt.img"
+        delta_file = ckdir / "ckpt.delta"
+        if not img_file.exists() and delta_file.exists():
+            mat_img = cdir / ".delta_wake.img"
+            materialize_delta_ckpt(ckdir, mat_img)
+            img_file = mat_img
+        check_ckpt_va_compat(img_file)
+        upper_dir = cdir / "upper"
+        rw_dir = cdir / "rw"
+        if (ckdir / "upper").exists():
+            safe_copytree(ckdir / "upper", upper_dir)
+        else:
+            upper_dir.mkdir(parents=True, exist_ok=True)
+        if (ckdir / "rw").exists():
+            safe_copytree(ckdir / "rw", rw_dir)
+        else:
+            rw_dir.mkdir(parents=True, exist_ok=True)
+        (rw_dir / "tmp").mkdir(parents=True, exist_ok=True)
+        (rw_dir / "run").mkdir(parents=True, exist_ok=True)
+        binds = [f"{rw_dir / 'tmp'}:/tmp", f"{rw_dir / 'run'}:/run"]
+        for vol in orig_st.get("user_volumes") or []:
+            if ":" in vol:
+                hp, gp = vol.split(":", 1)
+                binds.append(f"{os.path.abspath(os.path.expanduser(hp))}:{gp}")
+        vnet_ip = orig_st.get("ip") or alloc_vnet_ip(cname)
+        ckpt_ctl = cdir / "ckpt.ctl"
+        eff_sandbox = bool(use_sandbox or orig_st.get("sandbox", False))
+        eff_no_net = bool(orig_st.get("no_net", False))
+        eff_gpu = bool(getattr(args, "gpu", False) or orig_st.get("gpu", False))
+        vroot_cmd = [
+            str(VROOT_BIN),
+            "--hostname", orig_st.get("name", cname),
+            "--ip", vnet_ip,
+            "--upper", str(upper_dir),
+            "--ckpt-ctl", str(ckpt_ctl),
+            "--restore", str(img_file),
+            "--pid1",
+            "--inherit-env",
+        ]
+        if eff_sandbox:
+            vroot_cmd.append("--sandbox")
+        if eff_no_net:
+            vroot_cmd.append("--no-net")
+        for lp in (getattr(args, "allow_loopback", None) or orig_st.get("allow_loopback") or []):
+            vroot_cmd.extend(["--allow-loopback", str(lp)])
+        if eff_gpu:
+            vroot_cmd.append("--gpu")
+        if args.no_rewrite or orig_st.get("no_rewrite", False):
+            vroot_cmd.append("--no-rewrite")
+        if args.debug:
+            vroot_cmd.append("--debug")
+        for pm in orig_st.get("ports") or []:
+            if ":" in pm:
+                hp, gp = pm.split(":", 1)
+                vroot_cmd.extend(["--map-port", f"{gp}:{hp}"])
+        for b in binds:
+            vroot_cmd.extend(["--bind", b])
+        vroot_cmd.append(orig_st["rootfs"])
+        env = orig_st.get("env") or os.environ.copy()
+        vwake_argv = [
+            str(VWAKE_BIN),
+            "--host", args.host,
+            "--port", str(listen_port),
+            "--backend-port", str(backend_port),
+            "--idle", str(idle_secs),
+            "--ready-timeout", str(ready_timeout),
+            "--name", cname,
+            "--log", str(cdir / "container.log"),
+            "--",
+        ] + vroot_cmd
+        os.execve(str(VWAKE_BIN), vwake_argv, env)
+
     stop_event = threading.Event()
     wake_lock = threading.Lock()
     state = {
@@ -3434,17 +3624,25 @@ def main():
     sp_mig.add_argument("--no-net", action="store_true", help="Resurrect air-gapped on destination")
     sp_mig.add_argument("--leave-running", action="store_true", help="Keep source container running after successful live migration")
 
-    sp_wake = sub.add_parser("wake", help="Serverless Scale-to-Zero TCP/HTTP holding proxy (0 B RAM idle -> instant Mini-CRIU v5 wake)")
-    sp_wake.add_argument("checkpoint", help="Saved Mini-CRIU v5 checkpoint name")
+    sp_wake = sub.add_parser("wake", help="Serverless Scale-to-Zero TCP/HTTP holding proxy (native C vwake < 1 MB RSS, 0 B container RAM idle)")
+    sp_wake.add_argument("checkpoint", nargs="?", help="Saved Mini-CRIU v5 checkpoint name (omit when using --image)")
+    sp_wake.add_argument("--image", help="On-demand cold-start OCI image (e.g. llama-server / Pocket AI without CRIU)")
     sp_wake.add_argument("-p", "--port", type=int, required=True, help="External listening port for holding proxy")
     sp_wake.add_argument("--backend-port", type=int, default=0, help="Container backend host port (auto-detected from checkpoint if omitted)")
+    sp_wake.add_argument("--guest-port", type=int, default=0, help="Container internal listening port (for --image mode, e.g. 80 -> --backend-port)")
     sp_wake.add_argument("--host", default="127.0.0.1", help="Proxy bind address (default: 127.0.0.1)")
     sp_wake.add_argument("--idle", type=float, default=30.0, help="Idle seconds before auto-scaling back to 0 B RAM (default: 30, 0=never)")
+    sp_wake.add_argument("--ready-timeout", type=float, default=15.0, help="Max seconds to wait for backend readiness after wake (default: 15)")
     sp_wake.add_argument("--name", help="Container name when woken")
+    sp_wake.add_argument("-v", "--volume", action="append", help="Bind mount HOST_DIR:CONTAINER_DIR (--image mode)")
+    sp_wake.add_argument("-e", "--env", action="append", help="Set env KEY=VAL (--image mode)")
     sp_wake.add_argument("--sandbox", action="store_true", help="Wake container inside out-of-process --sandbox supervisor")
-    sp_wake.add_argument("--save-on-idle", action="store_true", help="Live-checkpoint mutated RAM state back into checkpoint before sleeping")
+    sp_wake.add_argument("--allow-loopback", type=int, action="append", help="Allow specific host loopback port in --sandbox")
+    sp_wake.add_argument("--gpu", action="store_true", help="Enable --gpu passthrough when waking (--image mode)")
+    sp_wake.add_argument("--save-on-idle", action="store_true", help="Live-checkpoint mutated RAM state back into checkpoint before sleeping (uses Python loop)")
     sp_wake.add_argument("--no-rewrite", action="store_true")
     sp_wake.add_argument("--debug", action="store_true")
+    sp_wake.add_argument("cmd", nargs="*", help="Optional command override after '--' (for --image mode)")
 
     sp_run = sub.add_parser("run", help="Run an OCI image natively via vroot")
     sp_run.add_argument("-d", "--detach", action="store_true", help="Run container in background")
@@ -3465,6 +3663,7 @@ def main():
     sp_run.add_argument("--trace", action="store_true", help="Trace trapped syscalls to stderr")
     sp_run.add_argument("--sandbox", action="store_true", help="Out-of-process SECCOMP_RET_USER_NOTIF security supervisor (blocks in-process bypass!)")
     sp_run.add_argument("--no-net", action="store_true", help="Air-gap container (blocks AF_INET/AF_INET6 sockets in kernel BPF; implies --sandbox)")
+    sp_run.add_argument("--allow-loopback", type=int, action="append", help="Allow --sandbox container to connect to specific host loopback TCP/UDP port (repeatable)")
     sp_run.add_argument("--no-rewrite", action="store_true", help="Disable experimental Zero-SIGSYS binary rewriting (run in stable SIGSYS-only mode)")
     sp_run.add_argument("image")
     sp_run.add_argument("cmd", nargs=argparse.REMAINDER)

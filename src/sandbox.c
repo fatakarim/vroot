@@ -96,7 +96,105 @@ struct sandbox_policy {
     int debug;
     int gpu;
     int no_net;
+    uint16_t allow_ports[MAX_LOOPBACK_PORTS];
+    int allow_port_count;
+    uint16_t bound_ports[MAX_LOOPBACK_PORTS];
+    int bound_port_count;
 };
+
+static void sup_add_port_unique(uint16_t *arr, int *cnt, uint16_t port) {
+    if (port == 0) return;
+    for (int i = 0; i < *cnt; i++) {
+        if (arr[i] == port) return;
+    }
+    if (*cnt < MAX_LOOPBACK_PORTS) {
+        arr[(*cnt)++] = port;
+    }
+}
+
+static void sup_record_bound_socket(struct sandbox_policy *pol, int sfd, int dom) {
+    if (dom != AF_INET && dom != AF_INET6) return;
+    struct sockaddr_storage bss;
+    socklen_t blen = sizeof(bss);
+    memset(&bss, 0, sizeof(bss));
+    if (getsockname(sfd, (struct sockaddr *)&bss, &blen) != 0) return;
+    uint16_t port = 0;
+    if (bss.ss_family == AF_INET && blen >= sizeof(struct sockaddr_in)) {
+        port = ntohs(((const struct sockaddr_in *)&bss)->sin_port);
+    } else if (bss.ss_family == AF_INET6 && blen >= sizeof(struct sockaddr_in6)) {
+        port = ntohs(((const struct sockaddr_in6 *)&bss)->sin6_port);
+    }
+    sup_add_port_unique(pol->bound_ports, &pol->bound_port_count, port);
+}
+
+static int sup_is_loopback_sockaddr(const struct sockaddr_storage *ss, size_t alen,
+                                    uint16_t *port_out, uint32_t *v4_out, int *is_v6_out) {
+    *port_out = 0;
+    *v4_out = 0;
+    *is_v6_out = 0;
+    if (ss->ss_family == AF_INET && alen >= sizeof(struct sockaddr_in)) {
+        const struct sockaddr_in *s4 = (const struct sockaddr_in *)ss;
+        uint32_t ip_h = ntohl(s4->sin_addr.s_addr);
+        *port_out = ntohs(s4->sin_port);
+        *v4_out = ip_h;
+        // 127.0.0.0/8 or 0.0.0.0 (Linux routes connect(0.0.0.0) to loopback!)
+        return ((ip_h >> 24) == 127U || ip_h == 0U);
+    }
+    if (ss->ss_family == AF_INET6 && alen >= sizeof(struct sockaddr_in6)) {
+        const struct sockaddr_in6 *s6 = (const struct sockaddr_in6 *)ss;
+        const uint8_t *b = s6->sin6_addr.s6_addr;
+        *port_out = ntohs(s6->sin6_port);
+        *is_v6_out = 1;
+        int z15 = 1;
+        for (int i = 0; i < 15; i++) {
+            if (b[i] != 0) { z15 = 0; break; }
+        }
+        // ::1 or :: (Linux routes connect(::) to ::1!)
+        if (z15 && (b[15] == 1 || b[15] == 0)) return 1;
+        // IPv4-mapped ::ffff:127.x.x.x or ::ffff:0.0.0.0
+        int v4m = 1;
+        for (int i = 0; i < 10; i++) {
+            if (b[i] != 0) { v4m = 0; break; }
+        }
+        if (v4m && b[10] == 0xff && b[11] == 0xff) {
+            uint32_t ip_h = ((uint32_t)b[12] << 24) | ((uint32_t)b[13] << 16) |
+                            ((uint32_t)b[14] << 8) | (uint32_t)b[15];
+            *v4_out = ip_h;
+            return ((ip_h >> 24) == 127U || ip_h == 0U);
+        }
+    }
+    return 0;
+}
+
+static int sup_loopback_connect_allowed(const struct sandbox_policy *pol,
+                                        const struct sockaddr_storage *ss, size_t alen,
+                                        char *desc_out, size_t desc_sz) {
+    uint16_t port = 0;
+    uint32_t v4_h = 0;
+    int is_v6 = 0;
+    if (!sup_is_loopback_sockaddr(ss, alen, &port, &v4_h, &is_v6)) {
+        return 1;
+    }
+    if (port == 0) return 1;
+    // Allow Ubuntu/systemd-resolved local DNS stub (127.0.0.53:53)
+    if (v4_h == 0x7f000035U && port == 53) return 1;
+    for (int i = 0; i < pol->bound_port_count; i++) {
+        if (pol->bound_ports[i] == port) return 1;
+    }
+    for (int i = 0; i < pol->allow_port_count; i++) {
+        if (pol->allow_ports[i] == port) return 1;
+    }
+    if (desc_out && desc_sz > 0) {
+        if (is_v6 && v4_h == 0) {
+            snprintf(desc_out, desc_sz, "[::1]:%u", (unsigned)port);
+        } else {
+            snprintf(desc_out, desc_sz, "%u.%u.%u.%u:%u",
+                     (unsigned)((v4_h >> 24) & 0xff), (unsigned)((v4_h >> 16) & 0xff),
+                     (unsigned)((v4_h >> 8) & 0xff), (unsigned)(v4_h & 0xff), (unsigned)port);
+        }
+    }
+    return 0;
+}
 
 // Walk a validated canonical path component-by-component from its pre-opened anchor root_fd
 // using O_DIRECTORY | O_NOFOLLOW at every ancestor directory. Closes symlink-swap TOCTOU races
@@ -711,7 +809,7 @@ static int sup_signal_deny(const struct sandbox_policy *pol, pid_t rpid,
     return -EPERM;
 }
 
-static int supervisor_loop(int nfd, const struct sandbox_policy *pol, int *reaped_status) {
+static int supervisor_loop(int nfd, struct sandbox_policy *pol, int *reaped_status) {
     struct seccomp_notif req;
     struct seccomp_notif_resp resp;
     struct pollfd pfd;
@@ -1195,9 +1293,22 @@ static int supervisor_loop(int nfd, const struct sandbox_policy *pol, int *reape
                 int mrc = read_guest_mem(nfd, req.id, rpid, a[1], &ss, alen);
                 if (mrc < 0) { close(sfd); resp.error = mrc; break; }
                 if (nr == __NR_bind) {
-                    if (bind(sfd, (struct sockaddr *)&ss, (socklen_t)alen) != 0) resp.error = -errno;
+                    if (bind(sfd, (struct sockaddr *)&ss, (socklen_t)alen) != 0) {
+                        resp.error = -errno;
+                    } else {
+                        sup_record_bound_socket(pol, sfd, dom);
+                    }
                     close(sfd);
                     break;
+                }
+                if (dom == AF_INET || dom == AF_INET6) {
+                    char lb_desc[64];
+                    if (!sup_loopback_connect_allowed(pol, &ss, alen, lb_desc, sizeof(lb_desc))) {
+                        supervisor_log_block(pol, rpid, "connect(loopback)", lb_desc);
+                        close(sfd);
+                        resp.error = -EACCES;
+                        break;
+                    }
                 }
                 int fl = fcntl(sfd, F_GETFL);
                 int stype = 0;
@@ -1505,6 +1616,13 @@ int enter_sandbox_supervisor(int no_net) {
         for (int i = 0; i < pol.bind_count; i++) pol.binds[i] = g_vstate->binds[i];
         pol.debug = g_vstate->debug;
         pol.gpu = g_vstate->gpu;
+        for (int i = 0; i < g_vstate->allow_loopback_count; i++) {
+            sup_add_port_unique(pol.allow_ports, &pol.allow_port_count, g_vstate->allow_loopback[i]);
+        }
+        for (int i = 0; i < g_vstate->port_map_count; i++) {
+            sup_add_port_unique(pol.allow_ports, &pol.allow_port_count, g_vstate->port_maps[i].host_port);
+            sup_add_port_unique(pol.allow_ports, &pol.allow_port_count, g_vstate->port_maps[i].guest_port);
+        }
     }
 
     int sp[2];

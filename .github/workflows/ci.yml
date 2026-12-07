@@ -34,8 +34,10 @@ jobs:
         run: |
           test -x vroot
           test -x vgpud
+          test -x vwake
           file vroot | grep -qi aarch64
           file vgpud | grep -qi aarch64
+          file vwake | grep -qi aarch64
 
       - name: Run cBPF fuzz harness (50,000 mutated programs)
         run: make fuzz

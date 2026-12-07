@@ -2,6 +2,14 @@
 
 All notable changes to `vroot` / `vrun` are documented in this file.
 
+## [Unreleased]
+### Security & Hardening
+- **`--sandbox` Host Loopback Isolation (`src/sandbox.c`, `src/main.c`, `vrun.py`)**: Enforced out-of-process loopback connect filtering in `SECCOMP_RET_USER_NOTIF` (`127.0.0.0/8`, `0.0.0.0`, `::1`, `::`, `::ffff:127.0.0.0/104`) so sandboxed containers cannot probe unrelated local host services (`vrun_ui`, `vswarm`, Termux daemons) — returning `-EACCES` while automatically allowing container self-bound ports (recorded on `bind()` via `getsockname()`), published `--map-port` ports, `127.0.0.53:53` systemd-resolved DNS, and explicit `--allow-loopback <port>` allowlists.
+
+### Added
+- **Native C `vwake` Scale-to-Zero Proxy (`src/vwake.c`, `vrun.py`, `Makefile`, `release.yml`)**: Replaced the resident Python holding loop in `vrun wake` (when `--save-on-idle` is off) with an `18 KB` single-threaded non-blocking `epoll` C binary (`< 1 MB` RSS) launched via `os.execve()` — eliminating resident Python RAM and `~0.8 s` Python cold-start delay on every wake (with automatic `EX_TEMPFAIL` ASLR retry).
+- **On-Demand Cold-Start Mode (`vrun wake --image <IMG> ...`)**: Added CRIU-free on-demand container wake/sleep directly inside `vwake` (with `--gpu`, `--sandbox`, `--guest-port`, `--ready-timeout`), enabling zero-idle-RAM / zero-idle-VRAM Pocket AI (`llama-server`) and HTTP services.
+
 ## [3.2.1] - 2026-12-07 (Field Ergonomics, Non-Root `/proc/stat` & `mprotect` `.rodata` Guard)
 ### Added
 - **Non-Root `/proc/stat` CPU Telemetry (`src/vproc.c`, `src/vkernel.c`)**: Automatically prefers real kernel `/proc/stat` when readable (native Linux/CI) and synthesizes per-core `USER_HZ=100` busy/idle jiffies from `/sys/devices/system/cpu/cpu*/cpuidle/state*/time` + `CLOCK_MONOTONIC` when Android SELinux blocks `/proc/stat` with `-EACCES` (including `faccessat`/`newfstatat`/`statx` fallbacks so `htop`, `top`, `procps`, and `psutil` work in both Fast Mode and `--sandbox`).

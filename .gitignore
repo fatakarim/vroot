@@ -1,6 +1,7 @@
 # Compiled binaries & build artifacts
 vroot
 vgpud
+vwake
 probe_kernel
 *.o
 *.out

@@ -181,6 +181,7 @@ static inline void k_hex64(uint64_t v, char *buf) {
 #define MAX_EXEC_ENVS 256
 #define EXEC_STRBUF_SZ 65536
 #define MAX_PORT_MAPS 32
+#define MAX_LOOPBACK_PORTS 64
 #define MAX_BIND_MOUNTS 16
 #define MAX_VSHM 32
 #define MAX_VSHM_ATTACH 64
@@ -229,6 +230,8 @@ struct vkernel_state {
     pid_t init_pid;
     int port_map_count;
     struct port_map port_maps[MAX_PORT_MAPS];
+    int allow_loopback_count;
+    uint16_t allow_loopback[MAX_LOOPBACK_PORTS];
     int bind_count;
     struct bind_mount binds[MAX_BIND_MOUNTS];
     uint32_t vnet_ip;
