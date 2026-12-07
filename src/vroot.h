@@ -182,6 +182,7 @@ static inline void k_hex64(uint64_t v, char *buf) {
 #define EXEC_STRBUF_SZ 65536
 #define MAX_PORT_MAPS 32
 #define MAX_LOOPBACK_PORTS 64
+#define MAX_TRACKED_PIDS 512
 #define MAX_BIND_MOUNTS 16
 #define MAX_VSHM 32
 #define MAX_VSHM_ATTACH 64
@@ -244,6 +245,11 @@ struct vkernel_state {
     int no_rewrite;
     int gpu;
     int sandbox;
+    int read_only;
+    int pids_limit;
+    volatile int pids_lock;
+    int tracked_pid_count;
+    pid_t tracked_pids[MAX_TRACKED_PIDS];
 };
 #define VKERNEL_INIT_PID_OFF 68
 

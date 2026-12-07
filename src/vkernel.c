@@ -37,6 +37,60 @@ static uint16_t map_host_to_guest_port(uint16_t hport) {
 }
 
 
+static inline int vk_is_ro_guest(const char *gpath) {
+    return (g_vstate && g_vstate->read_only && gpath && gpath[0] && is_overlay_path(gpath));
+}
+
+static __attribute__((noinline)) int vk_pids_prune_locked(void) {
+    int dst = 0;
+    for (int i = 0; i < g_vstate->tracked_pid_count; i++) {
+        pid_t p = g_vstate->tracked_pids[i];
+        if (p <= 1) continue;
+        long kr = svc2(__NR_kill, (long)p, 0);
+        if (kr == -ESRCH) continue;
+        g_vstate->tracked_pids[dst++] = p;
+    }
+    g_vstate->tracked_pid_count = dst;
+    return dst;
+}
+
+static __attribute__((noinline)) void vk_pids_add_locked(pid_t p) {
+    if (p <= 1) return;
+    for (int i = 0; i < g_vstate->tracked_pid_count; i++) {
+        if (g_vstate->tracked_pids[i] == p) return;
+    }
+    if (g_vstate->tracked_pid_count >= MAX_TRACKED_PIDS) {
+        vk_pids_prune_locked();
+    }
+    if (g_vstate->tracked_pid_count < MAX_TRACKED_PIDS) {
+        g_vstate->tracked_pids[g_vstate->tracked_pid_count++] = p;
+    }
+}
+
+static __attribute__((noinline)) int vk_pids_allow_clone(void) {
+    if (!g_vstate || g_vstate->pids_limit <= 0) return 1;
+    uint64_t sm = k_async_sig_shield_enter();
+    k_lock(&g_vstate->pids_lock);
+    pid_t me = (pid_t)svc1(__NR_getpid, 0);
+    vk_pids_add_locked(me);
+    if (g_vstate->tracked_pid_count >= g_vstate->pids_limit) {
+        vk_pids_prune_locked();
+    }
+    int ok = (g_vstate->tracked_pid_count < g_vstate->pids_limit);
+    k_unlock(&g_vstate->pids_lock);
+    k_async_sig_shield_exit(sm);
+    return ok;
+}
+
+static __attribute__((noinline)) void vk_pids_record_child(pid_t child) {
+    if (!g_vstate || g_vstate->pids_limit <= 0 || child <= 1) return;
+    uint64_t sm = k_async_sig_shield_enter();
+    k_lock(&g_vstate->pids_lock);
+    vk_pids_add_locked(child);
+    k_unlock(&g_vstate->pids_lock);
+    k_async_sig_shield_exit(sm);
+}
+
 // --- Built-in Non-Root Syscall Tracer (--trace) ---
 static const char *vtrace_name(long nr) {
     switch (nr) {
@@ -555,11 +609,18 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         if (is_fast_path || !uc) { if (need_fallback) *need_fallback = 1; return 0; }
         unsigned long flags = (unsigned long)a0;
         long orig_stack = a1;
+        if (g_vstate && g_vstate->pids_limit > 0 && !g_vstate->sandbox && !vk_pids_allow_clone()) {
+            ret = -EAGAIN;
+            break;
+        }
         if ((flags & CLONE_VFORK) && !(flags & CLONE_THREAD)) {
             flags &= ~(unsigned long)(CLONE_VM | CLONE_VFORK);
             a1 = 0; // Keep child on parent stack copy while inside SIGSYS handler!
         }
         ret = svc5(__NR_clone, (long)flags, a1, a2, a3, a4);
+        if (ret > 0 && g_vstate && !g_vstate->sandbox) {
+            vk_pids_record_child((pid_t)ret);
+        }
         if (ret == 0 && orig_stack != 0) {
             // Newly forked process (isolated CoW memory!) may use a tiny posix_spawn child_stack:
             // arm private g_altstack_mem for this child until its execve() resets SS_DISABLE!
@@ -646,6 +707,10 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
             int src_fd = p1[14] - '0';
             int cmd = (a2 & O_CLOEXEC) ? F_DUPFD_CLOEXEC : F_DUPFD;
             ret = svc3(__NR_fcntl, src_fd, cmd, 0);
+            break;
+        }
+        if (((a2 & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND)) != 0) && vk_is_ro_guest(gpath)) {
+            ret = -EROFS;
             break;
         }
         if (g_upper_len > 0 && is_overlay_path(gpath)) {
@@ -849,6 +914,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         char gpath[MAX_PATH];
         int rc = resolve_path((int)a0, (const char *)a1, p1, sizeof(p1), gpath, sizeof(gpath), 0);
         if (rc < 0) { ret = rc; break; }
+        if (vk_is_ro_guest(gpath)) { ret = -EROFS; break; }
         if (g_upper_len > 0 && is_overlay_path(gpath)) {
             char up[MAX_PATH], lo[MAX_PATH];
             ovl_join(g_upper, g_upper_len, gpath, up, sizeof(up));
@@ -876,6 +942,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         char gpath[MAX_PATH];
         int rc = resolve_path((int)a0, (const char *)a1, p1, sizeof(p1), gpath, sizeof(gpath), 0);
         if (rc < 0) { ret = rc; break; }
+        if (vk_is_ro_guest(gpath)) { ret = -EROFS; break; }
         // Also clean up any remapped AF_UNIX backing socket if present
         char usock[108];
         remap_unix_path(gpath, usock, sizeof(usock));
@@ -927,6 +994,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         char gpath[MAX_PATH];
         int rc = resolve_path((int)a1, (const char *)a2, p1, sizeof(p1), gpath, sizeof(gpath), 0);
         if (rc < 0) { ret = rc; break; }
+        if (vk_is_ro_guest(gpath)) { ret = -EROFS; break; }
         if (g_upper_len > 0 && is_overlay_path(gpath)) {
             char up[MAX_PATH], lo[MAX_PATH];
             ovl_join(g_upper, g_upper_len, gpath, up, sizeof(up));
@@ -954,6 +1022,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         int rc2 = resolve_path((int)a2, (const char *)a3, p2, sizeof(p2), g2, sizeof(g2), 0);
         if (rc1 < 0) { ret = rc1; break; }
         if (rc2 < 0) { ret = rc2; break; }
+        if (vk_is_ro_guest(g2)) { ret = -EROFS; break; }
         if (g_upper_len > 0 && is_overlay_path(g2)) {
             char up2[MAX_PATH], lo2[MAX_PATH];
             ovl_join(g_upper, g_upper_len, g2, up2, sizeof(up2));
@@ -996,6 +1065,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         int rc2 = resolve_path((int)a2, (const char *)a3, p2, sizeof(p2), g2, sizeof(g2), 0);
         if (rc1 < 0) { ret = rc1; break; }
         if (rc2 < 0) { ret = rc2; break; }
+        if (vk_is_ro_guest(g1) || vk_is_ro_guest(g2)) { ret = -EROFS; break; }
         if (g_upper_len > 0 && (is_overlay_path(g1) || is_overlay_path(g2))) {
             int src_ovl = is_overlay_path(g1);
             int dst_ovl = is_overlay_path(g2);
@@ -1051,6 +1121,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         char gpath[MAX_PATH];
         int rc = resolve_path((int)a0, (const char *)a1, p1, sizeof(p1), gpath, sizeof(gpath), 1);
         if (rc < 0) { ret = rc; break; }
+        if (vk_is_ro_guest(gpath)) { ret = -EROFS; break; }
         if (g_upper_len > 0 && is_overlay_path(gpath)) {
             int cu = ovl_copy_up(gpath, 0);
             if (cu < 0) { ret = cu; break; }
@@ -1063,13 +1134,13 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         break;
     }
     case __NR_fchmod: {
+        char gpath[MAX_PATH];
+        int has_gp = get_dirfd_guest_path((int)a0, gpath, sizeof(gpath));
+        if (has_gp && vk_is_ro_guest(gpath)) { ret = -EROFS; break; }
         ret = svc2(__NR_fchmod, a0, (a1 & 0777) | 0600);
         if (ret == -EPERM) ret = 0;
-        if (ret == 0) {
-            char gpath[MAX_PATH];
-            if (get_dirfd_guest_path((int)a0, gpath, sizeof(gpath))) {
-                vmeta_set_mode(gpath, (uint32_t)(a1 & 07777));
-            }
+        if (ret == 0 && has_gp) {
+            vmeta_set_mode(gpath, (uint32_t)(a1 & 07777));
         }
         break;
     }
@@ -1078,6 +1149,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         int follow = !((a4 & AT_SYMLINK_NOFOLLOW) != 0);
         if ((a4 & AT_EMPTY_PATH) && (!a1 || ((const char *)a1)[0] == '\0')) {
             if (get_dirfd_guest_path((int)a0, gpath, sizeof(gpath))) {
+                if (vk_is_ro_guest(gpath)) { ret = -EROFS; break; }
                 vmeta_set_owner(gpath, (uid_t)a2, (gid_t)a3);
             }
             ret = 0;
@@ -1085,6 +1157,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         }
         int rc = resolve_path((int)a0, (const char *)a1, p1, sizeof(p1), gpath, sizeof(gpath), follow);
         if (rc < 0) { ret = rc; break; }
+        if (vk_is_ro_guest(gpath)) { ret = -EROFS; break; }
         struct stat cst;
         if (svc4(__NR_newfstatat, AT_FDCWD, (long)p1, (long)&cst, follow ? 0 : AT_SYMLINK_NOFOLLOW) != 0) {
             ret = -ENOENT;
@@ -1097,6 +1170,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
     case __NR_fchown: {
         char gpath[MAX_PATH];
         if (get_dirfd_guest_path((int)a0, gpath, sizeof(gpath))) {
+            if (vk_is_ro_guest(gpath)) { ret = -EROFS; break; }
             vmeta_set_owner(gpath, (uid_t)a1, (gid_t)a2);
         }
         ret = 0;
@@ -1104,12 +1178,18 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
     }
     case __NR_utimensat: {
         if (!a1) {
+            char gpath[MAX_PATH];
+            if (get_dirfd_guest_path((int)a0, gpath, sizeof(gpath)) && vk_is_ro_guest(gpath)) {
+                ret = -EROFS;
+                break;
+            }
             ret = svc4(__NR_utimensat, a0, 0, a2, a3);
         } else {
             int follow = !((a3 & AT_SYMLINK_NOFOLLOW) != 0);
             char gpath[MAX_PATH];
             int rc = resolve_path((int)a0, (const char *)a1, p1, sizeof(p1), gpath, sizeof(gpath), follow);
             if (rc < 0) { ret = rc; break; }
+            if (vk_is_ro_guest(gpath)) { ret = -EROFS; break; }
             if (g_upper_len > 0 && is_overlay_path(gpath)) {
                 int cu = ovl_copy_up(gpath, 0);
                 if (cu < 0) { ret = cu; break; }
@@ -1123,6 +1203,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         char gpath[MAX_PATH];
         int rc = resolve_path(AT_FDCWD, (const char *)a0, p1, sizeof(p1), gpath, sizeof(gpath), 1);
         if (rc < 0) { ret = rc; break; }
+        if (vk_is_ro_guest(gpath)) { ret = -EROFS; break; }
         if (g_upper_len > 0 && is_overlay_path(gpath)) {
             int cu = ovl_copy_up(gpath, (a1 == 0));
             if (cu < 0) { ret = cu; break; }
@@ -1815,14 +1896,23 @@ int install_vroot_seccomp(void) {
     f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
 
     f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
-    // Only trap clone() when CLONE_VFORK is set and CLONE_THREAD is NOT set!
-    // Multi-threaded pthread_create (CLONE_THREAD) MUST run natively in kernel so child_stack stays intact!
-    f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_clone, 0, 5);
-    f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0]));
-    f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, CLONE_THREAD, 2, 0);
-    f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, CLONE_VFORK, 0, 1);
-    f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP);
-    f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+    // Trap clone(): always trap CLONE_VFORK (non-thread), and when --pids-limit is active in Fast Mode,
+    // trap all non-CLONE_THREAD clone() calls (CLONE_THREAD stays native so pthread child_stack stays intact;
+    // in --sandbox, USER_NOTIF+CONTINUE enforces --pids-limit across BOTH processes AND CLONE_THREAD threads!).
+    if (g_vstate && g_vstate->pids_limit > 0 && !g_vstate->sandbox) {
+        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_clone, 0, 4);
+        f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0]));
+        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, CLONE_THREAD, 1, 0);
+        f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP);
+        f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+    } else {
+        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_clone, 0, 5);
+        f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0]));
+        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, CLONE_THREAD, 2, 0);
+        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, CLONE_VFORK, 0, 1);
+        f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP);
+        f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+    }
 
     for (size_t i = 0; i < n_trapped; i++) {
         if (trapped_syscalls[i] == __NR_clone) continue;

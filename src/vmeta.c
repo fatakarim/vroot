@@ -311,6 +311,7 @@ static int vmeta_upsert_locked(uint64_t h, const char key[120]) {
 
 void vmeta_set_owner(const char *gpath, uid_t uid, gid_t gid) {
     if (!g_vmeta_hdr || !gpath || !gpath[0]) return;
+    if (g_vstate && g_vstate->read_only) return;
     if (uid == (uid_t)-1 && gid == (gid_t)-1) return;
     char key[120];
     uint64_t h = vmeta_norm_hash(gpath, key);
@@ -335,6 +336,7 @@ void vmeta_set_owner(const char *gpath, uid_t uid, gid_t gid) {
 
 void vmeta_set_mode(const char *gpath, uint32_t mode_bits) {
     if (!g_vmeta_hdr || !gpath || !gpath[0]) return;
+    if (g_vstate && g_vstate->read_only) return;
     char key[120];
     uint64_t h = vmeta_norm_hash(gpath, key);
     if (!h) return;
@@ -378,6 +380,7 @@ int vmeta_lookup(const char *gpath, uint32_t *uid_out, uint32_t *gid_out,
 
 void vmeta_delete(const char *gpath) {
     if (!g_vmeta_hdr || !gpath || !gpath[0]) return;
+    if (g_vstate && g_vstate->read_only) return;
     if (__atomic_load_n(&g_vmeta_hdr->count, __ATOMIC_ACQUIRE) == 0) return;
     char key[120];
     uint64_t h = vmeta_norm_hash(gpath, key);
@@ -399,6 +402,7 @@ void vmeta_delete(const char *gpath) {
 
 void vmeta_rename(const char *old_gpath, const char *new_gpath) {
     if (!g_vmeta_hdr || !old_gpath || !new_gpath || !old_gpath[0] || !new_gpath[0]) return;
+    if (g_vstate && g_vstate->read_only) return;
     if (__atomic_load_n(&g_vmeta_hdr->count, __ATOMIC_ACQUIRE) == 0) return;
     uint32_t u = 0, g = 0, m = 0, fl = 0;
     if (!vmeta_lookup(old_gpath, &u, &g, &m, &fl)) {

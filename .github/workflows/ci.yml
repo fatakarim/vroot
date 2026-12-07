@@ -39,8 +39,8 @@ jobs:
           file vgpud | grep -qi aarch64
           file vwake | grep -qi aarch64
 
-      - name: Run cBPF fuzz harness (50,000 mutated programs)
-        run: make fuzz
+      - name: Run fuzz harnesses (50k cBPF + 30k ELF + 30k sandbox under ASan+UBSan)
+        run: make fuzz FUZZ_CFLAGS="-O2 -g -Wall -Wextra -fsanitize=address,undefined -fno-omit-frame-pointer"
 
       - name: Lint Python (hard gate)
         run: |

@@ -48,6 +48,68 @@ static long pread_all(int fd, void *buf, size_t count, off_t offset) {
     return (long)done;
 }
 
+// Pure, side-effect-free ELF header & PT_LOAD segment validator/planner (shared with fuzz_elf).
+// Validates magic/arch/phnum, guards against 64-bit wraparound & non-power-of-2 p_align, and
+// computes contiguous [min_v, max_v) span + page-overlap detection for 4K/16K/64K host pages.
+static int elf_validate_plan(const Elf64_Ehdr *eh, const Elf64_Phdr *phdrs, size_t page_sz,
+                             uintptr_t *min_v_out, uintptr_t *max_v_out, int *overlap_out) {
+    if (!eh || !phdrs || page_sz < 4096 || (page_sz & (page_sz - 1)) != 0) return -ENOEXEC;
+    if (eh->e_ident[EI_MAG0] != ELFMAG0 || eh->e_ident[EI_MAG1] != ELFMAG1 ||
+        eh->e_ident[EI_MAG2] != ELFMAG2 || eh->e_ident[EI_MAG3] != ELFMAG3 ||
+        eh->e_ident[EI_CLASS] != ELFCLASS64 || eh->e_machine != EM_AARCH64 ||
+        (eh->e_type != ET_EXEC && eh->e_type != ET_DYN)) {
+        return -ENOEXEC;
+    }
+    if (eh->e_phnum == 0 || eh->e_phnum > 256 || eh->e_phentsize != sizeof(Elf64_Phdr) ||
+        eh->e_phoff > (uint64_t)0x7fffffffULL) {
+        return -ENOEXEC;
+    }
+
+    uintptr_t pmask = (uintptr_t)(page_sz - 1);
+    uintptr_t min_v = (uintptr_t)-1;
+    uintptr_t max_v = 0;
+    uintptr_t prev_hi = 0;
+    int overlap = 0;
+
+    for (int i = 0; i < eh->e_phnum; i++) {
+        if (phdrs[i].p_type != PT_LOAD) continue;
+        if (phdrs[i].p_filesz > phdrs[i].p_memsz || phdrs[i].p_offset > (uint64_t)0x7fffffffULL) {
+            return -ENOEXEC;
+        }
+        if (phdrs[i].p_offset + phdrs[i].p_filesz < phdrs[i].p_offset) {
+            return -ENOEXEC;
+        }
+        if (phdrs[i].p_align > 1 && (phdrs[i].p_align & (phdrs[i].p_align - 1)) != 0) {
+            return -ENOEXEC;
+        }
+        if (phdrs[i].p_memsz == 0) continue;
+        // Guard against 64-bit address wraparound in vaddr + memsz or page-up rounding
+        if (phdrs[i].p_vaddr > (uint64_t)0x00007ffffffff000ULL ||
+            phdrs[i].p_memsz > (uint64_t)0x80000000ULL ||
+            phdrs[i].p_vaddr + phdrs[i].p_memsz < phdrs[i].p_vaddr) {
+            return -ENOEXEC;
+        }
+        uintptr_t lo = (uintptr_t)phdrs[i].p_vaddr & ~pmask;
+        uint64_t end_raw = phdrs[i].p_vaddr + phdrs[i].p_memsz;
+        if (end_raw > (uint64_t)UINTPTR_MAX - (uint64_t)pmask) return -ENOEXEC;
+        uintptr_t hi = (uintptr_t)((end_raw + (uint64_t)pmask) & ~(uint64_t)pmask);
+        if (hi <= lo) return -ENOEXEC;
+        if (prev_hi > lo) overlap = 1;
+        if (hi > prev_hi) prev_hi = hi;
+        if (lo < min_v) min_v = lo;
+        if (hi > max_v) max_v = hi;
+    }
+
+    if (min_v >= max_v || (max_v - min_v) > (size_t)0x80000000UL ||
+        (eh->e_type == ET_EXEC && min_v < page_sz)) {
+        return -ENOEXEC;
+    }
+    if (min_v_out) *min_v_out = min_v;
+    if (max_v_out) *max_v_out = max_v;
+    if (overlap_out) *overlap_out = overlap;
+    return 0;
+}
+
 static int load_elf_file(const char *host_path, struct loaded_elf *out) {
     k_memset(out, 0, sizeof(*out));
     int fd = (int)svc4(__NR_openat, AT_FDCWD, (long)host_path, O_RDONLY, 0);
@@ -80,29 +142,12 @@ static int load_elf_file(const char *host_path, struct loaded_elf *out) {
 
     uintptr_t min_v = (uintptr_t)-1;
     uintptr_t max_v = 0;
+    if (elf_validate_plan(&eh, phdrs, g_page_size, &min_v, &max_v, NULL) != 0) {
+        svc1(__NR_close, fd);
+        return -ENOEXEC;
+    }
     for (int i = 0; i < eh.e_phnum; i++) {
-        if (phdrs[i].p_type == PT_LOAD) {
-            if (phdrs[i].p_filesz > phdrs[i].p_memsz || phdrs[i].p_offset > (uint64_t)0x7fffffffULL) {
-                svc1(__NR_close, fd);
-                return -ENOEXEC;
-            }
-            if (phdrs[i].p_memsz == 0) continue;
-            // Guard against 64-bit address wraparound in vaddr + memsz or page-up rounding
-            if (phdrs[i].p_vaddr > (uint64_t)0x00007ffffffff000ULL ||
-                phdrs[i].p_memsz > (uint64_t)0x80000000ULL ||
-                phdrs[i].p_vaddr + phdrs[i].p_memsz < phdrs[i].p_vaddr) {
-                svc1(__NR_close, fd);
-                return -ENOEXEC;
-            }
-            uintptr_t lo = k_page_down(phdrs[i].p_vaddr);
-            uintptr_t hi = k_page_up(phdrs[i].p_vaddr + phdrs[i].p_memsz);
-            if (hi <= lo) {
-                svc1(__NR_close, fd);
-                return -ENOEXEC;
-            }
-            if (lo < min_v) min_v = lo;
-            if (hi > max_v) max_v = hi;
-        } else if (phdrs[i].p_type == PT_INTERP) {
+        if (phdrs[i].p_type == PT_INTERP) {
             if (phdrs[i].p_filesz == 0 || phdrs[i].p_filesz >= sizeof(out->interp) ||
                 phdrs[i].p_offset > (uint64_t)0x7fffffffULL) {
                 svc1(__NR_close, fd);
@@ -116,11 +161,6 @@ static int load_elf_file(const char *host_path, struct loaded_elf *out) {
             out->interp[phdrs[i].p_filesz] = '\0';
             out->has_interp = 1;
         }
-    }
-    if (min_v >= max_v || (max_v - min_v) > (size_t)0x80000000UL ||
-        (eh.e_type == ET_EXEC && min_v < g_page_size)) {
-        svc1(__NR_close, fd);
-        return -ENOEXEC;
     }
 
     size_t total_sz = max_v - min_v;

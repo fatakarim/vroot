@@ -6,6 +6,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 #include "vroot.h"
+#include <dirent.h>
 #include <sys/ioctl.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
@@ -96,6 +97,8 @@ struct sandbox_policy {
     int debug;
     int gpu;
     int no_net;
+    int read_only;
+    int pids_limit;
     uint16_t allow_ports[MAX_LOOPBACK_PORTS];
     int allow_port_count;
     uint16_t bound_ports[MAX_LOOPBACK_PORTS];
@@ -545,6 +548,35 @@ static int sup_pid_in_sandbox(const struct sandbox_policy *pol, pid_t pid) {
     return 0;
 }
 
+static int sup_count_sandbox_tasks(const struct sandbox_policy *pol) {
+    DIR *dp = opendir("/proc");
+    if (!dp) return 1;
+    int total = 0;
+    struct dirent *de;
+    while ((de = readdir(dp)) != NULL) {
+        if (de->d_name[0] < '0' || de->d_name[0] > '9') continue;
+        pid_t tpid = (pid_t)atoi(de->d_name);
+        if (tpid <= 1) continue;
+        if (tpid != pol->root_child_pid && !sup_pid_in_sandbox(pol, tpid)) continue;
+        char tdir[64];
+        snprintf(tdir, sizeof(tdir), "/proc/%d/task", (int)tpid);
+        DIR *tdp = opendir(tdir);
+        if (!tdp) {
+            total += 1;
+            continue;
+        }
+        int ntasks = 0;
+        struct dirent *te;
+        while ((te = readdir(tdp)) != NULL) {
+            if (te->d_name[0] >= '0' && te->d_name[0] <= '9') ntasks++;
+        }
+        closedir(tdp);
+        total += (ntasks > 0) ? ntasks : 1;
+    }
+    closedir(dp);
+    return (total > 0) ? total : 1;
+}
+
 static int sandbox_path_allowed(const struct sandbox_policy *pol, pid_t req_pid,
                                 const char *canon, int want_write);
 
@@ -719,25 +751,29 @@ realpath_resolve:
 }
 
 // Check whether canonical host path is permitted under the immutable sandbox policy!
-// Returns: 1 = allow, 0 = DENY!
+// Returns: 1 = allow, 0 = DENY (-EACCES), -EROFS = read-only rootfs/upper violation!
 static int sandbox_path_allowed(const struct sandbox_policy *pol, pid_t req_pid,
                                 const char *canon, int want_write) {
     if (!canon || canon[0] != '/') return 0;
 
-    // 1. Container upperdir (RW allowed)
+    // 1. Container upperdir (RW allowed unless --read-only is active!)
     if (pol->upper_len > 0 && is_under_prefix(canon, pol->upper, pol->upper_len)) {
+        if (want_write && pol->read_only) return -EROFS;
         return 1;
     }
-    // 2. Container bind mounts (RW allowed)
+    // 2. Container bind mounts (RW allowed even under --read-only, matching Docker tmpfs/volume semantics)
     for (int i = 0; i < pol->bind_count; i++) {
         size_t hl = strlen(pol->binds[i].host_prefix);
         if (is_under_prefix(canon, pol->binds[i].host_prefix, hl)) {
             return 1;
         }
     }
-    // 3. Base image rootfs: READ-ONLY when upperdir is active (blocks base image tampering!), RW if no upper
+    // 3. Base image rootfs: READ-ONLY when upperdir or --read-only is active
     if (is_under_prefix(canon, pol->rootfs, pol->rootfs_len)) {
-        if (want_write && pol->upper_len > 0) return 0;
+        if (want_write) {
+            if (pol->read_only) return -EROFS;
+            if (pol->upper_len > 0) return 0;
+        }
         return 1;
     }
     // 4. AF_UNIX short-path sockets ONLY matching <sock_dir>/vr-*.sock
@@ -862,9 +898,10 @@ static int supervisor_loop(int nfd, struct sandbox_policy *pol, int *reaped_stat
             int want_write = (flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND)) != 0;
             int crc = canonicalize_host_path(pol, nfd, req.id, rpid, (int)a[0], raw, follow, canon, sizeof(canon));
             if (crc < 0) { resp.error = crc; break; }
-            if (sandbox_path_allowed(pol, rpid, canon, want_write) == 0) {
-                supervisor_log_block(pol, rpid, "openat", canon);
-                resp.error = -EACCES;
+            int al = sandbox_path_allowed(pol, rpid, canon, want_write);
+            if (al != 1) {
+                if (al == 0 || pol->debug) supervisor_log_block(pol, rpid, "openat", canon);
+                resp.error = (al < 0) ? al : -EACCES;
                 break;
             }
             // TOCTOU-FREE: Confined component-by-component O_NOFOLLOW walk + atomic ADDFD!
@@ -902,9 +939,10 @@ static int supervisor_loop(int nfd, struct sandbox_policy *pol, int *reaped_stat
             if (rrc < 0) { resp.error = rrc; break; }
             int crc = canonicalize_host_path(pol, nfd, req.id, rpid, (int)a[0], raw, 0, canon, sizeof(canon));
             if (crc < 0) { resp.error = crc; break; }
-            if (sandbox_path_allowed(pol, rpid, canon, 1) != 1) {
-                supervisor_log_block(pol, rpid, "unlinkat", canon);
-                resp.error = -EACCES;
+            int al = sandbox_path_allowed(pol, rpid, canon, 1);
+            if (al != 1) {
+                if (al == 0 || pol->debug) supervisor_log_block(pol, rpid, "unlinkat", canon);
+                resp.error = (al < 0) ? al : -EACCES;
                 break;
             }
             if (check_notif_valid(nfd, req.id) != 0) { resp.error = -ENOENT; break; }
@@ -922,9 +960,10 @@ static int supervisor_loop(int nfd, struct sandbox_policy *pol, int *reaped_stat
             if (rrc < 0) { resp.error = rrc; break; }
             int crc = canonicalize_host_path(pol, nfd, req.id, rpid, (int)a[0], raw, 0, canon, sizeof(canon));
             if (crc < 0) { resp.error = crc; break; }
-            if (sandbox_path_allowed(pol, rpid, canon, 1) != 1) {
-                supervisor_log_block(pol, rpid, "mkdirat", canon);
-                resp.error = -EACCES;
+            int al = sandbox_path_allowed(pol, rpid, canon, 1);
+            if (al != 1) {
+                if (al == 0 || pol->debug) supervisor_log_block(pol, rpid, "mkdirat", canon);
+                resp.error = (al < 0) ? al : -EACCES;
                 break;
             }
             if (check_notif_valid(nfd, req.id) != 0) { resp.error = -ENOENT; break; }
@@ -945,9 +984,10 @@ static int supervisor_loop(int nfd, struct sandbox_policy *pol, int *reaped_stat
             }
             int crc = canonicalize_host_path(pol, nfd, req.id, rpid, (int)a[1], raw, 0, canon, sizeof(canon));
             if (crc < 0) { resp.error = crc; break; }
-            if (sandbox_path_allowed(pol, rpid, canon, 1) != 1) {
-                supervisor_log_block(pol, rpid, "symlinkat", canon);
-                resp.error = -EACCES;
+            int al = sandbox_path_allowed(pol, rpid, canon, 1);
+            if (al != 1) {
+                if (al == 0 || pol->debug) supervisor_log_block(pol, rpid, "symlinkat", canon);
+                resp.error = (al < 0) ? al : -EACCES;
                 break;
             }
             if (check_notif_valid(nfd, req.id) != 0) { resp.error = -ENOENT; break; }
@@ -971,10 +1011,12 @@ static int supervisor_loop(int nfd, struct sandbox_policy *pol, int *reaped_stat
             int rc2 = canonicalize_host_path(pol, nfd, req.id, rpid, (int)a[2], raw2, 0, c2, sizeof(c2));
             if (rc1 < 0) { resp.error = rc1; break; }
             if (rc2 < 0) { resp.error = rc2; break; }
-            if (sandbox_path_allowed(pol, rpid, c1, 1) != 1 ||
-                sandbox_path_allowed(pol, rpid, c2, 1) != 1) {
-                supervisor_log_block(pol, rpid, "renameat", c1);
-                resp.error = -EACCES;
+            int al1 = sandbox_path_allowed(pol, rpid, c1, 1);
+            int al2 = sandbox_path_allowed(pol, rpid, c2, 1);
+            if (al1 != 1 || al2 != 1) {
+                int err = (al1 == 0 || al2 == 0) ? -EACCES : ((al1 < 0) ? al1 : al2);
+                if (err == -EACCES || pol->debug) supervisor_log_block(pol, rpid, "renameat", c1);
+                resp.error = err;
                 break;
             }
             if (check_notif_valid(nfd, req.id) != 0) { resp.error = -ENOENT; break; }
@@ -989,9 +1031,10 @@ static int supervisor_loop(int nfd, struct sandbox_policy *pol, int *reaped_stat
             if (read_guest_str(nfd, req.id, rpid, a[0], raw, sizeof(raw)) < 0) { resp.error = -EFAULT; break; }
             int crc = canonicalize_host_path(pol, nfd, req.id, rpid, AT_FDCWD, raw, 1, canon, sizeof(canon));
             if (crc < 0) { resp.error = crc; break; }
-            if (sandbox_path_allowed(pol, rpid, canon, 1) != 1) {
-                supervisor_log_block(pol, rpid, "truncate", canon);
-                resp.error = -EACCES;
+            int al = sandbox_path_allowed(pol, rpid, canon, 1);
+            if (al != 1) {
+                if (al == 0 || pol->debug) supervisor_log_block(pol, rpid, "truncate", canon);
+                resp.error = (al < 0) ? al : -EACCES;
                 break;
             }
             if (check_notif_valid(nfd, req.id) != 0) { resp.error = -ENOENT; break; }
@@ -1010,9 +1053,10 @@ static int supervisor_loop(int nfd, struct sandbox_policy *pol, int *reaped_stat
             int follow = !(flags & AT_SYMLINK_NOFOLLOW);
             int crc = canonicalize_host_path(pol, nfd, req.id, rpid, (int)a[0], raw, follow, canon, sizeof(canon));
             if (crc < 0) { resp.error = crc; break; }
-            if (sandbox_path_allowed(pol, rpid, canon, 1) != 1) {
-                supervisor_log_block(pol, rpid, nr == __NR_fchmodat2 ? "fchmodat2" : "fchmodat", canon);
-                resp.error = -EACCES;
+            int al = sandbox_path_allowed(pol, rpid, canon, 1);
+            if (al != 1) {
+                if (al == 0 || pol->debug) supervisor_log_block(pol, rpid, nr == __NR_fchmodat2 ? "fchmodat2" : "fchmodat", canon);
+                resp.error = (al < 0) ? al : -EACCES;
                 break;
             }
             if (check_notif_valid(nfd, req.id) != 0) { resp.error = -ENOENT; break; }
@@ -1221,10 +1265,12 @@ static int supervisor_loop(int nfd, struct sandbox_policy *pol, int *reaped_stat
             int rc2 = canonicalize_host_path(pol, nfd, req.id, rpid, (int)a[2], raw2, 0, c2, sizeof(c2));
             if (rc1 < 0) { resp.error = rc1; break; }
             if (rc2 < 0) { resp.error = rc2; break; }
-            if (sandbox_path_allowed(pol, rpid, c1, 0) == 0 ||
-                sandbox_path_allowed(pol, rpid, c2, 1) != 1) {
-                supervisor_log_block(pol, rpid, "linkat", c1);
-                resp.error = -EACCES;
+            int al1 = sandbox_path_allowed(pol, rpid, c1, 0);
+            int al2 = sandbox_path_allowed(pol, rpid, c2, 1);
+            if (al1 != 1 || al2 != 1) {
+                int err = (al1 == 0 || al2 == 0) ? -EACCES : ((al2 < 0) ? al2 : al1);
+                if (err == -EACCES || pol->debug) supervisor_log_block(pol, rpid, "linkat", c1);
+                resp.error = err;
                 break;
             }
             if (check_notif_valid(nfd, req.id) != 0) { resp.error = -ENOENT; break; }
@@ -1252,9 +1298,10 @@ static int supervisor_loop(int nfd, struct sandbox_policy *pol, int *reaped_stat
             int follow = !((a[3] & AT_SYMLINK_NOFOLLOW) != 0);
             int crc = canonicalize_host_path(pol, nfd, req.id, rpid, (int)a[0], raw, follow, canon, sizeof(canon));
             if (crc < 0) { resp.error = crc; break; }
-            if (sandbox_path_allowed(pol, rpid, canon, 1) != 1) {
-                supervisor_log_block(pol, rpid, "utimensat", canon);
-                resp.error = -EACCES;
+            int al = sandbox_path_allowed(pol, rpid, canon, 1);
+            if (al != 1) {
+                if (al == 0 || pol->debug) supervisor_log_block(pol, rpid, "utimensat", canon);
+                resp.error = (al < 0) ? al : -EACCES;
                 break;
             }
             if (check_notif_valid(nfd, req.id) != 0) { resp.error = -ENOENT; break; }
@@ -1421,6 +1468,20 @@ static int supervisor_loop(int nfd, struct sandbox_policy *pol, int *reaped_stat
             close(sfd);
             break;
         }
+        case __NR_clone: {
+            if (pol->pids_limit > 0) {
+                int live = sup_count_sandbox_tasks(pol);
+                if (live >= pol->pids_limit) {
+                    char nb[32];
+                    snprintf(nb, sizeof(nb), "%d/%d", live, pol->pids_limit);
+                    supervisor_log_block(pol, rpid, "clone(--pids-limit)", nb);
+                    resp.error = -EAGAIN;
+                    break;
+                }
+            }
+            resp.flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
+            break;
+        }
         case __NR_kill: {
             pid_t target = (pid_t)a[0];
             int allow = 0;
@@ -1487,7 +1548,7 @@ static int supervisor_loop(int nfd, struct sandbox_policy *pol, int *reaped_stat
     return reaped;
 }
 
-static int install_sandbox_unotif_filter(int no_net) {
+static int install_sandbox_unotif_filter(int no_net, int pids_limit) {
     // Hard-deny dangerous escape/host-inspection syscalls directly in kernel!
     static const uint32_t deny_syscalls[] = {
         __NR_ptrace, __NR_process_vm_readv, __NR_process_vm_writev,
@@ -1560,6 +1621,10 @@ static int install_sandbox_unotif_filter(int no_net) {
         f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, notif_syscalls[i], 0, 1);
         f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_USER_NOTIF);
     }
+    if (pids_limit > 0) {
+        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_clone, 0, 1);
+        f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_USER_NOTIF);
+    }
     f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
 
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) return -1;
@@ -1616,6 +1681,8 @@ int enter_sandbox_supervisor(int no_net) {
         for (int i = 0; i < pol.bind_count; i++) pol.binds[i] = g_vstate->binds[i];
         pol.debug = g_vstate->debug;
         pol.gpu = g_vstate->gpu;
+        pol.read_only = g_vstate->read_only;
+        pol.pids_limit = g_vstate->pids_limit;
         for (int i = 0; i < g_vstate->allow_loopback_count; i++) {
             sup_add_port_unique(pol.allow_ports, &pol.allow_port_count, g_vstate->allow_loopback[i]);
         }
@@ -1649,7 +1716,7 @@ int enter_sandbox_supervisor(int no_net) {
             g_vstate->init_pid = getpid();
             prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
         }
-        int nfd = install_sandbox_unotif_filter(no_net);
+        int nfd = install_sandbox_unotif_filter(no_net, pol.pids_limit);
         if (nfd < 0) {
             int e = errno;
             fprintf(stderr,

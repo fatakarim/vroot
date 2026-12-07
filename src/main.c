@@ -97,6 +97,8 @@ int main(int argc, char **argv) {
     int enable_gpu = 0;
     int enable_sandbox = 0;
     int no_net = 0;
+    int read_only = 0;
+    int pids_limit = 0;
     struct port_map pmaps[MAX_PORT_MAPS];
     int pmap_count = 0;
     uint16_t allow_lb[MAX_LOOPBACK_PORTS];
@@ -137,6 +139,11 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--no-net") == 0) {
             no_net = 1;
             enable_sandbox = 1; // --no-net enforces air-gap via kernel outer filter!
+        } else if (strcmp(argv[i], "--read-only") == 0) {
+            read_only = 1;
+        } else if (strcmp(argv[i], "--pids-limit") == 0 && i + 1 < argc) {
+            int pl = atoi(argv[++i]);
+            if (pl > 0) pids_limit = pl;
         } else if (strcmp(argv[i], "--allow-loopback") == 0 && i + 1 < argc) {
             unsigned int lp = 0;
             if (sscanf(argv[++i], "%u", &lp) == 1 && lp >= 1 && lp <= 65535 &&
@@ -224,8 +231,10 @@ int main(int argc, char **argv) {
         while (g_upper_len > 1 && g_upper[g_upper_len - 1] == '/') {
             g_upper[--g_upper_len] = '\0';
         }
-        ovl_init_shm();
-        vmeta_init();
+        if (!read_only) {
+            ovl_init_shm();
+            vmeta_init();
+        }
     }
     i++;
 
@@ -281,6 +290,12 @@ int main(int argc, char **argv) {
     g_vstate->no_rewrite = no_rewrite;
     g_vstate->gpu = enable_gpu;
     g_vstate->sandbox = enable_sandbox;
+    g_vstate->read_only = read_only;
+    g_vstate->pids_limit = pids_limit;
+    if (pids_limit > 0) {
+        g_vstate->tracked_pids[0] = getpid();
+        g_vstate->tracked_pid_count = 1;
+    }
 
     // Keep sigaltstack disabled by default so every pthread runs SIGSYS on its own private stack (zero race!),
     // while Go runtime's per-M gsignal stacks and CLONE_VFORK children still benefit from SA_ONSTACK!

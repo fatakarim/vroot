@@ -724,6 +724,8 @@ def cmd_start(args):
         trace=False,
         sandbox=bool(st.get("sandbox", False)),
         no_net=bool(st.get("no_net", False)),
+        read_only=bool(st.get("read_only", False)),
+        pids_limit=int(st.get("pids_limit") or 0),
         allow_loopback=st.get("allow_loopback") or [],
         gpu=bool(st.get("gpu", False)),
         gui=bool(st.get("gui", False)),
@@ -971,6 +973,11 @@ def cmd_exec(args):
         vroot_cmd.append("--sandbox")
     if getattr(args, "no_net", False) or st.get("no_net", False):
         vroot_cmd.append("--no-net")
+    if getattr(args, "read_only", False) or st.get("read_only", False):
+        vroot_cmd.append("--read-only")
+    pl = int(getattr(args, "pids_limit", 0) or st.get("pids_limit") or 0)
+    if pl > 0:
+        vroot_cmd.extend(["--pids-limit", str(pl)])
     for lp in st.get("allow_loopback") or []:
         vroot_cmd.extend(["--allow-loopback", str(lp)])
     if getattr(args, "gpu", False) or st.get("gpu", False):
@@ -2046,6 +2053,11 @@ def cmd_run(args):
         vroot_cmd.append("--sandbox")
     if getattr(args, "no_net", False):
         vroot_cmd.append("--no-net")
+    if getattr(args, "read_only", False):
+        vroot_cmd.append("--read-only")
+    pl = int(getattr(args, "pids_limit", 0) or 0)
+    if pl > 0:
+        vroot_cmd.extend(["--pids-limit", str(pl)])
     for lp in getattr(args, "allow_loopback", None) or []:
         vroot_cmd.extend(["--allow-loopback", str(lp)])
     if getattr(args, "gpu", False):
@@ -2186,6 +2198,8 @@ def cmd_run(args):
             "ckpt_ctl": str(ckpt_ctl),
             "sandbox": bool(getattr(args, "sandbox", False) or getattr(args, "no_net", False)),
             "no_net": bool(getattr(args, "no_net", False)),
+            "read_only": bool(getattr(args, "read_only", False)),
+            "pids_limit": int(getattr(args, "pids_limit", 0) or 0),
             "allow_loopback": [int(p) for p in (getattr(args, "allow_loopback", None) or [])],
             "gpu": bool(getattr(args, "gpu", False)),
             "gui": bool(getattr(args, "gui", False)),
@@ -2705,6 +2719,11 @@ def cmd_restore(args):
         vroot_cmd.append("--sandbox")
     if use_no_net:
         vroot_cmd.append("--no-net")
+    if getattr(args, "read_only", False) or orig_st.get("read_only", False):
+        vroot_cmd.append("--read-only")
+    pl = int(getattr(args, "pids_limit", 0) or orig_st.get("pids_limit") or 0)
+    if pl > 0:
+        vroot_cmd.extend(["--pids-limit", str(pl)])
     allow_lb = [int(p) for p in (getattr(args, "allow_loopback", None) or orig_st.get("allow_loopback") or [])]
     for lp in allow_lb:
         vroot_cmd.extend(["--allow-loopback", str(lp)])
@@ -3125,6 +3144,10 @@ def cmd_wake(args):
         ]
         if use_sandbox:
             vroot_cmd.append("--sandbox")
+        if getattr(args, "read_only", False):
+            vroot_cmd.append("--read-only")
+        if int(getattr(args, "pids_limit", 0) or 0) > 0:
+            vroot_cmd.extend(["--pids-limit", str(int(args.pids_limit))])
         if getattr(args, "gpu", False):
             vroot_cmd.append("--gpu")
         for lp in getattr(args, "allow_loopback", None) or []:
@@ -3637,6 +3660,8 @@ def main():
     sp_wake.add_argument("-v", "--volume", action="append", help="Bind mount HOST_DIR:CONTAINER_DIR (--image mode)")
     sp_wake.add_argument("-e", "--env", action="append", help="Set env KEY=VAL (--image mode)")
     sp_wake.add_argument("--sandbox", action="store_true", help="Wake container inside out-of-process --sandbox supervisor")
+    sp_wake.add_argument("--read-only", action="store_true", help="Mount container rootfs read-only (-EROFS)")
+    sp_wake.add_argument("--pids-limit", type=int, default=0, help="Max live processes/threads inside container (0=unlimited)")
     sp_wake.add_argument("--allow-loopback", type=int, action="append", help="Allow specific host loopback port in --sandbox")
     sp_wake.add_argument("--gpu", action="store_true", help="Enable --gpu passthrough when waking (--image mode)")
     sp_wake.add_argument("--save-on-idle", action="store_true", help="Live-checkpoint mutated RAM state back into checkpoint before sleeping (uses Python loop)")
@@ -3663,6 +3688,8 @@ def main():
     sp_run.add_argument("--trace", action="store_true", help="Trace trapped syscalls to stderr")
     sp_run.add_argument("--sandbox", action="store_true", help="Out-of-process SECCOMP_RET_USER_NOTIF security supervisor (blocks in-process bypass!)")
     sp_run.add_argument("--no-net", action="store_true", help="Air-gap container (blocks AF_INET/AF_INET6 sockets in kernel BPF; implies --sandbox)")
+    sp_run.add_argument("--read-only", action="store_true", help="Lock container rootfs read-only (-EROFS; explicit -v/--bind & /tmp stay writable)")
+    sp_run.add_argument("--pids-limit", type=int, default=0, help="Max live processes/threads inside container without RLIMIT_NPROC (0=unlimited)")
     sp_run.add_argument("--allow-loopback", type=int, action="append", help="Allow --sandbox container to connect to specific host loopback TCP/UDP port (repeatable)")
     sp_run.add_argument("--no-rewrite", action="store_true", help="Disable experimental Zero-SIGSYS binary rewriting (run in stable SIGSYS-only mode)")
     sp_run.add_argument("image")

@@ -16,12 +16,18 @@ vgpud: src/vgpud.c
 vwake: src/vwake.c
 	$(CC) -O2 -Wall -Wextra src/vwake.c $(LDFLAGS) -o vwake
 
-fuzz: tests/fuzz_vroot.c src/vseccomp.c $(HDRS)
-	$(CC) -O2 -Wall -Wextra -Isrc tests/fuzz_vroot.c -o build_fuzz_vroot
+FUZZ_CFLAGS ?= -O2 -Wall -Wextra
+
+fuzz: tests/fuzz_vroot.c tests/fuzz_elf.c tests/fuzz_sandbox.c src/vseccomp.c src/elf_loader.c src/sandbox.c $(HDRS)
+	$(CC) $(FUZZ_CFLAGS) -Isrc tests/fuzz_vroot.c -o build_fuzz_vroot
 	./build_fuzz_vroot
-	rm -f build_fuzz_vroot
+	$(CC) $(FUZZ_CFLAGS) -Isrc tests/fuzz_elf.c -o build_fuzz_elf
+	./build_fuzz_elf
+	$(CC) $(FUZZ_CFLAGS) -Isrc tests/fuzz_sandbox.c -o build_fuzz_sandbox -lpthread
+	./build_fuzz_sandbox
+	rm -f build_fuzz_vroot build_fuzz_elf build_fuzz_sandbox
 
 clean:
-	rm -f vroot vgpud vwake build_fuzz_vroot
+	rm -f vroot vgpud vwake build_fuzz_vroot build_fuzz_elf build_fuzz_sandbox
 
 .PHONY: all fuzz clean

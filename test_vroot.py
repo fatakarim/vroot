@@ -1647,6 +1647,86 @@ __asm__(".global _start\n_start:\n  mov x0, sp\n  bl _start_c\n");
                 print("  PASS: --sandbox loopback hardening (host 127.0.0.1 blocked -EACCES, --allow-loopback & self-bind allowed)!")
             finally:
                 lb_srv.close()
+
+            # Verify --read-only rootfs (-EROFS on rootfs/upper, RW on explicit --bind & /dev/null)
+            # and --pids-limit (EAGAIN on excess forks + zero-drift recovery after SIGKILL) in Fast + --sandbox!
+            up_ro = tmp / "up_ro"
+            up_ro.mkdir(exist_ok=True)
+            rw_mnt = tmp / "rw_mnt"
+            rw_mnt.mkdir(exist_ok=True)
+            for sfx, flgs in [("fast", []), ("sbx", ["--sandbox"])]:
+                ro_r = subprocess.run(
+                    [str(VROOT_BIN)] + flgs + ["--read-only", "--pid1", "--upper", str(up_ro),
+                     "--bind", f"{rw_mnt}:/mnt", str(NGINX_RF), "/bin/sh", "-c",
+                     f"echo x > /etc/ro_{sfx} 2>&1; RC1=$?; mkdir /ro_{sfx} 2>&1; RC2=$?; "
+                     f"rm /etc/passwd 2>&1; RC3=$?; echo RW_{sfx} > /mnt/ok_{sfx} && cat /mnt/ok_{sfx} && "
+                     f"echo nul > /dev/null && echo RCs=$RC1,$RC2,$RC3"],
+                    capture_output=True, text=True,
+                )
+                assert "Read-only file system" in ro_r.stdout and f"RW_{sfx}" in ro_r.stdout and "RCs=1,1,1" in ro_r.stdout, ro_r.stdout + ro_r.stderr
+                assert list(up_ro.iterdir()) == [], f"upper mutated under --read-only ({sfx}): {list(up_ro.iterdir())}"
+            pids_c = tmp / "pids_probe.c"
+            pids_c.write_text(r'''
+#include <stdint.h>
+#include <sys/syscall.h>
+#include <errno.h>
+#include <signal.h>
+static inline long sc1(long n, long a0) {
+    register long x8 __asm__("x8") = n; register long x0 __asm__("x0") = a0;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8) : "memory"); return x0;
+}
+static inline long sc2(long n, long a0, long a1) {
+    register long x8 __asm__("x8") = n; register long x0 __asm__("x0") = a0; register long x1 __asm__("x1") = a1;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1) : "memory"); return x0;
+}
+static inline long sc3(long n, long a0, long a1, long a2) {
+    register long x8 __asm__("x8") = n; register long x0 __asm__("x0") = a0;
+    register long x1 __asm__("x1") = a1; register long x2 __asm__("x2") = a2;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2) : "memory"); return x0;
+}
+static inline long sc4(long n, long a0, long a1, long a2, long a3) {
+    register long x8 __asm__("x8") = n; register long x0 __asm__("x0") = a0;
+    register long x1 __asm__("x1") = a1; register long x2 __asm__("x2") = a2; register long x3 __asm__("x3") = a3;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3) : "memory"); return x0;
+}
+static inline long do_fork(void) {
+    register long x8 __asm__("x8") = __NR_clone;
+    register long x0 __asm__("x0") = SIGCHLD;
+    register long x1 __asm__("x1") = 0, x2 __asm__("x2") = 0, x3 __asm__("x3") = 0, x4 __asm__("x4") = 0;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4) : "memory");
+    return x0;
+}
+void _start(void) {
+    long pids[16];
+    int spawned = 0, denied = 0;
+    for (int i = 0; i < 8; i++) {
+        long p = do_fork();
+        if (p == 0) {
+            struct { long tv_sec; long tv_nsec; } ts = { 10, 0 };
+            sc2(__NR_nanosleep, (long)&ts, 0);
+            sc1(__NR_exit_group, 0);
+        }
+        if (p > 0) pids[spawned++] = p;
+        else if (p == -EAGAIN) denied++;
+    }
+    for (int i = 0; i < spawned; i++) sc2(__NR_kill, pids[i], SIGKILL);
+    for (int i = 0; i < spawned; i++) sc4(__NR_wait4, pids[i], 0, 0, 0);
+    long r = do_fork();
+    if (r == 0) sc1(__NR_exit_group, 42);
+    int st = 0, recovered = 0;
+    if (r > 0 && sc4(__NR_wait4, r, (long)&st, 0, 0) == r && ((st >> 8) & 0xff) == 42) recovered = 1;
+    sc1(__NR_exit_group, (spawned > 0 && spawned <= 3 && denied > 0 && recovered == 1) ? 0 : 1);
+}
+''')
+            pids_bin = rw_mnt / "pids_probe"
+            run_cmd(["clang", "-O2", "-nostdlib", "-static", "-fno-stack-protector", "-ffreestanding",
+                     "-mno-outline-atomics", str(pids_c), "-o", str(pids_bin)])
+            pids_bin.chmod(0o755)
+            for sfx, flgs in [("fast", []), ("sbx", ["--sandbox"])]:
+                pr = run_cmd([str(VROOT_BIN)] + flgs + ["--pids-limit", "4", "--pid1", "--upper", str(up_sbx),
+                              "--bind", f"{rw_mnt}:/mnt", str(NGINX_RF), "/mnt/pids_probe"])
+                assert pr.returncode == 0, f"--pids-limit {sfx} failed: {pr.stdout} {pr.stderr}"
+            print("  PASS: --read-only rootfs (-EROFS, 0 upper writes) & --pids-limit 4 (anti-drift SIGKILL recovery) in Fast + --sandbox!")
         finally:
             hsrv.close()
             abs_srv.close()
