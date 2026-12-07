@@ -2418,9 +2418,137 @@ int main(void) {
     if (qwi(q) != 0 || dwi(dev) != 0) return 20;
     db(dev, buf, NULL);
     fm(dev, mem, NULL);
+
+    // M2b: Full Compute Dispatch (SAXPY: C[i] = 2.5*A[i] + B[i] on real GPU via local cmd recorder + Fence!)
+    int32_t (*csm)(void *, const void *, const void *, uint64_t *) = gdpa(dev, "vkCreateShaderModule");
+    void (*dsm)(void *, uint64_t, const void *) = gdpa(dev, "vkDestroyShaderModule");
+    int32_t (*cdsl)(void *, const void *, const void *, uint64_t *) = gdpa(dev, "vkCreateDescriptorSetLayout");
+    void (*ddsl)(void *, uint64_t, const void *) = gdpa(dev, "vkDestroyDescriptorSetLayout");
+    int32_t (*cpl)(void *, const void *, const void *, uint64_t *) = gdpa(dev, "vkCreatePipelineLayout");
+    void (*dpl)(void *, uint64_t, const void *) = gdpa(dev, "vkDestroyPipelineLayout");
+    int32_t (*ccp)(void *, uint64_t, uint32_t, const void *, const void *, uint64_t *) = gdpa(dev, "vkCreateComputePipelines");
+    void (*dp)(void *, uint64_t, const void *) = gdpa(dev, "vkDestroyPipeline");
+    int32_t (*cdp)(void *, const void *, const void *, uint64_t *) = gdpa(dev, "vkCreateDescriptorPool");
+    void (*ddp)(void *, uint64_t, const void *) = gdpa(dev, "vkDestroyDescriptorPool");
+    int32_t (*ads)(void *, const void *, uint64_t *) = gdpa(dev, "vkAllocateDescriptorSets");
+    void (*uds)(void *, uint32_t, const void *, uint32_t, const void *) = gdpa(dev, "vkUpdateDescriptorSets");
+    int32_t (*ccpool)(void *, const void *, const void *, uint64_t *) = gdpa(dev, "vkCreateCommandPool");
+    void (*dcpool)(void *, uint64_t, const void *) = gdpa(dev, "vkDestroyCommandPool");
+    int32_t (*acb)(void *, const void *, void **) = gdpa(dev, "vkAllocateCommandBuffers");
+    int32_t (*bcb)(void *, const void *) = gdpa(dev, "vkBeginCommandBuffer");
+    int32_t (*ecb)(void *) = gdpa(dev, "vkEndCommandBuffer");
+    void (*cbp)(void *, uint32_t, uint64_t) = gdpa(dev, "vkCmdBindPipeline");
+    void (*cbds)(void *, uint32_t, uint64_t, uint32_t, uint32_t, const uint64_t *, uint32_t, const uint32_t *) = gdpa(dev, "vkCmdBindDescriptorSets");
+    void (*cpc)(void *, uint64_t, uint32_t, uint32_t, uint32_t, const void *) = gdpa(dev, "vkCmdPushConstants");
+    void (*cdisp)(void *, uint32_t, uint32_t, uint32_t) = gdpa(dev, "vkCmdDispatch");
+    int32_t (*cf)(void *, const void *, const void *, uint64_t *) = gdpa(dev, "vkCreateFence");
+    void (*df)(void *, uint64_t, const void *) = gdpa(dev, "vkDestroyFence");
+    int32_t (*wf)(void *, uint32_t, const uint64_t *, uint32_t, uint64_t) = gdpa(dev, "vkWaitForFences");
+    int32_t (*qs_fn)(void *, uint32_t, const void *, uint64_t) = gdpa(dev, "vkQueueSubmit");
+    if (!csm || !ccp || !acb || !qs_fn || !wf) return 21;
+
+    uint32_t spv[256]; size_t spvn = 0;
+#define SO(o,c) spv[spvn++] = (((uint32_t)(c) << 16) | (o))
+#define SU(v)   spv[spvn++] = (v)
+    SU(0x07230203U); SU(0x00010000U); SU(0); SU(64); SU(0);
+    SO(17,2); SU(1); SO(14,3); SU(0); SU(1);
+    SO(15,6); SU(5); SU(4); SU(0x6e69616dU); SU(0); SU(14);
+    SO(16,6); SU(4); SU(17); SU(64); SU(1); SU(1);
+    SO(71,4); SU(14); SU(11); SU(28); SO(71,4); SU(15); SU(6); SU(4);
+    SO(71,3); SU(16); SU(3); SO(72,5); SU(16); SU(0); SU(35); SU(0);
+    for (uint32_t k = 0; k < 3; k++) { SO(71,4); SU(18+k); SU(34); SU(0); SO(71,4); SU(18+k); SU(33); SU(k); }
+    SO(71,3); SU(21); SU(2); SO(72,5); SU(21); SU(0); SU(35); SU(0); SO(72,5); SU(21); SU(1); SU(35); SU(4);
+    SO(19,2); SU(2); SO(33,3); SU(3); SU(2); SO(20,2); SU(5);
+    SO(21,4); SU(6); SU(32); SU(0); SO(22,3); SU(7); SU(32); SO(23,4); SU(8); SU(6); SU(3);
+    SO(32,4); SU(9); SU(1); SU(8); SO(32,4); SU(10); SU(1); SU(6);
+    SO(43,4); SU(6); SU(11); SU(0); SO(43,4); SU(6); SU(12); SU(1); SO(59,4); SU(9); SU(14); SU(1);
+    SO(29,3); SU(15); SU(7); SO(30,3); SU(16); SU(15); SO(32,4); SU(17); SU(2); SU(16);
+    SO(59,4); SU(17); SU(18); SU(2); SO(59,4); SU(17); SU(19); SU(2); SO(59,4); SU(17); SU(20); SU(2);
+    SO(30,4); SU(21); SU(6); SU(7); SO(32,4); SU(22); SU(9); SU(21); SO(59,4); SU(22); SU(23); SU(9);
+    SO(32,4); SU(24); SU(9); SU(6); SO(32,4); SU(25); SU(9); SU(7); SO(32,4); SU(26); SU(2); SU(7);
+    SO(54,5); SU(2); SU(4); SU(0); SU(3); SO(248,2); SU(30);
+    SO(65,5); SU(10); SU(31); SU(14); SU(11); SO(61,4); SU(6); SU(32); SU(31);
+    SO(65,5); SU(24); SU(33); SU(23); SU(11); SO(61,4); SU(6); SU(34); SU(33);
+    SO(176,5); SU(5); SU(35); SU(32); SU(34); SO(247,3); SU(37); SU(0); SO(250,4); SU(35); SU(36); SU(37);
+    SO(248,2); SU(36); SO(65,5); SU(25); SU(38); SU(23); SU(12); SO(61,4); SU(7); SU(39); SU(38);
+    SO(65,6); SU(26); SU(40); SU(18); SU(11); SU(32); SO(61,4); SU(7); SU(41); SU(40);
+    SO(65,6); SU(26); SU(42); SU(19); SU(11); SU(32); SO(61,4); SU(7); SU(43); SU(42);
+    SO(133,5); SU(7); SU(44); SU(39); SU(41); SO(129,5); SU(7); SU(45); SU(44); SU(43);
+    SO(65,6); SU(26); SU(46); SU(20); SU(11); SU(32); SO(62,3); SU(46); SU(45);
+    SO(249,2); SU(37); SO(248,2); SU(37); SO(253,1); SO(56,1);
+#undef SO
+#undef SU
+    const uint32_t N = 4096;
+    const uint64_t sb_bytes = (uint64_t)N * sizeof(float);
+    uint64_t sbufs[3] = {0}, smems[3] = {0};
+    float *sptrs[3] = {0};
+    for (int i = 0; i < 3; i++) {
+        struct { uint32_t sType; void *pNext; uint32_t flags; uint64_t size; uint32_t usage; uint32_t sharing; uint32_t qfc; void *qfi; } sbci = { 12, 0, 0, sb_bytes, 0x20, 0, 0, 0 };
+        if (cb(dev, &sbci, NULL, &sbufs[i]) != 0) return 22;
+        struct { uint64_t size; uint64_t align; uint32_t bits; uint32_t pad; } smr = {0};
+        gbmr(dev, sbufs[i], &smr);
+        struct { uint32_t sType; void *pNext; uint64_t sz; uint32_t idx; uint32_t pad; } smai = { 5, 0, smr.size, midx, 0 };
+        if (am(dev, &smai, NULL, &smems[i]) != 0) return 23;
+        if (bbm(dev, sbufs[i], smems[i], 0) != 0) return 24;
+        void *sp = NULL;
+        if (mm(dev, smems[i], 0, sb_bytes, 0, &sp) != 0 || !sp) return 25;
+        sptrs[i] = (float *)sp;
+    }
+    for (uint32_t i = 0; i < N; i++) { sptrs[0][i] = (float)(i % 32) * 0.5f; sptrs[1][i] = 1.25f; sptrs[2][i] = 0.0f; }
+    struct { uint32_t sType; void *pNext; uint32_t flags; size_t codeSize; const uint32_t *pCode; } smci = { 16, 0, 0, spvn * 4, spv };
+    uint64_t smod = 0, dsl = 0, play = 0, pipe = 0, dpool = 0, dset = 0, cpool = 0, fence = 0;
+    if (csm(dev, &smci, NULL, &smod) != 0) return 26;
+    struct { uint32_t b, t, c, sf; void *is; } bds[3] = { {0,7,1,0x20,0}, {1,7,1,0x20,0}, {2,7,1,0x20,0} };
+    struct { uint32_t sType; void *pNext; uint32_t flags; uint32_t bc; void *pb; } dslci = { 32, 0, 0, 3, bds };
+    if (cdsl(dev, &dslci, NULL, &dsl) != 0) return 27;
+    struct { uint32_t sf, off, sz; } pcr = { 0x20, 0, 8 };
+    struct { uint32_t sType; void *pNext; uint32_t flags; uint32_t slc; uint64_t *psl; uint32_t pcrc; void *ppcr; } plci = { 30, 0, 0, 1, &dsl, 1, &pcr };
+    if (cpl(dev, &plci, NULL, &play) != 0) return 28;
+    struct { uint32_t sType; void *pNext; uint32_t flags; struct { uint32_t sType; void *pNext; uint32_t flags; uint32_t st; uint64_t mod; const char *nm; void *sp; } stage; uint64_t lay; uint64_t base; int32_t bidx; } cpci = { 29, 0, 0, { 18, 0, 0, 0x20, smod, "main", 0 }, play, 0, -1 };
+    if (ccp(dev, 0, 1, &cpci, NULL, &pipe) != 0) return 29;
+    struct { uint32_t t, c; } dps = { 7, 3 };
+    struct { uint32_t sType; void *pNext; uint32_t flags; uint32_t ms; uint32_t psc; void *pps; } dpci = { 33, 0, 0, 1, 1, &dps };
+    if (cdp(dev, &dpci, NULL, &dpool) != 0) return 30;
+    struct { uint32_t sType; void *pNext; uint64_t pool; uint32_t cnt; uint64_t *psl; } dsai = { 34, 0, dpool, 1, &dsl };
+    if (ads(dev, &dsai, &dset) != 0) return 31;
+    struct { uint64_t b, o, r; } wbi[3];
+    struct { uint32_t sType; void *pNext; uint64_t ds; uint32_t b, ae, dc, dt; void *ii, *bi, *tb; } wds[3];
+    for (uint32_t i = 0; i < 3; i++) {
+        wbi[i].b = sbufs[i]; wbi[i].o = 0; wbi[i].r = sb_bytes;
+        wds[i].sType = 35; wds[i].pNext = 0; wds[i].ds = dset; wds[i].b = i; wds[i].ae = 0;
+        wds[i].dc = 1; wds[i].dt = 7; wds[i].ii = 0; wds[i].bi = &wbi[i]; wds[i].tb = 0;
+    }
+    uds(dev, 3, wds, 0, NULL);
+    struct { uint32_t sType; void *pNext; uint32_t flags; uint32_t qfi; } cp_ci = { 39, 0, 2, 0 };
+    if (ccpool(dev, &cp_ci, NULL, &cpool) != 0) return 32;
+    struct { uint32_t sType; void *pNext; uint64_t pool; uint32_t lvl; uint32_t cnt; } cb_ai = { 40, 0, cpool, 0, 1 };
+    void *cmdb = NULL;
+    if (acb(dev, &cb_ai, &cmdb) != 0 || !cmdb || *(uintptr_t *)cmdb != VGPU_ICD_LOADER_MAGIC) return 33;
+    struct { uint32_t sType; void *pNext; uint32_t flags; } f_ci = { 8, 0, 0 };
+    if (cf(dev, &f_ci, NULL, &fence) != 0) return 34;
+    struct { uint32_t sType; void *pNext; uint32_t flags; void *inh; } cb_bi = { 42, 0, 1, 0 };
+    struct { uint32_t n; float alpha; } sax_pc = { N, 2.5f };
+    if (bcb(cmdb, &cb_bi) != 0) return 35;
+    cbp(cmdb, 1, pipe);
+    cbds(cmdb, 1, play, 0, 1, &dset, 0, NULL);
+    cpc(cmdb, play, 0x20, 0, sizeof(sax_pc), &sax_pc);
+    cdisp(cmdb, (N + 63) / 64, 1, 1);
+    if (ecb(cmdb) != 0) return 36;
+    struct { uint32_t sType; void *pNext; uint32_t wsc; void *ws, *wd; uint32_t cbc; void **cbs; uint32_t ssc; void *ss; } subi = { 4, 0, 0, 0, 0, 1, &cmdb, 0, 0 };
+    if (qs_fn(q, 1, &subi, fence) != 0) return 37;
+    if (wf(dev, 1, &fence, 1, 10000000000ULL) != 0) return 38;
+    for (uint32_t i = 0; i < N; i++) {
+        float exp = 2.5f * sptrs[0][i] + sptrs[1][i];
+        float diff = sptrs[2][i] - exp;
+        if (diff > 1e-3f || diff < -1e-3f) return 39;
+    }
+    float sample_c = sptrs[2][7];
+    df(dev, fence, NULL); dcpool(dev, cpool, NULL); ddp(dev, dpool, NULL);
+    dp(dev, pipe, NULL); dpl(dev, play, NULL); ddsl(dev, dsl, NULL); dsm(dev, smod, NULL);
+    for (int i = 0; i < 3; i++) { db(dev, sbufs[i], NULL); fm(dev, smems[i], NULL); }
     dd(dev, NULL);
-    printf("M1_M2A_SANDBOX_ICD_OK gpu='%s' drv='%s' qf0=0x%x exts=%u deadbeef=0x%X\n",
-           (const char *)(p2.raw + 20), drvp.name, qs[0].flags, ecnt, readback);
+    printf("M1_M2A_M2B_SANDBOX_ICD_OK gpu='%s' drv='%s' qf0=0x%x exts=%u deadbeef=0x%X saxpy_c7=%.2f\n",
+           (const char *)(p2.raw + 20), drvp.name, qs[0].flags, ecnt, readback, sample_c);
     di(inst, NULL);
     return 0;
 }
@@ -2435,7 +2563,7 @@ int main(void) {
                         env=dict(os.environ, VROOT_VGPU_SOCK=str(icd_sock)),
                         capture_output=True, text=True, timeout=15,
                     )
-                    assert m1_r.returncode == 0 and "M1_M2A_SANDBOX_ICD_OK" in m1_r.stdout, m1_r.stdout + m1_r.stderr
+                    assert m1_r.returncode == 0 and "M1_M2A_M2B_SANDBOX_ICD_OK" in m1_r.stdout, m1_r.stdout + m1_r.stderr
                     # 2. In-sandbox (NO --gpu! /dev/kgsl-3d0 100% blocked!) freestanding RPC v2 HELLO+PROPS probe
                     sbx_m1_c = tmp / "sbx_m1_rpc.c"
                     sbx_m1_c.write_text(r'''
@@ -2477,7 +2605,7 @@ void _start(void) {
                         "--bind", f"{icd_dir}:/run/vgpu-icd", str(NGINX_RF), "/run/vgpu-icd/sbx_m1_rpc"
                     ])
                     assert sbx_m1_r.returncode == 0, sbx_m1_r.stdout + sbx_m1_r.stderr
-                    print(f"  PASS: v4.0 M1+M2a Compute-Only Vulkan ICD inside --sandbox (no /dev/kgsl-3d0!): {m1_r.stdout.strip()}!")
+                    print(f"  PASS: v4.0 M1+M2a+M2b Compute-Only Vulkan ICD inside --sandbox (no /dev/kgsl-3d0!): {m1_r.stdout.strip()}!")
                 finally:
                     vg_p.terminate()
                     vg_p.wait(timeout=5)

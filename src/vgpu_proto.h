@@ -27,6 +27,8 @@
 
 // Common VkResult values (Khronos Vulkan spec)
 #define VGPU_VK_SUCCESS                       0
+#define VGPU_VK_NOT_READY                     1
+#define VGPU_VK_TIMEOUT                       2
 #define VGPU_VK_INCOMPLETE                    5
 #define VGPU_VK_ERROR_OUT_OF_HOST_MEMORY     -1
 #define VGPU_VK_ERROR_OUT_OF_DEVICE_MEMORY   -2
@@ -93,11 +95,27 @@
 #define VGPU_VK_OP_DEVICE_WAIT_IDLE      0x020BU
 #define VGPU_VK_OP_QUEUE_WAIT_IDLE       0x020CU
 
-// M2b (Reserved): Shaders, Descriptors, Pipelines & Batched QueueSubmit (0x0220..0x023F)
-#define VGPU_VK_OP_CREATE_SHADER         0x0220U
-#define VGPU_VK_OP_CREATE_PIPELINE       0x0221U
-#define VGPU_VK_OP_QUEUE_SUBMIT          0x0222U
-#define VGPU_VK_OP_WAIT_FENCE            0x0223U
+// M2b: Shaders, Descriptors, Pipelines, Fences & Batched QueueSubmit (0x0220..0x023F)
+#define VGPU_VK_OP_CREATE_SHADER_MODULE       0x0220U
+#define VGPU_VK_OP_DESTROY_SHADER_MODULE      0x0221U
+#define VGPU_VK_OP_CREATE_DESC_SET_LAYOUT     0x0222U
+#define VGPU_VK_OP_DESTROY_DESC_SET_LAYOUT    0x0223U
+#define VGPU_VK_OP_CREATE_PIPELINE_LAYOUT     0x0224U
+#define VGPU_VK_OP_DESTROY_PIPELINE_LAYOUT    0x0225U
+#define VGPU_VK_OP_CREATE_COMPUTE_PIPELINE    0x0226U
+#define VGPU_VK_OP_DESTROY_PIPELINE           0x0227U
+#define VGPU_VK_OP_CREATE_DESC_POOL           0x0228U
+#define VGPU_VK_OP_DESTROY_DESC_POOL          0x0229U
+#define VGPU_VK_OP_RESET_DESC_POOL            0x022AU
+#define VGPU_VK_OP_ALLOC_DESC_SETS            0x022BU
+#define VGPU_VK_OP_FREE_DESC_SETS             0x022CU
+#define VGPU_VK_OP_UPDATE_DESC_SETS           0x022DU
+#define VGPU_VK_OP_CREATE_FENCE               0x022EU
+#define VGPU_VK_OP_DESTROY_FENCE              0x022FU
+#define VGPU_VK_OP_RESET_FENCES               0x0230U
+#define VGPU_VK_OP_WAIT_FOR_FENCES            0x0231U
+#define VGPU_VK_OP_GET_FENCE_STATUS           0x0232U
+#define VGPU_VK_OP_QUEUE_SUBMIT               0x0233U
 
 // Memory allocation response flags
 #define VGPU_MEM_FLAG_HAS_FD             (1U << 0) /* Host sent shm/dma-buf fd via SCM_RIGHTS */
@@ -297,6 +315,220 @@ struct vgpu_vk_mem_range_req {
     uint64_t mem_id;
     uint64_t offset;
     uint64_t size; /* UINT64_MAX = VK_WHOLE_SIZE */
+};
+
+// --- M2b Payloads (8-byte aligned, zero hidden padding) ---
+struct vgpu_vk_id_resp {
+    uint64_t id;
+};
+
+struct vgpu_vk_create_shader_req {
+    uint64_t device_id;
+    uint32_t code_size; /* bytes (multiple of 4), followed by SPIR-V bytes */
+    uint32_t flags;
+};
+
+struct vgpu_vk_dsl_binding {
+    uint32_t binding;
+    uint32_t descriptor_type;
+    uint32_t descriptor_count;
+    uint32_t stage_flags;
+};
+
+struct vgpu_vk_create_dsl_req {
+    uint64_t device_id;
+    uint32_t flags;
+    uint32_t binding_count; /* followed by binding_count * vgpu_vk_dsl_binding */
+};
+
+struct vgpu_vk_push_const_range {
+    uint32_t stage_flags;
+    uint32_t offset;
+    uint32_t size;
+    uint32_t _pad;
+};
+
+struct vgpu_vk_create_pipe_layout_req {
+    uint64_t device_id;
+    uint32_t flags;
+    uint32_t set_layout_count;       /* followed by set_layout_count * uint64_t */
+    uint32_t push_const_range_count; /* followed by push_const_range_count * vgpu_vk_push_const_range */
+    uint32_t _pad;
+};
+
+struct vgpu_vk_spec_map_entry {
+    uint32_t constant_id;
+    uint32_t offset;
+    uint64_t size;
+};
+
+struct vgpu_vk_create_compute_pipe_req {
+    uint64_t device_id;
+    uint64_t shader_module_id;
+    uint64_t layout_id;
+    uint32_t flags;
+    uint32_t stage_flags;
+    uint32_t spec_map_count; /* followed by spec_map_count * vgpu_vk_spec_map_entry */
+    uint32_t spec_data_size; /* followed by spec_data_size bytes */
+    char     entry_name[64]; /* NUL-terminated SPIR-V entry point (default "main") */
+};
+
+struct vgpu_vk_desc_pool_size {
+    uint32_t type;
+    uint32_t descriptor_count;
+};
+
+struct vgpu_vk_create_desc_pool_req {
+    uint64_t device_id;
+    uint32_t flags;
+    uint32_t max_sets;
+    uint32_t pool_size_count; /* followed by pool_size_count * vgpu_vk_desc_pool_size */
+    uint32_t _pad;
+};
+
+struct vgpu_vk_alloc_desc_sets_req {
+    uint64_t device_id;
+    uint64_t pool_id;
+    uint32_t set_count; /* followed by set_count * uint64_t (dsl_ids) */
+    uint32_t _pad;
+};
+
+struct vgpu_vk_free_desc_sets_req {
+    uint64_t device_id;
+    uint64_t pool_id;
+    uint32_t set_count; /* followed by set_count * uint64_t (desc_set_ids) */
+    uint32_t _pad;
+};
+
+struct vgpu_vk_write_desc_buf {
+    uint64_t dst_set_id;
+    uint64_t buffer_id;
+    uint64_t offset;
+    uint64_t range;
+    uint32_t dst_binding;
+    uint32_t dst_array_elem;
+    uint32_t descriptor_type;
+    uint32_t _pad;
+};
+
+struct vgpu_vk_update_desc_sets_req {
+    uint64_t device_id;
+    uint32_t write_count; /* followed by write_count * vgpu_vk_write_desc_buf */
+    uint32_t _pad;
+};
+
+struct vgpu_vk_create_fence_req {
+    uint64_t device_id;
+    uint32_t flags; /* bit 0 = VK_FENCE_CREATE_SIGNALED_BIT */
+    uint32_t _pad;
+};
+
+struct vgpu_vk_fences_req {
+    uint64_t device_id;
+    uint64_t timeout_ns; /* WAIT_FOR_FENCES only */
+    uint32_t wait_all;   /* WAIT_FOR_FENCES only */
+    uint32_t fence_count; /* followed by fence_count * uint64_t (fence_ids) */
+};
+
+// Local guest command buffer recorder stream (zero RPC per vkCmd*, replayed on vkQueueSubmit!)
+#define VGPU_CMD_BIND_PIPELINE    1U
+#define VGPU_CMD_BIND_DESC_SETS   2U
+#define VGPU_CMD_PUSH_CONSTANTS   3U
+#define VGPU_CMD_DISPATCH         4U
+#define VGPU_CMD_PIPELINE_BARRIER 5U
+#define VGPU_CMD_COPY_BUFFER      6U
+#define VGPU_CMD_FILL_BUFFER      7U
+
+struct vgpu_cmd_hdr {
+    uint32_t op;
+    uint32_t byte_size; /* total packet bytes including header, always 8-byte aligned */
+};
+
+struct vgpu_cmd_bind_pipeline {
+    struct vgpu_cmd_hdr h;
+    uint64_t pipeline_id;
+    uint32_t bind_point;
+    uint32_t _pad;
+};
+
+struct vgpu_cmd_bind_desc_sets {
+    struct vgpu_cmd_hdr h;
+    uint64_t layout_id;
+    uint32_t bind_point;
+    uint32_t first_set;
+    uint32_t set_count;        /* followed by set_count * uint64_t */
+    uint32_t dyn_offset_count; /* followed by dyn_offset_count * uint32_t (padded to 8) */
+};
+
+struct vgpu_cmd_push_constants {
+    struct vgpu_cmd_hdr h;
+    uint64_t layout_id;
+    uint32_t stage_flags;
+    uint32_t offset;
+    uint32_t size; /* followed by size bytes (padded to 8) */
+    uint32_t _pad;
+};
+
+struct vgpu_cmd_dispatch {
+    struct vgpu_cmd_hdr h;
+    uint32_t group_x;
+    uint32_t group_y;
+    uint32_t group_z;
+    uint32_t _pad;
+};
+
+struct vgpu_cmd_mem_barrier {
+    uint32_t src_access_mask;
+    uint32_t dst_access_mask;
+};
+
+struct vgpu_cmd_buf_barrier {
+    uint64_t buffer_id;
+    uint64_t offset;
+    uint64_t size;
+    uint32_t src_access_mask;
+    uint32_t dst_access_mask;
+};
+
+struct vgpu_cmd_pipeline_barrier {
+    struct vgpu_cmd_hdr h;
+    uint32_t src_stage_mask;
+    uint32_t dst_stage_mask;
+    uint32_t dep_flags;
+    uint32_t mem_barrier_count; /* followed by mem_barrier_count * vgpu_cmd_mem_barrier */
+    uint32_t buf_barrier_count; /* followed by buf_barrier_count * vgpu_cmd_buf_barrier */
+    uint32_t _pad;
+};
+
+struct vgpu_cmd_copy_region {
+    uint64_t src_offset;
+    uint64_t dst_offset;
+    uint64_t size;
+};
+
+struct vgpu_cmd_copy_buffer {
+    struct vgpu_cmd_hdr h;
+    uint64_t src_buffer_id;
+    uint64_t dst_buffer_id;
+    uint32_t region_count; /* followed by region_count * vgpu_cmd_copy_region */
+    uint32_t _pad;
+};
+
+struct vgpu_cmd_fill_buffer {
+    struct vgpu_cmd_hdr h;
+    uint64_t dst_buffer_id;
+    uint64_t dst_offset;
+    uint64_t size;
+    uint32_t data;
+    uint32_t _pad;
+};
+
+struct vgpu_vk_queue_submit_req {
+    uint64_t device_id;
+    uint64_t queue_id;
+    uint64_t fence_id;     /* 0 if VK_NULL_HANDLE */
+    uint32_t stream_bytes; /* concatenated command stream bytes following this struct */
+    uint32_t _pad;
 };
 
 #endif // VGPU_PROTO_H

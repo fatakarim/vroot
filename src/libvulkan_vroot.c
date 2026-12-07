@@ -318,6 +318,49 @@ static int icd_rpc_call(int fd, uint32_t op, const void *req, uint32_t req_len,
     return icd_rpc_call_fd(fd, op, req, req_len, resp, resp_cap, resp_len_out, status_out, NULL);
 }
 
+static int icd_rpc_finish_reply(int fd, uint32_t op, void *resp, uint32_t resp_cap,
+                                uint32_t *resp_len_out, int32_t *status_out) {
+    struct vgpu_vk_hdr rh;
+    if (icd_read_exact(fd, &rh, sizeof(rh)) != 0) return -1;
+    if (rh.magic != VGPU_VK_MAGIC || rh.opcode != op) return -1;
+    if (status_out) *status_out = rh.status;
+    if (resp_len_out) *resp_len_out = rh.payload_len;
+    if (rh.payload_len > 0) {
+        uint32_t to_read = (rh.payload_len <= resp_cap) ? rh.payload_len : resp_cap;
+        if (to_read > 0 && resp) {
+            if (icd_read_exact(fd, resp, to_read) != 0) return -1;
+        }
+        uint32_t drain = rh.payload_len - to_read;
+        uint8_t sink[256];
+        while (drain > 0) {
+            uint32_t chunk = (drain < sizeof(sink)) ? drain : (uint32_t)sizeof(sink);
+            if (icd_read_exact(fd, sink, chunk) != 0) return -1;
+            drain -= chunk;
+        }
+    }
+    return 0;
+}
+
+static int icd_rpc_call_parts(int fd, uint32_t op,
+                              const void *p1, uint32_t l1,
+                              const void *p2, uint32_t l2,
+                              const void *p3, uint32_t l3,
+                              void *resp, uint32_t resp_cap,
+                              uint32_t *resp_len_out, int32_t *status_out) {
+    uint64_t total = (uint64_t)l1 + (uint64_t)l2 + (uint64_t)l3;
+    if (total > VGPU_VK_MAX_PAYLOAD) return -1;
+    struct vgpu_vk_hdr hdr;
+    hdr.magic = VGPU_VK_MAGIC;
+    hdr.opcode = op;
+    hdr.payload_len = (uint32_t)total;
+    hdr.status = 0;
+    if (icd_write_exact(fd, &hdr, sizeof(hdr)) != 0) return -1;
+    if (l1 > 0 && p1 && icd_write_exact(fd, p1, l1) != 0) return -1;
+    if (l2 > 0 && p2 && icd_write_exact(fd, p2, l2) != 0) return -1;
+    if (l3 > 0 && p3 && icd_write_exact(fd, p3, l3) != 0) return -1;
+    return icd_rpc_finish_reply(fd, op, resp, resp_cap, resp_len_out, status_out);
+}
+
 // --- Dispatchable Vulkan Objects (OFFSET 0 MUST BE ICD_LOADER_MAGIC = 0x01CDC0DE!) ---
 struct vroot_vk_instance;
 
@@ -1348,6 +1391,947 @@ static int32_t vroot_vkInvalidateMappedMemoryRanges(struct vroot_vk_device *dev,
     return VGPU_VK_SUCCESS;
 }
 
+// --- M2b: Shaders, Descriptors, Pipelines, Local Command Buffer Recorder, Fences & QueueSubmit ---
+struct vk_shader_mod_ci {
+    uint32_t sType;
+    const void *pNext;
+    uint32_t flags;
+    size_t codeSize;
+    const uint32_t *pCode;
+};
+
+struct vk_dsl_binding {
+    uint32_t binding;
+    uint32_t descriptorType;
+    uint32_t descriptorCount;
+    uint32_t stageFlags;
+    const void *pImmutableSamplers;
+};
+
+struct vk_dsl_ci {
+    uint32_t sType;
+    const void *pNext;
+    uint32_t flags;
+    uint32_t bindingCount;
+    const struct vk_dsl_binding *pBindings;
+};
+
+struct vk_push_const_range {
+    uint32_t stageFlags;
+    uint32_t offset;
+    uint32_t size;
+};
+
+struct vk_pipe_layout_ci {
+    uint32_t sType;
+    const void *pNext;
+    uint32_t flags;
+    uint32_t setLayoutCount;
+    const uint64_t *pSetLayouts;
+    uint32_t pushConstantRangeCount;
+    const struct vk_push_const_range *pPushConstantRanges;
+};
+
+struct vk_spec_map_entry {
+    uint32_t constantID;
+    uint32_t offset;
+    size_t size;
+};
+
+struct vk_spec_info {
+    uint32_t mapEntryCount;
+    const struct vk_spec_map_entry *pMapEntries;
+    size_t dataSize;
+    const void *pData;
+};
+
+struct vk_pipe_shader_stage_ci {
+    uint32_t sType;
+    const void *pNext;
+    uint32_t flags;
+    uint32_t stage;
+    uint64_t module;
+    const char *pName;
+    const struct vk_spec_info *pSpecializationInfo;
+};
+
+struct vk_compute_pipe_ci {
+    uint32_t sType;
+    const void *pNext;
+    uint32_t flags;
+    struct vk_pipe_shader_stage_ci stage;
+    uint64_t layout;
+    uint64_t basePipelineHandle;
+    int32_t basePipelineIndex;
+};
+
+struct vk_desc_pool_size {
+    uint32_t type;
+    uint32_t descriptorCount;
+};
+
+struct vk_desc_pool_ci {
+    uint32_t sType;
+    const void *pNext;
+    uint32_t flags;
+    uint32_t maxSets;
+    uint32_t poolSizeCount;
+    const struct vk_desc_pool_size *pPoolSizes;
+};
+
+struct vk_desc_set_alloc_info {
+    uint32_t sType;
+    const void *pNext;
+    uint64_t descriptorPool;
+    uint32_t descriptorSetCount;
+    const uint64_t *pSetLayouts;
+};
+
+struct vk_desc_buf_info {
+    uint64_t buffer;
+    uint64_t offset;
+    uint64_t range;
+};
+
+struct vk_write_desc_set {
+    uint32_t sType;
+    const void *pNext;
+    uint64_t dstSet;
+    uint32_t dstBinding;
+    uint32_t dstArrayElement;
+    uint32_t descriptorCount;
+    uint32_t descriptorType;
+    const void *pImageInfo;
+    const struct vk_desc_buf_info *pBufferInfo;
+    const void *pTexelBufferView;
+};
+
+struct vk_cmd_pool_ci {
+    uint32_t sType;
+    const void *pNext;
+    uint32_t flags;
+    uint32_t queueFamilyIndex;
+};
+
+struct vk_cmd_buf_alloc_info {
+    uint32_t sType;
+    const void *pNext;
+    uint64_t commandPool;
+    uint32_t level;
+    uint32_t commandBufferCount;
+};
+
+struct vk_mem_barrier {
+    uint32_t sType;
+    const void *pNext;
+    uint32_t srcAccessMask;
+    uint32_t dstAccessMask;
+};
+
+struct vk_buf_mem_barrier {
+    uint32_t sType;
+    const void *pNext;
+    uint32_t srcAccessMask;
+    uint32_t dstAccessMask;
+    uint32_t srcQueueFamilyIndex;
+    uint32_t dstQueueFamilyIndex;
+    uint64_t buffer;
+    uint64_t offset;
+    uint64_t size;
+};
+
+struct vk_buf_copy {
+    uint64_t srcOffset;
+    uint64_t dstOffset;
+    uint64_t size;
+};
+
+struct vk_fence_ci {
+    uint32_t sType;
+    const void *pNext;
+    uint32_t flags;
+};
+
+struct vk_submit_info {
+    uint32_t sType;
+    const void *pNext;
+    uint32_t waitSemaphoreCount;
+    const void *pWaitSemaphores;
+    const uint32_t *pWaitDstStageMask;
+    uint32_t commandBufferCount;
+    struct vroot_vk_cmdbuf *const *pCommandBuffers;
+    uint32_t signalSemaphoreCount;
+    const void *pSignalSemaphores;
+};
+
+// Dispatchable local CommandBuffer (OFFSET 0 MUST BE VGPU_ICD_LOADER_MAGIC!)
+struct vroot_vk_cmdbuf {
+    uintptr_t loader_magic;
+    struct vroot_vk_device *dev;
+    struct vroot_vk_cmdpool *pool;
+    uint8_t *stream;
+    size_t   used;
+    size_t   cap;
+    int      oom;
+    size_t   wrapper_sz;
+};
+
+#define VROOT_CMDPOOL_MAX_CBS 128
+struct vroot_vk_cmdpool {
+    struct vroot_vk_device *dev;
+    uint32_t qfam;
+    size_t   alloc_sz;
+    struct vroot_vk_cmdbuf *cbs[VROOT_CMDPOOL_MAX_CBS];
+};
+
+static uint8_t *cmdbuf_reserve(struct vroot_vk_cmdbuf *cb, size_t nbytes) {
+    if (!cb || cb->oom) return NULL;
+    size_t aligned = (nbytes + 7UL) & ~7UL;
+    if (cb->used + aligned > cb->cap) {
+        size_t new_cap = cb->cap ? cb->cap * 2UL : 65536UL;
+        while (new_cap < cb->used + aligned) new_cap *= 2UL;
+        if (new_cap > VGPU_VK_MAX_PAYLOAD) { cb->oom = 1; return NULL; }
+        long m = vk_svc6(SYS_mmap, 0, (long)new_cap, PROT_RW_VAL, MAP_PRIV_ANON, -1, 0);
+        if (m < 0 && m > -4096) { cb->oom = 1; return NULL; }
+        uint8_t *nb = (uint8_t *)(uintptr_t)m;
+        if (cb->stream && cb->used > 0) icd_memcpy(nb, cb->stream, cb->used);
+        if (cb->stream && cb->cap > 0) vk_svc2(SYS_munmap, (long)(uintptr_t)cb->stream, (long)cb->cap);
+        cb->stream = nb;
+        cb->cap = new_cap;
+    }
+    uint8_t *dst = cb->stream + cb->used;
+    icd_memset(dst, 0, aligned);
+    cb->used += aligned;
+    return dst;
+}
+
+static int32_t vroot_vkCreateShaderModule(struct vroot_vk_device *dev, const struct vk_shader_mod_ci *ci,
+                                          const void *al, uint64_t *pShaderModule) {
+    (void)al;
+    if (!dev || !dev->inst || !ci || !ci->pCode || ci->codeSize == 0 || !pShaderModule) {
+        return VGPU_VK_ERROR_INITIALIZATION_FAILED;
+    }
+    struct vgpu_vk_create_shader_req q;
+    q.device_id = dev->host_id;
+    q.code_size = (uint32_t)ci->codeSize;
+    q.flags = ci->flags;
+    struct vgpu_vk_id_resp r;
+    r.id = 0;
+    uint32_t rlen = 0;
+    int32_t st = VGPU_VK_ERROR_INITIALIZATION_FAILED;
+    icd_lock(&dev->inst->lock);
+    int rrc = icd_rpc_call_parts(dev->inst->sock_fd, VGPU_VK_OP_CREATE_SHADER_MODULE,
+                                 &q, (uint32_t)sizeof(q), ci->pCode, (uint32_t)ci->codeSize, NULL, 0,
+                                 &r, (uint32_t)sizeof(r), &rlen, &st);
+    icd_unlock(&dev->inst->lock);
+    if (rrc != 0 || st != VGPU_VK_SUCCESS || r.id == 0) {
+        return (st != VGPU_VK_SUCCESS) ? st : VGPU_VK_ERROR_INITIALIZATION_FAILED;
+    }
+    *pShaderModule = r.id;
+    return VGPU_VK_SUCCESS;
+}
+
+static void vroot_vkDestroyShaderModule(struct vroot_vk_device *dev, uint64_t sm, const void *al) {
+    (void)al;
+    if (!dev || !dev->inst || !sm) return;
+    struct vgpu_vk_handle_req q = { .device_id = dev->host_id, .handle_id = sm };
+    uint32_t rlen = 0; int32_t st = 0;
+    icd_lock(&dev->inst->lock);
+    (void)icd_rpc_call(dev->inst->sock_fd, VGPU_VK_OP_DESTROY_SHADER_MODULE, &q, sizeof(q), NULL, 0, &rlen, &st);
+    icd_unlock(&dev->inst->lock);
+}
+
+static int32_t vroot_vkCreateDescriptorSetLayout(struct vroot_vk_device *dev, const struct vk_dsl_ci *ci,
+                                                 const void *al, uint64_t *pSetLayout) {
+    (void)al;
+    if (!dev || !dev->inst || !ci || !pSetLayout || ci->bindingCount > 128U) {
+        return VGPU_VK_ERROR_INITIALIZATION_FAILED;
+    }
+    struct vgpu_vk_create_dsl_req q;
+    q.device_id = dev->host_id;
+    q.flags = ci->flags;
+    q.binding_count = ci->bindingCount;
+    struct vgpu_vk_dsl_binding bds[128];
+    for (uint32_t i = 0; i < ci->bindingCount; i++) {
+        bds[i].binding = ci->pBindings[i].binding;
+        bds[i].descriptor_type = ci->pBindings[i].descriptorType;
+        bds[i].descriptor_count = ci->pBindings[i].descriptorCount;
+        bds[i].stage_flags = ci->pBindings[i].stageFlags;
+    }
+    struct vgpu_vk_id_resp r;
+    r.id = 0;
+    uint32_t rlen = 0;
+    int32_t st = VGPU_VK_ERROR_INITIALIZATION_FAILED;
+    icd_lock(&dev->inst->lock);
+    int rrc = icd_rpc_call_parts(dev->inst->sock_fd, VGPU_VK_OP_CREATE_DESC_SET_LAYOUT,
+                                 &q, (uint32_t)sizeof(q),
+                                 bds, ci->bindingCount * (uint32_t)sizeof(struct vgpu_vk_dsl_binding),
+                                 NULL, 0, &r, (uint32_t)sizeof(r), &rlen, &st);
+    icd_unlock(&dev->inst->lock);
+    if (rrc != 0 || st != VGPU_VK_SUCCESS || r.id == 0) {
+        return (st != VGPU_VK_SUCCESS) ? st : VGPU_VK_ERROR_INITIALIZATION_FAILED;
+    }
+    *pSetLayout = r.id;
+    return VGPU_VK_SUCCESS;
+}
+
+static void vroot_vkDestroyDescriptorSetLayout(struct vroot_vk_device *dev, uint64_t dsl, const void *al) {
+    (void)al;
+    if (!dev || !dev->inst || !dsl) return;
+    struct vgpu_vk_handle_req q = { .device_id = dev->host_id, .handle_id = dsl };
+    uint32_t rlen = 0; int32_t st = 0;
+    icd_lock(&dev->inst->lock);
+    (void)icd_rpc_call(dev->inst->sock_fd, VGPU_VK_OP_DESTROY_DESC_SET_LAYOUT, &q, sizeof(q), NULL, 0, &rlen, &st);
+    icd_unlock(&dev->inst->lock);
+}
+
+static int32_t vroot_vkCreatePipelineLayout(struct vroot_vk_device *dev, const struct vk_pipe_layout_ci *ci,
+                                            const void *al, uint64_t *pPipelineLayout) {
+    (void)al;
+    if (!dev || !dev->inst || !ci || !pPipelineLayout ||
+        ci->setLayoutCount > 32U || ci->pushConstantRangeCount > 32U) {
+        return VGPU_VK_ERROR_INITIALIZATION_FAILED;
+    }
+    struct vgpu_vk_create_pipe_layout_req q;
+    q.device_id = dev->host_id;
+    q.flags = ci->flags;
+    q.set_layout_count = ci->setLayoutCount;
+    q.push_const_range_count = ci->pushConstantRangeCount;
+    q._pad = 0;
+    struct vgpu_vk_push_const_range pcrs[32];
+    for (uint32_t i = 0; i < ci->pushConstantRangeCount; i++) {
+        pcrs[i].stage_flags = ci->pPushConstantRanges[i].stageFlags;
+        pcrs[i].offset = ci->pPushConstantRanges[i].offset;
+        pcrs[i].size = ci->pPushConstantRanges[i].size;
+        pcrs[i]._pad = 0;
+    }
+    struct vgpu_vk_id_resp r;
+    r.id = 0;
+    uint32_t rlen = 0;
+    int32_t st = VGPU_VK_ERROR_INITIALIZATION_FAILED;
+    icd_lock(&dev->inst->lock);
+    int rrc = icd_rpc_call_parts(dev->inst->sock_fd, VGPU_VK_OP_CREATE_PIPELINE_LAYOUT,
+                                 &q, (uint32_t)sizeof(q),
+                                 ci->pSetLayouts, ci->setLayoutCount * (uint32_t)sizeof(uint64_t),
+                                 pcrs, ci->pushConstantRangeCount * (uint32_t)sizeof(struct vgpu_vk_push_const_range),
+                                 &r, (uint32_t)sizeof(r), &rlen, &st);
+    icd_unlock(&dev->inst->lock);
+    if (rrc != 0 || st != VGPU_VK_SUCCESS || r.id == 0) {
+        return (st != VGPU_VK_SUCCESS) ? st : VGPU_VK_ERROR_INITIALIZATION_FAILED;
+    }
+    *pPipelineLayout = r.id;
+    return VGPU_VK_SUCCESS;
+}
+
+static void vroot_vkDestroyPipelineLayout(struct vroot_vk_device *dev, uint64_t pl, const void *al) {
+    (void)al;
+    if (!dev || !dev->inst || !pl) return;
+    struct vgpu_vk_handle_req q = { .device_id = dev->host_id, .handle_id = pl };
+    uint32_t rlen = 0; int32_t st = 0;
+    icd_lock(&dev->inst->lock);
+    (void)icd_rpc_call(dev->inst->sock_fd, VGPU_VK_OP_DESTROY_PIPELINE_LAYOUT, &q, sizeof(q), NULL, 0, &rlen, &st);
+    icd_unlock(&dev->inst->lock);
+}
+
+static int32_t vroot_vkCreateComputePipelines(struct vroot_vk_device *dev, uint64_t cache,
+                                              uint32_t createInfoCount, const struct vk_compute_pipe_ci *cis,
+                                              const void *al, uint64_t *pPipelines) {
+    (void)cache; (void)al;
+    if (!dev || !dev->inst || !cis || !pPipelines) return VGPU_VK_ERROR_INITIALIZATION_FAILED;
+    for (uint32_t k = 0; k < createInfoCount; k++) {
+        pPipelines[k] = 0;
+        const struct vk_compute_pipe_ci *ci = &cis[k];
+        struct vgpu_vk_create_compute_pipe_req q;
+        icd_memset(&q, 0, sizeof(q));
+        q.device_id = dev->host_id;
+        q.shader_module_id = ci->stage.module;
+        q.layout_id = ci->layout;
+        q.flags = ci->flags;
+        q.stage_flags = ci->stage.flags;
+        const char *en = (ci->stage.pName && ci->stage.pName[0]) ? ci->stage.pName : "main";
+        size_t el = icd_strlen(en);
+        if (el >= sizeof(q.entry_name)) el = sizeof(q.entry_name) - 1;
+        icd_memcpy(q.entry_name, en, el);
+        q.entry_name[el] = '\0';
+
+        struct vgpu_vk_spec_map_entry smap[64];
+        const void *sdata = NULL;
+        uint32_t sdata_sz = 0;
+        uint32_t scnt = 0;
+        if (ci->stage.pSpecializationInfo && ci->stage.pSpecializationInfo->mapEntryCount > 0 &&
+            ci->stage.pSpecializationInfo->pMapEntries && ci->stage.pSpecializationInfo->pData &&
+            ci->stage.pSpecializationInfo->dataSize > 0) {
+            scnt = ci->stage.pSpecializationInfo->mapEntryCount;
+            if (scnt > 64U) return VGPU_VK_ERROR_INITIALIZATION_FAILED;
+            for (uint32_t i = 0; i < scnt; i++) {
+                smap[i].constant_id = ci->stage.pSpecializationInfo->pMapEntries[i].constantID;
+                smap[i].offset = ci->stage.pSpecializationInfo->pMapEntries[i].offset;
+                smap[i].size = (uint64_t)ci->stage.pSpecializationInfo->pMapEntries[i].size;
+            }
+            sdata = ci->stage.pSpecializationInfo->pData;
+            sdata_sz = (uint32_t)ci->stage.pSpecializationInfo->dataSize;
+        }
+        q.spec_map_count = scnt;
+        q.spec_data_size = sdata_sz;
+
+        struct vgpu_vk_id_resp r;
+        r.id = 0;
+        uint32_t rlen = 0;
+        int32_t st = VGPU_VK_ERROR_INITIALIZATION_FAILED;
+        icd_lock(&dev->inst->lock);
+        int rrc = icd_rpc_call_parts(dev->inst->sock_fd, VGPU_VK_OP_CREATE_COMPUTE_PIPELINE,
+                                     &q, (uint32_t)sizeof(q),
+                                     smap, scnt * (uint32_t)sizeof(struct vgpu_vk_spec_map_entry),
+                                     sdata, sdata_sz,
+                                     &r, (uint32_t)sizeof(r), &rlen, &st);
+        icd_unlock(&dev->inst->lock);
+        if (rrc != 0 || st != VGPU_VK_SUCCESS || r.id == 0) {
+            return (st != VGPU_VK_SUCCESS) ? st : VGPU_VK_ERROR_INITIALIZATION_FAILED;
+        }
+        pPipelines[k] = r.id;
+    }
+    return VGPU_VK_SUCCESS;
+}
+
+static void vroot_vkDestroyPipeline(struct vroot_vk_device *dev, uint64_t pipe, const void *al) {
+    (void)al;
+    if (!dev || !dev->inst || !pipe) return;
+    struct vgpu_vk_handle_req q = { .device_id = dev->host_id, .handle_id = pipe };
+    uint32_t rlen = 0; int32_t st = 0;
+    icd_lock(&dev->inst->lock);
+    (void)icd_rpc_call(dev->inst->sock_fd, VGPU_VK_OP_DESTROY_PIPELINE, &q, sizeof(q), NULL, 0, &rlen, &st);
+    icd_unlock(&dev->inst->lock);
+}
+
+static int32_t vroot_vkCreateDescriptorPool(struct vroot_vk_device *dev, const struct vk_desc_pool_ci *ci,
+                                            const void *al, uint64_t *pPool) {
+    (void)al;
+    if (!dev || !dev->inst || !ci || !pPool || ci->poolSizeCount > 32U) {
+        return VGPU_VK_ERROR_INITIALIZATION_FAILED;
+    }
+    struct vgpu_vk_create_desc_pool_req q;
+    q.device_id = dev->host_id;
+    q.flags = ci->flags;
+    q.max_sets = ci->maxSets;
+    q.pool_size_count = ci->poolSizeCount;
+    q._pad = 0;
+    struct vgpu_vk_desc_pool_size ps[32];
+    for (uint32_t i = 0; i < ci->poolSizeCount; i++) {
+        ps[i].type = ci->pPoolSizes[i].type;
+        ps[i].descriptor_count = ci->pPoolSizes[i].descriptorCount;
+    }
+    struct vgpu_vk_id_resp r;
+    r.id = 0;
+    uint32_t rlen = 0;
+    int32_t st = VGPU_VK_ERROR_INITIALIZATION_FAILED;
+    icd_lock(&dev->inst->lock);
+    int rrc = icd_rpc_call_parts(dev->inst->sock_fd, VGPU_VK_OP_CREATE_DESC_POOL,
+                                 &q, (uint32_t)sizeof(q),
+                                 ps, ci->poolSizeCount * (uint32_t)sizeof(struct vgpu_vk_desc_pool_size),
+                                 NULL, 0, &r, (uint32_t)sizeof(r), &rlen, &st);
+    icd_unlock(&dev->inst->lock);
+    if (rrc != 0 || st != VGPU_VK_SUCCESS || r.id == 0) {
+        return (st != VGPU_VK_SUCCESS) ? st : VGPU_VK_ERROR_INITIALIZATION_FAILED;
+    }
+    *pPool = r.id;
+    return VGPU_VK_SUCCESS;
+}
+
+static void vroot_vkDestroyDescriptorPool(struct vroot_vk_device *dev, uint64_t pool, const void *al) {
+    (void)al;
+    if (!dev || !dev->inst || !pool) return;
+    struct vgpu_vk_handle_req q = { .device_id = dev->host_id, .handle_id = pool };
+    uint32_t rlen = 0; int32_t st = 0;
+    icd_lock(&dev->inst->lock);
+    (void)icd_rpc_call(dev->inst->sock_fd, VGPU_VK_OP_DESTROY_DESC_POOL, &q, sizeof(q), NULL, 0, &rlen, &st);
+    icd_unlock(&dev->inst->lock);
+}
+
+static int32_t vroot_vkResetDescriptorPool(struct vroot_vk_device *dev, uint64_t pool, uint32_t flags) {
+    (void)flags;
+    if (!dev || !dev->inst || !pool) return VGPU_VK_ERROR_DEVICE_LOST;
+    struct vgpu_vk_handle_req q = { .device_id = dev->host_id, .handle_id = pool };
+    uint32_t rlen = 0; int32_t st = VGPU_VK_ERROR_DEVICE_LOST;
+    icd_lock(&dev->inst->lock);
+    int rrc = icd_rpc_call(dev->inst->sock_fd, VGPU_VK_OP_RESET_DESC_POOL, &q, sizeof(q), NULL, 0, &rlen, &st);
+    icd_unlock(&dev->inst->lock);
+    return (rrc == 0) ? st : VGPU_VK_ERROR_DEVICE_LOST;
+}
+
+static int32_t vroot_vkAllocateDescriptorSets(struct vroot_vk_device *dev, const struct vk_desc_set_alloc_info *ai,
+                                              uint64_t *pSets) {
+    if (!dev || !dev->inst || !ai || !pSets || ai->descriptorSetCount == 0 || ai->descriptorSetCount > 64U) {
+        return VGPU_VK_ERROR_INITIALIZATION_FAILED;
+    }
+    struct vgpu_vk_alloc_desc_sets_req q;
+    q.device_id = dev->host_id;
+    q.pool_id = ai->descriptorPool;
+    q.set_count = ai->descriptorSetCount;
+    q._pad = 0;
+    uint32_t rlen = 0;
+    int32_t st = VGPU_VK_ERROR_OUT_OF_HOST_MEMORY;
+    icd_lock(&dev->inst->lock);
+    int rrc = icd_rpc_call_parts(dev->inst->sock_fd, VGPU_VK_OP_ALLOC_DESC_SETS,
+                                 &q, (uint32_t)sizeof(q),
+                                 ai->pSetLayouts, ai->descriptorSetCount * (uint32_t)sizeof(uint64_t),
+                                 NULL, 0,
+                                 pSets, ai->descriptorSetCount * (uint32_t)sizeof(uint64_t),
+                                 &rlen, &st);
+    icd_unlock(&dev->inst->lock);
+    return (rrc == 0) ? st : VGPU_VK_ERROR_DEVICE_LOST;
+}
+
+static int32_t vroot_vkFreeDescriptorSets(struct vroot_vk_device *dev, uint64_t pool,
+                                          uint32_t count, const uint64_t *pSets) {
+    if (!dev || !dev->inst || !pool || count > 64U) return VGPU_VK_ERROR_DEVICE_LOST;
+    if (count == 0 || !pSets) return VGPU_VK_SUCCESS;
+    struct vgpu_vk_free_desc_sets_req q;
+    q.device_id = dev->host_id;
+    q.pool_id = pool;
+    q.set_count = count;
+    q._pad = 0;
+    uint32_t rlen = 0; int32_t st = VGPU_VK_ERROR_DEVICE_LOST;
+    icd_lock(&dev->inst->lock);
+    int rrc = icd_rpc_call_parts(dev->inst->sock_fd, VGPU_VK_OP_FREE_DESC_SETS,
+                                 &q, (uint32_t)sizeof(q),
+                                 pSets, count * (uint32_t)sizeof(uint64_t),
+                                 NULL, 0, NULL, 0, &rlen, &st);
+    icd_unlock(&dev->inst->lock);
+    return (rrc == 0) ? st : VGPU_VK_ERROR_DEVICE_LOST;
+}
+
+static void vroot_vkUpdateDescriptorSets(struct vroot_vk_device *dev,
+                                         uint32_t writeCount, const struct vk_write_desc_set *pWrites,
+                                         uint32_t copyCount, const void *pCopies) {
+    (void)copyCount; (void)pCopies;
+    if (!dev || !dev->inst || writeCount == 0 || !pWrites) return;
+    struct vgpu_vk_write_desc_buf flat[128];
+    uint32_t nf = 0;
+    for (uint32_t i = 0; i < writeCount; i++) {
+        if (!pWrites[i].pBufferInfo) continue;
+        for (uint32_t j = 0; j < pWrites[i].descriptorCount && nf < 128U; j++) {
+            flat[nf].dst_set_id = pWrites[i].dstSet;
+            flat[nf].buffer_id = pWrites[i].pBufferInfo[j].buffer;
+            flat[nf].offset = pWrites[i].pBufferInfo[j].offset;
+            flat[nf].range = pWrites[i].pBufferInfo[j].range;
+            flat[nf].dst_binding = pWrites[i].dstBinding;
+            flat[nf].dst_array_elem = pWrites[i].dstArrayElement + j;
+            flat[nf].descriptor_type = pWrites[i].descriptorType;
+            flat[nf]._pad = 0;
+            nf++;
+        }
+    }
+    if (nf == 0) return;
+    struct vgpu_vk_update_desc_sets_req q;
+    q.device_id = dev->host_id;
+    q.write_count = nf;
+    q._pad = 0;
+    uint32_t rlen = 0; int32_t st = 0;
+    icd_lock(&dev->inst->lock);
+    (void)icd_rpc_call_parts(dev->inst->sock_fd, VGPU_VK_OP_UPDATE_DESC_SETS,
+                             &q, (uint32_t)sizeof(q),
+                             flat, nf * (uint32_t)sizeof(struct vgpu_vk_write_desc_buf),
+                             NULL, 0, NULL, 0, &rlen, &st);
+    icd_unlock(&dev->inst->lock);
+}
+
+// --- Zero-RPC Local Command Pool & Command Buffer Recorder ---
+static void cmdbuf_destroy_one(struct vroot_vk_cmdbuf *cb) {
+    if (!cb) return;
+    if (cb->pool) {
+        for (int i = 0; i < VROOT_CMDPOOL_MAX_CBS; i++) {
+            if (cb->pool->cbs[i] == cb) { cb->pool->cbs[i] = NULL; break; }
+        }
+    }
+    if (cb->stream && cb->cap > 0) vk_svc2(SYS_munmap, (long)(uintptr_t)cb->stream, (long)cb->cap);
+    size_t wsz = cb->wrapper_sz;
+    vk_svc2(SYS_munmap, (long)(uintptr_t)cb, (long)wsz);
+}
+
+static int32_t vroot_vkCreateCommandPool(struct vroot_vk_device *dev, const struct vk_cmd_pool_ci *ci,
+                                         const void *al, uint64_t *pCommandPool) {
+    (void)al;
+    if (!dev || !pCommandPool) return VGPU_VK_ERROR_INITIALIZATION_FAILED;
+    size_t sz = (sizeof(struct vroot_vk_cmdpool) + 65535UL) & ~65535UL;
+    long m = vk_svc6(SYS_mmap, 0, (long)sz, PROT_RW_VAL, MAP_PRIV_ANON, -1, 0);
+    if (m < 0 && m > -4096) return VGPU_VK_ERROR_OUT_OF_HOST_MEMORY;
+    struct vroot_vk_cmdpool *p = (struct vroot_vk_cmdpool *)(uintptr_t)m;
+    icd_memset(p, 0, sizeof(*p));
+    p->dev = dev;
+    p->qfam = ci ? ci->queueFamilyIndex : 0;
+    p->alloc_sz = sz;
+    *pCommandPool = (uint64_t)(uintptr_t)p;
+    return VGPU_VK_SUCCESS;
+}
+
+static void vroot_vkDestroyCommandPool(struct vroot_vk_device *dev, uint64_t pool, const void *al) {
+    (void)dev; (void)al;
+    if (!pool) return;
+    struct vroot_vk_cmdpool *p = (struct vroot_vk_cmdpool *)(uintptr_t)pool;
+    for (int i = 0; i < VROOT_CMDPOOL_MAX_CBS; i++) {
+        if (p->cbs[i]) cmdbuf_destroy_one(p->cbs[i]);
+    }
+    size_t sz = p->alloc_sz;
+    vk_svc2(SYS_munmap, (long)(uintptr_t)p, (long)sz);
+}
+
+static int32_t vroot_vkResetCommandPool(struct vroot_vk_device *dev, uint64_t pool, uint32_t flags) {
+    (void)dev; (void)flags;
+    if (!pool) return VGPU_VK_SUCCESS;
+    struct vroot_vk_cmdpool *p = (struct vroot_vk_cmdpool *)(uintptr_t)pool;
+    for (int i = 0; i < VROOT_CMDPOOL_MAX_CBS; i++) {
+        if (p->cbs[i]) { p->cbs[i]->used = 0; p->cbs[i]->oom = 0; }
+    }
+    return VGPU_VK_SUCCESS;
+}
+
+static int32_t vroot_vkAllocateCommandBuffers(struct vroot_vk_device *dev,
+                                              const struct vk_cmd_buf_alloc_info *ai,
+                                              struct vroot_vk_cmdbuf **pCommandBuffers) {
+    if (!dev || !ai || !pCommandBuffers || ai->commandBufferCount == 0) {
+        return VGPU_VK_ERROR_INITIALIZATION_FAILED;
+    }
+    struct vroot_vk_cmdpool *pool = (struct vroot_vk_cmdpool *)(uintptr_t)ai->commandPool;
+    size_t wsz = (sizeof(struct vroot_vk_cmdbuf) + 65535UL) & ~65535UL;
+    for (uint32_t i = 0; i < ai->commandBufferCount; i++) {
+        long m = vk_svc6(SYS_mmap, 0, (long)wsz, PROT_RW_VAL, MAP_PRIV_ANON, -1, 0);
+        if (m < 0 && m > -4096) return VGPU_VK_ERROR_OUT_OF_HOST_MEMORY;
+        struct vroot_vk_cmdbuf *cb = (struct vroot_vk_cmdbuf *)(uintptr_t)m;
+        icd_memset(cb, 0, sizeof(*cb));
+        cb->loader_magic = VGPU_ICD_LOADER_MAGIC; // MANDATORY at offset 0 for Khronos Loader!
+        cb->dev = dev;
+        cb->pool = pool;
+        cb->wrapper_sz = wsz;
+        if (pool) {
+            for (int s = 0; s < VROOT_CMDPOOL_MAX_CBS; s++) {
+                if (!pool->cbs[s]) { pool->cbs[s] = cb; break; }
+            }
+        }
+        pCommandBuffers[i] = cb;
+    }
+    return VGPU_VK_SUCCESS;
+}
+
+static void vroot_vkFreeCommandBuffers(struct vroot_vk_device *dev, uint64_t pool,
+                                       uint32_t count, struct vroot_vk_cmdbuf *const *pCommandBuffers) {
+    (void)dev; (void)pool;
+    if (!pCommandBuffers) return;
+    for (uint32_t i = 0; i < count; i++) {
+        if (pCommandBuffers[i]) cmdbuf_destroy_one(pCommandBuffers[i]);
+    }
+}
+
+static int32_t vroot_vkBeginCommandBuffer(struct vroot_vk_cmdbuf *cb, const void *pBeginInfo) {
+    (void)pBeginInfo;
+    if (!cb) return VGPU_VK_ERROR_INITIALIZATION_FAILED;
+    cb->used = 0;
+    cb->oom = 0;
+    return VGPU_VK_SUCCESS;
+}
+
+static int32_t vroot_vkEndCommandBuffer(struct vroot_vk_cmdbuf *cb) {
+    if (!cb) return VGPU_VK_ERROR_INITIALIZATION_FAILED;
+    return cb->oom ? VGPU_VK_ERROR_OUT_OF_HOST_MEMORY : VGPU_VK_SUCCESS;
+}
+
+static int32_t vroot_vkResetCommandBuffer(struct vroot_vk_cmdbuf *cb, uint32_t flags) {
+    (void)flags;
+    if (!cb) return VGPU_VK_ERROR_INITIALIZATION_FAILED;
+    cb->used = 0;
+    cb->oom = 0;
+    return VGPU_VK_SUCCESS;
+}
+
+static void vroot_vkCmdBindPipeline(struct vroot_vk_cmdbuf *cb, uint32_t bindPoint, uint64_t pipeline) {
+    uint8_t *dst = cmdbuf_reserve(cb, sizeof(struct vgpu_cmd_bind_pipeline));
+    if (!dst) return;
+    struct vgpu_cmd_bind_pipeline c;
+    c.h.op = VGPU_CMD_BIND_PIPELINE;
+    c.h.byte_size = (uint32_t)sizeof(c);
+    c.pipeline_id = pipeline;
+    c.bind_point = bindPoint;
+    c._pad = 0;
+    icd_memcpy(dst, &c, sizeof(c));
+}
+
+static void vroot_vkCmdBindDescriptorSets(struct vroot_vk_cmdbuf *cb, uint32_t bindPoint,
+                                          uint64_t layout, uint32_t firstSet,
+                                          uint32_t descriptorSetCount, const uint64_t *pDescriptorSets,
+                                          uint32_t dynamicOffsetCount, const uint32_t *pDynamicOffsets) {
+    if (!cb || descriptorSetCount > 32U || dynamicOffsetCount > 64U) return;
+    size_t raw = sizeof(struct vgpu_cmd_bind_desc_sets) +
+                 (size_t)descriptorSetCount * sizeof(uint64_t) +
+                 (size_t)dynamicOffsetCount * sizeof(uint32_t);
+    size_t aligned = (raw + 7UL) & ~7UL;
+    uint8_t *dst = cmdbuf_reserve(cb, aligned);
+    if (!dst) return;
+    struct vgpu_cmd_bind_desc_sets c;
+    c.h.op = VGPU_CMD_BIND_DESC_SETS;
+    c.h.byte_size = (uint32_t)aligned;
+    c.layout_id = layout;
+    c.bind_point = bindPoint;
+    c.first_set = firstSet;
+    c.set_count = descriptorSetCount;
+    c.dyn_offset_count = dynamicOffsetCount;
+    icd_memcpy(dst, &c, sizeof(c));
+    size_t pos = sizeof(c);
+    if (descriptorSetCount > 0 && pDescriptorSets) {
+        icd_memcpy(dst + pos, pDescriptorSets, (size_t)descriptorSetCount * sizeof(uint64_t));
+        pos += (size_t)descriptorSetCount * sizeof(uint64_t);
+    }
+    if (dynamicOffsetCount > 0 && pDynamicOffsets) {
+        icd_memcpy(dst + pos, pDynamicOffsets, (size_t)dynamicOffsetCount * sizeof(uint32_t));
+    }
+}
+
+static void vroot_vkCmdPushConstants(struct vroot_vk_cmdbuf *cb, uint64_t layout, uint32_t stageFlags,
+                                     uint32_t offset, uint32_t size, const void *pValues) {
+    if (!cb || !pValues || size == 0 || size > 4096U) return;
+    size_t raw = sizeof(struct vgpu_cmd_push_constants) + (size_t)size;
+    size_t aligned = (raw + 7UL) & ~7UL;
+    uint8_t *dst = cmdbuf_reserve(cb, aligned);
+    if (!dst) return;
+    struct vgpu_cmd_push_constants c;
+    c.h.op = VGPU_CMD_PUSH_CONSTANTS;
+    c.h.byte_size = (uint32_t)aligned;
+    c.layout_id = layout;
+    c.stage_flags = stageFlags;
+    c.offset = offset;
+    c.size = size;
+    c._pad = 0;
+    icd_memcpy(dst, &c, sizeof(c));
+    icd_memcpy(dst + sizeof(c), pValues, size);
+}
+
+static void vroot_vkCmdDispatch(struct vroot_vk_cmdbuf *cb, uint32_t gx, uint32_t gy, uint32_t gz) {
+    uint8_t *dst = cmdbuf_reserve(cb, sizeof(struct vgpu_cmd_dispatch));
+    if (!dst) return;
+    struct vgpu_cmd_dispatch c;
+    c.h.op = VGPU_CMD_DISPATCH;
+    c.h.byte_size = (uint32_t)sizeof(c);
+    c.group_x = gx;
+    c.group_y = gy;
+    c.group_z = gz;
+    c._pad = 0;
+    icd_memcpy(dst, &c, sizeof(c));
+}
+
+static void vroot_vkCmdPipelineBarrier(struct vroot_vk_cmdbuf *cb,
+                                       uint32_t srcStageMask, uint32_t dstStageMask, uint32_t depFlags,
+                                       uint32_t memBarrierCount, const struct vk_mem_barrier *pMemBarriers,
+                                       uint32_t bufBarrierCount, const struct vk_buf_mem_barrier *pBufBarriers,
+                                       uint32_t imgBarrierCount, const void *pImgBarriers) {
+    (void)imgBarrierCount; (void)pImgBarriers;
+    if (!cb) return;
+    if (memBarrierCount > 32U) memBarrierCount = 32U;
+    if (bufBarrierCount > 64U) bufBarrierCount = 64U;
+    size_t raw = sizeof(struct vgpu_cmd_pipeline_barrier) +
+                 (size_t)memBarrierCount * sizeof(struct vgpu_cmd_mem_barrier) +
+                 (size_t)bufBarrierCount * sizeof(struct vgpu_cmd_buf_barrier);
+    size_t aligned = (raw + 7UL) & ~7UL;
+    uint8_t *dst = cmdbuf_reserve(cb, aligned);
+    if (!dst) return;
+    struct vgpu_cmd_pipeline_barrier c;
+    c.h.op = VGPU_CMD_PIPELINE_BARRIER;
+    c.h.byte_size = (uint32_t)aligned;
+    c.src_stage_mask = srcStageMask;
+    c.dst_stage_mask = dstStageMask;
+    c.dep_flags = depFlags;
+    c.mem_barrier_count = pMemBarriers ? memBarrierCount : 0;
+    c.buf_barrier_count = pBufBarriers ? bufBarrierCount : 0;
+    c._pad = 0;
+    icd_memcpy(dst, &c, sizeof(c));
+    size_t pos = sizeof(c);
+    for (uint32_t i = 0; i < c.mem_barrier_count; i++) {
+        struct vgpu_cmd_mem_barrier m;
+        m.src_access_mask = pMemBarriers[i].srcAccessMask;
+        m.dst_access_mask = pMemBarriers[i].dstAccessMask;
+        icd_memcpy(dst + pos, &m, sizeof(m));
+        pos += sizeof(m);
+    }
+    for (uint32_t i = 0; i < c.buf_barrier_count; i++) {
+        struct vgpu_cmd_buf_barrier b;
+        b.buffer_id = pBufBarriers[i].buffer;
+        b.offset = pBufBarriers[i].offset;
+        b.size = pBufBarriers[i].size;
+        b.src_access_mask = pBufBarriers[i].srcAccessMask;
+        b.dst_access_mask = pBufBarriers[i].dstAccessMask;
+        icd_memcpy(dst + pos, &b, sizeof(b));
+        pos += sizeof(b);
+    }
+}
+
+static void vroot_vkCmdCopyBuffer(struct vroot_vk_cmdbuf *cb, uint64_t srcBuffer, uint64_t dstBuffer,
+                                  uint32_t regionCount, const struct vk_buf_copy *pRegions) {
+    if (!cb || regionCount == 0 || regionCount > 64U || !pRegions) return;
+    size_t raw = sizeof(struct vgpu_cmd_copy_buffer) +
+                 (size_t)regionCount * sizeof(struct vgpu_cmd_copy_region);
+    size_t aligned = (raw + 7UL) & ~7UL;
+    uint8_t *dst = cmdbuf_reserve(cb, aligned);
+    if (!dst) return;
+    struct vgpu_cmd_copy_buffer c;
+    c.h.op = VGPU_CMD_COPY_BUFFER;
+    c.h.byte_size = (uint32_t)aligned;
+    c.src_buffer_id = srcBuffer;
+    c.dst_buffer_id = dstBuffer;
+    c.region_count = regionCount;
+    c._pad = 0;
+    icd_memcpy(dst, &c, sizeof(c));
+    size_t pos = sizeof(c);
+    for (uint32_t i = 0; i < regionCount; i++) {
+        struct vgpu_cmd_copy_region r;
+        r.src_offset = pRegions[i].srcOffset;
+        r.dst_offset = pRegions[i].dstOffset;
+        r.size = pRegions[i].size;
+        icd_memcpy(dst + pos, &r, sizeof(r));
+        pos += sizeof(r);
+    }
+}
+
+static void vroot_vkCmdFillBuffer(struct vroot_vk_cmdbuf *cb, uint64_t dstBuffer,
+                                  uint64_t dstOffset, uint64_t size, uint32_t data) {
+    uint8_t *dst = cmdbuf_reserve(cb, sizeof(struct vgpu_cmd_fill_buffer));
+    if (!dst) return;
+    struct vgpu_cmd_fill_buffer c;
+    c.h.op = VGPU_CMD_FILL_BUFFER;
+    c.h.byte_size = (uint32_t)sizeof(c);
+    c.dst_buffer_id = dstBuffer;
+    c.dst_offset = dstOffset;
+    c.size = size;
+    c.data = data;
+    c._pad = 0;
+    icd_memcpy(dst, &c, sizeof(c));
+}
+
+// --- Fences & Batched vkQueueSubmit ---
+static int32_t vroot_vkCreateFence(struct vroot_vk_device *dev, const struct vk_fence_ci *ci,
+                                   const void *al, uint64_t *pFence) {
+    (void)al;
+    if (!dev || !dev->inst || !pFence) return VGPU_VK_ERROR_INITIALIZATION_FAILED;
+    struct vgpu_vk_create_fence_req q;
+    q.device_id = dev->host_id;
+    q.flags = ci ? ci->flags : 0;
+    q._pad = 0;
+    struct vgpu_vk_id_resp r;
+    r.id = 0;
+    uint32_t rlen = 0;
+    int32_t st = VGPU_VK_ERROR_OUT_OF_HOST_MEMORY;
+    icd_lock(&dev->inst->lock);
+    int rrc = icd_rpc_call(dev->inst->sock_fd, VGPU_VK_OP_CREATE_FENCE, &q, sizeof(q),
+                           &r, sizeof(r), &rlen, &st);
+    icd_unlock(&dev->inst->lock);
+    if (rrc != 0 || st != VGPU_VK_SUCCESS || r.id == 0) {
+        return (st != VGPU_VK_SUCCESS) ? st : VGPU_VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    *pFence = r.id;
+    return VGPU_VK_SUCCESS;
+}
+
+static void vroot_vkDestroyFence(struct vroot_vk_device *dev, uint64_t fence, const void *al) {
+    (void)al;
+    if (!dev || !dev->inst || !fence) return;
+    struct vgpu_vk_handle_req q = { .device_id = dev->host_id, .handle_id = fence };
+    uint32_t rlen = 0; int32_t st = 0;
+    icd_lock(&dev->inst->lock);
+    (void)icd_rpc_call(dev->inst->sock_fd, VGPU_VK_OP_DESTROY_FENCE, &q, sizeof(q), NULL, 0, &rlen, &st);
+    icd_unlock(&dev->inst->lock);
+}
+
+static int32_t vroot_vkResetFences(struct vroot_vk_device *dev, uint32_t count, const uint64_t *pFences) {
+    if (!dev || !dev->inst || count == 0 || count > 64U || !pFences) return VGPU_VK_ERROR_DEVICE_LOST;
+    struct vgpu_vk_fences_req q;
+    q.device_id = dev->host_id;
+    q.timeout_ns = 0;
+    q.wait_all = 0;
+    q.fence_count = count;
+    uint32_t rlen = 0; int32_t st = VGPU_VK_ERROR_DEVICE_LOST;
+    icd_lock(&dev->inst->lock);
+    int rrc = icd_rpc_call_parts(dev->inst->sock_fd, VGPU_VK_OP_RESET_FENCES,
+                                 &q, (uint32_t)sizeof(q),
+                                 pFences, count * (uint32_t)sizeof(uint64_t),
+                                 NULL, 0, NULL, 0, &rlen, &st);
+    icd_unlock(&dev->inst->lock);
+    return (rrc == 0) ? st : VGPU_VK_ERROR_DEVICE_LOST;
+}
+
+static int32_t vroot_vkWaitForFences(struct vroot_vk_device *dev, uint32_t count, const uint64_t *pFences,
+                                     uint32_t waitAll, uint64_t timeout) {
+    if (!dev || !dev->inst || count == 0 || count > 64U || !pFences) return VGPU_VK_ERROR_DEVICE_LOST;
+    struct vgpu_vk_fences_req q;
+    q.device_id = dev->host_id;
+    q.timeout_ns = timeout;
+    q.wait_all = waitAll;
+    q.fence_count = count;
+    uint32_t rlen = 0; int32_t st = VGPU_VK_ERROR_DEVICE_LOST;
+    icd_lock(&dev->inst->lock);
+    int rrc = icd_rpc_call_parts(dev->inst->sock_fd, VGPU_VK_OP_WAIT_FOR_FENCES,
+                                 &q, (uint32_t)sizeof(q),
+                                 pFences, count * (uint32_t)sizeof(uint64_t),
+                                 NULL, 0, NULL, 0, &rlen, &st);
+    icd_unlock(&dev->inst->lock);
+    return (rrc == 0) ? st : VGPU_VK_ERROR_DEVICE_LOST;
+}
+
+static int32_t vroot_vkGetFenceStatus(struct vroot_vk_device *dev, uint64_t fence) {
+    if (!dev || !dev->inst || !fence) return VGPU_VK_ERROR_DEVICE_LOST;
+    struct vgpu_vk_handle_req q = { .device_id = dev->host_id, .handle_id = fence };
+    uint32_t rlen = 0; int32_t st = VGPU_VK_ERROR_DEVICE_LOST;
+    icd_lock(&dev->inst->lock);
+    int rrc = icd_rpc_call(dev->inst->sock_fd, VGPU_VK_OP_GET_FENCE_STATUS, &q, sizeof(q), NULL, 0, &rlen, &st);
+    icd_unlock(&dev->inst->lock);
+    return (rrc == 0) ? st : VGPU_VK_ERROR_DEVICE_LOST;
+}
+
+static int32_t vroot_vkQueueSubmit(struct vroot_vk_queue *queue, uint32_t submitCount,
+                                   const struct vk_submit_info *pSubmits, uint64_t fence) {
+    if (!queue || !queue->dev || !queue->dev->inst) return VGPU_VK_ERROR_DEVICE_LOST;
+    struct vroot_vk_device *dev = queue->dev;
+
+    // Sum total concatenated command stream bytes across all submits & command buffers
+    uint64_t total_stream = 0;
+    for (uint32_t s = 0; s < submitCount && pSubmits; s++) {
+        for (uint32_t c = 0; c < pSubmits[s].commandBufferCount && pSubmits[s].pCommandBuffers; c++) {
+            struct vroot_vk_cmdbuf *cb = pSubmits[s].pCommandBuffers[c];
+            if (cb && cb->used > 0) total_stream += cb->used;
+        }
+    }
+    if (sizeof(struct vgpu_vk_queue_submit_req) + total_stream > VGPU_VK_MAX_PAYLOAD) {
+        return VGPU_VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+
+    struct vgpu_vk_hdr hdr;
+    hdr.magic = VGPU_VK_MAGIC;
+    hdr.opcode = VGPU_VK_OP_QUEUE_SUBMIT;
+    hdr.payload_len = (uint32_t)(sizeof(struct vgpu_vk_queue_submit_req) + total_stream);
+    hdr.status = 0;
+
+    struct vgpu_vk_queue_submit_req q;
+    q.device_id = dev->host_id;
+    q.queue_id = queue->host_id;
+    q.fence_id = fence;
+    q.stream_bytes = (uint32_t)total_stream;
+    q._pad = 0;
+
+    uint32_t rlen = 0;
+    int32_t st = VGPU_VK_ERROR_DEVICE_LOST;
+    icd_lock(&dev->inst->lock);
+    int wrc = icd_write_exact(dev->inst->sock_fd, &hdr, sizeof(hdr));
+    if (wrc == 0) wrc = icd_write_exact(dev->inst->sock_fd, &q, sizeof(q));
+    for (uint32_t s = 0; wrc == 0 && s < submitCount && pSubmits; s++) {
+        for (uint32_t c = 0; wrc == 0 && c < pSubmits[s].commandBufferCount && pSubmits[s].pCommandBuffers; c++) {
+            struct vroot_vk_cmdbuf *cb = pSubmits[s].pCommandBuffers[c];
+            if (cb && cb->used > 0 && cb->stream) {
+                wrc = icd_write_exact(dev->inst->sock_fd, cb->stream, cb->used);
+            }
+        }
+    }
+    if (wrc == 0) {
+        wrc = icd_rpc_finish_reply(dev->inst->sock_fd, VGPU_VK_OP_QUEUE_SUBMIT, NULL, 0, &rlen, &st);
+    }
+    icd_unlock(&dev->inst->lock);
+    return (wrc == 0) ? st : VGPU_VK_ERROR_DEVICE_LOST;
+}
+
 static void *vroot_vkGetDeviceProcAddr(void *dev, const char *pName) {
     if (!dev || !pName) return NULL;
     if (icd_strcmp(pName, "vkGetDeviceProcAddr") == 0) return (void *)vroot_vkGetDeviceProcAddr;
@@ -1369,6 +2353,42 @@ static void *vroot_vkGetDeviceProcAddr(void *dev, const char *pName) {
     if (icd_strcmp(pName, "vkUnmapMemory") == 0) return (void *)vroot_vkUnmapMemory;
     if (icd_strcmp(pName, "vkFlushMappedMemoryRanges") == 0) return (void *)vroot_vkFlushMappedMemoryRanges;
     if (icd_strcmp(pName, "vkInvalidateMappedMemoryRanges") == 0) return (void *)vroot_vkInvalidateMappedMemoryRanges;
+    // M2b: Shaders, Descriptors, Pipelines, Command Buffers, Fences & QueueSubmit
+    if (icd_strcmp(pName, "vkCreateShaderModule") == 0) return (void *)vroot_vkCreateShaderModule;
+    if (icd_strcmp(pName, "vkDestroyShaderModule") == 0) return (void *)vroot_vkDestroyShaderModule;
+    if (icd_strcmp(pName, "vkCreateDescriptorSetLayout") == 0) return (void *)vroot_vkCreateDescriptorSetLayout;
+    if (icd_strcmp(pName, "vkDestroyDescriptorSetLayout") == 0) return (void *)vroot_vkDestroyDescriptorSetLayout;
+    if (icd_strcmp(pName, "vkCreatePipelineLayout") == 0) return (void *)vroot_vkCreatePipelineLayout;
+    if (icd_strcmp(pName, "vkDestroyPipelineLayout") == 0) return (void *)vroot_vkDestroyPipelineLayout;
+    if (icd_strcmp(pName, "vkCreateComputePipelines") == 0) return (void *)vroot_vkCreateComputePipelines;
+    if (icd_strcmp(pName, "vkDestroyPipeline") == 0) return (void *)vroot_vkDestroyPipeline;
+    if (icd_strcmp(pName, "vkCreateDescriptorPool") == 0) return (void *)vroot_vkCreateDescriptorPool;
+    if (icd_strcmp(pName, "vkDestroyDescriptorPool") == 0) return (void *)vroot_vkDestroyDescriptorPool;
+    if (icd_strcmp(pName, "vkResetDescriptorPool") == 0) return (void *)vroot_vkResetDescriptorPool;
+    if (icd_strcmp(pName, "vkAllocateDescriptorSets") == 0) return (void *)vroot_vkAllocateDescriptorSets;
+    if (icd_strcmp(pName, "vkFreeDescriptorSets") == 0) return (void *)vroot_vkFreeDescriptorSets;
+    if (icd_strcmp(pName, "vkUpdateDescriptorSets") == 0) return (void *)vroot_vkUpdateDescriptorSets;
+    if (icd_strcmp(pName, "vkCreateCommandPool") == 0) return (void *)vroot_vkCreateCommandPool;
+    if (icd_strcmp(pName, "vkDestroyCommandPool") == 0) return (void *)vroot_vkDestroyCommandPool;
+    if (icd_strcmp(pName, "vkResetCommandPool") == 0) return (void *)vroot_vkResetCommandPool;
+    if (icd_strcmp(pName, "vkAllocateCommandBuffers") == 0) return (void *)vroot_vkAllocateCommandBuffers;
+    if (icd_strcmp(pName, "vkFreeCommandBuffers") == 0) return (void *)vroot_vkFreeCommandBuffers;
+    if (icd_strcmp(pName, "vkBeginCommandBuffer") == 0) return (void *)vroot_vkBeginCommandBuffer;
+    if (icd_strcmp(pName, "vkEndCommandBuffer") == 0) return (void *)vroot_vkEndCommandBuffer;
+    if (icd_strcmp(pName, "vkResetCommandBuffer") == 0) return (void *)vroot_vkResetCommandBuffer;
+    if (icd_strcmp(pName, "vkCmdBindPipeline") == 0) return (void *)vroot_vkCmdBindPipeline;
+    if (icd_strcmp(pName, "vkCmdBindDescriptorSets") == 0) return (void *)vroot_vkCmdBindDescriptorSets;
+    if (icd_strcmp(pName, "vkCmdPushConstants") == 0) return (void *)vroot_vkCmdPushConstants;
+    if (icd_strcmp(pName, "vkCmdDispatch") == 0) return (void *)vroot_vkCmdDispatch;
+    if (icd_strcmp(pName, "vkCmdPipelineBarrier") == 0) return (void *)vroot_vkCmdPipelineBarrier;
+    if (icd_strcmp(pName, "vkCmdCopyBuffer") == 0) return (void *)vroot_vkCmdCopyBuffer;
+    if (icd_strcmp(pName, "vkCmdFillBuffer") == 0) return (void *)vroot_vkCmdFillBuffer;
+    if (icd_strcmp(pName, "vkCreateFence") == 0) return (void *)vroot_vkCreateFence;
+    if (icd_strcmp(pName, "vkDestroyFence") == 0) return (void *)vroot_vkDestroyFence;
+    if (icd_strcmp(pName, "vkResetFences") == 0) return (void *)vroot_vkResetFences;
+    if (icd_strcmp(pName, "vkWaitForFences") == 0) return (void *)vroot_vkWaitForFences;
+    if (icd_strcmp(pName, "vkGetFenceStatus") == 0) return (void *)vroot_vkGetFenceStatus;
+    if (icd_strcmp(pName, "vkQueueSubmit") == 0) return (void *)vroot_vkQueueSubmit;
     return NULL;
 }
 
