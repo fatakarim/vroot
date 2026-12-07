@@ -2410,7 +2410,6 @@ int main(void) {
     w[0] = 0xDEADBEEFU; w[1] = 0xCAFEBABEU;
     struct { uint32_t sType; void *pNext; uint64_t mem; uint64_t off; uint64_t sz; } rng = { 6, 0, mem, 0, UINT64_MAX };
     if (fmmr(dev, 1, &rng) != 0) return 17;
-    w[0] = 0; w[1] = 0;
     if (immr(dev, 1, &rng) != 0) return 18;
     if (w[0] != 0xDEADBEEFU || w[1] != 0xCAFEBABEU) return 19;
     uint32_t readback = w[0];

@@ -211,12 +211,15 @@ typedef struct { VkDeviceSize srcOffset; VkDeviceSize dstOffset; VkDeviceSize si
 typedef struct { char extensionName[256]; uint32_t specVersion; } VkExtensionProperties;
 typedef struct { uint32_t sType; const void *pNext; uint32_t handleTypes; } VkExternalMemoryBufferCreateInfo;
 typedef struct { uint32_t sType; const void *pNext; uint32_t handleType; int fd; } VkImportMemoryFdInfoKHR;
+typedef struct { uint32_t sType; const void *pNext; uint32_t handleType; void *pHostPointer; } VkImportMemoryHostPointerInfoEXT;
 typedef struct { uint32_t sType; void *pNext; uint32_t memoryTypeBits; } VkMemoryFdPropertiesKHR;
 
-#define VK_STYPE_EXTERNAL_MEMORY_BUFFER_CI 1000072008U
-#define VK_STYPE_IMPORT_MEMORY_FD_INFO_KHR 1000074000U
-#define VK_STYPE_MEMORY_FD_PROPS_KHR       1000074001U
-#define VK_EXT_MEM_HANDLE_DMABUF_BIT       0x00000200U
+#define VK_STYPE_EXTERNAL_MEMORY_BUFFER_CI      1000072008U
+#define VK_STYPE_IMPORT_MEMORY_FD_INFO_KHR      1000074000U
+#define VK_STYPE_MEMORY_FD_PROPS_KHR            1000074001U
+#define VK_STYPE_IMPORT_MEMORY_HOST_PTR_EXT     1000178000U
+#define VK_EXT_MEM_HANDLE_HOST_ALLOC_BIT        0x00000080U
+#define VK_EXT_MEM_HANDLE_DMABUF_BIT            0x00000200U
 
 // --- Vulkan Function Pointers ---
 static struct {
@@ -276,6 +279,7 @@ static struct {
     void (*CmdPipelineBarrier)(VkCommandBuffer, VkFlags, VkFlags, VkFlags, uint32_t, const VkMemoryBarrier *, uint32_t, const VkBufferMemoryBarrier *, uint32_t, const void *);
     void (*CmdCopyBuffer)(VkCommandBuffer, VkBuffer, VkBuffer, uint32_t, const VkBufferCopy *);
     void (*CmdFillBuffer)(VkCommandBuffer, VkBuffer, VkDeviceSize, VkDeviceSize, uint32_t);
+    void (*CmdUpdateBuffer)(VkCommandBuffer, VkBuffer, VkDeviceSize, VkDeviceSize, const void *);
     VkResult (*QueueSubmit)(VkQueue, uint32_t, const VkSubmitInfo *, VkFence);
     VkResult (*CreateFence)(VkDevice, const VkFenceCreateInfo *, const void *, VkFence *);
     void (*DestroyFence)(VkDevice, VkFence, const void *);
@@ -296,6 +300,7 @@ static uint32_t g_api_ver = 0, g_vendor_id = 0, g_dev_id = 0;
 static uint32_t g_gmem_kb = 0;
 static int g_has_dmabuf_ext = 0;
 static int g_has_dma_heap = 0;
+static int g_has_ext_mem_host = 0;
 static int g_has_driver_props_ext = 0;
 static int g_has_16bit_ext = 0;
 static int g_has_8bit_ext = 0;
@@ -916,7 +921,7 @@ static int try_open_vk_loader(const char *lib_path, int require_hw_gpu, void **l
     LOAD_VK(BeginCommandBuffer); LOAD_VK(EndCommandBuffer);
     LOAD_VK(CmdBindPipeline); LOAD_VK(CmdBindDescriptorSets);
     LOAD_VK(CmdPushConstants); LOAD_VK(CmdDispatch);
-    LOAD_VK(CmdPipelineBarrier); LOAD_VK(CmdCopyBuffer); LOAD_VK(CmdFillBuffer);
+    LOAD_VK(CmdPipelineBarrier); LOAD_VK(CmdCopyBuffer); LOAD_VK(CmdFillBuffer); LOAD_VK(CmdUpdateBuffer);
     LOAD_VK(QueueSubmit); LOAD_VK(CreateFence); LOAD_VK(DestroyFence);
     LOAD_VK(ResetFences); LOAD_VK(WaitForFences); LOAD_VK(GetFenceStatus);
 #undef LOAD_VK
@@ -978,8 +983,16 @@ static int try_open_vk_loader(const char *lib_path, int require_hw_gpu, void **l
 }
 
 static int init_vulkan_adreno(void) {
+    const char *force_sw = getenv("VGPU_FORCE_SW");
+    int want_sw = (force_sw && force_sw[0] == '1');
     const char *turnip_icd = "/data/data/com.termux/files/usr/share/vulkan/icd.d/freedreno_icd.aarch64.json";
-    if (access("/dev/kgsl-3d0", R_OK | W_OK) == 0 && access(turnip_icd, R_OK) == 0) {
+    const char *lvp_icd = "/data/data/com.termux/files/usr/share/vulkan/icd.d/lvp_icd.aarch64.json";
+    if (want_sw) {
+        if (access(lvp_icd, R_OK) == 0) {
+            setenv("VK_DRIVER_FILES", lvp_icd, 1);
+            setenv("VK_ICD_FILENAMES", lvp_icd, 1);
+        }
+    } else if (access("/dev/kgsl-3d0", R_OK | W_OK) == 0 && access(turnip_icd, R_OK) == 0) {
         setenv("VK_ICD_FILENAMES", turnip_icd, 0);
         setenv("TU_DEBUG", "noconform", 0);
     }
@@ -993,10 +1006,12 @@ static int init_vulkan_adreno(void) {
     void *lib = NULL;
     const char *used_loader = NULL;
     // Pass 1: Require real hardware GPU (skips Termux llvmpipe on Mali/Xclipse -> loads /system/lib64/libvulkan.so!)
-    for (size_t i = 0; i < sizeof(loaders) / sizeof(loaders[0]); i++) {
-        if (try_open_vk_loader(loaders[i], 1, &lib) == 0) {
-            used_loader = loaders[i];
-            break;
+    if (!want_sw) {
+        for (size_t i = 0; i < sizeof(loaders) / sizeof(loaders[0]); i++) {
+            if (try_open_vk_loader(loaders[i], 1, &lib) == 0) {
+                used_loader = loaders[i];
+                break;
+            }
         }
     }
     // Pass 2: Fallback to any available Vulkan device (including CPU llvmpipe) if no HW GPU is present
@@ -1044,6 +1059,7 @@ static int init_vulkan_adreno(void) {
                 if (strcmp(exts[i].extensionName, "VK_KHR_external_memory") == 0) has_em = 1;
                 else if (strcmp(exts[i].extensionName, "VK_KHR_external_memory_fd") == 0) has_em_fd = 1;
                 else if (strcmp(exts[i].extensionName, "VK_EXT_external_memory_dma_buf") == 0) has_em_dma = 1;
+                else if (strcmp(exts[i].extensionName, "VK_EXT_external_memory_host") == 0) g_has_ext_mem_host = 1;
                 else if (strcmp(exts[i].extensionName, "VK_KHR_driver_properties") == 0) g_has_driver_props_ext = 1;
                 else if (strcmp(exts[i].extensionName, "VK_KHR_16bit_storage") == 0) g_has_16bit_ext = 1;
                 else if (strcmp(exts[i].extensionName, "VK_KHR_8bit_storage") == 0) g_has_8bit_ext = 1;
@@ -1408,16 +1424,16 @@ static void vgpu_vk_fill_phys_feats(struct vgpu_vk_phys_feats_resp *out) {
 }
 
 #define VGPU_SESS_MAX_DEVS        8
-#define VGPU_SESS_MAX_BUFS        512
-#define VGPU_SESS_MAX_MEMS        512
-#define VGPU_SESS_MAX_SHADERS     256
-#define VGPU_SESS_MAX_DSLS        256
-#define VGPU_SESS_MAX_PIPE_LAY    256
-#define VGPU_SESS_MAX_PIPES       256
-#define VGPU_SESS_MAX_DESC_POOLS  64
-#define VGPU_SESS_MAX_DESC_SETS   512
-#define VGPU_SESS_MAX_FENCES      128
-#define VGPU_SESS_MAX_PENDING_CBS 64
+#define VGPU_SESS_MAX_BUFS        2048
+#define VGPU_SESS_MAX_MEMS        2048
+#define VGPU_SESS_MAX_SHADERS     2048
+#define VGPU_SESS_MAX_DSLS        1024
+#define VGPU_SESS_MAX_PIPE_LAY    1024
+#define VGPU_SESS_MAX_PIPES       2048
+#define VGPU_SESS_MAX_DESC_POOLS  256
+#define VGPU_SESS_MAX_DESC_SETS   2048
+#define VGPU_SESS_MAX_FENCES      512
+#define VGPU_SESS_MAX_PENDING_CBS 128
 
 struct vgpu_sess_dev {
     int in_use;
@@ -1451,6 +1467,7 @@ struct vgpu_sess_mem {
     void *gpu_mapped_ptr;
     uint32_t mem_flags;
     uint32_t mem_type_idx;
+    int is_dmabuf;
 };
 
 struct vgpu_sess_obj {
@@ -1511,12 +1528,20 @@ static struct vgpu_sess_mem *sess_find_mem(struct vgpu_vk_session *s, uint64_t d
     return NULL;
 }
 
-// Auto-sync HOST_COHERENT staged memfd <-> host GPU VRAM around QueueSubmit / WaitForFences / WaitIdle!
-static void sess_sync_all_mems(struct vgpu_vk_session *s, struct vgpu_sess_dev *d, int to_gpu) {
+// Auto-sync HOST_COHERENT DMA-BUF cache (0 bytes memcpy!) or staged memfd <-> host GPU VRAM!
+static void sess_sync_all_mems(struct vgpu_vk_session *s, struct vgpu_sess_dev *d, int to_gpu, int skip_staged_copy) {
     if (!s || !d || !d->dev) return;
     for (int i = 0; i < VGPU_SESS_MAX_MEMS; i++) {
         struct vgpu_sess_mem *m = &s->mems[i];
         if (!m->in_use || m->dev_id != d->id) continue;
+        if (m->is_dmabuf && m->shm_fd >= 0) {
+            struct dma_buf_sync_data sd = {
+                .flags = (to_gpu ? DMA_BUF_SYNC_END : DMA_BUF_SYNC_START) | DMA_BUF_SYNC_RW
+            };
+            (void)ioctl(m->shm_fd, DMA_BUF_IOCTL_SYNC, &sd);
+            continue;
+        }
+        if (skip_staged_copy) continue;
         if ((m->mem_flags & VGPU_MEM_FLAG_ZERO_COPY) || !m->host_shm_ptr || !m->gpu_mapped_ptr || !m->alloc_sz) continue;
         uint32_t pf = g_memprops.memoryTypes[m->mem_type_idx].propertyFlags;
         struct { uint32_t sType; const void *pNext; VkDeviceMemory mem; VkDeviceSize off; VkDeviceSize sz; } mr = {
@@ -1671,9 +1696,12 @@ static void vgpu_handle_vk_session(int cfd, const struct vgpu_vk_hdr *first_hdr)
     size_t pbuf_cap = 0;
     size_t host_ps = (size_t)sysconf(_SC_PAGESIZE);
     if (host_ps < 4096) host_ps = 4096;
+    const char *tr_env = getenv("VGPU_TRACE_RPC");
+    int trace_rpc = (tr_env && tr_env[0] == '1');
 
     for (;;) {
         if (hdr.magic != VGPU_VK_MAGIC || hdr.payload_len > VGPU_VK_MAX_PAYLOAD) break;
+        if (trace_rpc) fprintf(stderr, "[vgpud-rpc] op=0x%04x len=%u\n", hdr.opcode, hdr.payload_len);
         if (hdr.payload_len > 0) {
             if (hdr.payload_len > pbuf_cap) {
                 uint8_t *nb = realloc(pbuf, hdr.payload_len);
@@ -1816,7 +1844,7 @@ static void vgpu_handle_vk_session(int cfd, const struct vgpu_vk_hdr *first_hdr)
             const char *exts[64];
             uint32_t ext_cnt = 0;
             size_t off = sizeof(q);
-            for (uint32_t e = 0; e < q.enabled_ext_count && ext_cnt < 64 && off < hdr.payload_len; e++) {
+            for (uint32_t e = 0; e < q.enabled_ext_count && ext_cnt < 58 && off < hdr.payload_len; e++) {
                 const char *nm = (const char *)(pbuf + off);
                 size_t rem = hdr.payload_len - off;
                 size_t nl = strnlen(nm, rem);
@@ -1824,15 +1852,72 @@ static void vgpu_handle_vk_session(int cfd, const struct vgpu_vk_hdr *first_hdr)
                 if (nl > 0 && vgpu_vk_ext_allowed(nm)) exts[ext_cnt++] = nm;
                 off += nl + 1;
             }
+            // Auto-enable host zero-copy external memory extensions (DMA-BUF on Adreno / external_memory_host on Mesa)
+            const char *zc_exts[4];
+            uint32_t zc_cnt = 0;
+            if (g_has_dmabuf_ext && g_has_dma_heap) {
+                zc_exts[zc_cnt++] = "VK_KHR_external_memory";
+                zc_exts[zc_cnt++] = "VK_KHR_external_memory_fd";
+                zc_exts[zc_cnt++] = "VK_EXT_external_memory_dma_buf";
+            } else if (g_has_ext_mem_host) {
+                zc_exts[zc_cnt++] = "VK_KHR_external_memory";
+                zc_exts[zc_cnt++] = "VK_EXT_external_memory_host";
+            }
+            for (uint32_t z = 0; z < zc_cnt && ext_cnt < 64; z++) {
+                int dup_e = 0;
+                for (uint32_t k = 0; k < ext_cnt; k++) {
+                    if (strcmp(exts[k], zc_exts[z]) == 0) { dup_e = 1; break; }
+                }
+                if (!dup_e) exts[ext_cnt++] = zc_exts[z];
+            }
             uint32_t hqfam = vgpu_vk_map_guest_qfam(q.queue_family_index);
             float prio = 1.0f;
             VkDeviceQueueCreateInfo dqci = { .sType = 2, .queueFamilyIndex = hqfam, .queueCount = 1, .pQueuePriorities = &prio };
+            // Enable host-supported compute features (16bit/8bit storage, fp16/int8, subgroup control, shaderInt16/64)
+            struct vgpu_vk_phys_feats_resp hf;
+            vgpu_vk_fill_phys_feats(&hf);
+            struct { uint32_t sType; void *pNext; uint32_t sb16, u16, pc16, io16; } df16 = {
+                VGPU_STYPE_PHYS_DEV_16BIT_STORAGE_FEATURES, NULL,
+                hf.storage_buf_16bit, hf.uniform_storage_16bit, hf.push_const_16bit, hf.io_16bit
+            };
+            struct { uint32_t sType; void *pNext; uint32_t sb8, u8, pc8; } df8 = {
+                VGPU_STYPE_PHYS_DEV_8BIT_STORAGE_FEATURES, NULL,
+                hf.storage_buf_8bit, hf.uniform_storage_8bit, hf.push_const_8bit
+            };
+            struct { uint32_t sType; void *pNext; uint32_t fp16, i8; } dffi = {
+                VGPU_STYPE_PHYS_DEV_FLOAT16_INT8_FEATURES, NULL,
+                hf.shader_float16, hf.shader_int8
+            };
+            struct { uint32_t sType; void *pNext; uint32_t ctrl, full; } dfsg = {
+                VGPU_STYPE_PHYS_DEV_SUBGROUP_SIZE_CTRL_FEAT, NULL,
+                hf.subgroup_size_control, hf.compute_full_subgroups
+            };
+            void *dchain = NULL;
+            if (hf.has_16bit_storage && (hf.storage_buf_16bit || hf.uniform_storage_16bit || hf.push_const_16bit)) {
+                df16.pNext = dchain; dchain = &df16;
+            }
+            if (hf.has_8bit_storage && (hf.storage_buf_8bit || hf.uniform_storage_8bit || hf.push_const_8bit)) {
+                df8.pNext = dchain; dchain = &df8;
+            }
+            if (hf.has_fp16_int8 && (hf.shader_float16 || hf.shader_int8)) {
+                dffi.pNext = dchain; dchain = &dffi;
+            }
+            if (hf.has_subgroup_size_ctrl && (hf.subgroup_size_control || hf.compute_full_subgroups)) {
+                dfsg.pNext = dchain; dchain = &dfsg;
+            }
             VkDeviceCreateInfo dci = {
-                .sType = 3, .queueCreateInfoCount = 1, .pQueueCreateInfos = &dqci,
+                .sType = 3, .pNext = dchain, .queueCreateInfoCount = 1, .pQueueCreateInfos = &dqci,
                 .enabledExtensionCount = ext_cnt, .ppEnabledExtensionNames = ext_cnt ? exts : NULL,
+                .pEnabledFeatures = hf.raw_features,
             };
             VkDevice hdev = NULL;
             VkResult vr = vk.CreateDevice(g_phys, &dci, NULL, &hdev);
+            if (vr != 0 || !hdev) {
+                // Retry without optional pNext feature chain if a vendor driver rejects an extension struct
+                dci.pNext = NULL;
+                dci.pEnabledFeatures = NULL;
+                vr = vk.CreateDevice(g_phys, &dci, NULL, &hdev);
+            }
             if (vr != 0 || !hdev) {
                 s_rc = vgpu_vk_send(cfd, hdr.opcode, vr != 0 ? vr : VGPU_VK_ERROR_INITIALIZATION_FAILED, NULL, 0);
                 break;
@@ -1907,13 +1992,23 @@ static void vgpu_handle_vk_session(int cfd, const struct vgpu_vk_hdr *first_hdr)
                 s_rc = vgpu_vk_send(cfd, hdr.opcode, VGPU_VK_ERROR_OUT_OF_HOST_MEMORY, NULL, 0);
                 break;
             }
+            uint32_t ext_htypes = 0;
+            if (g_has_dmabuf_ext && g_has_dma_heap) ext_htypes |= VK_EXT_MEM_HANDLE_DMABUF_BIT;
+            else if (g_has_ext_mem_host) ext_htypes |= VK_EXT_MEM_HANDLE_HOST_ALLOC_BIT;
+            VkExternalMemoryBufferCreateInfo embi = {
+                .sType = VK_STYPE_EXTERNAL_MEMORY_BUFFER_CI, .pNext = NULL, .handleTypes = ext_htypes,
+            };
             VkBufferCreateInfo bci = {
-                .sType = 12, .pNext = NULL, .flags = q.flags,
+                .sType = 12, .pNext = ext_htypes ? &embi : NULL, .flags = q.flags,
                 .size = q.size, .usage = q.usage, .sharingMode = q.sharing_mode,
                 .queueFamilyIndexCount = 0, .pQueueFamilyIndices = NULL,
             };
             VkBuffer hbuf = 0;
             VkResult vr = vk.CreateBuffer(d->dev, &bci, NULL, &hbuf);
+            if (vr != 0 && ext_htypes) {
+                bci.pNext = NULL;
+                vr = vk.CreateBuffer(d->dev, &bci, NULL, &hbuf);
+            }
             if (vr != 0) {
                 s_rc = vgpu_vk_send(cfd, hdr.opcode, vr, NULL, 0);
                 break;
@@ -1985,43 +2080,118 @@ static void vgpu_handle_vk_session(int cfd, const struct vgpu_vk_hdr *first_hdr)
                 s_rc = vgpu_vk_send(cfd, hdr.opcode, VGPU_VK_ERROR_OUT_OF_HOST_MEMORY, NULL, 0);
                 break;
             }
-            VkMemoryAllocateInfo ai = {
-                .sType = 5, .pNext = NULL,
-                .allocationSize = q.allocation_size,
-                .memoryTypeIndex = q.memory_type_index,
-            };
-            VkDeviceMemory hmem = 0;
-            VkResult vr = vk.AllocateMemory(d->dev, &ai, NULL, &hmem);
-            if (vr != 0 || !hmem) {
-                s_rc = vgpu_vk_send(cfd, hdr.opcode, vr != 0 ? vr : VGPU_VK_ERROR_OUT_OF_DEVICE_MEMORY, NULL, 0);
-                break;
-            }
-
             uint32_t mflags = 0;
             size_t mapped_sz = 0;
             int shm_fd = -1;
             void *host_shm_ptr = NULL;
             void *gpu_mapped_ptr = NULL;
+            VkDeviceMemory hmem = 0;
+            VkResult vr = VGPU_VK_ERROR_OUT_OF_DEVICE_MEMORY;
+            int is_dmabuf = 0;
             uint32_t prop_flags = g_memprops.memoryTypes[q.memory_type_index].propertyFlags;
 
             if (prop_flags & 0x2U /* VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT */) {
                 mapped_sz = ((size_t)q.allocation_size + host_ps - 1) & ~(host_ps - 1);
-                shm_fd = vgpu_create_shm_fd(mapped_sz);
-                if (shm_fd >= 0) {
-                    host_shm_ptr = mmap(NULL, mapped_sz, PROT_READ | PROT_WRITE, MAP_SHARED, shm_fd, 0);
-                    if (host_shm_ptr == MAP_FAILED) host_shm_ptr = NULL;
+                // Path 1: TRUE ZERO-COPY kernel DMA-BUF (Adreno Turnip / /dev/dma_heap/system)!
+                if (g_has_dmabuf_ext && g_has_dma_heap && vk.GetMemoryFdPropertiesKHR) {
+                    int dfd = alloc_dma_buf(mapped_sz);
+                    if (dfd >= 0) {
+                        VkMemoryFdPropertiesKHR fdp = { .sType = VK_STYPE_MEMORY_FD_PROPS_KHR, .pNext = NULL, .memoryTypeBits = 0 };
+                        int imp_ok = 0;
+                        if (vk.GetMemoryFdPropertiesKHR(d->dev, VK_EXT_MEM_HANDLE_DMABUF_BIT, dfd, &fdp) == 0 &&
+                            (fdp.memoryTypeBits & (1U << q.memory_type_index))) {
+                            int dup_fd = dup(dfd);
+                            if (dup_fd >= 0) {
+                                VkImportMemoryFdInfoKHR imp = {
+                                    .sType = VK_STYPE_IMPORT_MEMORY_FD_INFO_KHR, .pNext = NULL,
+                                    .handleType = VK_EXT_MEM_HANDLE_DMABUF_BIT, .fd = dup_fd,
+                                };
+                                VkMemoryAllocateInfo ai = {
+                                    .sType = 5, .pNext = &imp,
+                                    .allocationSize = mapped_sz, .memoryTypeIndex = q.memory_type_index,
+                                };
+                                vr = vk.AllocateMemory(d->dev, &ai, NULL, &hmem);
+                                if (vr == 0 && hmem) {
+                                    shm_fd = dfd;
+                                    is_dmabuf = 1;
+                                    mflags = VGPU_MEM_FLAG_HAS_FD | VGPU_MEM_FLAG_ZERO_COPY;
+                                    struct dma_buf_sync_data sd = { .flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_RW };
+                                    (void)ioctl(dfd, DMA_BUF_IOCTL_SYNC, &sd);
+                                    imp_ok = 1;
+                                } else {
+                                    close(dup_fd);
+                                }
+                            }
+                        }
+                        if (!imp_ok) close(dfd);
+                    }
                 }
-                if (shm_fd < 0 || !host_shm_ptr ||
-                    vk.MapMemory(d->dev, hmem, 0, q.allocation_size, 0, &gpu_mapped_ptr) != 0 ||
-                    !gpu_mapped_ptr) {
-                    if (gpu_mapped_ptr) vk.UnmapMemory(d->dev, hmem);
-                    if (host_shm_ptr) munmap(host_shm_ptr, mapped_sz);
-                    if (shm_fd >= 0) close(shm_fd);
-                    vk.FreeMemory(d->dev, hmem, NULL);
-                    s_rc = vgpu_vk_send(cfd, hdr.opcode, VGPU_VK_ERROR_OUT_OF_HOST_MEMORY, NULL, 0);
+                // Path 2: TRUE ZERO-COPY VK_EXT_external_memory_host over memfd (Mesa llvmpipe / desktop Vulkan)!
+                if (!hmem && g_has_ext_mem_host) {
+                    int mfd = vgpu_create_shm_fd(mapped_sz);
+                    void *mptr = (mfd >= 0) ? mmap(NULL, mapped_sz, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0) : MAP_FAILED;
+                    if (mfd >= 0 && mptr != MAP_FAILED) {
+                        VkImportMemoryHostPointerInfoEXT ihp = {
+                            .sType = VK_STYPE_IMPORT_MEMORY_HOST_PTR_EXT, .pNext = NULL,
+                            .handleType = VK_EXT_MEM_HANDLE_HOST_ALLOC_BIT, .pHostPointer = mptr,
+                        };
+                        VkMemoryAllocateInfo ai = {
+                            .sType = 5, .pNext = &ihp,
+                            .allocationSize = mapped_sz, .memoryTypeIndex = q.memory_type_index,
+                        };
+                        vr = vk.AllocateMemory(d->dev, &ai, NULL, &hmem);
+                        if (vr == 0 && hmem) {
+                            shm_fd = mfd;
+                            host_shm_ptr = mptr;
+                            mflags = VGPU_MEM_FLAG_HAS_FD | VGPU_MEM_FLAG_ZERO_COPY;
+                        } else {
+                            munmap(mptr, mapped_sz);
+                            close(mfd);
+                        }
+                    } else {
+                        if (mptr != MAP_FAILED) munmap(mptr, mapped_sz);
+                        if (mfd >= 0) close(mfd);
+                    }
+                }
+                // Path 3: Universal staged memfd fallback (vendor drivers without DMA-BUF / external_memory_host)
+                if (!hmem) {
+                    VkMemoryAllocateInfo ai = {
+                        .sType = 5, .pNext = NULL,
+                        .allocationSize = q.allocation_size, .memoryTypeIndex = q.memory_type_index,
+                    };
+                    vr = vk.AllocateMemory(d->dev, &ai, NULL, &hmem);
+                    if (vr != 0 || !hmem) {
+                        s_rc = vgpu_vk_send(cfd, hdr.opcode, vr != 0 ? vr : VGPU_VK_ERROR_OUT_OF_DEVICE_MEMORY, NULL, 0);
+                        break;
+                    }
+                    shm_fd = vgpu_create_shm_fd(mapped_sz);
+                    if (shm_fd >= 0) {
+                        host_shm_ptr = mmap(NULL, mapped_sz, PROT_READ | PROT_WRITE, MAP_SHARED, shm_fd, 0);
+                        if (host_shm_ptr == MAP_FAILED) host_shm_ptr = NULL;
+                    }
+                    if (shm_fd < 0 || !host_shm_ptr ||
+                        vk.MapMemory(d->dev, hmem, 0, q.allocation_size, 0, &gpu_mapped_ptr) != 0 ||
+                        !gpu_mapped_ptr) {
+                        if (gpu_mapped_ptr) vk.UnmapMemory(d->dev, hmem);
+                        if (host_shm_ptr) munmap(host_shm_ptr, mapped_sz);
+                        if (shm_fd >= 0) close(shm_fd);
+                        vk.FreeMemory(d->dev, hmem, NULL);
+                        s_rc = vgpu_vk_send(cfd, hdr.opcode, VGPU_VK_ERROR_OUT_OF_HOST_MEMORY, NULL, 0);
+                        break;
+                    }
+                    mflags |= VGPU_MEM_FLAG_HAS_FD;
+                }
+            } else {
+                // Pure DEVICE_LOCAL allocation (e.g. LLM model weights): 0 memfd, 0 host staging!
+                VkMemoryAllocateInfo ai = {
+                    .sType = 5, .pNext = NULL,
+                    .allocationSize = q.allocation_size, .memoryTypeIndex = q.memory_type_index,
+                };
+                vr = vk.AllocateMemory(d->dev, &ai, NULL, &hmem);
+                if (vr != 0 || !hmem) {
+                    s_rc = vgpu_vk_send(cfd, hdr.opcode, vr != 0 ? vr : VGPU_VK_ERROR_OUT_OF_DEVICE_MEMORY, NULL, 0);
                     break;
                 }
-                mflags |= VGPU_MEM_FLAG_HAS_FD;
             }
 
             ms->in_use = 1;
@@ -2035,6 +2205,7 @@ static void vgpu_handle_vk_session(int cfd, const struct vgpu_vk_hdr *first_hdr)
             ms->gpu_mapped_ptr = gpu_mapped_ptr;
             ms->mem_flags = mflags;
             ms->mem_type_idx = q.memory_type_index;
+            ms->is_dmabuf = is_dmabuf;
 
             struct vgpu_vk_alloc_mem_resp r = {
                 .mem_id = ms->id, .mapped_size = mapped_sz,
@@ -2118,7 +2289,7 @@ static void vgpu_handle_vk_session(int cfd, const struct vgpu_vk_hdr *first_hdr)
                     vr = vk.DeviceWaitIdle(d->dev);
                     if (vr == VGPU_VK_SUCCESS) {
                         sess_reclaim_pending_cbs(d, 0, 1);
-                        sess_sync_all_mems(sess, d, 0);
+                        sess_sync_all_mems(sess, d, 0, 0);
                     }
                 }
             }
@@ -2135,7 +2306,7 @@ static void vgpu_handle_vk_session(int cfd, const struct vgpu_vk_hdr *first_hdr)
                     vr = vk.QueueWaitIdle(d->queue);
                     if (vr == VGPU_VK_SUCCESS) {
                         sess_reclaim_pending_cbs(d, 0, 1);
-                        sess_sync_all_mems(sess, d, 0);
+                        sess_sync_all_mems(sess, d, 0, 0);
                     }
                 }
             }
@@ -2680,7 +2851,7 @@ static void vgpu_handle_vk_session(int cfd, const struct vgpu_vk_hdr *first_hdr)
                             sess_reclaim_pending_cbs(d, fids[i], 0);
                         }
                     }
-                    sess_sync_all_mems(sess, d, 0);
+                    sess_sync_all_mems(sess, d, 0, 0);
                 }
             }
             s_rc = vgpu_vk_send(cfd, hdr.opcode, vr, NULL, 0);
@@ -2702,7 +2873,7 @@ static void vgpu_handle_vk_session(int cfd, const struct vgpu_vk_hdr *first_hdr)
             VkResult vr = vk.GetFenceStatus(d->dev, fo->handle);
             if (vr == VGPU_VK_SUCCESS) {
                 sess_reclaim_pending_cbs(d, fo->id, 0);
-                sess_sync_all_mems(sess, d, 0);
+                sess_sync_all_mems(sess, d, 0, 0);
             }
             s_rc = vgpu_vk_send(cfd, hdr.opcode, vr, NULL, 0);
             break;
@@ -2729,8 +2900,8 @@ static void vgpu_handle_vk_session(int cfd, const struct vgpu_vk_hdr *first_hdr)
                 }
                 hfence = fo->handle;
             }
-            // Auto-flush staged memfd -> host GPU VRAM before compute dispatch!
-            sess_sync_all_mems(sess, d, 1);
+            // Always sync DMA-BUF CPU cache (0 bytes memcpy!); skip staged copy if prior submits are still pending
+            sess_sync_all_mems(sess, d, 1, d->pending_cb_count > 0);
 
             if (q.stream_bytes == 0) {
                 VkSubmitInfo si = { .sType = 4, .pNext = NULL };
@@ -2894,6 +3065,16 @@ static void vgpu_handle_vk_session(int cfd, const struct vgpu_vk_hdr *first_hdr)
                     struct vgpu_sess_buf *db = sess_find_buf(sess, d->id, c.dst_buffer_id);
                     if (!db) { replay_ok = 0; break; }
                     vk.CmdFillBuffer(hcb, db->buf, c.dst_offset, c.size, c.data);
+                    break;
+                }
+                case VGPU_CMD_UPDATE_BUFFER: {
+                    if (ch.byte_size < sizeof(struct vgpu_cmd_update_buffer)) { replay_ok = 0; break; }
+                    struct vgpu_cmd_update_buffer c;
+                    memcpy(&c, pkt, sizeof(c));
+                    if (sizeof(c) + (size_t)c.data_size > ch.byte_size) { replay_ok = 0; break; }
+                    struct vgpu_sess_buf *db = sess_find_buf(sess, d->id, c.dst_buffer_id);
+                    if (!db) { replay_ok = 0; break; }
+                    vk.CmdUpdateBuffer(hcb, db->buf, c.dst_offset, c.data_size, pkt + sizeof(c));
                     break;
                 }
                 default:

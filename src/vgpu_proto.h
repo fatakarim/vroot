@@ -18,7 +18,7 @@
 // Wire protocol magic & version (distinct from vgpud v1 VGPU_MAGIC = 0x56475055)
 #define VGPU_VK_MAGIC       0x564B5634U // "VKV4"
 #define VGPU_VK_PROTO_VER   1U
-#define VGPU_VK_MAX_PAYLOAD (4U * 1024U * 1024U)
+#define VGPU_VK_MAX_PAYLOAD (16U * 1024U * 1024U)
 #define VGPU_VK_MAX_EXTS    256U
 #define VGPU_VK_MAX_QFAMS   16U
 
@@ -438,6 +438,7 @@ struct vgpu_vk_fences_req {
 #define VGPU_CMD_PIPELINE_BARRIER 5U
 #define VGPU_CMD_COPY_BUFFER      6U
 #define VGPU_CMD_FILL_BUFFER      7U
+#define VGPU_CMD_UPDATE_BUFFER    8U
 
 struct vgpu_cmd_hdr {
     uint32_t op;
@@ -520,6 +521,14 @@ struct vgpu_cmd_fill_buffer {
     uint64_t dst_offset;
     uint64_t size;
     uint32_t data;
+    uint32_t _pad;
+};
+
+struct vgpu_cmd_update_buffer {
+    struct vgpu_cmd_hdr h;
+    uint64_t dst_buffer_id;
+    uint64_t dst_offset;
+    uint32_t data_size; /* followed by data_size bytes (padded to 8) */
     uint32_t _pad;
 };
 

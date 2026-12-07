@@ -998,6 +998,56 @@ def cmd_exec(args):
     os.execve(str(VROOT_BIN), vroot_cmd, env)
 
 
+def _wire_vgpu_compute(volumes: list, env: dict, is_sandbox: bool, is_gui: bool) -> bool:
+    """Start vgpud, bind /run/vgpu.sock, and stage Compute-Only Vulkan ICD (/run/vgpu-icd).
+    Returns True if raw /dev/kgsl-3d0 (--gpu flag to vroot) should still be passed."""
+    tmpdir = Path(os.environ.get("TMPDIR", "/data/data/com.termux/files/usr/tmp"))
+    vgpu_sock = tmpdir / "vroot-vgpu.sock"
+    vgpud_bin = BASE_DIR / "vgpud"
+    if not unix_sock_alive(vgpu_sock) and vgpud_bin.exists():
+        STORE_DIR.mkdir(parents=True, exist_ok=True)
+        log_g = open(STORE_DIR / "vgpud.log", "wb")
+        subprocess.Popen(
+            [str(vgpud_bin), "--socket", str(vgpu_sock)],
+            stdin=subprocess.DEVNULL, stdout=log_g, stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        log_g.close()
+        for _ in range(40):
+            if unix_sock_alive(vgpu_sock):
+                break
+            time.sleep(0.05)
+    icd_wired = False
+    if unix_sock_alive(vgpu_sock):
+        volumes.append(f"{vgpu_sock}:/run/vgpu.sock")
+        env["VGPU_SOCK"] = "/run/vgpu.sock"
+        env["VROOT_VGPU_SOCK"] = "/run/vgpu.sock"
+        icd_src = BASE_DIR / "libvulkan_vroot.so"
+        if icd_src.exists() and not is_gui:
+            icd_dir = STORE_DIR / "vgpu-icd"
+            icd_dir.mkdir(parents=True, exist_ok=True)
+            icd_dst = icd_dir / "libvulkan_vroot.so"
+            if (not icd_dst.exists() or
+                    icd_dst.stat().st_size != icd_src.stat().st_size or
+                    icd_dst.stat().st_mtime < icd_src.stat().st_mtime):
+                shutil.copy2(icd_src, icd_dst)
+            icd_json = icd_dir / "vroot_icd.json"
+            icd_json.write_text(json.dumps({
+                "file_format_version": "1.0.0",
+                "ICD": {
+                    "library_path": "/run/vgpu-icd/libvulkan_vroot.so",
+                    "api_version": "1.3.0",
+                },
+            }))
+            volumes.append(f"{icd_dir}:/run/vgpu-icd")
+            env["VK_DRIVER_FILES"] = "/run/vgpu-icd/vroot_icd.json"
+            env["VK_ICD_FILENAMES"] = "/run/vgpu-icd/vroot_icd.json"
+            icd_wired = True
+    env["VROOT_GPU"] = "1"
+    # In --sandbox without --gui, keep raw /dev/kgsl-3d0 blocked (-EACCES) when ICD is active!
+    return not (is_sandbox and icd_wired)
+
+
 def unix_sock_alive(path: Path) -> bool:
     if not path.exists():
         return False
@@ -2061,7 +2111,7 @@ def cmd_run(args):
     for lp in getattr(args, "allow_loopback", None) or []:
         vroot_cmd.extend(["--allow-loopback", str(lp)])
     if getattr(args, "gpu", False):
-        vroot_cmd.append("--gpu")
+        pass  # Wired below via _wire_vgpu_compute() so --sandbox keeps /dev/kgsl-3d0 blocked when ICD is active!
     if getattr(args, "no_rewrite", False):
         vroot_cmd.append("--no-rewrite")
     for pm in args.publish or []:
@@ -2114,27 +2164,15 @@ def cmd_run(args):
         if not pulse_bound:
             env.setdefault("PULSE_SERVER", "tcp:127.0.0.1:4713")
 
-    # Auto-wire Adreno KGSL + Turnip Vulkan 1.3 Compute bridge (/run/vgpu.sock) when --gpu is enabled!
+    # Auto-wire Compute-Only Vulkan ICD (/run/vgpu-icd) + vgpud (/run/vgpu.sock) when --gpu is enabled!
     if getattr(args, "gpu", False):
-        tmpdir = Path(os.environ.get("TMPDIR", "/data/data/com.termux/files/usr/tmp"))
-        vgpu_sock = tmpdir / "vroot-vgpu.sock"
-        vgpud_bin = BASE_DIR / "vgpud"
-        if not unix_sock_alive(vgpu_sock) and vgpud_bin.exists():
-            log_g = open(STORE_DIR / "vgpud.log", "wb")
-            subprocess.Popen(
-                [str(vgpud_bin), "--socket", str(vgpu_sock)],
-                stdin=subprocess.DEVNULL, stdout=log_g, stderr=subprocess.STDOUT,
-                start_new_session=True,
-            )
-            log_g.close()
-            for _ in range(30):
-                if unix_sock_alive(vgpu_sock):
-                    break
-                time.sleep(0.05)
-        if unix_sock_alive(vgpu_sock):
-            all_volumes.append(f"{vgpu_sock}:/run/vgpu.sock")
-            env["VGPU_SOCK"] = "/run/vgpu.sock"
-        env["VROOT_GPU"] = "1"
+        need_raw_kgsl = _wire_vgpu_compute(
+            all_volumes, env,
+            is_sandbox=bool(getattr(args, "sandbox", False)),
+            is_gui=bool(getattr(args, "gui", False)),
+        )
+        if need_raw_kgsl:
+            vroot_cmd.append("--gpu")
 
     for vol in all_volumes:
         vroot_cmd.extend(["--bind", vol])
@@ -3148,8 +3186,13 @@ def cmd_wake(args):
             vroot_cmd.append("--read-only")
         if int(getattr(args, "pids_limit", 0) or 0) > 0:
             vroot_cmd.extend(["--pids-limit", str(int(args.pids_limit))])
+        wake_gpu_vols = []
         if getattr(args, "gpu", False):
-            vroot_cmd.append("--gpu")
+            need_raw_kgsl = _wire_vgpu_compute(wake_gpu_vols, env, is_sandbox=use_sandbox, is_gui=False)
+            if need_raw_kgsl:
+                vroot_cmd.append("--gpu")
+        for b in wake_gpu_vols:
+            vroot_cmd.extend(["--bind", b])
         for lp in getattr(args, "allow_loopback", None) or []:
             vroot_cmd.extend(["--allow-loopback", str(lp)])
         if args.no_rewrite:
