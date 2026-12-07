@@ -11,7 +11,7 @@ vroot: $(SRCS) $(HDRS)
 	$(CC) $(CFLAGS) $(SRCS) $(LDFLAGS) -o vroot
 
 vgpud: src/vgpud.c src/vgpu_proto.h
-	$(CC) -O2 -Wall -Wextra -Isrc src/vgpud.c $(LDFLAGS) -ldl -lpthread -o vgpud
+	$(CC) -O2 -Wall -Wextra -Isrc src/vgpud.c $(LDFLAGS) -ldl -pthread -o vgpud
 
 vwake: src/vwake.c
 	$(CC) -O2 -Wall -Wextra src/vwake.c $(LDFLAGS) -o vwake
@@ -26,7 +26,7 @@ fuzz: tests/fuzz_vroot.c tests/fuzz_elf.c tests/fuzz_sandbox.c src/vseccomp.c sr
 	./build_fuzz_vroot
 	$(CC) $(FUZZ_CFLAGS) -Isrc tests/fuzz_elf.c -o build_fuzz_elf
 	./build_fuzz_elf
-	$(CC) $(FUZZ_CFLAGS) -Isrc tests/fuzz_sandbox.c -o build_fuzz_sandbox -lpthread
+	$(CC) $(FUZZ_CFLAGS) -Isrc tests/fuzz_sandbox.c -o build_fuzz_sandbox -pthread
 	./build_fuzz_sandbox
 	rm -f build_fuzz_vroot build_fuzz_elf build_fuzz_sandbox
 
