@@ -9,6 +9,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -21,6 +22,7 @@
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
+#include "vgpu_proto.h"
 
 // --- vgpud v2: Bare-Metal Adreno Turnip Vulkan 1.3 Zero-Copy DMA-BUF Compute Server ---
 // Zero compile-time Vulkan SDK headers required (loads libvulkan.so + Turnip Freedreno ICD at runtime).
@@ -214,7 +216,12 @@ static struct {
     void (*GetPhysicalDeviceMemoryProperties)(VkPhysicalDevice, VkPhysicalDeviceMemoryProperties *);
     VkResult (*CreateDevice)(VkPhysicalDevice, const VkDeviceCreateInfo *, const void *, VkDevice *);
     void (*DestroyDevice)(VkDevice, const void *);
+    void *(*GetInstanceProcAddr)(VkInstance, const char *);
     void *(*GetDeviceProcAddr)(VkDevice, const char *);
+    void (*GetPhysicalDeviceFeatures)(VkPhysicalDevice, void *);
+    void (*GetPhysicalDeviceFormatProperties)(VkPhysicalDevice, uint32_t, void *);
+    void (*GetPhysicalDeviceProperties2)(VkPhysicalDevice, void *);
+    void (*GetPhysicalDeviceFeatures2)(VkPhysicalDevice, void *);
     VkResult (*GetMemoryFdPropertiesKHR)(VkDevice, uint32_t, int, VkMemoryFdPropertiesKHR *);
     void (*GetDeviceQueue)(VkDevice, uint32_t, uint32_t, VkQueue *);
     VkResult (*CreateBuffer)(VkDevice, const VkBufferCreateInfo *, const void *, VkBuffer *);
@@ -265,6 +272,12 @@ static uint32_t g_api_ver = 0, g_vendor_id = 0, g_dev_id = 0;
 static uint32_t g_gmem_kb = 0;
 static int g_has_dmabuf_ext = 0;
 static int g_has_dma_heap = 0;
+static int g_has_driver_props_ext = 0;
+static int g_has_16bit_ext = 0;
+static int g_has_8bit_ext = 0;
+static int g_has_fp16_int8_ext = 0;
+static int g_has_subgroup_ctrl_ext = 0;
+static pthread_mutex_t g_vgpu_compute_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static double now_ms(void) {
     struct timespec ts;
@@ -859,8 +872,10 @@ static int try_open_vk_loader(const char *lib_path, int require_hw_gpu, void **l
     LOAD_VK(CreateInstance); LOAD_VK(DestroyInstance); LOAD_VK(EnumeratePhysicalDevices);
     LOAD_VK(EnumerateDeviceExtensionProperties);
     LOAD_VK(GetPhysicalDeviceProperties); LOAD_VK(GetPhysicalDeviceQueueFamilyProperties);
-    LOAD_VK(GetPhysicalDeviceMemoryProperties); LOAD_VK(CreateDevice); LOAD_VK(DestroyDevice);
-    LOAD_VK(GetDeviceProcAddr);
+    LOAD_VK(GetPhysicalDeviceMemoryProperties); LOAD_VK(GetPhysicalDeviceFeatures);
+    LOAD_VK(GetPhysicalDeviceFormatProperties);
+    LOAD_VK(CreateDevice); LOAD_VK(DestroyDevice);
+    LOAD_VK(GetInstanceProcAddr); LOAD_VK(GetDeviceProcAddr);
     LOAD_VK(GetDeviceQueue); LOAD_VK(CreateBuffer); LOAD_VK(DestroyBuffer);
     LOAD_VK(GetBufferMemoryRequirements); LOAD_VK(AllocateMemory); LOAD_VK(FreeMemory);
     LOAD_VK(BindBufferMemory); LOAD_VK(MapMemory); LOAD_VK(UnmapMemory);
@@ -922,6 +937,14 @@ static int try_open_vk_loader(const char *lib_path, int require_hw_gpu, void **l
         chosen = devs[0];
     }
     g_phys = chosen;
+    *(void **)(&vk.GetPhysicalDeviceProperties2) = vk.GetInstanceProcAddr(g_inst, "vkGetPhysicalDeviceProperties2");
+    if (!vk.GetPhysicalDeviceProperties2) {
+        *(void **)(&vk.GetPhysicalDeviceProperties2) = vk.GetInstanceProcAddr(g_inst, "vkGetPhysicalDeviceProperties2KHR");
+    }
+    *(void **)(&vk.GetPhysicalDeviceFeatures2) = vk.GetInstanceProcAddr(g_inst, "vkGetPhysicalDeviceFeatures2");
+    if (!vk.GetPhysicalDeviceFeatures2) {
+        *(void **)(&vk.GetPhysicalDeviceFeatures2) = vk.GetInstanceProcAddr(g_inst, "vkGetPhysicalDeviceFeatures2KHR");
+    }
     *lib_out = lib;
     return 0;
 }
@@ -993,6 +1016,11 @@ static int init_vulkan_adreno(void) {
                 if (strcmp(exts[i].extensionName, "VK_KHR_external_memory") == 0) has_em = 1;
                 else if (strcmp(exts[i].extensionName, "VK_KHR_external_memory_fd") == 0) has_em_fd = 1;
                 else if (strcmp(exts[i].extensionName, "VK_EXT_external_memory_dma_buf") == 0) has_em_dma = 1;
+                else if (strcmp(exts[i].extensionName, "VK_KHR_driver_properties") == 0) g_has_driver_props_ext = 1;
+                else if (strcmp(exts[i].extensionName, "VK_KHR_16bit_storage") == 0) g_has_16bit_ext = 1;
+                else if (strcmp(exts[i].extensionName, "VK_KHR_8bit_storage") == 0) g_has_8bit_ext = 1;
+                else if (strcmp(exts[i].extensionName, "VK_KHR_shader_float16_int8") == 0) g_has_fp16_int8_ext = 1;
+                else if (strcmp(exts[i].extensionName, "VK_EXT_subgroup_size_control") == 0) g_has_subgroup_ctrl_ext = 1;
             }
             free(exts);
         }
@@ -1114,14 +1142,305 @@ static int recv_req_opt_fd(int sock, struct vgpu_req *req, int *fd_out) {
     return 0;
 }
 
-static void handle_client(int cfd) {
-    struct vgpu_req req;
-    int rx_fd = -1;
-    if (recv_req_opt_fd(cfd, &req, &rx_fd) != 0 || req.magic != VGPU_MAGIC) {
-        if (rx_fd >= 0) close(rx_fd);
-        return;
+// --- v4.0 Compute-Only Vulkan ICD RPC v2 Handler (M1: Handshake & Discovery) ---
+static int vgpu_vk_ext_allowed(const char *name) {
+    // Filter out WSI/display/graphics-only extensions; expose compute/storage/memory/subgroup/driver extensions.
+    static const char *const blocked_substr[] = {
+        "swapchain", "surface", "display", "present", "xlib", "xcb", "wayland",
+        "android_", "win32", "metal", "directfb", "fuchsia", "ggp", "vi_", "qnx",
+        "mesh_shader", "ray_tracing", "ray_query", "acceleration_structure",
+        "fragment_", "vertex_", "graphics_pipeline", "rasterization", "blend_",
+        "line_raster", "provoking_vertex", "transform_feedback", "shading_rate",
+        "color_write", "depth_clip", "image_view", "video_", "renderpass",
+        "dynamic_rendering", "multisampled", "sample_locations", "stencil",
+        "attachment", "framebuffer", "tessellation", "geometry", "viewport",
+        "scissor", "calibrated_timestamps", "external_memory_dma_buf",
+    };
+    for (size_t i = 0; i < sizeof(blocked_substr) / sizeof(blocked_substr[0]); i++) {
+        if (strstr(name, blocked_substr[i]) != NULL) return 0;
+    }
+    return 1;
+}
+
+static int vgpu_vk_send(int cfd, uint32_t opcode, int32_t status, const void *payload, uint32_t plen) {
+    struct vgpu_vk_hdr rh = {
+        .magic = VGPU_VK_MAGIC,
+        .opcode = opcode,
+        .payload_len = plen,
+        .status = status,
+    };
+    if (write_exact(cfd, &rh, sizeof(rh)) != 0) return -1;
+    if (plen > 0 && payload && write_exact(cfd, payload, plen) != 0) return -1;
+    return 0;
+}
+
+static void vgpu_vk_fill_phys_props(struct vgpu_vk_phys_props_resp *out) {
+    memset(out, 0, sizeof(*out));
+    uint8_t pbuf[1024];
+    memset(pbuf, 0, sizeof(pbuf));
+    vk.GetPhysicalDeviceProperties(g_phys, pbuf);
+    memcpy(out->raw_props, pbuf, VGPU_VK_PHYS_PROPS_BYTES);
+
+    if (!vk.GetPhysicalDeviceProperties2) return;
+
+    struct { uint32_t sType; void *pNext; uint32_t subgroupSize, supportedStages, supportedOperations, quadOps; } sgp;
+    struct { uint32_t sType; void *pNext; uint32_t maxPerSet; uint32_t _pad; uint64_t maxMemAlloc; } m3p;
+    struct { uint32_t sType; void *pNext; uint32_t driverID; char driverName[256]; char driverInfo[256]; uint8_t conf[4]; } drvp;
+    struct { uint32_t sType; void *pNext; uint8_t props[VGPU_VK_PHYS_PROPS_BYTES]; } p2;
+
+    memset(&sgp, 0, sizeof(sgp));
+    memset(&m3p, 0, sizeof(m3p));
+    memset(&drvp, 0, sizeof(drvp));
+    memset(&p2, 0, sizeof(p2));
+
+    uint32_t minor = (g_api_ver >> 12) & 0x3ffU;
+    void *chain = NULL;
+    if (minor >= 1U) {
+        sgp.sType = VGPU_STYPE_PHYS_DEV_SUBGROUP_PROPERTIES;
+        sgp.pNext = chain;
+        chain = &sgp;
+
+        m3p.sType = VGPU_STYPE_PHYS_DEV_MAINTENANCE_3_PROPERTIES;
+        m3p.pNext = chain;
+        chain = &m3p;
+    }
+    int ask_drv = (minor >= 2U || g_has_driver_props_ext);
+    if (ask_drv) {
+        drvp.sType = VGPU_STYPE_PHYS_DEV_DRIVER_PROPERTIES;
+        drvp.pNext = chain;
+        chain = &drvp;
+    }
+    p2.sType = VGPU_STYPE_PHYS_DEV_PROPERTIES_2;
+    p2.pNext = chain;
+    vk.GetPhysicalDeviceProperties2(g_phys, &p2);
+    memcpy(out->raw_props, p2.props, VGPU_VK_PHYS_PROPS_BYTES);
+
+    if (minor >= 1U) {
+        out->has_subgroup = 1;
+        out->subgroup_size = sgp.subgroupSize;
+        out->subgroup_stages = sgp.supportedStages;
+        out->subgroup_ops = sgp.supportedOperations;
+        out->subgroup_quad_all_stages = sgp.quadOps;
+
+        out->has_maint3 = 1;
+        out->max_per_set_descriptors = m3p.maxPerSet;
+        out->max_memory_allocation_size = m3p.maxMemAlloc;
+    }
+    if (ask_drv) {
+        out->has_driver_props = 1;
+        out->driver_id = drvp.driverID;
+        memcpy(out->driver_name, drvp.driverName, 256);
+        memcpy(out->driver_info, drvp.driverInfo, 256);
+        memcpy(out->conformance_ver, drvp.conf, 4);
+    }
+}
+
+static void vgpu_vk_fill_phys_feats(struct vgpu_vk_phys_feats_resp *out) {
+    memset(out, 0, sizeof(*out));
+    uint8_t fbuf[256];
+    memset(fbuf, 0, sizeof(fbuf));
+    vk.GetPhysicalDeviceFeatures(g_phys, fbuf);
+    memcpy(out->raw_features, fbuf, VGPU_VK_PHYS_FEATURES_BYTES);
+
+    if (!vk.GetPhysicalDeviceFeatures2) return;
+
+    struct { uint32_t sType; void *pNext; uint32_t sb16, u16, pc16, io16; } f16s;
+    struct { uint32_t sType; void *pNext; uint32_t sb8, u8, pc8; } f8s;
+    struct { uint32_t sType; void *pNext; uint32_t fp16, i8; } f16i8;
+    struct { uint32_t sType; void *pNext; uint32_t ctrl, full; } fsgc;
+    struct { uint32_t sType; void *pNext; uint8_t feats[VGPU_VK_PHYS_FEATURES_BYTES]; } f2;
+
+    memset(&f16s, 0, sizeof(f16s));
+    memset(&f8s, 0, sizeof(f8s));
+    memset(&f16i8, 0, sizeof(f16i8));
+    memset(&fsgc, 0, sizeof(fsgc));
+    memset(&f2, 0, sizeof(f2));
+
+    uint32_t minor = (g_api_ver >> 12) & 0x3ffU;
+    void *chain = NULL;
+    int ask_16 = (minor >= 1U || g_has_16bit_ext);
+    int ask_8  = (minor >= 2U || g_has_8bit_ext);
+    int ask_fi = (minor >= 2U || g_has_fp16_int8_ext);
+    int ask_sg = (minor >= 3U || g_has_subgroup_ctrl_ext);
+    if (ask_16) { f16s.sType = VGPU_STYPE_PHYS_DEV_16BIT_STORAGE_FEATURES; f16s.pNext = chain; chain = &f16s; }
+    if (ask_8)  { f8s.sType  = VGPU_STYPE_PHYS_DEV_8BIT_STORAGE_FEATURES;  f8s.pNext  = chain; chain = &f8s; }
+    if (ask_fi) { f16i8.sType = VGPU_STYPE_PHYS_DEV_FLOAT16_INT8_FEATURES; f16i8.pNext = chain; chain = &f16i8; }
+    if (ask_sg) { fsgc.sType = VGPU_STYPE_PHYS_DEV_SUBGROUP_SIZE_CTRL_FEAT; fsgc.pNext = chain; chain = &fsgc; }
+
+    f2.sType = VGPU_STYPE_PHYS_DEV_FEATURES_2;
+    f2.pNext = chain;
+    vk.GetPhysicalDeviceFeatures2(g_phys, &f2);
+    memcpy(out->raw_features, f2.feats, VGPU_VK_PHYS_FEATURES_BYTES);
+
+    if (ask_16) {
+        out->has_16bit_storage = 1;
+        out->storage_buf_16bit = f16s.sb16;
+        out->uniform_storage_16bit = f16s.u16;
+        out->push_const_16bit = f16s.pc16;
+        out->io_16bit = f16s.io16;
+    }
+    if (ask_8) {
+        out->has_8bit_storage = 1;
+        out->storage_buf_8bit = f8s.sb8;
+        out->uniform_storage_8bit = f8s.u8;
+        out->push_const_8bit = f8s.pc8;
+    }
+    if (ask_fi) {
+        out->has_fp16_int8 = 1;
+        out->shader_float16 = f16i8.fp16;
+        out->shader_int8 = f16i8.i8;
+    }
+    if (ask_sg) {
+        out->has_subgroup_size_ctrl = 1;
+        out->subgroup_size_control = fsgc.ctrl;
+        out->compute_full_subgroups = fsgc.full;
+    }
+}
+
+static void vgpu_handle_vk_session(int cfd, const struct vgpu_vk_hdr *first_hdr) {
+    struct vgpu_vk_hdr hdr = *first_hdr;
+    uint64_t next_inst_id = 1;
+    uint8_t *pbuf = NULL;
+    size_t pbuf_cap = 0;
+
+    for (;;) {
+        if (hdr.magic != VGPU_VK_MAGIC || hdr.payload_len > VGPU_VK_MAX_PAYLOAD) break;
+        if (hdr.payload_len > 0) {
+            if (hdr.payload_len > pbuf_cap) {
+                uint8_t *nb = realloc(pbuf, hdr.payload_len);
+                if (!nb) break;
+                pbuf = nb;
+                pbuf_cap = hdr.payload_len;
+            }
+            if (read_exact(cfd, pbuf, hdr.payload_len) != 0) break;
+        }
+
+        int s_rc = 0;
+        switch (hdr.opcode) {
+        case VGPU_VK_OP_HELLO: {
+            struct vgpu_vk_hello_resp r;
+            memset(&r, 0, sizeof(r));
+            r.proto_ver = VGPU_VK_PROTO_VER;
+            r.host_api_version = g_api_ver;
+            r.caps_flags = ((g_has_dmabuf_ext && g_has_dma_heap) ? 1U : 0U) |
+                           (vk.GetPhysicalDeviceProperties2 ? 2U : 0U) |
+                           (vk.GetPhysicalDeviceFeatures2 ? 4U : 0U);
+            s_rc = vgpu_vk_send(cfd, hdr.opcode, VGPU_VK_SUCCESS, &r, sizeof(r));
+            break;
+        }
+        case VGPU_VK_OP_CREATE_INSTANCE: {
+            struct vgpu_vk_create_inst_resp r = { .inst_id = next_inst_id++ };
+            s_rc = vgpu_vk_send(cfd, hdr.opcode, VGPU_VK_SUCCESS, &r, sizeof(r));
+            break;
+        }
+        case VGPU_VK_OP_DESTROY_INSTANCE: {
+            s_rc = vgpu_vk_send(cfd, hdr.opcode, VGPU_VK_SUCCESS, NULL, 0);
+            break;
+        }
+        case VGPU_VK_OP_ENUM_PHYS_DEVS: {
+            struct vgpu_vk_enum_phys_resp r;
+            memset(&r, 0, sizeof(r));
+            r.count = 1;
+            r.phys_ids[0] = 1ULL;
+            s_rc = vgpu_vk_send(cfd, hdr.opcode, VGPU_VK_SUCCESS, &r, sizeof(r));
+            break;
+        }
+        case VGPU_VK_OP_GET_PHYS_PROPS: {
+            struct vgpu_vk_phys_props_resp r;
+            vgpu_vk_fill_phys_props(&r);
+            s_rc = vgpu_vk_send(cfd, hdr.opcode, VGPU_VK_SUCCESS, &r, sizeof(r));
+            break;
+        }
+        case VGPU_VK_OP_GET_PHYS_FEATURES: {
+            struct vgpu_vk_phys_feats_resp r;
+            vgpu_vk_fill_phys_feats(&r);
+            s_rc = vgpu_vk_send(cfd, hdr.opcode, VGPU_VK_SUCCESS, &r, sizeof(r));
+            break;
+        }
+        case VGPU_VK_OP_GET_PHYS_MEM_PROPS: {
+            struct vgpu_vk_mem_props_resp r;
+            memset(&r, 0, sizeof(r));
+            memcpy(r.raw_mem_props, &g_memprops, sizeof(g_memprops));
+            s_rc = vgpu_vk_send(cfd, hdr.opcode, VGPU_VK_SUCCESS, &r, sizeof(r));
+            break;
+        }
+        case VGPU_VK_OP_GET_PHYS_QUEUE_FAMS: {
+            uint32_t qcnt = 0;
+            vk.GetPhysicalDeviceQueueFamilyProperties(g_phys, &qcnt, NULL);
+            if (qcnt > VGPU_VK_MAX_QFAMS) qcnt = VGPU_VK_MAX_QFAMS;
+            VkQueueFamilyProperties hq[VGPU_VK_MAX_QFAMS];
+            memset(hq, 0, sizeof(hq));
+            if (qcnt > 0) vk.GetPhysicalDeviceQueueFamilyProperties(g_phys, &qcnt, hq);
+
+            struct vgpu_vk_qfams_resp r;
+            memset(&r, 0, sizeof(r));
+            for (uint32_t i = 0; i < qcnt && r.count < VGPU_VK_MAX_QFAMS; i++) {
+                // Expose ONLY compute/transfer capabilities (mask out GRAPHICS_BIT for Compute-Only ICD!)
+                uint32_t cf = hq[i].queueFlags & (VGPU_VK_QUEUE_COMPUTE_BIT | VGPU_VK_QUEUE_TRANSFER_BIT);
+                if (cf == 0) continue;
+                struct vgpu_vk_qfam_entry *e = &r.qfams[r.count++];
+                e->queue_flags = cf;
+                e->queue_count = hq[i].queueCount;
+                e->timestamp_valid_bits = hq[i].timestampValidBits;
+                e->min_img_gran[0] = hq[i].minImg[0];
+                e->min_img_gran[1] = hq[i].minImg[1];
+                e->min_img_gran[2] = hq[i].minImg[2];
+                e->host_qfam_index = i;
+            }
+            s_rc = vgpu_vk_send(cfd, hdr.opcode, VGPU_VK_SUCCESS, &r, sizeof(r));
+            break;
+        }
+        case VGPU_VK_OP_ENUM_DEV_EXTS: {
+            uint32_t ecnt = 0;
+            vk.EnumerateDeviceExtensionProperties(g_phys, NULL, &ecnt, NULL);
+            if (ecnt > 512) ecnt = 512;
+            VkExtensionProperties *hexts = ecnt ? calloc(ecnt, sizeof(VkExtensionProperties)) : NULL;
+            struct vgpu_vk_ext_entry *out_exts = calloc(VGPU_VK_MAX_EXTS, sizeof(struct vgpu_vk_ext_entry));
+            uint32_t out_cnt = 0;
+            if (hexts && out_exts) {
+                vk.EnumerateDeviceExtensionProperties(g_phys, NULL, &ecnt, hexts);
+                for (uint32_t i = 0; i < ecnt && out_cnt < VGPU_VK_MAX_EXTS; i++) {
+                    if (!vgpu_vk_ext_allowed(hexts[i].extensionName)) continue;
+                    memcpy(out_exts[out_cnt].extension_name, hexts[i].extensionName, 256);
+                    out_exts[out_cnt].spec_version = hexts[i].specVersion;
+                    out_cnt++;
+                }
+            }
+            s_rc = vgpu_vk_send(cfd, hdr.opcode, VGPU_VK_SUCCESS,
+                                out_exts, out_cnt * (uint32_t)sizeof(struct vgpu_vk_ext_entry));
+            free(hexts);
+            free(out_exts);
+            break;
+        }
+        case VGPU_VK_OP_GET_PHYS_FORMAT_PROPS: {
+            struct vgpu_vk_format_props_resp r;
+            memset(&r, 0, sizeof(r));
+            if (hdr.payload_len >= sizeof(struct vgpu_vk_format_props_req)) {
+                struct vgpu_vk_format_props_req q;
+                memcpy(&q, pbuf, sizeof(q));
+                uint32_t fp[3] = {0, 0, 0};
+                vk.GetPhysicalDeviceFormatProperties(g_phys, q.format, fp);
+                r.linear_tiling = fp[0];
+                r.optimal_tiling = fp[1];
+                r.buffer_features = fp[2];
+            }
+            s_rc = vgpu_vk_send(cfd, hdr.opcode, VGPU_VK_SUCCESS, &r, sizeof(r));
+            break;
+        }
+        default:
+            s_rc = vgpu_vk_send(cfd, hdr.opcode, VGPU_VK_ERROR_INITIALIZATION_FAILED, NULL, 0);
+            break;
+        }
+
+        if (s_rc != 0) break;
+        if (read_exact(cfd, &hdr, sizeof(hdr)) != 0) break;
     }
 
+    free(pbuf);
+}
+
+static void handle_v1_client(int cfd, const struct vgpu_req *reqp, int rx_fd) {
+    struct vgpu_req req = *reqp;
     struct vgpu_resp resp = { 0, 0, 0.0, 0.0 };
 
     if (req.op == VGPU_OP_INFO) {
@@ -1236,6 +1555,36 @@ static void handle_client(int cfd) {
         free(A); free(B); free(C);
         return;
     }
+}
+
+static void handle_client(int cfd) {
+    struct vgpu_req req;
+    int rx_fd = -1;
+    if (recv_req_opt_fd(cfd, &req, &rx_fd) != 0) {
+        if (rx_fd >= 0) close(rx_fd);
+        return;
+    }
+    if (req.magic == VGPU_VK_MAGIC) {
+        if (rx_fd >= 0) close(rx_fd);
+        struct vgpu_vk_hdr vkh;
+        memcpy(&vkh, &req, sizeof(vkh));
+        vgpu_handle_vk_session(cfd, &vkh);
+        return;
+    }
+    if (req.magic != VGPU_MAGIC) {
+        if (rx_fd >= 0) close(rx_fd);
+        return;
+    }
+    pthread_mutex_lock(&g_vgpu_compute_mu);
+    handle_v1_client(cfd, &req, rx_fd);
+    pthread_mutex_unlock(&g_vgpu_compute_mu);
+}
+
+static void *client_thread_fn(void *arg) {
+    int cfd = (int)(intptr_t)arg;
+    handle_client(cfd);
+    close(cfd);
+    return NULL;
 }
 
 static volatile int g_stop = 0;
@@ -1365,8 +1714,12 @@ int main(int argc, char **argv) {
         perror("vgpud bind/listen");
         return 1;
     }
-    signal(SIGINT, on_sig);
-    signal(SIGTERM, on_sig);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_sig;
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+    signal(SIGPIPE, SIG_IGN);
     fprintf(stderr, "[vgpud] Listening on %s\n", sock_path);
     while (!g_stop) {
         int cfd = accept(sfd, NULL, NULL);
@@ -1374,8 +1727,15 @@ int main(int argc, char **argv) {
             if (errno == EINTR) continue;
             break;
         }
-        handle_client(cfd);
-        close(cfd);
+        pthread_t th;
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        if (pthread_create(&th, &attr, client_thread_fn, (void *)(intptr_t)cfd) != 0) {
+            handle_client(cfd);
+            close(cfd);
+        }
+        pthread_attr_destroy(&attr);
     }
     close(sfd);
     unlink(sock_path);

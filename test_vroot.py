@@ -2305,6 +2305,124 @@ void _start(void) {
                 sg_line = f"{sg_line} | {dm_lines[0]}"
             print("  PASS: /dev/kgsl-3d0 blocked by default, authorized under --gpu --sandbox!")
             print(f"  PASS: Adreno Vulkan 1.3 Compute verified ({sg_line})!")
+
+            # Verify v4.0 M1 Compute-Only Vulkan ICD (zero-libc libvulkan_vroot.so + vgpud RPC v2)
+            # inside --sandbox WITHOUT --gpu (/dev/kgsl-3d0 stays 100% DENIED -EACCES!)
+            icd_so = BASE_DIR / "libvulkan_vroot.so"
+            if icd_so.exists():
+                icd_dir = tmp / "vgpu_icd_m1"
+                icd_dir.mkdir(exist_ok=True)
+                icd_sock = icd_dir / "vgpu.sock"
+                shutil.copy2(icd_so, icd_dir / "libvulkan_vroot.so")
+                vg_p = subprocess.Popen([str(vgpud_bin), "--socket", str(icd_sock)],
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                try:
+                    for _ in range(40):
+                        if icd_sock.exists():
+                            break
+                        time.sleep(0.05)
+                    assert icd_sock.exists(), "vgpud RPC v2 socket did not start"
+                    m1_c = tmp / "m1_icd_probe.c"
+                    m1_c.write_text(r'''
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include "vgpu_proto.h"
+int main(void) {
+    void *lib = dlopen("/run/vgpu-icd/libvulkan_vroot.so", RTLD_NOW);
+    if (!lib) { fprintf(stderr, "dlopen failed: %s\n", dlerror()); return 1; }
+    int32_t (*neg)(uint32_t *) = dlsym(lib, "vk_icdNegotiateLoaderICDInterfaceVersion");
+    void *(*gipa)(void *, const char *) = dlsym(lib, "vk_icdGetInstanceProcAddr");
+    if (!neg || !gipa) return 2;
+    uint32_t ver = 5;
+    if (neg(&ver) != 0 || ver != 5) return 3;
+    int32_t (*ci)(const void *, const void *, void **) = gipa(NULL, "vkCreateInstance");
+    if (!ci) return 4;
+    void *inst = NULL;
+    if (ci(NULL, NULL, &inst) != 0 || !inst) return 5;
+    if (*(uintptr_t *)inst != VGPU_ICD_LOADER_MAGIC) return 6;
+    int32_t (*epd)(void *, uint32_t *, void **) = gipa(inst, "vkEnumeratePhysicalDevices");
+    void (*gp2)(void *, void *) = gipa(inst, "vkGetPhysicalDeviceProperties2");
+    void (*gqf)(void *, uint32_t *, void *) = gipa(inst, "vkGetPhysicalDeviceQueueFamilyProperties");
+    int32_t (*ede)(void *, const char *, uint32_t *, void *) = gipa(inst, "vkEnumerateDeviceExtensionProperties");
+    void (*di)(void *, const void *) = gipa(inst, "vkDestroyInstance");
+    uint32_t cnt = 1; void *pd = NULL;
+    if (epd(inst, &cnt, &pd) != 0 || cnt != 1 || !pd || *(uintptr_t *)pd != VGPU_ICD_LOADER_MAGIC) return 7;
+    struct { uint32_t sType; void *pNext; uint32_t id; char name[256]; char info[256]; uint8_t conf[4]; } drvp = { VGPU_STYPE_PHYS_DEV_DRIVER_PROPERTIES, NULL, 0, {0}, {0}, {0} };
+    struct { uint32_t sType; void *pNext; uint8_t raw[VGPU_VK_PHYS_PROPS_BYTES]; } p2;
+    memset(&p2, 0, sizeof(p2)); p2.sType = VGPU_STYPE_PHYS_DEV_PROPERTIES_2; p2.pNext = &drvp;
+    gp2(pd, &p2);
+    uint32_t qcnt = 4; struct { uint32_t flags, cnt, ts, g[3]; } qs[4];
+    gqf(pd, &qcnt, qs);
+    if (qcnt == 0 || (qs[0].flags & 0x1)) return 8; // must be compute-only (no GRAPHICS_BIT)
+    uint32_t ecnt = 256; struct { char name[256]; uint32_t v; } exts[256];
+    ede(pd, NULL, &ecnt, exts);
+    for (uint32_t i = 0; i < ecnt; i++) {
+        if (strstr(exts[i].name, "swapchain") || strstr(exts[i].name, "surface")) return 9;
+    }
+    printf("M1_SANDBOX_ICD_OK gpu='%s' drv='%s' qf0=0x%x exts=%u\n", (const char *)(p2.raw + 20), drvp.name, qs[0].flags, ecnt);
+    di(inst, NULL);
+    return 0;
+}
+''')
+                    m1_bin = icd_dir / "m1_probe"
+                    run_cmd(["clang", "-O2", f"-I{BASE_DIR / 'src'}", str(m1_c), "-ldl", "-o", str(m1_bin)])
+                    # 1. Host dlopen() test directly against zero-libc libvulkan_vroot.so + vgpud RPC v2
+                    m1_c_host = m1_c.read_text().replace("/run/vgpu-icd/libvulkan_vroot.so", str(icd_dir / "libvulkan_vroot.so"))
+                    m1_c.write_text(m1_c_host)
+                    run_cmd(["clang", "-O2", f"-I{BASE_DIR / 'src'}", str(m1_c), "-ldl", "-o", str(m1_bin)])
+                    m1_r = subprocess.run(
+                        [str(m1_bin)],
+                        env=dict(os.environ, VROOT_VGPU_SOCK=str(icd_sock)),
+                        capture_output=True, text=True, timeout=15,
+                    )
+                    assert m1_r.returncode == 0 and "M1_SANDBOX_ICD_OK" in m1_r.stdout, m1_r.stdout + m1_r.stderr
+                    # 2. In-sandbox (NO --gpu! /dev/kgsl-3d0 100% blocked!) freestanding RPC v2 HELLO+PROPS probe
+                    sbx_m1_c = tmp / "sbx_m1_rpc.c"
+                    sbx_m1_c.write_text(r'''
+#include <stdint.h>
+#include <sys/syscall.h>
+#include "vgpu_proto.h"
+static inline long sc1(long n, long a0) { register long x8 __asm__("x8")=n, x0 __asm__("x0")=a0; __asm__ volatile("svc #0":"+r"(x0):"r"(x8):"memory"); return x0; }
+static inline long sc3(long n, long a0, long a1, long a2) { register long x8 __asm__("x8")=n, x0 __asm__("x0")=a0, x1 __asm__("x1")=a1, x2 __asm__("x2")=a2; __asm__ volatile("svc #0":"+r"(x0):"r"(x8),"r"(x1),"r"(x2):"memory"); return x0; }
+static inline long sc4(long n, long a0, long a1, long a2, long a3) { register long x8 __asm__("x8")=n, x0 __asm__("x0")=a0, x1 __asm__("x1")=a1, x2 __asm__("x2")=a2, x3 __asm__("x3")=a3; __asm__ volatile("svc #0":"+r"(x0):"r"(x8),"r"(x1),"r"(x2),"r"(x3):"memory"); return x0; }
+void _start(void) {
+    // Confirm /dev/kgsl-3d0 is DENIED inside --sandbox without --gpu
+    long kfd = sc4(__NR_openat, -100, (long)"/dev/kgsl-3d0", 0, 0);
+    if (kfd >= 0) sc1(__NR_exit_group, 10);
+    long sfd = sc3(__NR_socket, 1 /* AF_UNIX */, 1 /* SOCK_STREAM */, 0);
+    if (sfd < 0) sc1(__NR_exit_group, 11);
+    struct { uint16_t fam; char path[108]; } su;
+    const char *p = "/run/vgpu-icd/vgpu.sock";
+    su.fam = 1;
+    int i = 0; while (p[i]) { su.path[i] = p[i]; i++; } su.path[i] = 0;
+    if (sc3(__NR_connect, sfd, (long)&su, 2 + i + 1) < 0) sc1(__NR_exit_group, 12);
+    struct vgpu_vk_hdr h = { VGPU_VK_MAGIC, VGPU_VK_OP_HELLO, sizeof(struct vgpu_vk_hello_req), 0 };
+    struct vgpu_vk_hello_req q = { VGPU_VK_PROTO_VER, 0 };
+    if (sc3(__NR_write, sfd, (long)&h, sizeof(h)) != (long)sizeof(h)) sc1(__NR_exit_group, 13);
+    if (sc3(__NR_write, sfd, (long)&q, sizeof(q)) != (long)sizeof(q)) sc1(__NR_exit_group, 14);
+    struct vgpu_vk_hdr rh; struct vgpu_vk_hello_resp r;
+    if (sc3(__NR_read, sfd, (long)&rh, sizeof(rh)) != (long)sizeof(rh)) sc1(__NR_exit_group, 15);
+    if (rh.magic != VGPU_VK_MAGIC || rh.status != 0 || rh.payload_len != sizeof(r)) sc1(__NR_exit_group, 16);
+    if (sc3(__NR_read, sfd, (long)&r, sizeof(r)) != (long)sizeof(r)) sc1(__NR_exit_group, 17);
+    sc1(__NR_close, sfd);
+    sc1(__NR_exit_group, (r.proto_ver == VGPU_VK_PROTO_VER && r.host_api_version >= (1U << 22)) ? 0 : 18);
+}
+''')
+                    sbx_m1_bin = icd_dir / "sbx_m1_rpc"
+                    run_cmd(["clang", "-O2", "-nostdlib", "-static", "-fno-stack-protector", "-ffreestanding",
+                             "-mno-outline-atomics", f"-I{BASE_DIR / 'src'}", str(sbx_m1_c), "-o", str(sbx_m1_bin)])
+                    sbx_m1_bin.chmod(0o755)
+                    sbx_m1_r = run_cmd([
+                        str(VROOT_BIN), "--sandbox", "--pid1", "--upper", str(up_abi),
+                        "--bind", f"{icd_dir}:/run/vgpu-icd", str(NGINX_RF), "/run/vgpu-icd/sbx_m1_rpc"
+                    ])
+                    assert sbx_m1_r.returncode == 0, sbx_m1_r.stdout + sbx_m1_r.stderr
+                    print(f"  PASS: v4.0 M1 Compute-Only Vulkan ICD inside --sandbox (no /dev/kgsl-3d0!): {m1_r.stdout.strip()}!")
+                finally:
+                    vg_p.terminate()
+                    vg_p.wait(timeout=5)
         else:
             print("  SKIP: /dev/kgsl-3d0 or vgpud not available on this device.")
 

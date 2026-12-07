@@ -35,9 +35,19 @@ jobs:
           test -x vroot
           test -x vgpud
           test -x vwake
+          test -f libvulkan_vroot.so
           file vroot | grep -qi aarch64
           file vgpud | grep -qi aarch64
           file vwake | grep -qi aarch64
+          file libvulkan_vroot.so | grep -qi aarch64
+          if readelf -d libvulkan_vroot.so | grep -q NEEDED; then
+            echo "ERROR: libvulkan_vroot.so must have zero DT_NEEDED for musl/glibc/Bionic portability!" >&2
+            exit 1
+          fi
+          if nm -D -u libvulkan_vroot.so | grep -q ' U '; then
+            echo "ERROR: libvulkan_vroot.so has undefined dynamic symbols!" >&2
+            exit 1
+          fi
 
       - name: Run fuzz harnesses (50k cBPF + 30k ELF + 30k sandbox under ASan+UBSan)
         run: make fuzz FUZZ_CFLAGS="-O2 -g -Wall -Wextra -fsanitize=address,undefined -fno-omit-frame-pointer"

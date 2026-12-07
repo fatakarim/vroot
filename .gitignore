@@ -2,6 +2,7 @@
 vroot
 vgpud
 vwake
+libvulkan_vroot.so
 probe_kernel
 *.o
 *.out
