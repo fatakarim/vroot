@@ -2,7 +2,7 @@
 
 All notable changes to `vroot` / `vrun` are documented in this file.
 
-## [Unreleased]
+## [3.3.0] - 2026-12-07 (Native C `vwake` Scale-to-Zero, Loopback Hardening, `--read-only`, `--pids-limit` & 110k ASan/UBSan Fuzzing)
 ### Security & Hardening
 - **`--sandbox` Host Loopback Isolation (`src/sandbox.c`, `src/main.c`, `vrun.py`)**: Enforced out-of-process loopback connect filtering in `SECCOMP_RET_USER_NOTIF` (`127.0.0.0/8`, `0.0.0.0`, `::1`, `::`, `::ffff:127.0.0.0/104`) so sandboxed containers cannot probe unrelated local host services (`vrun_ui`, `vswarm`, Termux daemons) — returning `-EACCES` while automatically allowing container self-bound ports (recorded on `bind()` via `getsockname()`), published `--map-port` ports, `127.0.0.53:53` systemd-resolved DNS, and explicit `--allow-loopback <port>` allowlists.
 - **Dual-Enforced `--read-only` Rootfs (`src/vkernel.c`, `src/sandbox.c`, `src/vmeta.c`, `vrun.py`)**: Locks container rootfs and `upper/` read-only (`-EROFS`) across all mutating syscalls (`openat` write/create/trunc/append, `mkdirat`, `unlinkat`, `symlinkat`, `linkat`, `renameat`/`renameat2`, `fchmod`/`fchmodat`, `fchown`/`fchownat`, `utimensat`, `truncate`, plus `vmeta v2` sidecar suppression) in both Fast Mode and out-of-process `--sandbox`, while keeping explicit `--bind` mounts and `/dev/null`..`/dev/pts/*` writable.

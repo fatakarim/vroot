@@ -1,4 +1,4 @@
-# Security Policy & Threat Model (`v3.0`)
+# Security Policy & Threat Model (`v3.3`)
 
 `vroot` provides two execution modes with distinct trust boundaries. Because non-root Android does not grant Linux user/mount/network namespaces or cgroups v2, **neither mode should be treated as a formally audited, VM-grade sandbox for hostile untrusted binaries.**
 
@@ -36,10 +36,12 @@ Linux `seccomp_unotify(2)` warns that inspecting guest memory and replying with 
    - Supervisor hardening: Runs with `prctl(PR_SET_DUMPABLE, 0)`, isolates the sandbox root into its own process group (`setpgid(0, 0)` + `PR_SET_PDEATHSIG(SIGKILL)` + `SIGTERM`/`SIGINT` group forwarding), and pre-opens anchor directory FDs (`rootfs`, `upper`, `sock_dir`, directory `--bind` mounts).
    - `openat`, `unlinkat`, `mkdirat`, `symlinkat`: Supervisor copies paths into its own memory (`read_guest_str` + `SECCOMP_IOCTL_NOTIF_ID_VALID`), canonicalizes via `realpath()` (resolving `/proc/self` → `/proc/<tgid>`, blocking foreign `/proc/<pid>`, and explicitly denying `/proc/*/root`, `/proc/*/mem`, and `/proc/*/map_files`), walks guest-writable/anchor trees component-by-component with `openat(dirfd, comp, O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)` (closing `upper/` symlink-swap races without requiring Android-blocked `__NR_openat2`), and injects opened FDs via `SECCOMP_IOCTL_NOTIF_ADDFD` (with 2-step `ADDFD` + `NOTIF_SEND` fallback on kernels `5.9–5.13`).
    - Directory/metadata/watch syscalls: `linkat`, `renameat`, `renameat2`, `truncate`, `fchmodat` / `fchmodat2`, `utimensat`, `newfstatat` (incl. `AT_EMPTY_PATH`), `statx`, `faccessat` / `faccessat2` (emulated safely without Android-blocked `__NR_faccessat2`), `readlinkat`, `statfs`, and `inotify_add_watch` (using borrowed FDs via `pidfd_open(tgid)` + `pidfd_getfd()` and `process_vm_writev()` guarded by `NOTIF_ID_VALID`).
-   - `connect` & `bind` (ALL socket domains — **zero `CONTINUE`**): Supervisor borrows the kernel socket FD via `dup_guest_fd()`, checks immutable kernel `SO_DOMAIN`, copies `sockaddr` into supervisor memory, **blocks abstract namespace `AF_UNIX` (`sun_path[0] == '\0'`) and autobind sockets (`-EACCES`)**, canonicalizes filesystem `AF_UNIX` paths, and executes `bind()`/`connect()` directly inside the supervisor (offloading blocking TCP `connect()` to a detached supervisor worker thread holding the borrowed `sfd` so FD-swap TOCTOU is closed without stalling other guest threads).
+   - `connect` & `bind` (ALL socket domains — **zero `CONTINUE`**): Supervisor borrows the kernel socket FD via `dup_guest_fd()`, checks immutable kernel `SO_DOMAIN`, copies `sockaddr` into supervisor memory, **blocks abstract namespace `AF_UNIX` (`sun_path[0] == '\0'`) and autobind sockets (`-EACCES` / `-ECONNREFUSED` for X11 fallback)**, **isolates host loopback (`127.0.0.0/8`, `0.0.0.0`, `::1`, `::`, `::ffff:127.0.0.0/104`, `::ffff:0.0.0.0` -> `-EACCES`)** except container self-bound ports (recorded via `getsockname()` on `bind()`), published `--map-port` ports, `127.0.0.53:53` DNS, and explicit `--allow-loopback <port>` allowlists, canonicalizes filesystem `AF_UNIX` paths, and executes `bind()`/`connect()` directly inside the supervisor (offloading blocking TCP `connect()` to a bounded detached supervisor worker thread holding the borrowed `sfd` so FD-swap TOCTOU is closed without stalling other guest threads).
+   - Dual-enforced `--read-only` rootfs: When `--read-only` is set, `sandbox_path_allowed()` returns `-EROFS` directly from the out-of-process supervisor for any write/mutating syscall targeting `rootfs/` or `upper/` (even if guest code bypasses in-process `vkernel.c`), while keeping explicit `--bind` mounts and `/dev/null`..`/dev/pts/*` writable.
 
-3. **Remaining `SECCOMP_USER_NOTIF_FLAG_CONTINUE` Cases (Scalar PID Lineage Only)**:
-   - `kill`, `tgkill`: Scalar PID/TID targets only; `kill(-1, ...)` is **hard-blocked (`-EPERM`)**, `kill(0, ...)` and negative process groups require the target process group to belong to the isolated sandbox, and positive PIDs/TGIDs are verified in sandbox lineage via `/proc/<pid>/stat` (zero guest memory pointers read by kernel).
+3. **Remaining `SECCOMP_USER_NOTIF_FLAG_CONTINUE` Cases (Scalar PID / Quota Gates Only — Zero Guest Pointer Reads)**:
+   - `kill`, `tgkill`: Scalar PID/TID targets only; `kill(-1, ...)` is **hard-blocked (`-EPERM`)**, `kill(0, ...)` and negative process groups require the target process group to belong to the isolated sandbox, and positive PIDs/TGIDs are verified in sandbox lineage via `/proc/<pid>/stat` (reaped/non-existent PIDs > 1 return `-ESRCH`; zero guest memory pointers read by kernel).
+   - `clone` (ONLY when `--pids-limit <N>` is enabled): Scalar task-quota gate only — supervisor counts live processes and `CLONE_THREAD` threads inside the sandbox directly via `/proc/<tgid>/task` and returns `-EAGAIN` when `live >= limit`, or replies with `CONTINUE` when under quota (no guest memory/path pointers inspected, so no new TOCTOU surface is introduced; `clone3` remains hard-denied with `-ENOSYS`).
    - *Residual surface note*: Bind-mounted host directories (`--bind`) shared concurrently with external host processes are still subject to normal host filesystem races outside the container's control.
 
 ### Supply-Chain & Artifact Integrity Gates
@@ -54,15 +56,15 @@ Linux `seccomp_unotify(2)` warns that inspecting guest memory and replying with 
 
 ### Other Non-Root Android Limitations
 
-- **Shared Host Network Stack (unless `--no-net` is used)**: Without `--no-net`, TCP/UDP traffic shares the Android host loopback/network stack.
-- **No Synchronous Kernel Cgroups**: `--mem` is enforced asynchronously via `vrootd` RSS polling (~1s), not synchronously by kernel cgroups v2.
+- **Shared Host Network Stack (unless `--no-net` is used)**: Without `--no-net`, outbound LAN/Internet traffic shares the Android host network stack (while `--sandbox` blocks connections to unrelated host loopback ports unless explicitly allowlisted with `--allow-loopback`).
+- **No Synchronous Kernel Cgroups**: `--mem` is enforced asynchronously via `vrootd` RSS polling (~1s), while `--pids-limit` is enforced synchronously at `clone()` without touching shared-UID `RLIMIT_NPROC`.
 - **Shared Host Kernel**: Host kernel vulnerabilities are outside the container threat model.
 
 ---
 
 ## Regression Testing vs Security Guarantees
 
-The 21-vector Red-Team test in `test_vroot.py` is a **self-authored regression suite** used to prevent accidental regressions in `src/sandbox.c` (covering direct `real_svc6` gadget jumps, RO rootfs writes, symlink escapes, `O_NOCTTY` openat downgrade, `/proc/self/root` traversal, live multithreaded pointer-flip TOCTOU races across `openat`/`newfstatat`/`AT_EMPTY_PATH`/`statx`/`faccessat2`/`statfs`/`inotify_add_watch`/`connect(AF_UNIX)`, `ptrace`, `unshare`, `execveat`, `chdir`, `pidfd_getfd`, `pidfd_send_signal`, `process_madvise`, foreign `inotify_add_watch`, host `AF_UNIX`, and `--no-net`). Passing these 21 tests does **not** prove the absence of undiscovered bypasses or kernel bugs.
+The 26-vector Red-Team test + loopback/`--read-only`/`--pids-limit` suite in `test_vroot.py` and the 110,000-case ASan+UBSan CI fuzzers (`tests/fuzz_vroot.c`, `tests/fuzz_elf.c`, `tests/fuzz_sandbox.c`) are **self-authored regression suites** used to prevent accidental regressions in `src/sandbox.c` and `src/elf_loader.c`. Passing these tests does **not** prove the absence of undiscovered bypasses or kernel bugs.
 
 ## Reporting Vulnerabilities
 

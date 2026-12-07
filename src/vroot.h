@@ -174,7 +174,7 @@ static inline void k_hex64(uint64_t v, char *buf) {
 }
 
 // --- Virtual Kernel Constants & State ---
-#define VROOT_VERSION "3.2.1"
+#define VROOT_VERSION "3.3.0"
 #define MAX_PATH 1024
 #define MAX_GUEST_MAPS 64
 #define MAX_EXEC_ARGS 256

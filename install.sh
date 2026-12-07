@@ -19,7 +19,7 @@ PREFIX_DIR="${PREFIX:-/usr/local}"
 BIN_DIR="$PREFIX_DIR/bin"
 
 echo "=========================================="
-echo "  vroot v3.2.0-rc3 Installer (Non-Root ARM64)"
+echo "  vroot v3.3.0 Installer (Non-Root ARM64)"
 echo "=========================================="
 
 # 1. Ensure build & runtime tools exist (Termux pkg auto-install if missing)
