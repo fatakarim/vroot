@@ -7,6 +7,12 @@
 
 > **Run ARM64 Linux OCI containers (`debian`, `ubuntu`, `postgres`, `redis`, `nginx`, `node`, `traefik`) without root, Linux user/mount namespaces, PRoot (`ptrace`), QEMU, or external Python `pip` dependencies.**
 
+<p align="center">
+  <img src="docs/assets/demo.gif" alt="vroot v3.2.0 running sandboxed nginx:alpine on non-root Android Termux" width="680">
+  <br>
+  <sub><em>Live capture on unrooted Android 16 Termux (ARM64): <code>vrun doctor</code> (11 OK), sandboxed <code>nginx:alpine</code> (HTTP 200), <code>vrun top</code>, and out-of-process <code>--sandbox</code> blocking <code>/proc/self/mem</code>.</em></sub>
+</p>
+
 `vroot` is a ~10.6k LOC C + ARM64 assembly userspace ELF loader and virtual kernel paired with a zero-dependency Python 3 stdlib OCI runner (`vrun`). To set clear maintenance expectations for a single-maintainer project, features are explicitly split into **Core Stable** and **Experimental / Tech Preview**:
 
 - **Core Stable (Primary Focus & Bugfix Priority)**: In-process ARM64 ELF loader (dynamic `4 KiB` / `16 KiB` / `64 KiB` page-size support incl. shared-page 16K `PT_LOAD` merging and malformed ELF hardening), `SECCOMP_RET_TRAP` virtual kernel (`--no-rewrite`), Userspace OverlayFS + persistent virtual ownership/mode store (`vmeta v2` in `upper/.vroot_meta`, auto-growing up to `65,536` slots), userspace cBPF VM for guest `seccomp()` + `PR_SET_NO_NEW_PRIVS` + `SIGSYS` delivery (`vseccomp`, tested with a 50,000-program structured+mutation fuzzer), virtual `/proc` PID 1 namespace (`vproc`, with `open()+unlink()` fallback when `memfd_create` is blocked), SysV `vshm`, VNET, SHA-256 verified OCI layer pulls, `vrun` lifecycle/Compose/doctor, and `vrootd` (Unix socket + loopback DNS `127.0.0.1`).
