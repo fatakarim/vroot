@@ -3,7 +3,7 @@
 [![CI](https://github.com/fatakarim/vroot/actions/workflows/ci.yml/badge.svg)](https://github.com/fatakarim/vroot/actions/workflows/ci.yml)
 ![Arch](https://img.shields.io/badge/arch-ARM64%20(aarch64)-blue)
 ![License](https://img.shields.io/badge/license-MPL--2.0-green)
-![Release](https://img.shields.io/badge/release-v3.2.0-blue)
+![Release](https://img.shields.io/badge/release-v3.2.1-blue)
 
 > **Run ARM64 Linux OCI containers (`debian`, `ubuntu`, `postgres`, `redis`, `nginx`, `node`, `traefik`) without root, Linux user/mount namespaces, PRoot (`ptrace`), QEMU, or external Python `pip` dependencies.**
 
@@ -33,7 +33,7 @@
 
 ## At a Glance: `vroot` vs PRoot vs Docker
 
-| Capability | **`vroot` (v3.2.0)** | **PRoot / `proot-distro`** | **Docker / `runc`** |
+| Capability | **`vroot` (v3.2.1)** | **PRoot / `proot-distro`** | **Docker / `runc`** |
 |---|---|---|---|
 | **Works on non-root Android (Termux)** | **Yes** (no root, no namespaces) | **Yes** | No (requires root & kernel namespaces) |
 | **Syscall interception** | In-process `SECCOMP_RET_TRAP` + ARM64 `svc #0` binary rewriting | Out-of-process `ptrace` (2 context switches/syscall) | Native kernel namespaces |
@@ -45,11 +45,11 @@
 
 ## Quickstart (ARM64 Android Termux or Linux)
 
-### Option A: Prebuilt Release (`v3.2.0`, Verified with `SHA256SUMS`)
+### Option A: Prebuilt Release (`v3.2.1`, Verified with `SHA256SUMS`)
 
 **Android / Termux ARM64 (`.deb`, Bionic NDK API 26, 16 KiB ELF aligned; Fast Mode targets Android 8.0+, `--sandbox` requires kernel `>= 5.9`):**
 ```bash
-TAG="v3.2.0"
+TAG="v3.2.1"
 BASE="https://github.com/fatakarim/vroot/releases/download/${TAG}"
 curl -fsSLO "${BASE}/vroot-${TAG}-termux-aarch64.deb"
 curl -fsSLO "${BASE}/SHA256SUMS"
@@ -65,7 +65,7 @@ vrun run -d --name web -p 8080:80 nginx:alpine && curl -sI http://127.0.0.1:8080
 
 **Linux ARM64 (`.tar.gz`, `-static-pie` musl `vroot` + 64 KiB ELF aligned — zero glibc dependency for `vroot`; `vgpud` remains dynamic for `dlopen("libvulkan.so")`):**
 ```bash
-TAG="v3.2.0"
+TAG="v3.2.1"
 BASE="https://github.com/fatakarim/vroot/releases/download/${TAG}"
 curl -fsSLO "${BASE}/vroot-${TAG}-linux-aarch64.tar.gz"
 curl -fsSLO "${BASE}/SHA256SUMS"
@@ -85,7 +85,7 @@ vrun exec web ps -o pid,ppid,comm                                      # Virtual
 vrun bench --markdown                                                  # Reproduce Native vs vroot benchmark locally
 ```
 
-### Advanced Workflows (`v3.2.0`)
+### Advanced Workflows (`v3.2.1`)
 
 ```bash
 # Zero-SIGSYS binary rewriting (omit --no-rewrite)
@@ -233,9 +233,11 @@ Cross-process `ptrace` context switches bounce both tracer and tracee across big
 
 ```bash
 # Stable container lifecycle, hardening & resource control
+vrun login ghcr.io -u <user> -p <token>   # optional private OCI registry auth (0600)
 vrun pull postgres:16-alpine
 vrun run -d --sandbox --no-rewrite --name web -p 8080:80 --cores 0-3 --restart always --mem 128 nginx:alpine
-vrun ps && vrun top && vrun exec web ps -o pid,ppid,comm
+vrun ps -a && vrun top && vrun exec web ps -o pid,ppid,comm
+vrun stop web && vrun rm -f web
 
 # Snapshots, clone, commit, Compose, Swarm, tracing & benchmark
 vrun snapshot create web before-change && vrun clone web web-staging -s && vrun commit web my-nginx:v1

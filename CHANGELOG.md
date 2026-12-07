@@ -2,7 +2,7 @@
 
 All notable changes to `vroot` / `vrun` are documented in this file.
 
-## [Unreleased]
+## [3.2.1] - 2026-12-07 (Field Ergonomics, Non-Root `/proc/stat` & `mprotect` `.rodata` Guard)
 ### Added
 - **Non-Root `/proc/stat` CPU Telemetry (`src/vproc.c`, `src/vkernel.c`)**: Automatically prefers real kernel `/proc/stat` when readable (native Linux/CI) and synthesizes per-core `USER_HZ=100` busy/idle jiffies from `/sys/devices/system/cpu/cpu*/cpuidle/state*/time` + `CLOCK_MONOTONIC` when Android SELinux blocks `/proc/stat` with `-EACCES` (including `faccessat`/`newfstatat`/`statx` fallbacks so `htop`, `top`, `procps`, and `psutil` work in both Fast Mode and `--sandbox`).
 - **Docker-Compatible CLI Ergonomics & Private Registry Auth (`vrun.py`)**:

@@ -36,7 +36,7 @@ from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
 VROOT_BIN = BASE_DIR / "vroot"
-VROOT_VERSION = "3.2.0"
+VROOT_VERSION = "3.2.1"
 
 
 def resolve_store_dir(base_dir: Path) -> Path:
