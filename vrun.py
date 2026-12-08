@@ -617,6 +617,15 @@ def _stop_one_container(cname: str) -> bool:
         print(f"Stopped {cname} (pid {pid})")
     else:
         print(f"{cname} is already stopped")
+    vgpud_pid = st.get("vgpud_pid", 0)
+    if vgpud_pid and pid_alive(vgpud_pid):
+        try:
+            os.kill(vgpud_pid, signal.SIGTERM)
+        except OSError:
+            pass
+    vgpu_dir = st.get("vgpu_dir")
+    if vgpu_dir:
+        shutil.rmtree(vgpu_dir, ignore_errors=True)
     return True
 
 
@@ -645,6 +654,16 @@ def _rm_one_container(cname: str, force: bool) -> bool:
             else:
                 print(f"vrun: container '{cname}' is still running (use -f or stop first)", file=sys.stderr)
                 return False
+        else:
+            vgpud_pid = st.get("vgpud_pid", 0)
+            if vgpud_pid and pid_alive(vgpud_pid):
+                try:
+                    os.kill(vgpud_pid, signal.SIGTERM)
+                except OSError:
+                    pass
+            vgpu_dir = st.get("vgpu_dir")
+            if vgpu_dir:
+                shutil.rmtree(vgpu_dir, ignore_errors=True)
     shutil.rmtree(cdir, ignore_errors=True)
     print(f"Removed {cname}")
     return True
@@ -998,28 +1017,55 @@ def cmd_exec(args):
     os.execve(str(VROOT_BIN), vroot_cmd, env)
 
 
-def _wire_vgpu_compute(volumes: list, env: dict, is_sandbox: bool, is_gui: bool) -> bool:
-    """Start vgpud, bind /run/vgpu.sock, and stage Compute-Only Vulkan ICD (/run/vgpu-icd).
-    Returns True if raw /dev/kgsl-3d0 (--gpu flag to vroot) should still be passed."""
+def _wire_vgpu_compute(volumes: list, env: dict, is_sandbox: bool, is_gui: bool, watch_pid: int = 0):
+    """Start a per-container vgpud with an isolated socket + 32-byte random token file,
+    bind /run/vgpu.sock and /run/vgpu.token (never via env vars), and stage libvulkan_vroot.so.
+    Returns (need_raw_kgsl: bool, vgpu_meta: dict)."""
     tmpdir = Path(os.environ.get("TMPDIR", "/data/data/com.termux/files/usr/tmp"))
-    vgpu_sock = tmpdir / "vroot-vgpu.sock"
     vgpud_bin = BASE_DIR / "vgpud"
-    if not unix_sock_alive(vgpu_sock) and vgpud_bin.exists():
+    vgpu_meta = {}
+    vgpu_sock = None
+    vgpu_tok = None
+
+    if vgpud_bin.exists():
+        # Per-container isolated runtime dir (short name so sun_path stays well under 108 bytes)
+        vdir = tmpdir / f"vg-{os.urandom(6).hex()}"
+        vdir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(vdir, 0o700)
+        vgpu_sock = vdir / "s.sock"
+        vgpu_tok = vdir / "token"
+        tfd = os.open(str(vgpu_tok), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            os.write(tfd, os.urandom(32))
+        finally:
+            os.close(tfd)
         STORE_DIR.mkdir(parents=True, exist_ok=True)
-        log_g = open(STORE_DIR / "vgpud.log", "wb")
-        subprocess.Popen(
-            [str(vgpud_bin), "--socket", str(vgpu_sock)],
+        log_g = open(STORE_DIR / "vgpud.log", "ab")
+        cmd = [
+            str(vgpud_bin),
+            "--socket", str(vgpu_sock),
+            "--token-file", str(vgpu_tok),
+            "--cleanup-dir",
+        ]
+        if watch_pid > 0:
+            cmd.extend(["--watch-pid", str(watch_pid)])
+        vg_proc = subprocess.Popen(
+            cmd,
             stdin=subprocess.DEVNULL, stdout=log_g, stderr=subprocess.STDOUT,
             start_new_session=True,
         )
         log_g.close()
+        vgpu_meta = {"vgpud_pid": vg_proc.pid, "vgpu_dir": str(vdir)}
         for _ in range(40):
             if unix_sock_alive(vgpu_sock):
                 break
             time.sleep(0.05)
+
     icd_wired = False
-    if unix_sock_alive(vgpu_sock):
+    if vgpu_sock is not None and unix_sock_alive(vgpu_sock):
         volumes.append(f"{vgpu_sock}:/run/vgpu.sock")
+        if vgpu_tok is not None and vgpu_tok.exists():
+            volumes.append(f"{vgpu_tok}:/run/vgpu.token")
         env["VGPU_SOCK"] = "/run/vgpu.sock"
         env["VROOT_VGPU_SOCK"] = "/run/vgpu.sock"
         icd_src = BASE_DIR / "libvulkan_vroot.so"
@@ -1045,7 +1091,7 @@ def _wire_vgpu_compute(volumes: list, env: dict, is_sandbox: bool, is_gui: bool)
             icd_wired = True
     env["VROOT_GPU"] = "1"
     # In --sandbox without --gui, keep raw /dev/kgsl-3d0 blocked (-EACCES) when ICD is active!
-    return not (is_sandbox and icd_wired)
+    return (not (is_sandbox and icd_wired)), vgpu_meta
 
 
 def unix_sock_alive(path: Path) -> bool:
@@ -2164,12 +2210,14 @@ def cmd_run(args):
         if not pulse_bound:
             env.setdefault("PULSE_SERVER", "tcp:127.0.0.1:4713")
 
-    # Auto-wire Compute-Only Vulkan ICD (/run/vgpu-icd) + vgpud (/run/vgpu.sock) when --gpu is enabled!
+    # Auto-wire Compute-Only Vulkan ICD (/run/vgpu-icd) + isolated per-container vgpud (/run/vgpu.sock + /run/vgpu.token)
+    vgpu_meta = {}
     if getattr(args, "gpu", False):
-        need_raw_kgsl = _wire_vgpu_compute(
+        need_raw_kgsl, vgpu_meta = _wire_vgpu_compute(
             all_volumes, env,
             is_sandbox=bool(getattr(args, "sandbox", False)),
             is_gui=bool(getattr(args, "gui", False)),
+            watch_pid=0 if args.detach else os.getpid(),
         )
         if need_raw_kgsl:
             vroot_cmd.append("--gpu")
@@ -2238,6 +2286,8 @@ def cmd_run(args):
             "no_net": bool(getattr(args, "no_net", False)),
             "read_only": bool(getattr(args, "read_only", False)),
             "pids_limit": int(getattr(args, "pids_limit", 0) or 0),
+            "vgpud_pid": vgpu_meta.get("vgpud_pid", 0),
+            "vgpu_dir": vgpu_meta.get("vgpu_dir", ""),
             "allow_loopback": [int(p) for p in (getattr(args, "allow_loopback", None) or [])],
             "gpu": bool(getattr(args, "gpu", False)),
             "gui": bool(getattr(args, "gui", False)),
@@ -3188,7 +3238,9 @@ def cmd_wake(args):
             vroot_cmd.extend(["--pids-limit", str(int(args.pids_limit))])
         wake_gpu_vols = []
         if getattr(args, "gpu", False):
-            need_raw_kgsl = _wire_vgpu_compute(wake_gpu_vols, env, is_sandbox=use_sandbox, is_gui=False)
+            need_raw_kgsl, _ = _wire_vgpu_compute(
+                wake_gpu_vols, env, is_sandbox=use_sandbox, is_gui=False, watch_pid=os.getpid()
+            )
             if need_raw_kgsl:
                 vroot_cmd.append("--gpu")
         for b in wake_gpu_vols:

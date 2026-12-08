@@ -453,6 +453,53 @@ struct vk_inst_create_info {
     const char *const *ppEnabledExtensionNames;
 };
 
+// Send HELLO handshake, attaching the 32-byte per-container token from /run/vgpu.token
+// (never read from an environment variable so it cannot leak via ps or logs).
+static int icd_send_hello(int fd, struct vgpu_vk_hello_resp *hresp) {
+    char tpath[128];
+    static const char def_tpath[] = "/run/vgpu.token";
+    icd_memcpy(tpath, def_tpath, sizeof(def_tpath));
+    (void)icd_env_get("VROOT_VGPU_TOKEN_FILE", tpath, sizeof(tpath));
+
+    uint8_t tok[VGPU_AUTH_TOKEN_LEN];
+    int has_tok = 0;
+    int tfd = (int)vk_svc4(SYS_openat, AT_FDCWD_VAL, (long)tpath,
+                           O_RDONLY_VAL | O_CLOEXEC_VAL, 0);
+    if (tfd >= 0) {
+        size_t got = 0;
+        while (got < sizeof(tok)) {
+            long r = vk_svc3(SYS_read, tfd, (long)(tok + got), (long)(sizeof(tok) - got));
+            if (r == -EINTR_VAL) continue;
+            if (r <= 0) break;
+            got += (size_t)r;
+        }
+        vk_svc1(SYS_close, tfd);
+        if (got == sizeof(tok)) has_tok = 1;
+    }
+
+    uint32_t rlen = 0;
+    int32_t st = 0;
+    int rc;
+    if (has_tok) {
+        struct vgpu_vk_hello_auth_req areq;
+        areq.proto_ver = VGPU_VK_PROTO_VER;
+        areq.client_flags = VGPU_HELLO_FLAG_HAS_TOKEN;
+        icd_memcpy(areq.auth_token, tok, sizeof(tok));
+        rc = icd_rpc_call(fd, VGPU_VK_OP_HELLO, &areq, sizeof(areq),
+                          hresp, sizeof(*hresp), &rlen, &st);
+        volatile uint8_t *vp = (volatile uint8_t *)&areq;
+        for (size_t i = 0; i < sizeof(areq); i++) vp[i] = 0;
+    } else {
+        struct vgpu_vk_hello_req hreq = { VGPU_VK_PROTO_VER, 0 };
+        rc = icd_rpc_call(fd, VGPU_VK_OP_HELLO, &hreq, sizeof(hreq),
+                          hresp, sizeof(*hresp), &rlen, &st);
+    }
+    volatile uint8_t *vt = (volatile uint8_t *)tok;
+    for (size_t i = 0; i < sizeof(tok); i++) vt[i] = 0;
+    if (rc != 0 || st != VGPU_VK_SUCCESS || rlen < sizeof(*hresp)) return -1;
+    return 0;
+}
+
 // --- Instance-Level Functions ---
 static int32_t vroot_vkEnumerateInstanceVersion(uint32_t *pApiVersion) {
     if (!pApiVersion) return VGPU_VK_ERROR_INITIALIZATION_FAILED;
@@ -460,13 +507,8 @@ static int32_t vroot_vkEnumerateInstanceVersion(uint32_t *pApiVersion) {
     uint32_t ver = (1U << 22) | (1U << 12);
     int fd = icd_connect_vgpud();
     if (fd >= 0) {
-        struct vgpu_vk_hello_req hreq = { VGPU_VK_PROTO_VER, 0 };
         struct vgpu_vk_hello_resp hresp;
-        uint32_t rlen = 0;
-        int32_t st = 0;
-        if (icd_rpc_call(fd, VGPU_VK_OP_HELLO, &hreq, sizeof(hreq),
-                         &hresp, sizeof(hresp), &rlen, &st) == 0 &&
-            st == VGPU_VK_SUCCESS && rlen >= sizeof(hresp) && hresp.host_api_version >= ver) {
+        if (icd_send_hello(fd, &hresp) == 0 && hresp.host_api_version >= ver) {
             ver = hresp.host_api_version;
         }
         vk_svc1(SYS_close, fd);
@@ -514,12 +556,10 @@ static int32_t vroot_vkCreateInstance(const struct vk_inst_create_info *pCreateI
     int fd = icd_connect_vgpud();
     if (fd < 0) return VGPU_VK_ERROR_INCOMPATIBLE_DRIVER;
 
-    struct vgpu_vk_hello_req hreq = { VGPU_VK_PROTO_VER, 0 };
     struct vgpu_vk_hello_resp hresp;
     uint32_t rlen = 0;
     int32_t st = 0;
-    if (icd_rpc_call(fd, VGPU_VK_OP_HELLO, &hreq, sizeof(hreq),
-                     &hresp, sizeof(hresp), &rlen, &st) != 0 || st != VGPU_VK_SUCCESS) {
+    if (icd_send_hello(fd, &hresp) != 0) {
         vk_svc1(SYS_close, fd);
         return VGPU_VK_ERROR_INCOMPATIBLE_DRIVER;
     }

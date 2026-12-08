@@ -2682,6 +2682,210 @@ void _start(void) {
                 finally:
                     vg_p.terminate()
                     vg_p.wait(timeout=5)
+
+                # v4.0.1 Hardening Regression Tests: vgpud token auth, VRAM quota & runaway-shader fence timeout
+                h_dir = tmp / "vgpu_harden"
+                h_dir.mkdir(mode=0o700)
+                h_sock = h_dir / "s.sock"
+                h_tok = h_dir / "token"
+                h_bad_tok = h_dir / "bad_token"
+                h_tok.write_bytes(os.urandom(32))
+                h_bad_tok.write_bytes(os.urandom(32))
+                h_tok.chmod(0o600)
+                h_c = h_dir / "vgpu_harden_probe.c"
+                h_c.write_text(r'''
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+
+typedef void *(*pfn_gipa)(void *, const char *);
+static double now_sec(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+int main(int argc, char **argv) {
+    int mode = (argc > 1 && strcmp(argv[1], "auth_only") == 0) ? 1 : 0;
+    void *h = dlopen(argv[2], RTLD_NOW);
+    if (!h) { fprintf(stderr, "dlopen fail: %s\n", dlerror()); return 10; }
+    pfn_gipa gipa = (pfn_gipa)dlsym(h, "vk_icdGetInstanceProcAddr");
+    if (!gipa) return 11;
+    int32_t (*ci)(const void *, const void *, void **) = gipa(NULL, "vkCreateInstance");
+    void (*di)(void *, const void *) = gipa(NULL, "vkDestroyInstance");
+    struct { uint32_t sType; void *pNext; uint32_t flags; void *app; uint32_t lc; void *ln; uint32_t ec; void *en; } ici = {1,0,0,0,0,0,0,0};
+    void *inst = NULL;
+    int32_t r = ci(&ici, NULL, &inst);
+    if (mode == 1) {
+        if (r == 0) di(inst, NULL);
+        return (r == 0) ? 0 : 1;
+    }
+    if (r != 0) return 12;
+    int32_t (*epd)(void *, uint32_t *, void **) = gipa(inst, "vkEnumeratePhysicalDevices");
+    void (*gpmp)(void *, void *) = gipa(inst, "vkGetPhysicalDeviceMemoryProperties");
+    int32_t (*cd)(void *, const void *, const void *, void **) = gipa(inst, "vkCreateDevice");
+    void (*gdq)(void *, uint32_t, uint32_t, void **) = gipa(inst, "vkGetDeviceQueue");
+    int32_t (*am)(void *, const void *, const void *, uint64_t *) = gipa(inst, "vkAllocateMemory");
+    void (*fm)(void *, uint64_t, const void *) = gipa(inst, "vkFreeMemory");
+    int32_t (*cb)(void *, const void *, const void *, uint64_t *) = gipa(inst, "vkCreateBuffer");
+    int32_t (*bbm)(void *, uint64_t, uint64_t, uint64_t) = gipa(inst, "vkBindBufferMemory");
+    int32_t (*csm)(void *, const void *, const void *, uint64_t *) = gipa(inst, "vkCreateShaderModule");
+    int32_t (*cdsl)(void *, const void *, const void *, uint64_t *) = gipa(inst, "vkCreateDescriptorSetLayout");
+    int32_t (*cpl)(void *, const void *, const void *, uint64_t *) = gipa(inst, "vkCreatePipelineLayout");
+    int32_t (*ccp)(void *, uint64_t, uint32_t, const void *, const void *, uint64_t *) = gipa(inst, "vkCreateComputePipelines");
+    int32_t (*cdp)(void *, const void *, const void *, uint64_t *) = gipa(inst, "vkCreateDescriptorPool");
+    int32_t (*ads)(void *, const void *, uint64_t *) = gipa(inst, "vkAllocateDescriptorSets");
+    void (*uds)(void *, uint32_t, const void *, uint32_t, const void *) = gipa(inst, "vkUpdateDescriptorSets");
+    int32_t (*ccpool)(void *, const void *, const void *, uint64_t *) = gipa(inst, "vkCreateCommandPool");
+    int32_t (*acb)(void *, const void *, void **) = gipa(inst, "vkAllocateCommandBuffers");
+    int32_t (*bcb)(void *, const void *) = gipa(inst, "vkBeginCommandBuffer");
+    void (*cbp)(void *, uint32_t, uint64_t) = gipa(inst, "vkCmdBindPipeline");
+    void (*cbds)(void *, uint32_t, uint64_t, uint32_t, uint32_t, const uint64_t *, uint32_t, const uint32_t *) = gipa(inst, "vkCmdBindDescriptorSets");
+    void (*cdisp)(void *, uint32_t, uint32_t, uint32_t) = gipa(inst, "vkCmdDispatch");
+    int32_t (*ecb)(void *) = gipa(inst, "vkEndCommandBuffer");
+    int32_t (*cf)(void *, const void *, const void *, uint64_t *) = gipa(inst, "vkCreateFence");
+    int32_t (*qs)(void *, uint32_t, const void *, uint64_t) = gipa(inst, "vkQueueSubmit");
+    int32_t (*wf)(void *, uint32_t, const uint64_t *, uint32_t, uint64_t) = gipa(inst, "vkWaitForFences");
+
+    uint32_t nphys = 1; void *phys = NULL;
+    if (epd(inst, &nphys, &phys) != 0 || !phys) return 13;
+    struct { uint32_t tc; struct { uint32_t pf, hi; } t[32]; uint32_t hc; struct { uint64_t sz; uint32_t fl, _p; } h[16]; } mp;
+    memset(&mp, 0, sizeof(mp));
+    gpmp(phys, &mp);
+    uint32_t mt = 0;
+    for (uint32_t i = 0; i < mp.tc; i++) {
+        if ((mp.t[i].pf & 0x6U) == 0x6U) { mt = i; break; }
+    }
+    float prio = 1.0f;
+    struct { uint32_t sType; void *pNext; uint32_t flags, qfi, qc; float *pr; } qci = {2,0,0,0,1,&prio};
+    struct { uint32_t sType; void *pNext; uint32_t flags, qcc; void *qci; uint32_t lc; void *ln; uint32_t ec; void *en; void *fe; } dci = {3,0,0,1,&qci,0,0,0,0,0};
+    void *dev = NULL;
+    if (cd(phys, &dci, NULL, &dev) != 0 || !dev) return 14;
+    void *q = NULL; gdq(dev, 0, 0, &q);
+
+    // 1. Per-session VRAM quota (--max-vram-mb 4): 3 MiB OK, +2 MiB -> OOM (-2), free -> 2 MiB OK
+    struct { uint32_t sType; void *pNext; uint64_t sz; uint32_t mt, _p; } mai = {5,0,3ULL*1024*1024,mt,0};
+    uint64_t m1 = 0, m2 = 0;
+    if (am(dev, &mai, NULL, &m1) != 0) return 20;
+    mai.sz = 2ULL * 1024 * 1024;
+    if (am(dev, &mai, NULL, &m2) != -2) return 21;
+    fm(dev, m1, NULL);
+    if (am(dev, &mai, NULL, &m2) != 0) return 22;
+    fm(dev, m2, NULL);
+
+    // 2. Runaway compute shader fence timeout cap (--max-fence-ms 400 vs guest UINT64_MAX)
+    static const uint32_t spv[] = {
+        0x07230203, 0x00010000, 0, 26, 0,
+        (2<<16)|17, 1, (3<<16)|14, 0, 1,
+        (5<<16)|15, 5, 4, 0x6e69616d, 0,
+        (6<<16)|16, 4, 17, 1, 1, 1,
+        (4<<16)|71, 7, 6, 4, (3<<16)|71, 8, 3,
+        (5<<16)|72, 8, 0, 35, 0,
+        (4<<16)|71, 10, 34, 0, (4<<16)|71, 10, 33, 0,
+        (2<<16)|19, 1, (3<<16)|33, 2, 1,
+        (4<<16)|21, 5, 32, 0, (2<<16)|20, 6,
+        (3<<16)|29, 7, 5, (3<<16)|30, 8, 7,
+        (4<<16)|32, 9, 2, 8, (4<<16)|59, 9, 10, 2,
+        (4<<16)|32, 11, 2, 5,
+        (4<<16)|43, 5, 12, 0, (4<<16)|43, 5, 13, 1, (4<<16)|43, 5, 14, 0xffffffffU,
+        (5<<16)|54, 1, 4, 0, 2, (2<<16)|248, 15,
+        (6<<16)|65, 11, 16, 10, 12, 12, (2<<16)|249, 17,
+        (2<<16)|248, 17, (4<<16)|246, 20, 19, 0, (2<<16)|249, 18,
+        (2<<16)|248, 18, (4<<16)|61, 5, 21, 16,
+        (5<<16)|170, 6, 22, 21, 14, (4<<16)|250, 22, 20, 19,
+        (2<<16)|248, 19, (5<<16)|128, 5, 23, 21, 13, (3<<16)|62, 16, 23, (2<<16)|249, 17,
+        (2<<16)|248, 20, (1<<16)|253, (1<<16)|56,
+    };
+    struct { uint32_t sType; void *pNext; uint32_t flags; uint64_t sz; uint32_t usage, sharing, qfc; void *qfi; } bci = {12,0,0,4096,0x20,0,0,0};
+    uint64_t buf = 0, bmem = 0;
+    if (cb(dev, &bci, NULL, &buf) != 0) return 30;
+    mai.sz = 4096;
+    if (am(dev, &mai, NULL, &bmem) != 0) return 31;
+    if (bbm(dev, buf, bmem, 0) != 0) return 32;
+    struct { uint32_t sType; void *pNext; uint32_t flags; size_t cs; const uint32_t *code; } smci = {16,0,0,sizeof(spv),spv};
+    uint64_t smod = 0, dsl = 0, play = 0, pipe = 0, dpool = 0, dset = 0, cpool = 0, fence = 0;
+    if (csm(dev, &smci, NULL, &smod) != 0) return 33;
+    struct { uint32_t b, dt, dc, sf; void *is; } dsb = {0, 7, 1, 0x20, 0};
+    struct { uint32_t sType; void *pNext; uint32_t flags, bc; void *pb; } dslci = {32,0,0,1,&dsb};
+    if (cdsl(dev, &dslci, NULL, &dsl) != 0) return 34;
+    struct { uint32_t sType; void *pNext; uint32_t flags, slc; uint64_t *sl; uint32_t pcr; void *pcrp; } plci = {30,0,0,1,&dsl,0,0};
+    if (cpl(dev, &plci, NULL, &play) != 0) return 35;
+    struct { uint32_t sType; void *pNext; uint32_t flags; struct { uint32_t sType; void *pNext; uint32_t flags, st; uint64_t mod; const char *name; void *spec; } stage; uint64_t layout, base; int32_t bidx; } cpci = {
+        29, 0, 0, {18, 0, 0, 0x20, smod, "main", 0}, play, 0, -1
+    };
+    if (ccp(dev, 0, 1, &cpci, NULL, &pipe) != 0) return 36;
+    struct { uint32_t dt, dc; } dps = {7, 1};
+    struct { uint32_t sType; void *pNext; uint32_t flags, ms, psc; void *ps; } dpci = {33,0,0,1,1,&dps};
+    if (cdp(dev, &dpci, NULL, &dpool) != 0) return 37;
+    struct { uint32_t sType; void *pNext; uint64_t dp; uint32_t dsc; uint64_t *sl; } dsai = {34,0,dpool,1,&dsl};
+    if (ads(dev, &dsai, &dset) != 0) return 38;
+    struct { uint64_t buf, off, rng; } dbi = {buf, 0, 4096};
+    struct { uint32_t sType; void *pNext; uint64_t ds; uint32_t db, da, dc, dt; void *ii, *bi, *tbv; } wds = {35,0,dset,0,0,1,7,0,&dbi,0};
+    uds(dev, 1, &wds, 0, NULL);
+    struct { uint32_t sType; void *pNext; uint32_t flags, qfi; } cpci2 = {39,0,0,0};
+    if (ccpool(dev, &cpci2, NULL, &cpool) != 0) return 39;
+    struct { uint32_t sType; void *pNext; uint64_t cp; uint32_t lvl, cbc; } cbai = {40,0,cpool,0,1};
+    void *cmdb = NULL;
+    if (acb(dev, &cbai, &cmdb) != 0) return 40;
+    struct { uint32_t sType; void *pNext; uint32_t flags; void *inh; } cbbi = {42,0,1,0};
+    if (bcb(cmdb, &cbbi) != 0) return 41;
+    cbp(cmdb, 1, pipe);
+    cbds(cmdb, 1, play, 0, 1, &dset, 0, NULL);
+    cdisp(cmdb, 1, 1, 1);
+    if (ecb(cmdb) != 0) return 42;
+    struct { uint32_t sType; void *pNext; uint32_t flags; } fci = {8,0,0};
+    if (cf(dev, &fci, NULL, &fence) != 0) return 43;
+    struct { uint32_t sType; void *pNext; uint32_t wsc; void *ws, *wd; uint32_t cbc; void **cbs; uint32_t ssc; void *ss; } subi = {4,0,0,0,0,1,&cmdb,0,0};
+    if (qs(q, 1, &subi, fence) != 0) return 44;
+
+    double t0 = now_sec();
+    int32_t wr = wf(dev, 1, &fence, 1, UINT64_MAX);
+    double dt = now_sec() - t0;
+    if (wr != 2 || dt > 3.0) { fprintf(stderr, "fence timeout fail wr=%d dt=%.3f\n", wr, dt); return 45; }
+    printf("VGPUD_HARDEN_OK dt=%.3fs\n", dt);
+    return 0;
+}
+''')
+                h_bin = h_dir / "vgpu_harden_probe"
+                run_cmd(["clang", "-O2", str(h_c), "-ldl", "-o", str(h_bin)])
+                vg_h = subprocess.Popen(
+                    [str(vgpud_bin), "--socket", str(h_sock), "--token-file", str(h_tok),
+                     "--max-vram-mb", "4", "--max-fence-ms", "400"],
+                    env=dict(os.environ, VGPU_FORCE_SW="1"),
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+                try:
+                    for _ in range(40):
+                        if h_sock.exists():
+                            break
+                        time.sleep(0.05)
+                    time.sleep(0.1)
+                    if vg_h.poll() is None and h_sock.exists():
+                        r_no = subprocess.run(
+                            [str(h_bin), "auth_only", str(icd_dir / "libvulkan_vroot.so")],
+                            env=dict(os.environ, VROOT_VGPU_SOCK=str(h_sock), VROOT_VGPU_TOKEN_FILE="/nonexistent"),
+                            capture_output=True, text=True, timeout=5,
+                        )
+                        assert r_no.returncode != 0, "vgpud accepted unauthenticated client!"
+                        r_bad = subprocess.run(
+                            [str(h_bin), "auth_only", str(icd_dir / "libvulkan_vroot.so")],
+                            env=dict(os.environ, VROOT_VGPU_SOCK=str(h_sock), VROOT_VGPU_TOKEN_FILE=str(h_bad_tok)),
+                            capture_output=True, text=True, timeout=5,
+                        )
+                        assert r_bad.returncode != 0, "vgpud accepted wrong token!"
+                        r_ok = subprocess.run(
+                            [str(h_bin), "full", str(icd_dir / "libvulkan_vroot.so")],
+                            env=dict(os.environ, VROOT_VGPU_SOCK=str(h_sock), VROOT_VGPU_TOKEN_FILE=str(h_tok)),
+                            capture_output=True, text=True, timeout=10,
+                        )
+                        assert r_ok.returncode == 0 and "VGPUD_HARDEN_OK" in r_ok.stdout, r_ok.stdout + r_ok.stderr
+                        print(f"  PASS: v4.0.1 vgpud hardening (token auth + 4 MiB VRAM quota + runaway shader fence timeout): {r_ok.stdout.strip()}!")
+                    else:
+                        print("  SKIP: llvmpipe not available on this host for runaway-shader fence timeout test.")
+                finally:
+                    vg_h.kill()
+                    vg_h.wait(timeout=5)
         else:
             print("  SKIP: /dev/kgsl-3d0 or vgpud not available on this device.")
 

@@ -129,10 +129,20 @@ struct vgpu_vk_hdr {
     int32_t  status;      // VkResult on response (0 on request)
 };
 
+// Authentication token length (256-bit random token read from /run/vgpu.token)
+#define VGPU_AUTH_TOKEN_LEN              32U
+#define VGPU_HELLO_FLAG_HAS_TOKEN        (1U << 0)
+
 // M1 Payloads
 struct vgpu_vk_hello_req {
     uint32_t proto_ver;
     uint32_t client_flags;
+};
+
+struct vgpu_vk_hello_auth_req {
+    uint32_t proto_ver;
+    uint32_t client_flags; // VGPU_HELLO_FLAG_HAS_TOKEN
+    uint8_t  auth_token[VGPU_AUTH_TOKEN_LEN];
 };
 
 struct vgpu_vk_hello_resp {

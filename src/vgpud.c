@@ -9,6 +9,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
@@ -1461,6 +1462,7 @@ struct vgpu_sess_mem {
     uint64_t dev_id;
     VkDeviceMemory mem;
     VkDeviceSize alloc_sz;
+    uint64_t charged_bytes;
     size_t mapped_sz;
     int shm_fd;
     void *host_shm_ptr;
@@ -1480,6 +1482,8 @@ struct vgpu_sess_obj {
 
 struct vgpu_vk_session {
     uint64_t next_id;
+    uint64_t allocated_bytes;
+    int authenticated;
     struct vgpu_sess_dev devs[VGPU_SESS_MAX_DEVS];
     struct vgpu_sess_buf bufs[VGPU_SESS_MAX_BUFS];
     struct vgpu_sess_mem mems[VGPU_SESS_MAX_MEMS];
@@ -1491,6 +1495,34 @@ struct vgpu_vk_session {
     struct vgpu_sess_obj desc_sets[VGPU_SESS_MAX_DESC_SETS];
     struct vgpu_sess_obj fences[VGPU_SESS_MAX_FENCES];
 };
+
+// Resource limits & per-container token authentication (configured in main())
+static uint64_t g_max_vram_bytes = 0; // 0 = unlimited; default set to min(2048 MiB, 25% host RAM)
+static uint64_t g_max_fence_ns   = 10ULL * 1000000000ULL; // 10s default cap (0 = unlimited)
+static int      g_require_auth   = 0;
+static uint8_t  g_auth_token[VGPU_AUTH_TOKEN_LEN];
+
+static uint64_t default_vram_quota_bytes(void) {
+    uint64_t cap = 2048ULL * 1024ULL * 1024ULL;
+    long pages = sysconf(_SC_PHYS_PAGES);
+    long psz = sysconf(_SC_PAGESIZE);
+    if (pages > 0 && psz > 0) {
+        uint64_t total = (uint64_t)pages * (uint64_t)psz;
+        uint64_t quarter = total / 4ULL;
+        if (quarter < cap) cap = quarter;
+        uint64_t floor_bytes = 128ULL * 1024ULL * 1024ULL;
+        if (cap < floor_bytes) cap = floor_bytes;
+    }
+    return cap;
+}
+
+static int ct_memeq32(const uint8_t a[VGPU_AUTH_TOKEN_LEN], const uint8_t b[VGPU_AUTH_TOKEN_LEN]) {
+    volatile uint8_t diff = 0;
+    for (size_t i = 0; i < VGPU_AUTH_TOKEN_LEN; i++) {
+        diff |= (uint8_t)(a[i] ^ b[i]);
+    }
+    return diff == 0;
+}
 
 static struct vgpu_sess_obj *sess_alloc_obj(struct vgpu_sess_obj *arr, int max_n) {
     for (int i = 0; i < max_n; i++) {
@@ -1591,6 +1623,8 @@ static void sess_free_mem_slot(struct vgpu_vk_session *s, struct vgpu_sess_mem *
     }
     if (m->host_shm_ptr && m->mapped_sz > 0) munmap(m->host_shm_ptr, m->mapped_sz);
     if (m->shm_fd >= 0) close(m->shm_fd);
+    if (s->allocated_bytes >= m->charged_bytes) s->allocated_bytes -= m->charged_bytes;
+    else s->allocated_bytes = 0;
     memset(m, 0, sizeof(*m));
     m->shm_fd = -1;
 }
@@ -1713,8 +1747,29 @@ static void vgpu_handle_vk_session(int cfd, const struct vgpu_vk_hdr *first_hdr)
         }
 
         int s_rc = 0;
+        int session_fatal = 0;
+        if (g_require_auth && !sess->authenticated && hdr.opcode != VGPU_VK_OP_HELLO) {
+            (void)vgpu_vk_send(cfd, hdr.opcode, VGPU_VK_ERROR_INITIALIZATION_FAILED, NULL, 0);
+            break;
+        }
         switch (hdr.opcode) {
         case VGPU_VK_OP_HELLO: {
+            if (g_require_auth) {
+                if (hdr.payload_len < sizeof(struct vgpu_vk_hello_auth_req)) {
+                    (void)vgpu_vk_send(cfd, hdr.opcode, VGPU_VK_ERROR_INITIALIZATION_FAILED, NULL, 0);
+                    session_fatal = 1;
+                    break;
+                }
+                struct vgpu_vk_hello_auth_req aq;
+                memcpy(&aq, pbuf, sizeof(aq));
+                if ((aq.client_flags & VGPU_HELLO_FLAG_HAS_TOKEN) == 0 ||
+                    !ct_memeq32(aq.auth_token, g_auth_token)) {
+                    (void)vgpu_vk_send(cfd, hdr.opcode, VGPU_VK_ERROR_INITIALIZATION_FAILED, NULL, 0);
+                    session_fatal = 1;
+                    break;
+                }
+                sess->authenticated = 1;
+            }
             struct vgpu_vk_hello_resp r;
             memset(&r, 0, sizeof(r));
             r.proto_ver = VGPU_VK_PROTO_VER;
@@ -2089,6 +2144,23 @@ static void vgpu_handle_vk_session(int cfd, const struct vgpu_vk_hdr *first_hdr)
             VkResult vr = VGPU_VK_ERROR_OUT_OF_DEVICE_MEMORY;
             int is_dmabuf = 0;
             uint32_t prop_flags = g_memprops.memoryTypes[q.memory_type_index].propertyFlags;
+            uint64_t charge = q.allocation_size;
+            if (prop_flags & 0x2U /* VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT */) {
+                if (q.allocation_size > (uint64_t)SIZE_MAX - host_ps) {
+                    s_rc = vgpu_vk_send(cfd, hdr.opcode, VGPU_VK_ERROR_OUT_OF_DEVICE_MEMORY, NULL, 0);
+                    break;
+                }
+                charge = (uint64_t)(((size_t)q.allocation_size + host_ps - 1) & ~(host_ps - 1));
+            }
+            if (g_max_vram_bytes > 0 &&
+                (charge > g_max_vram_bytes || sess->allocated_bytes > g_max_vram_bytes - charge)) {
+                fprintf(stderr, "[vgpud] session VRAM quota exceeded (used=%llu req=%llu limit=%llu)\n",
+                        (unsigned long long)sess->allocated_bytes,
+                        (unsigned long long)charge,
+                        (unsigned long long)g_max_vram_bytes);
+                s_rc = vgpu_vk_send(cfd, hdr.opcode, VGPU_VK_ERROR_OUT_OF_DEVICE_MEMORY, NULL, 0);
+                break;
+            }
 
             if (prop_flags & 0x2U /* VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT */) {
                 mapped_sz = ((size_t)q.allocation_size + host_ps - 1) & ~(host_ps - 1);
@@ -2199,6 +2271,7 @@ static void vgpu_handle_vk_session(int cfd, const struct vgpu_vk_hdr *first_hdr)
             ms->dev_id = d->id;
             ms->mem = hmem;
             ms->alloc_sz = q.allocation_size;
+            ms->charged_bytes = charge;
             ms->mapped_sz = mapped_sz;
             ms->shm_fd = shm_fd;
             ms->host_shm_ptr = host_shm_ptr;
@@ -2206,6 +2279,7 @@ static void vgpu_handle_vk_session(int cfd, const struct vgpu_vk_hdr *first_hdr)
             ms->mem_flags = mflags;
             ms->mem_type_idx = q.memory_type_index;
             ms->is_dmabuf = is_dmabuf;
+            sess->allocated_bytes += charge;
 
             struct vgpu_vk_alloc_mem_resp r = {
                 .mem_id = ms->id, .mapped_size = mapped_sz,
@@ -2290,6 +2364,9 @@ static void vgpu_handle_vk_session(int cfd, const struct vgpu_vk_hdr *first_hdr)
                     if (vr == VGPU_VK_SUCCESS) {
                         sess_reclaim_pending_cbs(d, 0, 1);
                         sess_sync_all_mems(sess, d, 0, 0);
+                    } else if (vr == VGPU_VK_ERROR_DEVICE_LOST) {
+                        fprintf(stderr, "[vgpud] VK_ERROR_DEVICE_LOST in DeviceWaitIdle — tearing down session\n");
+                        session_fatal = 1;
                     }
                 }
             }
@@ -2307,6 +2384,9 @@ static void vgpu_handle_vk_session(int cfd, const struct vgpu_vk_hdr *first_hdr)
                     if (vr == VGPU_VK_SUCCESS) {
                         sess_reclaim_pending_cbs(d, 0, 1);
                         sess_sync_all_mems(sess, d, 0, 0);
+                    } else if (vr == VGPU_VK_ERROR_DEVICE_LOST) {
+                        fprintf(stderr, "[vgpud] VK_ERROR_DEVICE_LOST in QueueWaitIdle — tearing down session\n");
+                        session_fatal = 1;
                     }
                 }
             }
@@ -2844,7 +2924,11 @@ static void vgpu_handle_vk_session(int cfd, const struct vgpu_vk_hdr *first_hdr)
             if (hdr.opcode == VGPU_VK_OP_RESET_FENCES) {
                 vr = vk.ResetFences(d->dev, q.fence_count, hfences);
             } else {
-                vr = vk.WaitForFences(d->dev, q.fence_count, hfences, q.wait_all ? 1U : 0U, q.timeout_ns);
+                uint64_t eff_timeout = q.timeout_ns;
+                if (g_max_fence_ns > 0 && eff_timeout > g_max_fence_ns) {
+                    eff_timeout = g_max_fence_ns;
+                }
+                vr = vk.WaitForFences(d->dev, q.fence_count, hfences, q.wait_all ? 1U : 0U, eff_timeout);
                 if (vr == VGPU_VK_SUCCESS) {
                     for (uint32_t i = 0; i < q.fence_count; i++) {
                         if (q.wait_all || vk.GetFenceStatus(d->dev, hfences[i]) == VGPU_VK_SUCCESS) {
@@ -2852,6 +2936,9 @@ static void vgpu_handle_vk_session(int cfd, const struct vgpu_vk_hdr *first_hdr)
                         }
                     }
                     sess_sync_all_mems(sess, d, 0, 0);
+                } else if (vr == VGPU_VK_ERROR_DEVICE_LOST) {
+                    fprintf(stderr, "[vgpud] VK_ERROR_DEVICE_LOST in WaitForFences — tearing down session\n");
+                    session_fatal = 1;
                 }
             }
             s_rc = vgpu_vk_send(cfd, hdr.opcode, vr, NULL, 0);
@@ -2874,6 +2961,9 @@ static void vgpu_handle_vk_session(int cfd, const struct vgpu_vk_hdr *first_hdr)
             if (vr == VGPU_VK_SUCCESS) {
                 sess_reclaim_pending_cbs(d, fo->id, 0);
                 sess_sync_all_mems(sess, d, 0, 0);
+            } else if (vr == VGPU_VK_ERROR_DEVICE_LOST) {
+                fprintf(stderr, "[vgpud] VK_ERROR_DEVICE_LOST in GetFenceStatus — tearing down session\n");
+                session_fatal = 1;
             }
             s_rc = vgpu_vk_send(cfd, hdr.opcode, vr, NULL, 0);
             break;
@@ -3097,6 +3187,10 @@ static void vgpu_handle_vk_session(int cfd, const struct vgpu_vk_hdr *first_hdr)
             vr = vk.QueueSubmit(d->queue, 1, &si, hfence);
             if (vr != 0) {
                 vk.FreeCommandBuffers(d->dev, d->replay_pool, 1, &hcb);
+                if (vr == VGPU_VK_ERROR_DEVICE_LOST) {
+                    fprintf(stderr, "[vgpud] VK_ERROR_DEVICE_LOST in QueueSubmit — tearing down session\n");
+                    session_fatal = 1;
+                }
                 s_rc = vgpu_vk_send(cfd, hdr.opcode, vr, NULL, 0);
                 break;
             }
@@ -3111,7 +3205,7 @@ static void vgpu_handle_vk_session(int cfd, const struct vgpu_vk_hdr *first_hdr)
             break;
         }
 
-        if (s_rc != 0) break;
+        if (s_rc != 0 || session_fatal) break;
         if (read_exact(cfd, &hdr, sizeof(hdr)) != 0) break;
     }
 
@@ -3251,7 +3345,7 @@ static void handle_client(int cfd) {
         vgpu_handle_vk_session(cfd, &vkh);
         return;
     }
-    if (req.magic != VGPU_MAGIC) {
+    if (req.magic != VGPU_MAGIC || g_require_auth) {
         if (rx_fd >= 0) close(rx_fd);
         return;
     }
@@ -3272,18 +3366,76 @@ static void on_sig(int s) { (void)s; g_stop = 1; }
 
 int main(int argc, char **argv) {
     const char *sock_path = NULL;
+    const char *token_file = NULL;
     int self_test = 0;
+    int cleanup_dir = 0;
+    pid_t watch_pid = 0;
+    long long vram_mb_arg = -1;
+    long long fence_ms_arg = -1;
+
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
-            printf("Usage: vgpud [--socket PATH] [--self-test] [--help]\n"
+            printf("Usage: vgpud [--socket PATH] [--max-vram-mb MB] [--max-fence-ms MS] [--token-file PATH] [--watch-pid PID] [--self-test]\n"
                    "Host Vulkan Compute Bridge for vroot containers (Adreno/Mali).\n"
-                   "  --socket PATH   Unix socket path (default: $TMPDIR/vroot-vgpu.sock or /tmp/vroot-vgpu.sock)\n"
-                   "  --self-test     Run standalone Vulkan SAXPY_1M & SGEMM_512 verification and exit\n"
-                   "  -h, --help      Show this help message and exit\n");
+                   "  --socket PATH      Unix socket path (default: $TMPDIR/vroot-vgpu.sock or /tmp/vroot-vgpu.sock)\n"
+                   "  --max-vram-mb MB   Per-session GPU memory quota in MiB (default: min(2048, 25%% host RAM); 0=unlimited; env VGPU_MAX_VRAM_MB)\n"
+                   "  --max-fence-ms MS  Max vkWaitForFences timeout cap in ms (default: 10000; 0=unlimited; env VGPU_MAX_FENCE_MS)\n"
+                   "  --token-file PATH  Require 32-byte random session auth token from PATH on HELLO handshake\n"
+                   "  --watch-pid PID    Exit automatically and clean up socket when PID terminates\n"
+                   "  --cleanup-dir      Also remove token file and parent dir on exit (used with per-container sockets)\n"
+                   "  --self-test        Run standalone Vulkan SAXPY_1M & SGEMM_512 verification and exit\n"
+                   "  -h, --help         Show this help message and exit\n");
             return 0;
         }
         if (strcmp(argv[i], "--socket") == 0 && i + 1 < argc) sock_path = argv[++i];
+        else if (strcmp(argv[i], "--max-vram-mb") == 0 && i + 1 < argc) vram_mb_arg = strtoll(argv[++i], NULL, 10);
+        else if (strcmp(argv[i], "--max-fence-ms") == 0 && i + 1 < argc) fence_ms_arg = strtoll(argv[++i], NULL, 10);
+        else if (strcmp(argv[i], "--token-file") == 0 && i + 1 < argc) token_file = argv[++i];
+        else if (strcmp(argv[i], "--watch-pid") == 0 && i + 1 < argc) watch_pid = (pid_t)strtol(argv[++i], NULL, 10);
+        else if (strcmp(argv[i], "--cleanup-dir") == 0) cleanup_dir = 1;
         else if (strcmp(argv[i], "--self-test") == 0) self_test = 1;
+    }
+
+    if (vram_mb_arg < 0) {
+        const char *ev = getenv("VGPU_MAX_VRAM_MB");
+        if (ev && ev[0]) vram_mb_arg = strtoll(ev, NULL, 10);
+    }
+    if (vram_mb_arg >= 0) {
+        g_max_vram_bytes = (uint64_t)vram_mb_arg * 1024ULL * 1024ULL;
+    } else {
+        g_max_vram_bytes = default_vram_quota_bytes();
+    }
+
+    if (fence_ms_arg < 0) {
+        const char *ev = getenv("VGPU_MAX_FENCE_MS");
+        if (ev && ev[0]) fence_ms_arg = strtoll(ev, NULL, 10);
+    }
+    if (fence_ms_arg >= 0) {
+        g_max_fence_ns = (uint64_t)fence_ms_arg * 1000000ULL;
+    } else {
+        g_max_fence_ns = 10000ULL * 1000000ULL;
+    }
+
+    if (token_file) {
+        int tfd = open(token_file, O_RDONLY | O_CLOEXEC);
+        if (tfd < 0) {
+            perror("vgpud --token-file");
+            return 1;
+        }
+        size_t got = 0;
+        while (got < VGPU_AUTH_TOKEN_LEN) {
+            ssize_t r = read(tfd, g_auth_token + got, VGPU_AUTH_TOKEN_LEN - got);
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) break;
+            got += (size_t)r;
+        }
+        close(tfd);
+        if (got != VGPU_AUTH_TOKEN_LEN) {
+            fprintf(stderr, "vgpud: token file %s must contain exactly %u bytes\n",
+                    token_file, VGPU_AUTH_TOKEN_LEN);
+            return 1;
+        }
+        g_require_auth = 1;
     }
     if (init_vulkan_adreno() != 0) {
         fprintf(stderr, "vgpud: failed to initialize Vulkan 1.1+ compute device!\n");
@@ -3390,18 +3542,38 @@ int main(int argc, char **argv) {
     memset(&su, 0, sizeof(su));
     su.sun_family = AF_UNIX;
     snprintf(su.sun_path, sizeof(su.sun_path), "%s", sock_path);
-    if (bind(sfd, (struct sockaddr *)&su, sizeof(su)) != 0 || listen(sfd, 16) != 0) {
+    mode_t old_um = umask(0077);
+    int brc = bind(sfd, (struct sockaddr *)&su, sizeof(su));
+    umask(old_um);
+    if (brc != 0 || listen(sfd, 16) != 0) {
         perror("vgpud bind/listen");
         return 1;
     }
+    (void)chmod(sock_path, 0600);
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = on_sig;
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);
-    fprintf(stderr, "[vgpud] Listening on %s\n", sock_path);
+    fprintf(stderr, "[vgpud] Listening on %s (max_vram=%llu MiB, max_fence=%llu ms, auth=%s)\n",
+            sock_path,
+            (unsigned long long)(g_max_vram_bytes / (1024ULL * 1024ULL)),
+            (unsigned long long)(g_max_fence_ns / 1000000ULL),
+            g_require_auth ? "token" : "none");
     while (!g_stop) {
+        if (watch_pid > 0) {
+            struct pollfd pfd = { .fd = sfd, .events = POLLIN, .revents = 0 };
+            int pr = poll(&pfd, 1, 500);
+            if (pr == 0) {
+                if (kill(watch_pid, 0) != 0 && errno == ESRCH) break;
+                continue;
+            }
+            if (pr < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+        }
         int cfd = accept(sfd, NULL, NULL);
         if (cfd < 0) {
             if (errno == EINTR) continue;
@@ -3419,5 +3591,15 @@ int main(int argc, char **argv) {
     }
     close(sfd);
     unlink(sock_path);
+    if (cleanup_dir) {
+        if (token_file) unlink(token_file);
+        char dir_buf[256];
+        snprintf(dir_buf, sizeof(dir_buf), "%s", sock_path);
+        char *sl = strrchr(dir_buf, '/');
+        if (sl && sl != dir_buf) {
+            *sl = '\0';
+            (void)rmdir(dir_buf);
+        }
+    }
     return 0;
 }
