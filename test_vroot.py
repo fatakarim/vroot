@@ -20,6 +20,7 @@ import os
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -1727,6 +1728,79 @@ void _start(void) {
                               "--bind", f"{rw_mnt}:/mnt", str(NGINX_RF), "/mnt/pids_probe"])
                 assert pr.returncode == 0, f"--pids-limit {sfx} failed: {pr.stdout} {pr.stderr}"
             print("  PASS: --read-only rootfs (-EROFS, 0 upper writes) & --pids-limit 4 (anti-drift SIGKILL recovery) in Fast + --sandbox!")
+
+            # Regression test: AUDIT_ARCH_AARCH64 seccomp guard (blocks 32-bit ARM compat ABI bypass)
+            arm32_bin = rw_mnt / "arm32_exit42"
+            arm32_code = struct.pack("<III", 0xe3a0002a, 0xe3a07001, 0xef000000)
+            arm32_vaddr = 0x10000
+            arm32_off = 52 + 32
+            arm32_ehdr = struct.pack(
+                "<16sHHIIIIIHHHHHH",
+                b"\x7fELF\x01\x01\x01\x00" + b"\x00" * 8,
+                2, 40, 1, arm32_vaddr + arm32_off, 52, 0, 0x05000000, 52, 32, 1, 0, 0, 0,
+            )
+            arm32_phdr = struct.pack(
+                "<IIIIIIII",
+                1, 0, arm32_vaddr, arm32_vaddr,
+                arm32_off + len(arm32_code), arm32_off + len(arm32_code), 5, 0x1000,
+            )
+            arm32_bin.write_bytes(arm32_ehdr + arm32_phdr + arm32_code)
+            arm32_bin.chmod(0o755)
+            # Verify both sandbox.c and vkernel.c enforce AUDIT_ARCH_AARCH64 as first BPF check
+            for sf in ("src/sandbox.c", "src/vkernel.c"):
+                stxt = (BASE_DIR / sf).read_text()
+                assert "offsetof(struct seccomp_data, arch)" in stxt and "AUDIT_ARCH_AARCH64" in stxt, f"Missing arch guard in {sf}"
+            compat_supported = False
+            try:
+                hr = subprocess.run([str(arm32_bin)], capture_output=True, timeout=5)
+                compat_supported = (hr.returncode == 42)
+            except OSError:
+                compat_supported = False
+            if compat_supported:
+                # 1) vroot --sandbox must never execute the ARM32 compat binary
+                sr_arm32 = subprocess.run(
+                    [str(VROOT_BIN), "--sandbox", "--pid1", "--upper", str(up_sbx),
+                     "--bind", f"{rw_mnt}:/mnt", str(NGINX_RF), "/mnt/arm32_exit42"],
+                    capture_output=True, text=True, timeout=10,
+                )
+                assert sr_arm32.returncode != 42 and sr_arm32.returncode != 0, sr_arm32.stdout + sr_arm32.stderr
+                # 2) Direct kernel verification of AUDIT_ARCH_AARCH64 BPF guard killing ARM32 compat syscall
+                arch_c = tmp / "arch_guard_probe.c"
+                arch_c.write_text(r'''
+#include <stddef.h>
+#include <unistd.h>
+#include <sys/prctl.h>
+#include <linux/audit.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#ifndef AUDIT_ARCH_AARCH64
+#define AUDIT_ARCH_AARCH64 0xc00000b7U
+#endif
+#ifndef SECCOMP_RET_KILL_PROCESS
+#define SECCOMP_RET_KILL_PROCESS 0x80000000U
+#endif
+int main(int argc, char **argv) {
+    if (argc < 2) return 2;
+    struct sock_filter f[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_AARCH64, 1, 0),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog prog = { (unsigned short)(sizeof(f) / sizeof(f[0])), f };
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) return 3;
+    if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) != 0) return 4;
+    execv(argv[1], &argv[1]);
+    return 5;
+}
+''')
+                arch_bin = tmp / "arch_guard_probe"
+                run_cmd(["clang", "-O2", str(arch_c), "-o", str(arch_bin)])
+                ar = subprocess.run([str(arch_bin), str(arm32_bin)], capture_output=True, timeout=5)
+                assert ar.returncode == -31, f"Expected SIGSYS (-31) on ARM32 compat syscall, got {ar.returncode}"
+                print("  PASS: AUDIT_ARCH_AARCH64 seccomp guard blocked 32-bit ARM compat binary (killed with SIGSYS)!")
+            else:
+                print("  SKIP: Host kernel has no 32-bit ARM compat (CONFIG_COMPAT=n); static AUDIT_ARCH_AARCH64 check passed.")
         finally:
             hsrv.close()
             abs_srv.close()
