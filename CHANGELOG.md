@@ -2,21 +2,24 @@
 
 All notable changes to `vroot` / `vrun` are documented in this file.
 
-## [Unreleased] (4.0.1 Hardening & Polish)
+## [4.0.1] - 2026-12-09 (Hardening, Mali-G57 Verification & Supply-Chain Polish)
 ### Security
-- **`AUDIT_ARCH_AARCH64` Seccomp ABI Guard (`src/sandbox.c`, `src/vkernel.c`)**: Added `seccomp_data.arch == AUDIT_ARCH_AARCH64` as the very first BPF check in both `--sandbox` (`SECCOMP_RET_KILL_PROCESS`) and Fast Mode (`SECCOMP_RET_KILL`) filters, preventing 32-bit ARM compat syscalls (`CONFIG_COMPAT=y`) from bypassing ARM64 syscall tables.
+- **`AUDIT_ARCH_AARCH64` Seccomp ABI Guard (`src/sandbox.c`, `src/vkernel.c`)**: Added `seccomp_data.arch == AUDIT_ARCH_AARCH64` as the very first BPF check in both `--sandbox` and Fast Mode filters (`SECCOMP_RET_KILL_PROCESS`, falling back to `SECCOMP_RET_KILL` only on kernels `< 4.14`), preventing 32-bit ARM compat syscalls (`CONFIG_COMPAT=y`) from bypassing ARM64 syscall tables.
 - **`vgpud` Resource Limits & Per-Container Isolation (`src/vgpud.c`, `src/libvulkan_vroot.c`, `src/vgpu_proto.h`, `vrun.py`)**:
   - Enforced per-session GPU memory quotas (`--max-vram-mb` / `VGPU_MAX_VRAM_MB`, default `min(2048 MiB, 25% host RAM)` to avoid triggering Android LMK on shared-RAM devices).
   - Capped `vkWaitForFences` waits (`--max-fence-ms` / `VGPU_MAX_FENCE_MS`, default `10000 ms`; raise for long LLM prefills) and added immediate session teardown on `VK_ERROR_DEVICE_LOST`.
-  - Switched `vrun --gpu` to a dedicated per-container `vgpud` socket (`0600`, auto-cleaned via `--watch-pid`) plus a 32-byte random token file (`/run/vgpu.token`, constant-time verified during `HELLO`, never passed via environment variables). *Compatibility note: `HELLO` now carries a 32-byte token when `--token-file` is enabled; older `v4.0.0` `libvulkan_vroot.so` builds require updating alongside `vgpud` when token auth is active (standalone `vgpud` without `--token-file` remains backward-compatible).*
-- **SLSA Provenance & Private Vulnerability Reporting (`.github/workflows/release.yml`, `SECURITY.md`)**: Added `actions/attest-build-provenance@v2` for release artifacts, linked GitHub Private Vulnerability Reporting, and documented the unauthenticated `.vckpt` restore threat model.
+  - Switched `vrun --gpu` to a dedicated per-container `vgpud` socket (`0600`, auto-cleaned via `--watch-pid`) plus a 32-byte random token file (`/run/vgpu.token`, constant-time verified during `HELLO`, never passed via environment variables), verified with cross-container isolation tests under a shared Termux UID. *Compatibility note: `HELLO` now carries a 32-byte token when `--token-file` is enabled; older `v4.0.0` `libvulkan_vroot.so` builds require updating alongside `vgpud` when token auth is active (standalone `vgpud` without `--token-file` remains backward-compatible).*
+- **SLSA Provenance & Private Vulnerability Reporting (`.github/workflows/release.yml`, `SECURITY.md`)**: Added SHA-pinned `actions/attest-build-provenance` (`v2`) for release artifacts (verifiable via `gh attestation verify`), added a CI tag-vs-`VROOT_VERSION` hard gate, linked GitHub Private Vulnerability Reporting, and documented the unauthenticated `.vckpt` restore threat model.
 
-### Added
+### Added & Fixed
 - **Pinned OCI Digest Pulls (`vrun.py`)**: `vrun pull` now accepts `image@sha256:<digest>` (and `registry/repo:tag@sha256:<digest>`) and verifies downloaded manifest and index-child SHA-256 digests.
-- **Android Platform Diagnostics in `vrun doctor` (`vrun.py`)**: Surfaces Android 12+ Phantom Process Killer guidance and live `PROT_EXEC` / `targetSdk` status directly in `vrun doctor`.
+- **Android Platform & Restore Diagnostics (`vrun.py`)**: `vrun doctor` surfaces non-alarming `[INFO]` Android 12+ Phantom Process Killer guidance, live `PROT_EXEC` / `targetSdk` status, and explicit `NONE — Fast Mode only` isolation status on `< 5.9` kernels; `vrun restore` prints `attempts=N` to distinguish settle waits from ASLR retries (`rc=75`).
+- **`getdents64` Bind-Mount Visibility (`src/vkernel.c`, `src/overlayfs.c`)**: Synthesized direct child `--bind` / `-v` mounts (including single-file binds such as `/run/vgpu.sock` and `/run/vgpu.token`) into parent directory `getdents64` listings.
+- **Mali & `< 5.9` Kernel Test Matrix (`test_vroot.py`)**: Enabled `vgpud` + `libvulkan_vroot.so` + hardening tests on Mali devices (`/dev/mali0` / `/system/lib64/libvulkan.so`) and auto-gated `--sandbox` checks via `vroot --probe-kernel` (asserting clean `rc=125` fail-fast on `< 5.9` kernels).
 
-### Documentation
-- Added a concise **"Who Is `vroot` For?"** section to `README.md`, explicitly documented single-process vs multi-process Mini-CRIU v5 limits (`postgres`/`nginx` workers), and tightened framing (*"Reduced-Surface `--sandbox --gpu`"*).
+### Verified
+- **Physical Hardware #4 (`Xiaomi 2201116TG`, MediaTek Helio G96 + Mali-G57 MC2 Valhall, Android 13, Linux `4.19.191`)**: Verified clean build, 110k fuzzers, 8-thread + SIGALRM torture, `vbench`, OverlayFS, `vmeta v2`, `--read-only`, Mini-CRIU v5 delta (`2.9 KB` vs `5.58 MB`) + restore, `--sandbox` fail-fast (`rc=125`), and **`vgpud` + zero-libc `libvulkan_vroot.so` (token auth) on Mali-G57 MC2 Vulkan 1.1.177 (`SGEMM_512: 2.11 GFLOP/s`, `MALI_ICD_SAXPY_OK`)**.
+- **Documentation**: Added **"Who Is `vroot` For?"** to `README.md`, explicitly documented single-process vs multi-process Mini-CRIU v5 limits (`postgres`/`nginx` workers) and `< 5.9` Fast-Mode-only isolation, and tightened framing (*"Reduced-Surface `--sandbox --gpu`"*).
 
 ## [4.0.0] - 2026-12-08 (Zero-Libc Compute-Only Vulkan ICD, True Zero-Copy `DMA-BUF`, Reduced-Surface `--sandbox --gpu` & `llama.cpp` `ggml-vulkan` via `llvmpipe`)
 ### Added
