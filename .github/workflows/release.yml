@@ -82,6 +82,19 @@ jobs:
           '
           ./vroot --version
           ./vroot --probe-kernel
+          # Hard-gate: ensure VROOT_VERSION in vroot & vrun.py matches release tag base semver (e.g. v4.0.1-rc1 -> 4.0.1)
+          REL_TAG="${{ inputs.tag || github.ref_name }}"
+          if [[ "${REL_TAG}" == v* ]]; then
+            EXP_VER="${REL_TAG#v}"
+            EXP_VER="${EXP_VER%%-*}"
+            GOT_VROOT="$(./vroot --version)"
+            GOT_VRUN="$(python3 vrun.py --version)"
+            echo "Checking release tag ${REL_TAG} -> expected version ${EXP_VER}"
+            echo "  vroot --version: ${GOT_VROOT}"
+            echo "  vrun  --version: ${GOT_VRUN}"
+            echo "${GOT_VROOT}" | grep -q "vroot ${EXP_VER} " || { echo "ERROR: vroot --version mismatch (expected ${EXP_VER})!" >&2; exit 1; }
+            echo "${GOT_VRUN}" | grep -q "vrun ${EXP_VER}" || { echo "ERROR: vrun --version mismatch (expected ${EXP_VER})!" >&2; exit 1; }
+          fi
 
       - name: Package linux-aarch64 tarball & live smoke test
         env:

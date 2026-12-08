@@ -2006,8 +2006,8 @@ def cmd_doctor():
                 sbx_detail = (
                     f"USER_NOTIF+ADDFD(send={kp.get('addfd_send',0)})+pidfd_getfd ready"
                     if sbx_ok else
-                    f"unsupported on this kernel (need Linux >=5.9: unotif={kp.get('user_notif',0)} "
-                    f"pidfd_getfd={kp.get('pidfd_getfd',0)} addfd={kp.get('addfd',0)}; non-sandbox mode still works)"
+                    f"NONE — Fast Mode only (no sandbox isolation on kernel <5.9: unotif={kp.get('user_notif',0)} "
+                    f"pidfd_getfd={kp.get('pidfd_getfd',0)} addfd={kp.get('addfd',0)})"
                 )
                 chk("ok" if sbx_ok else "warn", "Kernel --sandbox", sbx_detail)
         except Exception as e:
@@ -2916,7 +2916,9 @@ def cmd_restore(args):
         log_path = cdir / "container.log"
         proc = None
         rc = None
+        attempts = 0
         for _retry in range(8):
+            attempts += 1
             log_f = open(log_path, "wb")
             proc = subprocess.Popen(
                 vroot_cmd, env=env, stdin=subprocess.DEVNULL,
@@ -2983,7 +2985,7 @@ def cmd_restore(args):
         if temp_ckpt:
             shutil.rmtree(ckdir, ignore_errors=True)
         dt_ms = (time.monotonic() - t0) * 1000
-        print(f"[vrun restore] Resurrected '{ckpt_id}' -> '{cname}' (pid={proc.pid}, ip={vnet_ip}) in {dt_ms:.1f} ms!")
+        print(f"[vrun restore] Resurrected '{ckpt_id}' -> '{cname}' (pid={proc.pid}, ip={vnet_ip}, attempts={attempts}) in {dt_ms:.1f} ms!")
         return
 
     print(f"[vrun restore] Resurrecting '{ckpt_id}' -> '{cname}' (foreground)...")
