@@ -375,8 +375,32 @@ void ovl_dir_close_slot(int fd) {
     k_async_sig_shield_exit(sm);
 }
 
-void ovl_dir_track(int fd, const char *guest) {
-    int opaque = ovl_is_opaque_dir(guest);
+int ovl_has_child_bind(const char *guest_dir) {
+    if (!g_vstate || g_vstate->bind_count <= 0 || !guest_dir || guest_dir[0] != '/') return 0;
+    size_t dlen = k_strlen(guest_dir);
+    while (dlen > 1 && guest_dir[dlen - 1] == '/') dlen--;
+    for (int i = 0; i < g_vstate->bind_count; i++) {
+        const char *gp = g_vstate->binds[i].guest_prefix;
+        if (!gp || gp[0] != '/') continue;
+        const char *child = NULL;
+        if (dlen == 1) {
+            child = gp + 1;
+        } else if (k_strncmp(gp, guest_dir, dlen) == 0 && gp[dlen] == '/') {
+            child = gp + dlen + 1;
+        }
+        if (child && child[0] != '\0') {
+            int has_slash = 0;
+            for (const char *p = child; *p; p++) {
+                if (*p == '/') { has_slash = 1; break; }
+            }
+            if (!has_slash) return 1;
+        }
+    }
+    return 0;
+}
+
+void ovl_dir_track(int fd, const char *guest, int open_lower) {
+    int opaque = open_lower ? ovl_is_opaque_dir(guest) : 0;
     uint64_t sm = k_async_sig_shield_enter();
     k_lock(&g_ovl_lock);
     ovl_dir_close_slot_locked(fd);
@@ -387,6 +411,8 @@ void ovl_dir_track(int fd, const char *guest) {
             g_ovl_dirs[i].lower_fd = -1;
             g_ovl_dirs[i].phase = 0;
             g_ovl_dirs[i].is_opaque = opaque;
+            g_ovl_dirs[i].open_lower = open_lower;
+            g_ovl_dirs[i].bind_idx = 0;
             k_strlcpy(g_ovl_dirs[i].guest_path, guest, sizeof(g_ovl_dirs[i].guest_path));
             g_ovl_dirs[i].seen_count = 0;
             g_ovl_dir_active++;

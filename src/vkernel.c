@@ -227,7 +227,7 @@ static __attribute__((noinline)) long vk_handle_getdents64(long a0, long a1, lon
         k_unlock(&g_ovl_lock);
         return svc3(__NR_getdents64, a0, a1, a2);
     }
-    if (slot->phase >= 2 || a2 <= 0) {
+    if (slot->phase >= 3 || a2 <= 0) {
         k_unlock(&g_ovl_lock);
         return 0;
     }
@@ -235,21 +235,21 @@ static __attribute__((noinline)) long vk_handle_getdents64(long a0, long a1, lon
     size_t chunk = ((size_t)a2 < sizeof(tmp)) ? (size_t)a2 : sizeof(tmp);
     size_t out_pos = 0;
     long err = 0;
-    while (out_pos == 0 && slot->phase < 2) {
+    while (out_pos == 0 && slot->phase < 3) {
         if (slot->phase == 0) {
             long n = svc3(__NR_getdents64, slot->fd, (long)tmp, (long)chunk);
             if (n < 0) { err = n; break; }
             if (n == 0) {
-                if (slot->is_opaque) {
+                if (!slot->open_lower || slot->is_opaque) {
                     slot->phase = 2;
-                    break;
+                    continue;
                 }
                 char lo[MAX_PATH];
                 ovl_join(g_rootfs, g_rootfs_len, slot->guest_path, lo, sizeof(lo));
                 slot->lower_fd = (int)svc4(__NR_openat, AT_FDCWD, (long)lo, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
                 if (slot->lower_fd < 0) {
                     slot->phase = 2;
-                    break;
+                    continue;
                 }
                 slot->phase = 1;
                 continue;
@@ -272,7 +272,7 @@ static __attribute__((noinline)) long vk_handle_getdents64(long a0, long a1, lon
                 }
                 pos += d->d_reclen;
             }
-        } else {
+        } else if (slot->phase == 1) {
             long n = svc3(__NR_getdents64, slot->lower_fd, (long)tmp, (long)chunk);
             if (n <= 0) {
                 if (slot->lower_fd >= 0) {
@@ -280,8 +280,8 @@ static __attribute__((noinline)) long vk_handle_getdents64(long a0, long a1, lon
                     slot->lower_fd = -1;
                 }
                 slot->phase = 2;
-                if (n < 0) err = n;
-                break;
+                if (n < 0) { err = n; break; }
+                continue;
             }
             long pos = 0;
             while (pos < n) {
@@ -295,6 +295,61 @@ static __attribute__((noinline)) long vk_handle_getdents64(long a0, long a1, lon
                 }
                 pos += d->d_reclen;
             }
+        } else {
+            // Phase 2: synthesize direct child --bind mounts (e.g. /run/vgpu.sock, /run/vgpu.token)
+            if (!g_vstate || g_vstate->bind_count <= 0) {
+                slot->phase = 3;
+                break;
+            }
+            size_t dlen = k_strlen(slot->guest_path);
+            while (dlen > 1 && slot->guest_path[dlen - 1] == '/') dlen--;
+            while (slot->bind_idx < g_vstate->bind_count) {
+                int bi = slot->bind_idx;
+                const char *gp = g_vstate->binds[bi].guest_prefix;
+                const char *child = NULL;
+                if (gp && gp[0] == '/') {
+                    if (dlen == 1) {
+                        child = gp + 1;
+                    } else if (k_strncmp(gp, slot->guest_path, dlen) == 0 && gp[dlen] == '/') {
+                        child = gp + dlen + 1;
+                    }
+                }
+                int valid_child = 0;
+                if (child && child[0] != '\0') {
+                    valid_child = 1;
+                    for (const char *p = child; *p; p++) {
+                        if (*p == '/') { valid_child = 0; break; }
+                    }
+                }
+                if (valid_child && !ovl_seen_has(slot, child)) {
+                    size_t nlen = k_strlen(child);
+                    size_t reclen = (offsetof(struct v_dirent64, d_name) + nlen + 1 + 7) & ~(size_t)7;
+                    if (out_pos + reclen > (size_t)a2) {
+                        if (out_pos == 0) err = -EINVAL;
+                        break;
+                    }
+                    uint8_t dtype = 0; // DT_UNKNOWN
+                    struct stat bst;
+                    if (svc4(__NR_newfstatat, AT_FDCWD, (long)g_vstate->binds[bi].host_prefix,
+                             (long)&bst, AT_SYMLINK_NOFOLLOW) == 0) {
+                        dtype = (uint8_t)((bst.st_mode & 0170000U) >> 12);
+                    }
+                    struct v_dirent64 *de = (struct v_dirent64 *)((uint8_t *)a1 + out_pos);
+                    k_memset(de, 0, reclen);
+                    de->d_ino = 0x56420000ULL + (uint64_t)bi;
+                    de->d_off = 0x70000000LL + (int64_t)bi + 1;
+                    de->d_reclen = (uint16_t)reclen;
+                    de->d_type = dtype;
+                    k_memcpy(de->d_name, child, nlen + 1);
+                    ovl_seen_add(slot, child);
+                    out_pos += reclen;
+                }
+                slot->bind_idx++;
+            }
+            if (slot->bind_idx >= g_vstate->bind_count) {
+                slot->phase = 3;
+            }
+            break;
         }
     }
     k_unlock(&g_ovl_lock);
@@ -745,16 +800,26 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
             } else {
                 ret = svc4(__NR_openat, AT_FDCWD, (long)p1, a2, a3);
             }
-            if (ret >= 0 && !want_write && k_strcmp(p1, up) == 0) {
-                struct stat ost, ust;
-                if (svc2(__NR_fstat, ret, (long)&ost) == 0 && S_ISDIR(ost.st_mode) &&
-                    ovl_lstat_exists(up, &ust) && S_ISDIR(ust.st_mode)) {
-                    if (is_fast_path) {
-                        svc1(__NR_close, ret);
-                        if (need_fallback) *need_fallback = 1;
-                        return 0;
+            if (ret >= 0 && !want_write) {
+                int in_upper = (k_strcmp(p1, up) == 0);
+                int has_bind = ovl_has_child_bind(gpath);
+                if (in_upper || has_bind) {
+                    struct stat ost;
+                    if (svc2(__NR_fstat, ret, (long)&ost) == 0 && S_ISDIR(ost.st_mode)) {
+                        int open_lower = 0;
+                        if (in_upper) {
+                            struct stat ust;
+                            if (ovl_lstat_exists(up, &ust) && S_ISDIR(ust.st_mode)) open_lower = 1;
+                        }
+                        if (open_lower || has_bind) {
+                            if (is_fast_path) {
+                                svc1(__NR_close, ret);
+                                if (need_fallback) *need_fallback = 1;
+                                return 0;
+                            }
+                            ovl_dir_track((int)ret, gpath, open_lower);
+                        }
                     }
-                    ovl_dir_track((int)ret, gpath);
                 }
             }
             break;
@@ -763,6 +828,16 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         if (ret >= 0 && g_vstate && g_vstate->init_pid > 0 &&
             (k_strcmp(gpath, "/proc") == 0 || k_strcmp(gpath, "/proc/") == 0)) {
             vproc_dir_track((int)ret);
+        } else if (ret >= 0 && ovl_has_child_bind(gpath)) {
+            struct stat ost;
+            if (svc2(__NR_fstat, ret, (long)&ost) == 0 && S_ISDIR(ost.st_mode)) {
+                if (is_fast_path) {
+                    svc1(__NR_close, ret);
+                    if (need_fallback) *need_fallback = 1;
+                    return 0;
+                }
+                ovl_dir_track((int)ret, gpath, 0);
+            }
         }
         break;
     }
@@ -782,6 +857,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
                         g_ovl_dirs[i].lower_fd = -1;
                     }
                     g_ovl_dirs[i].phase = 0;
+                    g_ovl_dirs[i].bind_idx = 0;
                     g_ovl_dirs[i].seen_count = 0;
                     break;
                 }
@@ -1932,7 +2008,7 @@ int install_vroot_seccomp(void) {
         f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, trapped_syscalls[i], 0, 1);
         f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP);
     }
-    int need_dir_traps = (g_upper_len > 0) || (g_vstate && g_vstate->init_pid > 0);
+    int need_dir_traps = (g_upper_len > 0) || (g_vstate && (g_vstate->init_pid > 0 || g_vstate->bind_count > 0));
     if (need_dir_traps) {
         f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_getdents64, 0, 1);
         f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP);

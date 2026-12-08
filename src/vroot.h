@@ -273,6 +273,8 @@ struct ovl_dir_slot {
     int lower_fd;
     int phase;
     int is_opaque;
+    int open_lower;
+    int bind_idx;
     char guest_path[MAX_PATH];
     int seen_count;
     uint64_t seen_hashes[MAX_OVL_SEEN];
@@ -337,7 +339,8 @@ void ovl_clear_whiteout(const char *guest);
 void ovl_create_whiteout(const char *guest);
 int ovl_copy_up(const char *guest, int skip_file_contents);
 void ovl_dir_close_slot(int fd);
-void ovl_dir_track(int fd, const char *guest);
+void ovl_dir_track(int fd, const char *guest, int open_lower);
+int ovl_has_child_bind(const char *guest_dir);
 int ovl_seen_has(struct ovl_dir_slot *s, const char *name);
 void ovl_seen_add(struct ovl_dir_slot *s, const char *name);
 void ovl_mark_opaque(const char *guest_dir);
