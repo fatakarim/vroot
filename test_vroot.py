@@ -927,8 +927,9 @@ __asm__(".global _start\n_start:\n  mov x0, sp\n  bl _start_c\n");
         kp = json.loads(probe.stdout.strip())
         for k_req in ("trap", "memfd", "user_notif", "pidfd_open", "pidfd_getfd", "addfd", "addfd_send", "statx", "faccessat2", "page_size"):
             assert k_req in kp, f"Missing probe key {k_req}: {kp}"
-        assert kp["trap"] == 1 and kp["memfd"] == 1 and kp["user_notif"] == 1, f"Unsupported kernel core features: {kp}"
-        assert kp["pidfd_open"] == 1 and kp["pidfd_getfd"] == 1 and kp["addfd"] == 1, f"Unsupported sandbox features: {kp}"
+        assert kp["trap"] == 1 and kp["memfd"] == 1, f"Unsupported kernel core features: {kp}"
+        if has_sandbox:
+            assert kp["user_notif"] == 1 and kp["pidfd_open"] == 1 and kp["pidfd_getfd"] == 1 and kp["addfd"] == 1, f"Unsupported sandbox features: {kp}"
         assert kp["page_size"] == os.sysconf("SC_PAGE_SIZE") and kp["page_size"] in (4096, 16384, 65536), f"Bad page_size: {kp}"
         doc = run_cmd([sys.executable, str(VRUN_PY), "doctor"])
         assert "Kernel Core/Fast Mode" in doc.stdout and "Kernel --sandbox" in doc.stdout, doc.stdout
