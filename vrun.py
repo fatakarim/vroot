@@ -1983,10 +1983,10 @@ def cmd_doctor():
 
     def chk(status, label, detail):
         nonlocal ok_cnt, warn_cnt
-        icon = "OK" if status == "ok" else ("WARN" if status == "warn" else "FAIL")
+        icon = "OK" if status == "ok" else ("INFO" if status == "info" else ("WARN" if status == "warn" else "FAIL"))
         if status == "ok":
             ok_cnt += 1
-        else:
+        elif status != "info":
             warn_cnt += 1
         print(f"  [{icon:4s}] {label:26s}: {detail}")
 
@@ -2064,13 +2064,24 @@ def cmd_doctor():
         except Exception:
             pass
         if sdk_int >= 31:
-            chk(
-                "warn",
-                f"Android PPK (API {sdk_int})",
-                f"Android {android_rel or '12+'} Phantom Process Killer may kill background (-d) / vrun wake "
-                f"containers if >32 child procs; disable via Developer Options -> 'Disable child process restrictions' "
-                f"or: adb shell device_config put activity_manager max_phantom_processes 2147483647",
-            )
+            ppk_override = ""
+            try:
+                ppk_override = subprocess.run(
+                    ["/system/bin/getprop", "persist.sys.fflag.override.settings_enable_monitor_phantom_procs"],
+                    capture_output=True, text=True, timeout=3,
+                ).stdout.strip().lower()
+            except Exception:
+                pass
+            if ppk_override == "false":
+                chk("ok", f"Android PPK (API {sdk_int})", "Phantom Process Killer monitoring disabled in Developer Options")
+            else:
+                chk(
+                    "info",
+                    f"Android PPK (API {sdk_int})",
+                    f"Advisory (Android {android_rel or '12+'}): only affects background (-d) / vrun wake "
+                    f"containers exceeding 32 child procs; optional fix: Developer Options -> 'Disable child process restrictions' "
+                    f"or: adb shell device_config put activity_manager max_phantom_processes 2147483647",
+                )
         elif sdk_int > 0:
             chk("ok", f"Android PPK (API {sdk_int})", f"Android {android_rel} (<12, no Phantom Process Killer)")
 

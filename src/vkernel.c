@@ -1887,10 +1887,15 @@ int install_vroot_seccomp(void) {
 #ifndef AUDIT_ARCH_AARCH64
 #define AUDIT_ARCH_AARCH64 0xc00000b7U
 #endif
+#ifndef SECCOMP_RET_KILL_PROCESS
+#define SECCOMP_RET_KILL_PROCESS 0x80000000U
+#endif
     // Enforce AArch64 ABI before matching ARM64 syscall numbers (blocks 32-bit compat ABI bypass).
+    // Prefer SECCOMP_RET_KILL_PROCESS (kills entire multithreaded process) with fallback to SECCOMP_RET_KILL on kernels < 4.14.
     f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch));
     f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_AARCH64, 1, 0);
-    f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL);
+    size_t arch_kill_idx = idx;
+    f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS);
 
     f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
     f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_rt_sigreturn, 0, 1);
@@ -1943,7 +1948,11 @@ int install_vroot_seccomp(void) {
 
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) return -1;
     struct sock_fprog prog = { .len = (unsigned short)idx, .filter = f };
-    if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) != 0) return -1;
+    if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) != 0) {
+        // Fallback for kernels < 4.14 that do not support SECCOMP_RET_KILL_PROCESS
+        f[arch_kill_idx] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL);
+        if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) != 0) return -1;
+    }
     return 0;
 }
 

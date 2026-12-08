@@ -2886,6 +2886,104 @@ int main(int argc, char **argv) {
                 finally:
                     vg_h.kill()
                     vg_h.wait(timeout=5)
+
+                # Cross-container vgpud isolation test (same Android/Termux UID!):
+                # Container B (--sandbox) has ONLY its own socket+token mounted and must NOT
+                # be able to connect to Container A's socket, read Container A's token, or auth with B's token to A.
+                iso_a = tmp / "vgpu_ca"
+                iso_b = tmp / "vgpu_cb"
+                iso_a.mkdir(mode=0o700)
+                iso_b.mkdir(mode=0o700)
+                sock_a, tok_a = iso_a / "s.sock", iso_a / "token"
+                sock_b, tok_b = iso_b / "s.sock", iso_b / "token"
+                tok_a.write_bytes(os.urandom(32))
+                tok_b.write_bytes(os.urandom(32))
+                tok_a.chmod(0o600)
+                tok_b.chmod(0o600)
+                vg_a = subprocess.Popen(
+                    [str(vgpud_bin), "--socket", str(sock_a), "--token-file", str(tok_a)],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+                vg_b = subprocess.Popen(
+                    [str(vgpud_bin), "--socket", str(sock_b), "--token-file", str(tok_b)],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+                try:
+                    for _ in range(40):
+                        if sock_a.exists() and sock_b.exists():
+                            break
+                        time.sleep(0.05)
+                    time.sleep(0.1)
+                    # 1. Host cross-token check: Container B's token rejected by Container A's vgpud
+                    r_x = subprocess.run(
+                        [str(h_bin), "auth_only", str(icd_dir / "libvulkan_vroot.so")],
+                        env=dict(os.environ, VROOT_VGPU_SOCK=str(sock_a), VROOT_VGPU_TOKEN_FILE=str(tok_b)),
+                        capture_output=True, text=True, timeout=5,
+                    )
+                    assert r_x.returncode != 0, "Container A vgpud accepted Container B's token!"
+                    # 2. In-sandbox Container B probe: own /run/vgpu.sock + /run/vgpu.token succeeds,
+                    #    while Container A's host socket & token are 100% blocked (-ENOENT/-EACCES)!
+                    xiso_c = iso_b / "xiso_probe.c"
+                    xiso_c.write_text(f'''
+#include <stdint.h>
+#include <sys/syscall.h>
+#include "vgpu_proto.h"
+static inline long sc1(long n, long a0) {{ register long x8 __asm__("x8")=n, x0 __asm__("x0")=a0; __asm__ volatile("svc #0":"+r"(x0):"r"(x8):"memory"); return x0; }}
+static inline long sc3(long n, long a0, long a1, long a2) {{ register long x8 __asm__("x8")=n, x0 __asm__("x0")=a0, x1 __asm__("x1")=a1, x2 __asm__("x2")=a2; __asm__ volatile("svc #0":"+r"(x0):"r"(x8),"r"(x1),"r"(x2):"memory"); return x0; }}
+static inline long sc4(long n, long a0, long a1, long a2, long a3) {{ register long x8 __asm__("x8")=n, x0 __asm__("x0")=a0, x1 __asm__("x1")=a1, x2 __asm__("x2")=a2, x3 __asm__("x3")=a3; __asm__ volatile("svc #0":"+r"(x0):"r"(x8),"r"(x1),"r"(x2),"r"(x3):"memory"); return x0; }}
+void _start(void) {{
+    // Must NOT be able to open Container A's token file
+    if (sc4(__NR_openat, -100, (long)"{tok_a}", 0, 0) >= 0) sc1(__NR_exit_group, 10);
+    // Must NOT be able to connect to Container A's socket
+    long sfa = sc3(__NR_socket, 1, 1, 0);
+    if (sfa < 0) sc1(__NR_exit_group, 11);
+    struct {{ uint16_t fam; char path[108]; }} su;
+    const char *pa = "{sock_a}";
+    su.fam = 1;
+    int i = 0; while (pa[i] && i < 107) {{ su.path[i] = pa[i]; i++; }} su.path[i] = 0;
+    if (sc3(__NR_connect, sfa, (long)&su, 2 + i + 1) >= 0) sc1(__NR_exit_group, 12);
+    sc1(__NR_close, sfa);
+    // Own /run/vgpu.token + /run/vgpu.sock authenticated HELLO MUST succeed
+    long tfd = sc4(__NR_openat, -100, (long)"/run/vgpu.token", 0, 0);
+    if (tfd < 0) sc1(__NR_exit_group, 13);
+    struct vgpu_vk_hello_auth_req aq;
+    aq.proto_ver = VGPU_VK_PROTO_VER;
+    aq.client_flags = VGPU_HELLO_FLAG_HAS_TOKEN;
+    if (sc3(__NR_read, tfd, (long)aq.auth_token, VGPU_AUTH_TOKEN_LEN) != VGPU_AUTH_TOKEN_LEN) sc1(__NR_exit_group, 14);
+    sc1(__NR_close, tfd);
+    long sfb = sc3(__NR_socket, 1, 1, 0);
+    if (sfb < 0) sc1(__NR_exit_group, 15);
+    const char *pb = "/run/vgpu.sock";
+    su.fam = 1;
+    i = 0; while (pb[i]) {{ su.path[i] = pb[i]; i++; }} su.path[i] = 0;
+    if (sc3(__NR_connect, sfb, (long)&su, 2 + i + 1) < 0) sc1(__NR_exit_group, 16);
+    struct vgpu_vk_hdr h = {{ VGPU_VK_MAGIC, VGPU_VK_OP_HELLO, sizeof(aq), 0 }};
+    if (sc3(__NR_write, sfb, (long)&h, sizeof(h)) != (long)sizeof(h)) sc1(__NR_exit_group, 17);
+    if (sc3(__NR_write, sfb, (long)&aq, sizeof(aq)) != (long)sizeof(aq)) sc1(__NR_exit_group, 18);
+    struct vgpu_vk_hdr rh;
+    if (sc3(__NR_read, sfb, (long)&rh, sizeof(rh)) != (long)sizeof(rh)) sc1(__NR_exit_group, 19);
+    sc1(__NR_close, sfb);
+    sc1(__NR_exit_group, (rh.magic == VGPU_VK_MAGIC && rh.status == 0) ? 0 : 20);
+}}
+''')
+                    xiso_bin = iso_b / "xiso_probe"
+                    run_cmd(["clang", "-O2", "-nostdlib", "-static", "-fno-stack-protector", "-ffreestanding",
+                             "-mno-outline-atomics", f"-I{BASE_DIR / 'src'}", str(xiso_c), "-o", str(xiso_bin)])
+                    xiso_bin.chmod(0o755)
+                    xiso_r = run_cmd([
+                        str(VROOT_BIN), "--sandbox", "--pid1", "--upper", str(up_abi),
+                        "--bind", f"{sock_b}:/run/vgpu.sock",
+                        "--bind", f"{tok_b}:/run/vgpu.token",
+                        "--bind", f"{xiso_bin}:/run/xiso_probe",
+                        str(NGINX_RF), "/run/xiso_probe",
+                    ])
+                    assert xiso_r.returncode == 0, xiso_r.stdout + xiso_r.stderr
+                    print("  PASS: v4.0.1 cross-container vgpud isolation (Container B blocked from Container A's socket & token under shared UID)!")
+                finally:
+                    vg_a.terminate()
+                    vg_b.terminate()
+                    vg_a.wait(timeout=5)
+                    vg_b.wait(timeout=5)
         else:
             print("  SKIP: /dev/kgsl-3d0 or vgpud not available on this device.")
 
