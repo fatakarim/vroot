@@ -21,7 +21,8 @@
 
 Linux `seccomp_unotify(2)` warns that inspecting guest memory and replying with `SECCOMP_USER_NOTIF_FLAG_CONTINUE` is vulnerable to multithreaded Time-Of-Check-to-Time-Of-Use (TOCTOU) races, where a sibling thread mutates a path/sockaddr buffer or swaps an FD after validation and before kernel execution. `src/sandbox.c` splits syscalls into three categories so that **no guest path-buffer, `sockaddr`, or `connect`/`bind` FD-swap `CONTINUE` TOCTOU surface remains**:
 
-1. **Kernel Hard-Denied Syscalls (62 syscalls `SECCOMP_RET_ERRNO | EPERM` + `clone3 -> ENOSYS` — Zero Userspace Race)**:
+1. **Kernel ABI Guard & Hard-Denied Syscalls (`AUDIT_ARCH_AARCH64` + 62 syscalls `SECCOMP_RET_ERRNO | EPERM` + `clone3 -> ENOSYS` — Zero Userspace Race)**:
+   - Architecture ABI guard (first BPF instruction in both `--sandbox` and Fast Mode filters): `seccomp_data.arch != AUDIT_ARCH_AARCH64` is immediately terminated (`SECCOMP_RET_KILL_PROCESS` in `--sandbox`, `SECCOMP_RET_KILL` in Fast Mode) so 32-bit ARM compat syscalls (`CONFIG_COMPAT=y`) cannot bypass ARM64 syscall tables.
    - Process inspection & kernel interfaces: `ptrace`, `process_vm_readv`, `process_vm_writev`, `bpf`, `kexec_load`, `init_module`, `finit_module`, `delete_module`, `perf_event_open`, `open_by_handle_at`, `userfaultfd`, `openat2`.
    - Mount, namespace & chroot escapes: `mount`, `umount2`, `pivot_root`, `chroot`, `setns`, `unshare`, `open_tree`, `move_mount`, `mount_setattr`, `fsopen`, `fsconfig`, `fsmount`, `fspick`, `name_to_handle_at`.
    - Raw kernel exec & chdir bypasses: `execve`, `execveat`, `chdir` (`vroot` executes all guest `execve`/`execveat` 100% in-process in `src/elf_loader.c` and lowers `chdir` to TOCTOU-free `openat(O_RDONLY|O_DIRECTORY)+fchdir()` in `src/vroot.h`, so direct kernel `execve`/`execveat`/`chdir` syscalls only ever come from memory-gadget bypass attempts).
@@ -46,13 +47,14 @@ Linux `seccomp_unotify(2)` warns that inspecting guest memory and replying with 
 
 ### Supply-Chain & Artifact Integrity Gates
 
-- **OCI Layer Blob Verification (`vrun.py`)**: `download_blob()` recomputes the SHA-256 digest of every downloaded layer and rejects mismatches before extraction (deleting temporary files on failure).
-- **Mini-CRIU Checkpoint Integrity (`src/checkpoint.c`, format v5)**: Every checkpoint image carries a whole-file reflected CRC-32 (`0xEDB88320`) verified before any FD/VMA descriptor table or memory page is trusted at restore time (detects corruption/truncation; not cryptographic authentication).
+- **OCI Manifest & Layer Blob Verification (`vrun.py`)**: `vrun pull` supports pinned digest references (`image@sha256:<digest>`), verifies manifest and index-child SHA-256 digests, and `download_blob()` recomputes the SHA-256 digest of every downloaded layer before extraction (deleting temporary files on failure).
+- **Mini-CRIU Checkpoint Integrity vs Authenticity (`src/checkpoint.c`, format v5)**: Every checkpoint image carries a whole-file reflected CRC-32 (`0xEDB88320`) and optional `--sha256` bundle digest check verified before any FD/VMA descriptor table or memory page is restored. **Warning: CRC-32 and SHA-256 detect accidental corruption only — `.vckpt` bundles are NOT cryptographically authenticated.** Restoring a malicious or untrusted `.vckpt` file is equivalent to executing arbitrary code (especially in Fast Mode); never restore checkpoints obtained from untrusted parties.
+- **Release Build Provenance**: Official GitHub Release artifacts (`.tar.gz`, `.deb`, `SHA256SUMS`) emit SLSA build provenance attestations (`actions/attest-build-provenance`, verifiable with `gh attestation verify`).
 
 ### Hardware GPU Security Boundary (`--gpu`)
 
 - By default (without `--gpu`), `/dev/kgsl-3d0` is **denied (`-EACCES`)** in both Fast Mode and `--sandbox`.
-- **`vrun run --sandbox --gpu` (Compute-Only Vulkan ICD — Safe Default in `v4.0`)**: Automatically starts host `vgpud`, mounts `/run/vgpu.sock` and the zero-libc Compute-Only Vulkan ICD (`/run/vgpu-icd/libvulkan_vroot.so` + `vroot_icd.json`, injected via `VK_DRIVER_FILES` / `VK_ICD_FILENAMES`), and keeps raw **`/dev/kgsl-3d0` 100% blocked (`-EACCES`)** inside `--sandbox`. Guest Vulkan compute workloads (`vulkaninfo`, `vk_saxpy`, `llama.cpp` `ggml-vulkan`) communicate strictly over the bounded `/run/vgpu.sock` RPC v2 + `SCM_RIGHTS` `DMA-BUF`/`memfd` channel — never touching raw kernel GPU driver IOCTLs.
+- **`vrun run --sandbox --gpu` (Compute-Only Vulkan ICD — Reduced-Surface Default in `v4.0+`)**: Automatically starts a dedicated per-container `vgpud` listening on an isolated `0600` Unix socket bind-mounted only to that container's `/run/vgpu.sock`, authenticates the `HELLO` handshake using a 32-byte `getrandom` token file (`/run/vgpu.token`, constant-time verified, never exposed in environment variables), enforces a per-session GPU memory quota (`--max-vram-mb` / `VGPU_MAX_VRAM_MB`, default `min(2048 MiB, 25% host RAM)`), caps `vkWaitForFences` waits (`--max-fence-ms` / `VGPU_MAX_FENCE_MS`, default `10000 ms`), tears down sessions immediately on `VK_ERROR_DEVICE_LOST`, and keeps raw **`/dev/kgsl-3d0` 100% blocked (`-EACCES`)** inside `--sandbox`. Guest Vulkan compute workloads (`vulkaninfo`, `vk_saxpy`, `llama.cpp` `ggml-vulkan`) communicate strictly over the bounded `/run/vgpu.sock` RPC v2 + `SCM_RIGHTS` `DMA-BUF`/`memfd` channel — never touching raw kernel GPU driver IOCTLs.
 - **When raw `/dev/kgsl-3d0` IS opened (`--gui --gpu --sandbox` or low-level `vroot --gpu --sandbox`)**: Combining `--gui` with `--gpu` (for 3D Turnip+Zink graphics) or passing `--gpu` directly to the low-level `vroot` binary grants `O_RDWR` access to `/dev/kgsl-3d0`, exposing Qualcomm KGSL kernel GPU driver IOCTLs to guest code and **weakening `--sandbox` isolation** (a warning is printed to `stderr`). Do **not** pass `--gui --gpu` or raw `vroot --gpu` to untrusted workloads.
 
 ### Other Non-Root Android Limitations
@@ -69,7 +71,9 @@ The 26-vector Red-Team test + loopback/`--read-only`/`--pids-limit` suite in `te
 
 ## Reporting Vulnerabilities
 
-Reports of `--sandbox` escapes, OverlayFS leaks to read-only base images, checkpoint parsing bugs, or memory-safety issues are very welcome. Please include:
+Please report security issues privately using **[GitHub Private Vulnerability Reporting](https://github.com/fatakarim/vroot/security/advisories/new)** (do not open public issues for unpatched `--sandbox` escapes or memory-safety vulnerabilities).
+
+Reports of `--sandbox` escapes, OverlayFS leaks to read-only base images, `vgpud` isolation/resource-limit bugs, checkpoint parsing bugs, or memory-safety issues are very welcome. Please include:
 1. Output of `vrun doctor`
 2. Output of `vrun bench --markdown`
 3. Minimal reproduction or `vrun strace` log (and exact flags used).

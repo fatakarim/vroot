@@ -27,7 +27,14 @@
 > **Security Boundary (Read [SECURITY.md](SECURITY.md) First):**
 > - **Default Fast Mode (`vrun run`)**: In-process virtualizer for **trusted developer workloads only** — **NOT** a security sandbox.
 > - **Hardened Mode (`vrun run --sandbox` / `--no-net`)**: **Best-effort defense-in-depth hardening** using an out-of-process `SECCOMP_RET_USER_NOTIF` supervisor. **Not formally audited, not guaranteed immune to escape** (see [SECURITY.md](SECURITY.md) for the exact breakdown of hard-denied vs supervisor-executed syscalls).
-> - **GPU Isolation (`--sandbox --gpu`)**: In `v4.0`, **`vrun run --sandbox --gpu`** keeps `/dev/kgsl-3d0` **blocked (`-EACCES`)** and routes all Vulkan Compute over the `/run/vgpu.sock` RPC v2 bridge (`libvulkan_vroot.so`). Raw `/dev/kgsl-3d0` is **only** opened when `--gui` is also passed (for 3D Turnip+Zink graphics) or when invoking low-level `vroot --gpu --sandbox` directly — do not pass `--gui --gpu` to untrusted workloads.
+> - **GPU Isolation (`--sandbox --gpu`)**: **`vrun run --sandbox --gpu`** keeps `/dev/kgsl-3d0` **blocked (`-EACCES`)** (reduced-surface default) and routes Vulkan Compute over an isolated per-container `/run/vgpu.sock` + `/run/vgpu.token` RPC v2 bridge (`libvulkan_vroot.so`) with per-session VRAM quotas (`VGPU_MAX_VRAM_MB`, default `min(2048 MiB, 25% host RAM)`) and fence timeout caps (`VGPU_MAX_FENCE_MS`, default `10000 ms`; raise e.g. `VGPU_MAX_FENCE_MS=60000` for long LLM prefills). Raw `/dev/kgsl-3d0` is **only** opened when `--gui` is also passed (for 3D Turnip+Zink graphics) or when invoking low-level `vroot --gpu --sandbox` directly — do not pass `--gui --gpu` to untrusted workloads.
+
+---
+
+## Who Is `vroot` For?
+
+- **Good fit**: Android/Termux developers and ARM64 Linux users without root/namespaces who want standard OCI images (`alpine`, `debian`, `ubuntu`, `nginx`, `postgres`, `redis`, `node`, `traefik`), fast CoW OverlayFS, and a Docker-like CLI (`vrun`) without `ptrace` overhead or QEMU emulation.
+- **Not a good fit**: Multi-tenant production hosting of hostile/untrusted binaries (use a real VM or root kernel namespaces/gVisor), x86_64 hosts (ARM64 only), or workflows requiring full Docker Swarm/Kubernetes orchestration.
 
 ---
 
@@ -274,7 +281,7 @@ vrun migrate web http://<peer>:2378 --token <tok> --sandbox
   - May not intercept `svc #0` emitted dynamically by **self-modifying code or runtime JITs** that write into already-executable pages without a fresh `mmap`/`mprotect(PROT_EXEC)` (those instructions still fall back transparently to `SECCOMP_RET_TRAP` `SIGSYS`).
   - Binaries that verify cryptographic checksums of their own `.text` pages will observe modified bytes; pass **`--no-rewrite`** (`vrun run --no-rewrite ...`) to disable binary rewriting cleanly.
 - **Android OS Platform Constraints**:
-  - **Phantom Process Killer (Android 12–14+)**: Stock Android may terminate background child processes exceeding the system's phantom-process limit (affecting background containers or long-lived `vrun wake` proxies unless disabled via ADB/Developer Options).
+  - **Phantom Process Killer (Android 12–14+)**: Stock Android may terminate background child processes exceeding the system's phantom-process limit (affecting background containers or long-lived `vrun wake` proxies unless disabled via ADB/Developer Options; `vrun doctor` checks your Android API level and prints the exact mitigation).
   - **SELinux `execmem` / `targetSdk >= 29` Termux Variants**: Official F-Droid / GitHub Termux (`targetSdk 28`) allows `PROT_EXEC` mappings from app data; experimental `targetSdk >= 29` builds may restrict anonymous/app-data `PROT_EXEC` via SELinux.
 - **Security & TOCTOU Boundaries**:
   - Default Fast Mode is NOT a sandbox.
@@ -284,8 +291,8 @@ vrun migrate web http://<peer>:2378 --token <tok> --sandbox
 - **Experimental Mini-CRIU v5 Scope (`src/checkpoint.c`)**:
   - Supports single- and multi-threaded processes up to `64` threads (`VROOT_CKPT_VERSION=5`): RAM VMAs, Zero-SIGSYS islands, per-thread GPR/NEON/`TPIDR_EL0`/`uc->uc_sigmask` registers, regular/dir/chrdev FDs with `lseek()` offsets, up to `32` anonymous pipes with up to `64 KiB` in-flight `FIONREAD`/`tee(2)` preservation (including half-closed EOF & lossless `--leave-running`), up to `32` listening/bound sockets (`TCP_LISTEN`, bound `UDP`, listening `AF_UNIX`), up to `16` `epoll` instances (`/proc/self/fdinfo` replay), `eventfd`, `cwd`, OverlayFS `upper/`, incremental page-hash delta checkpoints (`--parent`, up to 99.9% smaller on mostly-idle workloads), portable SHA-256 bundles, `vrun warm`, `vrun wake` scale-to-zero proxy, and `vrun migrate`.
   - **Cross-Host `VA_BITS` Requirement**: Live `vrun migrate` / `vrun restore` requires compatible kernel virtual-address width (`39-bit` Android ↔ `39-bit` Android or `48-bit` Linux ↔ `48-bit` Linux); `vrun.py` enforces a fail-fast `VA_BITS` compatibility check before invoking `vroot --restore`.
-  - Does **not** checkpoint processes exceeding `64` threads, established active TCP/Unix peer connections (freeze when idle; listening sockets replay automatically), named FIFOs across processes, V8 multi-GB sparse cages exceeding the dump window, or pending kernel timers (e.g., a thread blocked in `nanosleep(30s)` resumes immediately rather than waiting the remaining interval).
-- **Subset of OCI Spec**: Supports practical Docker Hub and custom OCI v2 ARM64 pulls (with SHA-256 layer digest verification and `vrun login` Basic/Bearer auth), `Entrypoint`/`Cmd`/`Env`/`WorkingDir`/`ExposedPorts`, whiteouts, and core Dockerfile instructions; does not yet implement full OCI Runtime `config.json`.
+  - Does **not** checkpoint **multi-process trees** (such as `postgres` postmaster+workers or `nginx` master+workers — run services in single-process mode such as `nginx -g 'daemon off; master_process off;'`), processes exceeding `64` threads, established active TCP/Unix peer connections (freeze when idle; listening sockets replay automatically), named FIFOs across processes, V8 multi-GB sparse cages exceeding the dump window, or pending kernel timers (e.g., a thread blocked in `nanosleep(30s)` resumes immediately rather than waiting the remaining interval).
+- **Subset of OCI Spec**: Supports practical Docker Hub and custom OCI v2 ARM64 pulls (including pinned `image@sha256:<digest>` refs, manifest & SHA-256 layer digest verification, and `vrun login` Basic/Bearer auth), `Entrypoint`/`Cmd`/`Env`/`WorkingDir`/`ExposedPorts`, whiteouts, and core Dockerfile instructions; does not yet implement full OCI Runtime `config.json`.
 
 ---
 
