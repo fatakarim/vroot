@@ -138,10 +138,19 @@ def _parse_www_authenticate(header: str):
 
 
 def parse_image_ref_full(ref: str):
-    if ":" in ref.split("/")[-1]:
-        repo_part, tag = ref.rsplit(":", 1)
+    digest = None
+    work = ref.strip()
+    if "@" in work:
+        work, digest = work.split("@", 1)
+        digest = digest.strip().lower()
+        if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+            raise ValueError(f"Unsupported image digest '{digest}' (expected sha256:<64 hex chars>)")
+    if ":" in work.split("/")[-1]:
+        repo_part, tag = work.rsplit(":", 1)
     else:
-        repo_part, tag = ref, "latest"
+        repo_part, tag = work, "latest"
+    if digest is not None:
+        tag = digest
     registry = DEFAULT_REGISTRY
     repo = repo_part
     if "/" in repo_part:
@@ -154,6 +163,10 @@ def parse_image_ref_full(ref: str):
     return registry, repo, tag
 
 
+def format_image_ref(store_repo: str, tag: str) -> str:
+    return f"{store_repo}@{tag}" if tag.startswith("sha256:") else f"{store_repo}:{tag}"
+
+
 def parse_image_ref(ref: str):
     registry, repo, tag = parse_image_ref_full(ref)
     if registry != DEFAULT_REGISTRY:
@@ -161,10 +174,14 @@ def parse_image_ref(ref: str):
     return repo, tag
 
 
-def http_json(url: str, headers=None):
+def http_bytes(url: str, headers=None) -> bytes:
     req = urllib.request.Request(url, headers=headers or {})
     with urllib.request.urlopen(req, timeout=30) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+        return resp.read()
+
+
+def http_json(url: str, headers=None):
+    return json.loads(http_bytes(url, headers).decode("utf-8"))
 
 
 def get_token(repo: str, registry: str = DEFAULT_REGISTRY, www_auth: str = "") -> str:
@@ -238,7 +255,7 @@ def download_blob(repo: str, digest: str, auth_header: str, dest: Path, registry
 
 
 def image_key(repo: str, tag: str) -> str:
-    return f"{repo.replace('/', '_')}__{tag}"
+    return f"{repo.replace('/', '_')}__{tag.replace(':', '_')}"
 
 
 def extract_oci_layer(blob_path: Path, rootfs: Path):
@@ -333,7 +350,8 @@ def pull_image(ref: str):
     meta_file = img_dir / "meta.json"
     rootfs_dir = img_dir / "rootfs"
 
-    print(f"[vrun] Pulling {store_repo}:{tag} (linux/arm64)...")
+    disp_ref = format_image_ref(store_repo, tag)
+    print(f"[vrun] Pulling {disp_ref} (linux/arm64)...")
     auth_hdr = _registry_auth_header(repo, registry)
     accept = ", ".join([
         "application/vnd.oci.image.index.v1+json",
@@ -346,15 +364,21 @@ def pull_image(ref: str):
         headers["Authorization"] = auth_hdr
     manifest_url = f"https://{registry}/v2/{repo}/manifests/{tag}"
     try:
-        manifest = http_json(manifest_url, headers)
+        raw_manifest = http_bytes(manifest_url, headers)
     except urllib.error.HTTPError as e:
         if e.code == 401 and e.headers and e.headers.get("WWW-Authenticate"):
             auth_hdr = _registry_auth_header(repo, registry, e.headers.get("WWW-Authenticate", ""))
             if auth_hdr:
                 headers["Authorization"] = auth_hdr
-            manifest = http_json(manifest_url, headers)
+            raw_manifest = http_bytes(manifest_url, headers)
         else:
             raise
+
+    if tag.startswith("sha256:"):
+        got_digest = "sha256:" + hashlib.sha256(raw_manifest).hexdigest()
+        if got_digest != tag:
+            raise RuntimeError(f"manifest digest mismatch for {disp_ref}: got {got_digest}")
+    manifest = json.loads(raw_manifest.decode("utf-8"))
 
     if "manifests" in manifest:
         chosen = None
@@ -364,8 +388,13 @@ def pull_image(ref: str):
                 chosen = m["digest"]
                 break
         if not chosen:
-            raise RuntimeError(f"No linux/arm64 manifest found for {store_repo}:{tag}")
-        manifest = http_json(f"https://{registry}/v2/{repo}/manifests/{chosen}", headers)
+            raise RuntimeError(f"No linux/arm64 manifest found for {disp_ref}")
+        raw_child = http_bytes(f"https://{registry}/v2/{repo}/manifests/{chosen}", headers)
+        if chosen.startswith("sha256:"):
+            got_child = "sha256:" + hashlib.sha256(raw_child).hexdigest()
+            if got_child != chosen:
+                raise RuntimeError(f"child manifest digest mismatch for {chosen}: got {got_child}")
+        manifest = json.loads(raw_child.decode("utf-8"))
 
     cfg_digest = manifest["config"]["digest"]
     cfg_blob = BLOBS_DIR / cfg_digest.replace(":", "_")
@@ -393,9 +422,9 @@ def pull_image(ref: str):
     for d in ("tmp", "etc", "root", "proc", "sys", "dev", "run"):
         (rootfs_dir / d).mkdir(parents=True, exist_ok=True)
 
-    meta = {"ref": f"{store_repo}:{tag}", "config": cfg.get("config", {})}
+    meta = {"ref": disp_ref, "config": cfg.get("config", {})}
     meta_file.write_text(json.dumps(meta, indent=2), encoding="utf-8")
-    print(f"[vrun] Ready: {store_repo}:{tag}")
+    print(f"[vrun] Ready: {disp_ref}")
     return img_dir, meta
 
 
@@ -2016,6 +2045,46 @@ def cmd_doctor():
     du = shutil.disk_usage(str(STORE_DIR if STORE_DIR.exists() else BASE_DIR))
     free_gb = du.free / (1024 ** 3)
     chk("ok" if free_gb >= 5.0 else "warn", "Storage free", f"{free_gb:.1f} GB free / {du.total / (1024 ** 3):.1f} GB total")
+
+    # Android OS platform diagnostics: Phantom Process Killer (Android 12+) & SELinux PROT_EXEC / targetSdk
+    if os.path.exists("/system/bin/getprop") or "ANDROID_ROOT" in os.environ:
+        sdk_int = 0
+        android_rel = ""
+        try:
+            sdk_out = subprocess.run(
+                ["/system/bin/getprop", "ro.build.version.sdk"],
+                capture_output=True, text=True, timeout=3,
+            ).stdout.strip()
+            if sdk_out.isdigit():
+                sdk_int = int(sdk_out)
+            android_rel = subprocess.run(
+                ["/system/bin/getprop", "ro.build.version.release"],
+                capture_output=True, text=True, timeout=3,
+            ).stdout.strip()
+        except Exception:
+            pass
+        if sdk_int >= 31:
+            chk(
+                "warn",
+                f"Android PPK (API {sdk_int})",
+                f"Android {android_rel or '12+'} Phantom Process Killer may kill background (-d) / vrun wake "
+                f"containers if >32 child procs; disable via Developer Options -> 'Disable child process restrictions' "
+                f"or: adb shell device_config put activity_manager max_phantom_processes 2147483647",
+            )
+        elif sdk_int > 0:
+            chk("ok", f"Android PPK (API {sdk_int})", f"Android {android_rel} (<12, no Phantom Process Killer)")
+
+        try:
+            import mmap
+            mm = mmap.mmap(-1, 4096, prot=mmap.PROT_READ | mmap.PROT_WRITE | mmap.PROT_EXEC)
+            mm.close()
+            chk("ok", "Android EXEC/targetSdk", "PROT_EXEC allowed (Termux targetSdk<=28 compatible)")
+        except OSError as e:
+            chk(
+                "warn",
+                "Android EXEC/targetSdk",
+                f"PROT_EXEC blocked ({e}); targetSdk>=29 SELinux restriction? Use F-Droid/GitHub Termux (targetSdk 28)",
+            )
 
     # Hardware GPU & vgpud check
     kgsl_ok = os.path.exists("/dev/kgsl-3d0") and os.access("/dev/kgsl-3d0", os.R_OK | os.W_OK)

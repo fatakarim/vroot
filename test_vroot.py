@@ -853,7 +853,7 @@ __asm__(".global _start\n_start:\n  mov x0, sp\n  bl _start_c\n");
         assert "FUZZ_CBPF_OK total=50000" in fz_out, fz_out
 
         # Malformed ELF vectors -> must exit cleanly (never SIGSEGV/SIGBUS/SIGABRT!)
-        import struct, zlib
+        import zlib
         bad_elf_cases = [
             b"",                                                                    # empty
             b"\x7fELF" + b"\x00" * 20,                                              # truncated ehdr
@@ -2888,6 +2888,28 @@ int main(int argc, char **argv) {
                     vg_h.wait(timeout=5)
         else:
             print("  SKIP: /dev/kgsl-3d0 or vgpud not available on this device.")
+
+        # Verify vrun.py image@sha256: digest parsing & vrun doctor diagnostics
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("vrun_mod", str(VRUN_PY))
+        vrun_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(vrun_mod)
+        d64 = "a" * 64
+        assert vrun_mod.parse_image_ref_full(f"alpine@sha256:{d64}") == ("registry-1.docker.io", "library/alpine", f"sha256:{d64}")
+        assert vrun_mod.parse_image_ref_full(f"alpine:3.21@sha256:{d64}") == ("registry-1.docker.io", "library/alpine", f"sha256:{d64}")
+        assert vrun_mod.parse_image_ref_full(f"ghcr.io/org/app@sha256:{d64}") == ("ghcr.io", "org/app", f"sha256:{d64}")
+        assert vrun_mod.image_key("library/alpine", f"sha256:{d64}") == f"library_alpine__sha256_{d64}"
+        bad_dig_raised = False
+        try:
+            vrun_mod.parse_image_ref_full("alpine@sha256:nothex")
+        except ValueError:
+            bad_dig_raised = True
+        assert bad_dig_raised, "Malformed image@sha256 digest was not rejected!"
+        doc_r = run_cmd([sys.executable, str(VRUN_PY), "doctor"])
+        assert "vrun doctor" in doc_r.stdout and "Summary:" in doc_r.stdout, doc_r.stdout + doc_r.stderr
+        if os.path.exists("/system/bin/getprop"):
+            assert "Android PPK" in doc_r.stdout and "Android EXEC/targetSdk" in doc_r.stdout, doc_r.stdout
+        print("  PASS: image@sha256: digest parsing & vrun doctor Android diagnostics verified!")
 
         # Verify base nginx rootfs still 100% untouched!
         assert not any(p.name.startswith("mt_torture_") for p in (NGINX_RF / "etc").iterdir())
