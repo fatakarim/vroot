@@ -30,7 +30,10 @@ fuzz: tests/fuzz_vroot.c tests/fuzz_elf.c tests/fuzz_sandbox.c src/vseccomp.c sr
 	./build_fuzz_sandbox
 	rm -f build_fuzz_vroot build_fuzz_elf build_fuzz_sandbox
 
+test-security:
+	python3 -m unittest discover -s tests -p 'test_*.py' -v
+
 clean:
 	rm -f vroot vgpud vwake libvulkan_vroot.so build_fuzz_vroot build_fuzz_elf build_fuzz_sandbox
 
-.PHONY: all fuzz clean
+.PHONY: all fuzz test-security clean

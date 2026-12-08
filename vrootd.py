@@ -726,7 +726,9 @@ def main():
     dns_thr.start()
 
     srv = ThreadingUnixHTTPServer(str(sock_path), DockerAPIHandler)
-    os.chmod(sock_path, 0o666)
+    # Docker-API access is equivalent to controlling this user's containers;
+    # keep the socket owner-only unless a deployment explicitly relaxes it.
+    os.chmod(sock_path, 0o600)
     print(f"[vrootd] Docker Engine API v{API_VERSION} (+ live /events) listening on unix://{sock_path}")
     sys.stdout.flush()
     try:

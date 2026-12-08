@@ -32,7 +32,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zlib
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 BASE_DIR = Path(__file__).resolve().parent
 VROOT_BIN = BASE_DIR / "vroot"
@@ -258,17 +258,74 @@ def image_key(repo: str, tag: str) -> str:
     return f"{repo.replace('/', '_')}__{tag.replace(':', '_')}"
 
 
+def _safe_tar_rel(name: str) -> str:
+    """Normalize an archive member name to a safe relative POSIX path.
+
+    Rejects absolute paths, NUL bytes, backslashes (Windows separators) and
+    every ``..`` component. An empty result means the archive root and can be
+    skipped safely. Unlike ``str.lstrip("./")`` this never eats a leading dot,
+    so ``.bashrc`` and ``.wh.foo`` keep their names.
+    """
+    if "\x00" in name:
+        raise ValueError(f"NUL byte in archive path {name!r}")
+    if "\\" in name:
+        raise ValueError(f"backslash in archive path {name!r}")
+    p = PurePosixPath(name)
+    if p.is_absolute():
+        raise ValueError(f"absolute archive path {name!r}")
+    parts = []
+    for part in p.parts:
+        if part == "..":
+            raise ValueError(f"path traversal in archive path {name!r}")
+        if part in ("", "."):
+            continue
+        parts.append(part)
+    if parts and len(parts[0]) >= 2 and parts[0][0].isalpha() and parts[0][1] == ":":
+        raise ValueError(f"drive-relative archive path {name!r}")
+    return str(PurePosixPath(*parts)) if parts else ""
+
+
+def _path_within(root: Path, candidate: Path) -> bool:
+    """True when candidate resolves to root or a descendant of root."""
+    try:
+        root_r = root.resolve()
+        cand_r = candidate.resolve(strict=False)
+    except (OSError, RuntimeError):
+        return False
+    return cand_r == root_r or root_r in cand_r.parents
+
+
 def extract_oci_layer(blob_path: Path, rootfs: Path):
+    """Extract one OCI layer into rootfs, refusing any host path escape.
+
+    Whiteout markers are processed only after their parent path has been
+    validated, and hardlink targets must resolve inside rootfs. This blocks
+    malicious layers such as ``usr/../../../../home/user/.wh..wh..opq`` or
+    hardlinks to host files.
+    """
+    def safe_rel(member_name: str) -> str:
+        try:
+            return _safe_tar_rel(member_name)
+        except ValueError as e:
+            raise RuntimeError(f"unsafe OCI layer member {member_name!r}: {e}") from e
+
+    def require_inside(path: Path, member_name: str) -> None:
+        if not _path_within(rootfs, path):
+            raise RuntimeError(f"OCI layer member escapes rootfs: {member_name!r}")
+
     with tarfile.open(blob_path, "r:*") as tf:
         members = tf.getmembers()
+
+        # Pass 1: apply whiteouts, but only through validated in-rootfs paths.
         for m in members:
-            rel = m.name.lstrip("./")
+            rel = safe_rel(m.name)
             if not rel:
                 continue
-            parts = Path(rel).parts
+            parts = PurePosixPath(rel).parts
             name = parts[-1]
-            parent = rootfs.joinpath(*parts[:-1]) if len(parts) > 1 else rootfs
+            parent = rootfs if len(parts) == 1 else rootfs.joinpath(*parts[:-1])
             if name == ".wh..wh..opq":
+                require_inside(parent, m.name)
                 if parent.exists() and parent.is_dir():
                     for child in list(parent.iterdir()):
                         if child.is_dir() and not child.is_symlink():
@@ -276,33 +333,43 @@ def extract_oci_layer(blob_path: Path, rootfs: Path):
                         else:
                             child.unlink(missing_ok=True)
             elif name.startswith(".wh."):
-                target = parent / name[4:]
+                victim_name = name[4:]
+                if victim_name in ("", ".", "..") or "/" in victim_name:
+                    raise RuntimeError(f"unsafe whiteout member {m.name!r}")
+                # parent is validated above and victim_name cannot contain a
+                # separator, so the target cannot escape without following a
+                # link. Unlinking never follows the final component; a symlink
+                # that points outside rootfs is still safe to remove.
+                target = parent / victim_name
                 if target.is_dir() and not target.is_symlink():
                     shutil.rmtree(target, ignore_errors=True)
                 elif target.exists() or target.is_symlink():
                     target.unlink(missing_ok=True)
 
+        # Pass 2: materialize regular entries.
         for m in members:
-            rel = m.name.lstrip("./")
+            rel = safe_rel(m.name)
             if not rel:
                 continue
-            name = Path(rel).name
+            name = PurePosixPath(rel).name
             if name.startswith(".wh."):
                 continue
-            if m.ischr() or m.isblk() or m.isfifo():
+            if m.isdev():
                 continue
 
             dest = rootfs / rel
-            try:
-                dest.resolve(strict=False).relative_to(rootfs.resolve(strict=False))
-            except ValueError:
-                continue
-
+            # Validate the parent, not the final component: an existing symlink
+            # at 'dest' is replaced below without following it, so validating
+            # its target would reject harmless layers that overwrite a symlink.
+            require_inside(dest.parent, m.name)
             dest.parent.mkdir(parents=True, exist_ok=True)
             if m.isdir():
+                if dest.is_symlink() or (dest.exists() and not dest.is_dir()):
+                    dest.unlink(missing_ok=True)
                 dest.mkdir(parents=True, exist_ok=True)
                 try:
-                    os.chmod(dest, (m.mode & 0o777) | 0o700)
+                    # Keep setuid/setgid/sticky bits; only add owner access.
+                    os.chmod(dest, (m.mode & 0o7777) | 0o700)
                 except OSError:
                     pass
             elif m.issym():
@@ -313,9 +380,19 @@ def extract_oci_layer(blob_path: Path, rootfs: Path):
                         dest.unlink(missing_ok=True)
                 os.symlink(m.linkname, dest)
             elif m.islnk():
-                link_target = rootfs / m.linkname.lstrip("./")
+                try:
+                    link_rel = _safe_tar_rel(m.linkname)
+                except ValueError as e:
+                    raise RuntimeError(f"unsafe hardlink target {m.linkname!r}: {e}") from e
+                if not link_rel:
+                    raise RuntimeError(f"empty hardlink target {m.linkname!r}")
+                link_target = rootfs / link_rel
+                require_inside(link_target, m.linkname)
                 if dest.exists() or dest.is_symlink():
-                    dest.unlink(missing_ok=True)
+                    if dest.is_dir() and not dest.is_symlink():
+                        shutil.rmtree(dest, ignore_errors=True)
+                    else:
+                        dest.unlink(missing_ok=True)
                 if link_target.is_symlink():
                     os.symlink(os.readlink(link_target), dest)
                 elif link_target.exists():
@@ -337,7 +414,8 @@ def extract_oci_layer(blob_path: Path, rootfs: Path):
                     with open(dest, "wb") as out:
                         shutil.copyfileobj(src, out, length=128 * 1024)
                     try:
-                        os.chmod(dest, (m.mode & 0o777) | 0o600)
+                        # Keep setuid/setgid/sticky bits; only add owner access.
+                        os.chmod(dest, (m.mode & 0o7777) | 0o600)
                     except OSError:
                         pass
 
@@ -595,6 +673,19 @@ def _collect_container_pids(root_pid: int, container_dir: Path) -> list:
     return ordered
 
 
+def _cleanup_container_vgpu(st: dict):
+    """Terminate the per-container vgpud and remove its private runtime dir."""
+    vgpud_pid = st.get("vgpud_pid", 0)
+    if vgpud_pid and pid_alive(vgpud_pid):
+        try:
+            os.kill(vgpud_pid, signal.SIGTERM)
+        except OSError:
+            pass
+    vgpu_dir = st.get("vgpu_dir")
+    if vgpu_dir:
+        shutil.rmtree(vgpu_dir, ignore_errors=True)
+
+
 def _stop_one_container(cname: str) -> bool:
     validate_safe_name(cname, "container name")
     cdir = CONTAINERS_DIR / cname
@@ -646,15 +737,7 @@ def _stop_one_container(cname: str) -> bool:
         print(f"Stopped {cname} (pid {pid})")
     else:
         print(f"{cname} is already stopped")
-    vgpud_pid = st.get("vgpud_pid", 0)
-    if vgpud_pid and pid_alive(vgpud_pid):
-        try:
-            os.kill(vgpud_pid, signal.SIGTERM)
-        except OSError:
-            pass
-    vgpu_dir = st.get("vgpu_dir")
-    if vgpu_dir:
-        shutil.rmtree(vgpu_dir, ignore_errors=True)
+    _cleanup_container_vgpu(st)
     return True
 
 
@@ -684,15 +767,7 @@ def _rm_one_container(cname: str, force: bool) -> bool:
                 print(f"vrun: container '{cname}' is still running (use -f or stop first)", file=sys.stderr)
                 return False
         else:
-            vgpud_pid = st.get("vgpud_pid", 0)
-            if vgpud_pid and pid_alive(vgpud_pid):
-                try:
-                    os.kill(vgpud_pid, signal.SIGTERM)
-                except OSError:
-                    pass
-            vgpu_dir = st.get("vgpu_dir")
-            if vgpu_dir:
-                shutil.rmtree(vgpu_dir, ignore_errors=True)
+            _cleanup_container_vgpu(st)
     shutil.rmtree(cdir, ignore_errors=True)
     print(f"Removed {cname}")
     return True
@@ -730,6 +805,7 @@ def cmd_prune(args):
             except Exception:
                 continue
             if not pid_alive(st.get("pid", 0)):
+                _cleanup_container_vgpu(st)
                 csz = dir_size_bytes(d)
                 shutil.rmtree(d, ignore_errors=True)
                 freed += csz
@@ -813,17 +889,95 @@ def parse_json_or_shell(arg: str):
     return ["/bin/sh", "-c", arg]
 
 
+def _normalize_path_parts(path: str, what: str):
+    """Split a guest path into components, resolving '.' and '..' lexically.
+
+    Raises when '..' would climb above the allowed root. Leading '/' is
+    ignored so the result is relative to that root.
+    """
+    if "\x00" in path:
+        raise RuntimeError(f"{what} contains a NUL byte: {path!r}")
+    parts = []
+    for part in PurePosixPath(path).parts:
+        if part in ("/", "//", "", "."):
+            continue
+        if part == "..":
+            if not parts:
+                raise RuntimeError(f"{what} escapes its root: {path!r}")
+            parts.pop()
+        else:
+            parts.append(part)
+    return parts
+
+
+def _guest_host_path(rootfs: Path, guest: str, what: str) -> Path:
+    """Map a guest-absolute path to a host path strictly below rootfs."""
+    if not PurePosixPath(guest).is_absolute():
+        raise RuntimeError(f"{what} must be absolute: {guest!r}")
+    parts = _normalize_path_parts(guest, what)
+    return rootfs.joinpath(*parts) if parts else rootfs
+
+
+def _resolve_copy_source(base: Path, src: str, from_stage: bool) -> Path:
+    """Resolve a COPY/ADD source without allowing reads outside its base.
+
+    Context sources are relative to the build context; stage sources are
+    relative to the stage rootfs (leading '/' is ignored for both, matching
+    Docker). A source that is itself a symlink is copied as a link and is
+    never dereferenced here.
+    """
+    parts = _normalize_path_parts(src, "COPY source")
+    sp = base.joinpath(*parts) if parts else base
+    base_r = base.resolve()
+    if sp.is_symlink():
+        try:
+            parent_r = sp.parent.resolve()
+        except OSError:
+            raise RuntimeError(f"COPY source parent is not accessible: {src!r}")
+        if parent_r != base_r and base_r not in parent_r.parents:
+            where = "stage" if from_stage else "build context"
+            raise RuntimeError(f"COPY source escapes {where}: {src!r}")
+        return sp
+    if not sp.exists():
+        raise RuntimeError(f"COPY source not found: {sp}")
+    try:
+        sp_r = sp.resolve()
+    except OSError:
+        raise RuntimeError(f"COPY source is not accessible: {src!r}")
+    if sp_r != base_r and base_r not in sp_r.parents:
+        where = "stage" if from_stage else "build context"
+        raise RuntimeError(f"COPY source escapes {where}: {src!r}")
+    return sp
+
+
 def copy_into_rootfs(src: Path, dst_rootfs: Path, dst_guest: str):
-    rel = dst_guest.lstrip("/")
-    dst = dst_rootfs / rel
+    dst = _guest_host_path(dst_rootfs, dst_guest, "COPY destination")
+    # Validate before mkdir: parents could contain a symlink that points
+    # outside the rootfs and mkdir(parents=True) would follow it.
+    if not _path_within(dst_rootfs, dst.parent):
+        raise RuntimeError(f"COPY destination escapes rootfs: {dst_guest!r}")
     if dst_guest.endswith("/") or (dst.exists() and dst.is_dir()):
         dst.mkdir(parents=True, exist_ok=True)
         target = dst / src.name
     else:
         dst.parent.mkdir(parents=True, exist_ok=True)
         target = dst
-    if src.is_dir():
-        if target.exists() and not target.is_dir():
+    if target.name in ("", ".", "..") or "/" in target.name:
+        raise RuntimeError(f"invalid COPY destination name: {src.name!r}")
+    if not _path_within(dst_rootfs, target.parent):
+        raise RuntimeError(f"COPY destination escapes rootfs: {dst_guest!r}")
+    if src.is_symlink():
+        # Copy the link itself, never the host file it points to.
+        if target.exists() or target.is_symlink():
+            if target.is_dir() and not target.is_symlink():
+                shutil.rmtree(target)
+            else:
+                target.unlink()
+        shutil.copy2(src, target, follow_symlinks=False)
+    elif src.is_dir():
+        if target.is_symlink():
+            target.unlink()
+        elif target.exists() and not target.is_dir():
             target.unlink()
         shutil.copytree(src, target, symlinks=True, dirs_exist_ok=True)
     else:
@@ -910,9 +1064,11 @@ def cmd_build(args):
             elif op == "WORKDIR":
                 wd = arg.strip()
                 if not wd.startswith("/"):
-                    wd = os.path.normpath(os.path.join(cur_cfg["WorkingDir"], wd))
+                    wd = str(PurePosixPath(cur_cfg["WorkingDir"]) / wd)
+                wd_parts = _normalize_path_parts(wd, "WORKDIR")
+                wd = "/" + "/".join(wd_parts) if wd_parts else "/"
                 cur_cfg["WorkingDir"] = wd
-                (cur_rootfs / wd.lstrip("/")).mkdir(parents=True, exist_ok=True)
+                _guest_host_path(cur_rootfs, wd, "WORKDIR").mkdir(parents=True, exist_ok=True)
 
             elif op == "ENV":
                 toks = shlex.split(arg)
@@ -945,12 +1101,12 @@ def cmd_build(args):
                     raise RuntimeError(f"Invalid {op}: {arg}")
                 srcs, dst_guest = filtered[:-1], filtered[-1]
                 if not dst_guest.startswith("/"):
-                    dst_guest = os.path.normpath(os.path.join(cur_cfg["WorkingDir"], dst_guest))
-                src_base = stages[from_stage] if (from_stage and from_stage in stages) else ctx
+                    dst_guest = str(PurePosixPath(cur_cfg["WorkingDir"]) / dst_guest)
+                if from_stage and from_stage not in stages:
+                    raise RuntimeError(f"{op} --from={from_stage} refers to an unknown stage")
+                src_base = stages[from_stage] if from_stage else ctx
                 for s in srcs:
-                    sp = (src_base / s.lstrip("/")) if from_stage else (src_base / s)
-                    if not sp.exists():
-                        raise RuntimeError(f"{op} source not found: {sp}")
+                    sp = _resolve_copy_source(src_base, s, bool(from_stage))
                     copy_into_rootfs(sp, cur_rootfs, dst_guest)
 
             elif op == "RUN":
@@ -2343,7 +2499,7 @@ def cmd_run(args):
                 labels[lb] = ""
         state = {
             "name": cname,
-            "image": f"{repo}:{tag}",
+            "image": format_image_ref(repo, tag),
             "rootfs": str(rootfs),
             "upper": str(upper_dir),
             "workdir": workdir,
@@ -2388,7 +2544,7 @@ def cmd_run(args):
             print(f"[vrun] Ports (host:container): {', '.join(args.publish)}")
         return
 
-    print(f"[vrun] Starting {repo}:{tag} ({cname}, ip={vnet_ip}) -> {' '.join(cmd_parts)}")
+    print(f"[vrun] Starting {format_image_ref(repo, tag)} ({cname}, ip={vnet_ip}) -> {' '.join(cmd_parts)}")
     if args.publish:
         print(f"[vrun] Ports (host:container): {', '.join(args.publish)}")
     if args.volume:
@@ -2715,6 +2871,153 @@ def pack_checkpoint_bundle(ckdir: Path, out_bundle: Path) -> str:
     return sha256_file(out_bundle)
 
 
+_UNSAFE_IMPORTED_ENV = frozenset({
+    # Dynamic loader / libc injection into the host vroot process.
+    "LD_PRELOAD", "LD_AUDIT", "LD_LIBRARY_PATH", "LD_DEBUG", "LD_DEBUG_OUTPUT",
+    "LD_PROFILE", "LD_PROFILE_OUTPUT", "LD_ORIGIN_PATH", "LD_DYNAMIC_WEAK",
+    "LD_ASSUME_KERNEL", "GLIBC_TUNABLES", "GCONV_PATH", "LOCPATH",
+    "MALLOC_CHECK_", "MALLOC_PERTURB_", "MALLOC_TRACE",
+    "MALLOC_MMAP_THRESHOLD_", "MALLOC_TRIM_THRESHOLD_",
+    "MALLOC_TOP_PAD_", "MALLOC_MMAP_MAX_",
+    # Interpreter startup hooks that would run host-side before the guest.
+    "PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "PYTHONINSPECT",
+    "PYTHONWARNINGS", "PERL5OPT", "PERL5LIB", "RUBYOPT", "RUBYLIB",
+    "BASH_ENV", "ENV", "NODE_OPTIONS", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS",
+    # Host temp directory used by vroot/vgpud for sockets and staging files.
+    "TMPDIR",
+})
+
+
+def _sanitize_imported_env(env):
+    """Drop host-injection variables from a checkpoint bundle's environment.
+
+    The bundle is untrusted input, but its env is passed to the host vroot
+    process as well as the guest. Loader/interpreter hooks therefore must not
+    survive import. Returns (clean_env, dropped_names).
+    """
+    if not isinstance(env, dict):
+        return {}, []
+    clean = {}
+    dropped = []
+    for key, value in env.items():
+        key = str(key)
+        if key.upper() in _UNSAFE_IMPORTED_ENV:
+            dropped.append(key)
+            continue
+        clean[key] = str(value)
+    return clean, dropped
+
+
+def _safe_extract_tar(tf: tarfile.TarFile, dest: Path):
+    """Extract a checkpoint bundle without following archive links outside dest.
+
+    Regular files and directories are written first. Hardlinks and symlinks
+    are created afterwards, deepest path first, so no later write can be
+    redirected through a link. Hardlink targets must resolve inside dest.
+    """
+    dest = dest.resolve()
+    prepared = []
+    for m in tf.getmembers():
+        try:
+            rel = _safe_tar_rel(m.name)
+        except ValueError as e:
+            raise RuntimeError(f"unsafe checkpoint bundle member {m.name!r}: {e}") from e
+        if not rel:
+            continue
+        if m.isdev():
+            raise RuntimeError(f"special file in checkpoint bundle: {m.name!r}")
+        if not (m.isdir() or m.isreg() or m.issym() or m.islnk()):
+            raise RuntimeError(f"unsupported checkpoint bundle member type: {m.name!r}")
+        prepared.append((m, rel))
+
+    # 1) Directories first, so parents are real directories during file writes.
+    for m, rel in prepared:
+        if not m.isdir():
+            continue
+        target = dest / rel
+        if not _path_within(dest, target):
+            raise RuntimeError(f"escaping directory in checkpoint bundle: {rel!r}")
+        target.mkdir(parents=True, exist_ok=True)
+
+    # 2) Regular files. No symlink exists yet, so open() cannot follow one.
+    for m, rel in prepared:
+        if not m.isreg():
+            continue
+        target = dest / rel
+        if not _path_within(dest, target):
+            raise RuntimeError(f"escaping path in checkpoint bundle: {rel!r}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.exists() or target.is_symlink():
+            if target.is_dir() and not target.is_symlink():
+                raise RuntimeError(f"conflicting directory in checkpoint bundle: {rel!r}")
+            target.unlink()
+        src = tf.extractfile(m)
+        if src is None:
+            continue
+        with open(target, "wb") as out:
+            shutil.copyfileobj(src, out, length=128 * 1024)
+        try:
+            os.chmod(target, m.mode & 0o7777)
+        except OSError:
+            pass
+
+    # 3) Links last, deepest first. A link can therefore never be the parent
+    #    of another extracted entry.
+    links = [(m, rel) for m, rel in prepared if m.islnk() or m.issym()]
+    links.sort(key=lambda item: len(PurePosixPath(item[1]).parts), reverse=True)
+    for m, rel in links:
+        if not m.islnk():
+            continue
+        target = dest / rel
+        if not _path_within(dest, target):
+            raise RuntimeError(f"escaping hardlink in checkpoint bundle: {rel!r}")
+        try:
+            link_rel = _safe_tar_rel(m.linkname)
+        except ValueError as e:
+            raise RuntimeError(f"unsafe hardlink target {m.linkname!r}: {e}") from e
+        if not link_rel:
+            raise RuntimeError(f"empty hardlink target {m.linkname!r}")
+        link_target = dest / link_rel
+        if not _path_within(dest, link_target):
+            raise RuntimeError(f"escaping hardlink target {m.linkname!r}")
+        if not link_target.is_file() or link_target.is_symlink():
+            raise RuntimeError(f"hardlink target is not a regular file: {m.linkname!r}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.exists() or target.is_symlink():
+            if target.is_dir() and not target.is_symlink():
+                raise RuntimeError(f"conflicting directory in checkpoint bundle: {rel!r}")
+            target.unlink()
+        try:
+            if hasattr(os, "link"):
+                os.link(link_target, target)
+            else:
+                shutil.copy2(link_target, target)
+        except OSError:
+            shutil.copy2(link_target, target)
+
+    for m, rel in links:
+        if not m.issym():
+            continue
+        target = dest / rel
+        if not _path_within(dest, target):
+            raise RuntimeError(f"escaping symlink in checkpoint bundle: {rel!r}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.exists() or target.is_symlink():
+            if target.is_dir() and not target.is_symlink():
+                raise RuntimeError(f"conflicting directory in checkpoint bundle: {rel!r}")
+            target.unlink()
+        os.symlink(m.linkname, target)
+
+    # 4) Restore directory modes last, after all writes have completed.
+    for m, rel in prepared:
+        if not m.isdir():
+            continue
+        try:
+            os.chmod(dest / rel, m.mode & 0o7777)
+        except OSError:
+            pass
+
+
 def unpack_checkpoint_bundle(bundle_path: Path, ckpt_id: str, expected_sha256: str = "") -> Path:
     """Verify and safely extract a portable .vckpt.tar.gz bundle, resolving local OCI rootfs automatically."""
     if not bundle_path.exists():
@@ -2723,33 +3026,69 @@ def unpack_checkpoint_bundle(bundle_path: Path, ckpt_id: str, expected_sha256: s
     if expected_sha256 and actual_sha.lower() != expected_sha256.lower():
         raise RuntimeError(f"Bundle SHA-256 mismatch: expected {expected_sha256}, got {actual_sha}")
 
+    validate_safe_name(ckpt_id, "checkpoint name")
     ckdir = CHECKPOINTS_DIR / ckpt_id
     if ckdir.exists():
         shutil.rmtree(ckdir, ignore_errors=True)
     ckdir.mkdir(parents=True, exist_ok=True)
     ckroot = ckdir.resolve()
     with tarfile.open(bundle_path, "r:gz") as tf:
-        for m in tf.getmembers():
-            if m.name.startswith("/") or ".." in Path(m.name).parts:
-                raise RuntimeError(f"Unsafe path in checkpoint bundle: {m.name}")
-            dest = (ckroot / m.name).resolve()
-            if dest != ckroot and ckroot not in dest.parents:
-                raise RuntimeError(f"Escaping path in checkpoint bundle: {m.name}")
-        tf.extractall(ckroot)
+        _safe_extract_tar(tf, ckroot)
+
+    # Control entries are consumed by host Python after extraction. They must
+    # be real files/dirs inside ckdir, never symlinks that redirect reads,
+    # writes or safe_copytree() to a host path.
+    for control in ("state.json", "ckpt.json", "ckpt.img", "upper", "rw"):
+        if (ckdir / control).is_symlink():
+            raise RuntimeError(f"checkpoint bundle control entry is a symlink: {control}")
 
     sf = ckdir / "state.json"
     if sf.exists():
         st = json.loads(sf.read_text())
+        if not isinstance(st, dict):
+            raise RuntimeError("invalid state.json in checkpoint bundle")
+        if "env" in st:
+            raw_env = st.get("env")
+            clean_env, dropped_env = _sanitize_imported_env(raw_env)
+            if dropped_env:
+                print(
+                    "[vrun] Imported bundle: dropped unsafe environment variables: "
+                    + ", ".join(sorted(dropped_env)),
+                    file=sys.stderr,
+                )
+            if isinstance(raw_env, dict):
+                st["env"] = clean_env
+            else:
+                st.pop("env", None)
+                print("[vrun] Imported bundle: malformed environment was dropped.", file=sys.stderr)
+        # Never trust a rootfs path from a portable bundle. Reuse it only when
+        # it is a real image rootfs inside this host's IMAGES_DIR.
+        local_rf = None
         rf = st.get("rootfs", "")
-        if not rf or not Path(rf).exists():
+        if rf:
+            try:
+                candidate = Path(rf).expanduser().resolve()
+                if candidate.name == "rootfs" and candidate.is_dir() and _path_within(IMAGES_DIR, candidate):
+                    local_rf = candidate
+            except (OSError, RuntimeError):
+                local_rf = None
+        if local_rf is None:
             img = st.get("image", "")
-            if img:
-                repo, tag = parse_image_ref(img)
-                local_rf = IMAGES_DIR / image_key(repo, tag) / "rootfs"
-                if not local_rf.exists():
-                    pull_image(img)
-                st["rootfs"] = str(local_rf)
-                sf.write_text(json.dumps(st, indent=2))
+            if not img:
+                raise RuntimeError("imported checkpoint bundle has no image reference and no local rootfs")
+            repo, tag = parse_image_ref(img)
+            local_rf = IMAGES_DIR / image_key(repo, tag) / "rootfs"
+            if not local_rf.exists():
+                pull_image(img)
+            local_rf = local_rf.resolve()
+        st["rootfs"] = str(local_rf)
+        # Imported bundles must not smuggle arbitrary host bind mounts into
+        # the restored container; the user can add trusted binds explicitly.
+        if st.get("user_volumes") or st.get("volumes"):
+            print("[vrun] Imported bundle: host volume binds were dropped for safety.", file=sys.stderr)
+        st["user_volumes"] = []
+        st["volumes"] = []
+        sf.write_text(json.dumps(st, indent=2))
     return ckdir
 
 
