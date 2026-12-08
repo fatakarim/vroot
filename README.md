@@ -3,7 +3,7 @@
 [![CI](https://github.com/fatakarim/vroot/actions/workflows/ci.yml/badge.svg)](https://github.com/fatakarim/vroot/actions/workflows/ci.yml)
 ![Arch](https://img.shields.io/badge/arch-ARM64%20(aarch64)-blue)
 ![License](https://img.shields.io/badge/license-MPL--2.0-green)
-![Release](https://img.shields.io/badge/release-v4.0.1-blue)
+![Release](https://img.shields.io/badge/release-v4.0.2-blue)
 
 > **Run ARM64 Linux OCI containers (`debian`, `ubuntu`, `postgres`, `redis`, `nginx`, `node`, `traefik`) without root, Linux user/mount namespaces, PRoot (`ptrace`), QEMU, or external Python `pip` dependencies.**
 
@@ -40,7 +40,7 @@
 
 ## At a Glance: `vroot` vs PRoot vs Docker
 
-| Capability | **`vroot` (v4.0.1)** | **PRoot / `proot-distro`** | **Docker / `runc`** |
+| Capability | **`vroot` (v4.0.2)** | **PRoot / `proot-distro`** | **Docker / `runc`** |
 |---|---|---|---|
 | **Works on non-root Android (Termux)** | **Yes** (no root, no namespaces) | **Yes** | No (requires root & kernel namespaces) |
 | **Syscall interception** | In-process `SECCOMP_RET_TRAP` + ARM64 `svc #0` binary rewriting | Out-of-process `ptrace` (2 context switches/syscall) | Native kernel namespaces |
@@ -52,11 +52,11 @@
 
 ## Quickstart (ARM64 Android Termux or Linux)
 
-### Option A: Prebuilt Release (`v4.0.1`, Verified with `SHA256SUMS` & SLSA Attestation)
+### Option A: Prebuilt Release (`v4.0.2`, Verified with `SHA256SUMS` & SLSA Attestation)
 
 **Android / Termux ARM64 (`.deb`, Bionic NDK API 26, 16 KiB ELF aligned; Fast Mode targets Android 8.0+, `--sandbox` requires kernel `>= 5.9`):**
 ```bash
-TAG="v4.0.1"
+TAG="v4.0.2"
 BASE="https://github.com/fatakarim/vroot/releases/download/${TAG}"
 curl -fsSLO "${BASE}/vroot-${TAG}-termux-aarch64.deb"
 curl -fsSLO "${BASE}/SHA256SUMS"
@@ -74,7 +74,7 @@ vrun run -d --name web -p 8080:80 nginx:alpine && curl -sI http://127.0.0.1:8080
 
 **Linux ARM64 (`.tar.gz`, `-static-pie` musl `vroot` & `vwake` + zero-libc `libvulkan_vroot.so`, 64 KiB ELF aligned — zero glibc dependency; `vgpud` remains dynamic for `dlopen("libvulkan.so")`):**
 ```bash
-TAG="v4.0.1"
+TAG="v4.0.2"
 BASE="https://github.com/fatakarim/vroot/releases/download/${TAG}"
 curl -fsSLO "${BASE}/vroot-${TAG}-linux-aarch64.tar.gz"
 curl -fsSLO "${BASE}/SHA256SUMS"
@@ -96,7 +96,7 @@ vrun exec web ps -o pid,ppid,comm                                      # Virtual
 vrun bench --markdown                                                  # Reproduce Native vs vroot benchmark locally
 ```
 
-### Advanced Workflows (`v4.0.1`)
+### Advanced Workflows (`v4.0.2`)
 
 ```bash
 # Zero-SIGSYS binary rewriting + hardened controls (--read-only, --pids-limit, loopback isolation)

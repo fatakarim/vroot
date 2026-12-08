@@ -95,6 +95,7 @@ jobs:
             echo "${GOT_VROOT}" | grep -q "vroot ${EXP_VER} " || { echo "ERROR: vroot --version mismatch (expected ${EXP_VER})!" >&2; exit 1; }
             echo "${GOT_VRUN}" | grep -qE "(vroot|vrun) ${EXP_VER}" || { echo "ERROR: vrun --version mismatch (expected ${EXP_VER})!" >&2; exit 1; }
             grep -q "VROOT_VERSION = \"${EXP_VER}\"" vrun.py || { echo "ERROR: vrun.py VROOT_VERSION mismatch (expected ${EXP_VER})!" >&2; exit 1; }
+            grep -q "vroot v${EXP_VER} Installer" install.sh || { echo "ERROR: install.sh banner mismatch (expected v${EXP_VER})!" >&2; exit 1; }
           fi
 
       - name: Package linux-aarch64 tarball & live smoke test

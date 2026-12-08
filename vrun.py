@@ -37,7 +37,7 @@ from pathlib import Path, PurePosixPath
 BASE_DIR = Path(__file__).resolve().parent
 VROOT_BIN = BASE_DIR / "vroot"
 VWAKE_BIN = BASE_DIR / "vwake"
-VROOT_VERSION = "4.0.1"
+VROOT_VERSION = "4.0.2"
 
 
 def resolve_store_dir(base_dir: Path) -> Path:

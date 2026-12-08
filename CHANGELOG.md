@@ -2,6 +2,22 @@
 
 All notable changes to `vroot` / `vrun` are documented in this file.
 
+## [4.0.2] - 2026-12-09 (Host Python Extraction Security Hardening & v4.0.1 Regression Fixes)
+### Security
+- **OCI Layer Extraction Hardening (`vrun.py`)**: Replaced `lstrip("./")` with component-based `PurePosixPath` normalization (`_safe_tar_rel()` / `_path_within()`) so root dotfiles (`.bashrc`) and root whiteouts (`.wh..wh..opq`) are preserved cleanly, while blocking whiteout path traversal (`V1`), hardlink escapes outside rootfs (`V2`, keeping Android/Termux `hasattr(os, "link")` copy fallback), and preserving setuid/setgid/sticky mode bits `0o7777` (`V5`).
+- **Checkpoint Bundle Extraction & Environment Sanitization (`vrun.py`)**: Replaced `tf.extractall()` in `unpack_checkpoint_bundle()` with ordered `_safe_extract_tar()` (directories → regular files → deepest links last), rejected special files and symlinked control files (`state.json`, `ckpt.json`, `ckpt.img`, `upper`, `rw`), confined bundle `rootfs` to `IMAGES_DIR`, dropped untrusted host bind volumes (`V3`), and stripped host-injection environment variables (`LD_PRELOAD`, `LD_AUDIT`, `GLIBC_TUNABLES`, `PYTHONPATH`, `TMPDIR`, etc.) on import (`V8`).
+- **Dockerfile Build Containment (`vrun.py`)**: Confined `COPY` source/destination and `WORKDIR` strictly inside build context/stage/rootfs without dereferencing source symlinks, and errored cleanly on unknown `COPY --from=<stage>` references (`V7`).
+- **`vrootd` Socket Permissions (`vrootd.py`)**: Tightened `vroot.sock` permissions from `0666` to `0600` (`V6`).
+
+### Fixed
+- **Pinned Digest Stop/Start & Restore (`vrun.py`)**: Persisted image references in `state.json` using `format_image_ref()` (`repo@sha256:...` instead of `repo:sha256:...`) so `vrun stop`/`start` and checkpoint restore work cleanly on digest-pinned containers (`R1`).
+- **`vrun prune` GPU Cleanup (`vrun.py`)**: Added shared `_cleanup_container_vgpu()` helper used by `stop`, `rm`, and `prune` so stopped detached `--gpu` containers never leak `vgpud` processes, sockets, or token dirs (`R2`).
+- **Installer Version Consistency (`install.sh`, `.github/workflows/release.yml`)**: Updated `install.sh` banner to `v4.0.2` and extended the CI release version gate to verify `install.sh` alongside `vroot --version` and `vrun.py` (`R3`).
+- **`test_vroot.py` `< 5.9` Kernel Probe Guard (`test_vroot.py`)**: Guarded `user_notif`/`pidfd_getfd`/`addfd` assertions on `has_sandbox` so unmodified `test_vroot.py` passes 11/11 on `< 5.9` kernels (verified on `Xiaomi 2201116TG`, Linux `4.19.191`, Mali-G57 MC2).
+
+### Testing
+- Added `make test-security` (`tests/test_security_extract.py`, `tests/test_build_paths.py`, `tests/test_v401_regressions.py` — **39 unit/security regression tests** including symlink & POSIX mode cases) gated in GitHub Actions CI (`.github/workflows/ci.yml`).
+
 ## [4.0.1] - 2026-12-09 (Hardening, Mali-G57 Verification & Supply-Chain Polish)
 ### Security
 - **`AUDIT_ARCH_AARCH64` Seccomp ABI Guard (`src/sandbox.c`, `src/vkernel.c`)**: Added `seccomp_data.arch == AUDIT_ARCH_AARCH64` as the very first BPF check in both `--sandbox` and Fast Mode filters (`SECCOMP_RET_KILL_PROCESS`, falling back to `SECCOMP_RET_KILL` only on kernels `< 4.14`), preventing 32-bit ARM compat syscalls (`CONFIG_COMPAT=y`) from bypassing ARM64 syscall tables.
