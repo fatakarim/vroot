@@ -2354,11 +2354,14 @@ static int probe_faccessat2_fn(void) {
 }
 
 static int probe_openat2_fn(void) {
+    int dfd = open("/dev", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd < 0) return -1;
     struct vroot_open_how how;
     memset(&how, 0, sizeof(how));
     how.flags = O_RDONLY | O_CLOEXEC;
     how.resolve = VROOT_RESOLVE_IN_ROOT;
-    int fd = (int)syscall(__NR_openat2, AT_FDCWD, "/dev/null", &how, sizeof(how));
+    int fd = (int)syscall(__NR_openat2, dfd, "null", &how, sizeof(how));
+    close(dfd);
     if (fd < 0) return -1;
     close(fd);
     return 0;
