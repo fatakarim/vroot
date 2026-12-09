@@ -23,6 +23,8 @@ static volatile int g_pcache_lock = 0;
 // Cross-process coherent in-memory index of active top-level entries & whiteouts in upper/.
 // Synchronized via g_ovl_shm->gen (MAP_SHARED) so lookups of untouched image trees (/usr, /lib, /bin)
 // skip probing upper/ completely even after /tmp or /var logs have been written!
+// Trust boundary note: g_ovl_shm is strictly guest-side performance state; the out-of-process
+// --sandbox supervisor never reads g_ovl_shm and tracks its own private pol->ro_cache_gen.
 #define OVL_UPPER_TOP_MAX 64
 struct ovl_upper_top_idx {
     uint64_t gen;

@@ -81,11 +81,15 @@ void c_main(void) {
     long r_mseal  = sc6(462 /* mseal */, 0, 0, 0, 0, 0, 0);
     long r_tkill  = sc6(130 /* tkill */, 999999, 0, 0, 0, 0, 0);
     long r_bogus  = sc6(555 /* future syscall */, 0, 0, 0, 0, 0, 0);
-    // Socket family checks (AF_INET=2, AF_INET6=10, AF_UNIX=1; SOCK_STREAM=1)
+    // Socket family checks (AF_INET=2, AF_INET6=10, AF_ALG=38, AF_VSOCK=40, AF_UNIX=1; SOCK_STREAM=1)
     long r_inet4  = sc6(198 /* socket */, 2, 1, 0, 0, 0, 0);
     if (r_inet4 >= 0) sc6(57 /* close */, r_inet4, 0, 0, 0, 0, 0);
     long r_inet6  = sc6(198 /* socket */, 10, 1, 0, 0, 0, 0);
     if (r_inet6 >= 0) sc6(57 /* close */, r_inet6, 0, 0, 0, 0, 0);
+    long r_alg    = sc6(198 /* socket */, 38, 5, 0, 0, 0, 0);
+    if (r_alg >= 0) sc6(57 /* close */, r_alg, 0, 0, 0, 0, 0);
+    long r_vsock  = sc6(198 /* socket */, 40, 1, 0, 0, 0, 0);
+    if (r_vsock >= 0) sc6(57 /* close */, r_vsock, 0, 0, 0, 0, 0);
     long r_unix   = sc6(198 /* socket */, 1, 1, 0, 0, 0, 0);
     if (r_unix >= 0) sc6(57 /* close */, r_unix, 0, 0, 0, 0, 0);
     // Safe allowlisted syscall -> must succeed (0 or positive)
@@ -104,6 +108,8 @@ void c_main(void) {
     put_str(" bogus="); put_i64(r_bogus);
     put_str(" inet4="); put_i64(r_inet4);
     put_str(" inet6="); put_i64(r_inet6);
+    put_str(" alg="); put_i64(r_alg);
+    put_str(" vsock="); put_i64(r_vsock);
     put_str(" unix="); put_i64(r_unix);
     put_str(" getpid="); put_i64(r_getpid);
     put_str("\n");
@@ -219,9 +225,11 @@ class SandboxStrictTests(unittest.TestCase):
         self.assertEqual(kv["bpf"], -1)
         self.assertEqual(kv["pgetfd"], -1)
         self.assertEqual(kv["pvmr"], -1)
-        # --no-net blocks AF_INET & AF_INET6 (-EACCES = -13) while keeping AF_UNIX allowed (>= 0)!
+        # --no-net allowlist blocks AF_INET, AF_INET6, AF_ALG, AF_VSOCK (-EACCES = -13) while keeping AF_UNIX (>= 0)!
         self.assertEqual(kv["inet4"], -13)
         self.assertEqual(kv["inet6"], -13)
+        self.assertEqual(kv["alg"], -13)
+        self.assertEqual(kv["vsock"], -13)
         self.assertGreaterEqual(kv["unix"], 0)
         self.assertGreater(kv["getpid"], 0)
 
