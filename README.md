@@ -102,12 +102,13 @@ vrun bench --markdown                                                  # Reprodu
 # Zero-SIGSYS binary rewriting + hardened controls (--read-only, --pids-limit, loopback isolation)
 vrun run -d --sandbox --read-only --pids-limit 64 --name web-fast -p 8081:80 nginx:alpine
 
-# Sandboxed Compute-Only Vulkan ICD (stock Alpine llama.cpp-vulkan, /dev/kgsl-3d0 stays blocked -EACCES!)
-vrun run --gpu --sandbox --name ai alpine:latest /bin/sh -c 'apk add -q llama.cpp llama.cpp-vulkan && llama-cli --list-devices'
+# Sandboxed Compute-Only Vulkan ICD (Alpine requires `vulkan-loader` alongside `vulkan-tools` / `llama.cpp-vulkan`)
+vrun run --gpu --sandbox --name vk alpine:latest /bin/sh -c 'apk add --no-cache vulkan-loader vulkan-tools && vulkaninfo --summary'
+vrun run --gpu --sandbox --name ai alpine:latest /bin/sh -c 'apk add --no-cache vulkan-loader llama.cpp llama.cpp-vulkan && llama-cli --list-devices'
 
 # Pocket AI Server: CRIU-free vwake Scale-to-Zero + --gpu --sandbox (0 B container RAM idle, < 1 MB vwake RSS)
-vrun wake --image alpine:latest --port 8082 --backend-port 18082 --guest-port 8080 --idle 60 --gpu --sandbox \
-  -v ~/models:/models -- llama-server -m /models/model.gguf --port 8080 -ngl 99
+vrun wake --image pocket-llama:demo --port 8082 --backend-port 18082 --guest-port 8080 --idle 60 --gpu --sandbox \
+  -v ~/models:/models -- /usr/bin/llama server -m /models/model.gguf --host 127.0.0.1 --port 8080 -ngl 99
 
 # Native C vwake Scale-to-Zero holding proxy (18 KB binary, ~560 kB private RSS, ~164 ms --sandbox Mini-CRIU wake)
 vrun run -d --name ngx-src -p 18081:80 nginx:alpine nginx -g "daemon off; master_process off;"
@@ -278,7 +279,7 @@ vrun migrate web http://<peer>:2378 --token <tok> --sandbox
 
 ## Known Limitations
 
-- **Hardware Matrix Coverage**: Physically verified across **4 Android ARM64 devices** — Android 16 (`CPH2631`, Snapdragon + Adreno 610, Linux `5.15.197`, `addfd_send=1`), Android 14 (`2409BRN2CY`, MediaTek + Mali-G52 MC2, Linux `5.10.209`, 2-step `ADDFD`), Android 13 (`2201116TG`, MediaTek Helio G96 + **Mali-G57 MC2 Valhall**, Linux `4.19.191`, Fast Mode + 110k fuzz + Mini-CRIU v5 delta + **`vgpud` + zero-libc `libvulkan_vroot.so` Vulkan 1.1.177 compute `2.11 GFLOP/s`**, clean `--sandbox` fail-fast `rc=125`), and Android 13 (`21121119SG` / Redmi 10 2022, MediaTek Helio G88 + Mali-G52 MC2, Linux `4.14.186`, Fast Mode + Mini-CRIU v5 + Mali Vulkan 1.1 `1.36 GFLOP/s` + clean `--sandbox` fail-fast `rc=125`) — plus continuously in CI on `ubuntu-24.04-arm` (`Ubuntu 24.04` / `Debian 12` / `Alpine 3.21`) and live QEMU ARM64 kernels (`16 KiB` `6.12`, `64 KiB` `6.8`, `5.4`, `4.19`). Remaining targets **still awaiting physical hardware reports**: physical Android 15/16 **16 KiB page-size phones**, physical Android 8–10 OEM devices, and **Xclipse / PowerVR** GPUs. Kernels `< 5.9` support Fast Mode only (`--sandbox` requires `SECCOMP_FILTER_FLAG_NEW_LISTENER` + `ADDFD` + `pidfd_getfd`).
+- **Hardware Matrix Coverage**: Physically verified across **5 Android ARM64 devices** — Android 16 (MediaTek Helio G100 + **Mali-G57 MC2 `r54p1`**, Linux **`6.12.58`**, `addfd_send=1`, proprietary Mali Vulkan `1.3.303` `SGEMM_512` `5.31 GFLOP/s` & **true zero-copy `DMA-BUF` `7.25 GFLOP/s`**, `vulkaninfo` in Alpine `--sandbox --gpu`), Android 16 (`CPH2631`, Snapdragon + Adreno 610, Linux `5.15.197`, `addfd_send=1`), Android 14 (`2409BRN2CY`, MediaTek + Mali-G52 MC2, Linux `5.10.209`, 2-step `ADDFD`), Android 13 (`2201116TG`, MediaTek Helio G96 + **Mali-G57 MC2 Valhall**, Linux `4.19.191`, Fast Mode + 110k fuzz + Mini-CRIU v5 delta + **`vgpud` + zero-libc `libvulkan_vroot.so` Vulkan 1.1.177 compute `2.11–2.61 GFLOP/s`**, clean `--sandbox` fail-fast `rc=125`), and Android 13 (`21121119SG` / Redmi 10 2022, MediaTek Helio G88 + Mali-G52 MC2, Linux `4.14.186`, Fast Mode + Mini-CRIU v5 + Mali Vulkan 1.1 `1.36 GFLOP/s` + clean `--sandbox` fail-fast `rc=125`) — plus continuously in CI on `ubuntu-24.04-arm` (`Ubuntu 24.04` / `Debian 12` / `Alpine 3.21`) and live QEMU ARM64 kernels (`16 KiB` `6.12`, `64 KiB` `6.8`, `5.4`, `4.19`). Remaining targets **still awaiting physical hardware reports**: physical Android 15/16 **16 KiB page-size phones**, physical Android 8–10 OEM devices, and **Xclipse / PowerVR** GPUs. Kernels `< 5.9` support Fast Mode only (`--sandbox` requires `SECCOMP_FILTER_FLAG_NEW_LISTENER` + `ADDFD` + `pidfd_getfd`).
 - **Linux Tarball Dynamic `vgpud`**: In `vroot-*-linux-aarch64.tar.gz`, both `vroot` and `vwake` are `-static-pie` musl with zero glibc dependency, while optional `vgpud` remains dynamically linked so it can `dlopen("libvulkan.so")`.
 - **`vrun wake` Proxy Footprint**: By default (and in `--image` on-demand mode), `vrun wake` `os.execve()`s directly into the tiny `18 KB` native C **`vwake`** binary (`~560 kB` private `RssAnon`, zero resident Python, `0 B` container RAM while sleeping, `~164 ms` `--sandbox` cold wake). Only the opt-in `--save-on-idle` flag (which re-checkpoints mutated RAM before sleeping) still keeps the Python holding loop resident (~15–20 MB RSS).
 - **Experimental Binary Rewriting (`src/rewriter.c`)**:
