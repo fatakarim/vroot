@@ -20,8 +20,24 @@ struct ovl_pcache_entry {
 static struct ovl_pcache_entry g_pcache[OVL_PCACHE_SZ];
 static volatile int g_pcache_lock = 0;
 
+// Cross-process coherent in-memory index of active top-level entries & whiteouts in upper/.
+// Synchronized via g_ovl_shm->gen (MAP_SHARED) so lookups of untouched image trees (/usr, /lib, /bin)
+// skip probing upper/ completely even after /tmp or /var logs have been written!
+#define OVL_UPPER_TOP_MAX 64
+struct ovl_upper_top_idx {
+    uint64_t gen;
+    int      count;
+    int      overflow;
+    int      has_root_opq;
+    uint64_t hashes[OVL_UPPER_TOP_MAX];
+};
+static struct ovl_upper_top_idx g_upper_top;
+static volatile int g_upper_top_lock = 0;
+
 void ovl_pcache_reset(void) {
     g_pcache_lock = 0;
+    g_upper_top_lock = 0;
+    g_upper_top.gen = 0;
     for (int i = 0; i < OVL_PCACHE_SZ; i++) g_pcache[i].gen = 0;
 }
 
@@ -160,6 +176,87 @@ static uint64_t k_fnv1a(const char *s) {
     uint64_t h = 1469598103934665603ULL;
     for (size_t i = 0; s[i]; i++) h = (h ^ (uint8_t)s[i]) * 1099511628211ULL;
     return h;
+}
+
+static void ovl_upper_top_refresh_locked(uint64_t cur_gen) {
+    g_upper_top.count = 0;
+    g_upper_top.overflow = 0;
+    g_upper_top.has_root_opq = 0;
+    int fd = (int)svc4(__NR_openat, AT_FDCWD, (long)g_upper, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+    if (fd < 0) {
+        g_upper_top.overflow = 1;
+        g_upper_top.gen = cur_gen;
+        return;
+    }
+    char buf[2048];
+    for (;;) {
+        long n = svc3(__NR_getdents64, fd, (long)buf, sizeof(buf));
+        if (n <= 0) break;
+        long pos = 0;
+        while (pos < n) {
+            struct v_dirent64 *d = (struct v_dirent64 *)(buf + pos);
+            const char *nm = d->d_name;
+            if (k_strcmp(nm, ".") != 0 && k_strcmp(nm, "..") != 0 &&
+                k_strcmp(nm, ".wh..wh..shm") != 0) {
+                if (k_strcmp(nm, ".wh..wh..opq") == 0) {
+                    g_upper_top.has_root_opq = 1;
+                } else if (g_upper_top.count < OVL_UPPER_TOP_MAX) {
+                    g_upper_top.hashes[g_upper_top.count++] = k_fnv1a(nm);
+                } else {
+                    g_upper_top.overflow = 1;
+                }
+            }
+            pos += d->d_reclen;
+        }
+        if (g_upper_top.overflow) break;
+    }
+    svc1(__NR_close, fd);
+    g_upper_top.gen = cur_gen;
+}
+
+// Returns 1 if upper/ may contain an entry or whiteout affecting `guest`,
+// or 0 if `guest`'s top-level component is definitely absent from upper/ (0 syscalls!).
+static int ovl_upper_may_contain(const char *guest) {
+    if (!g_ovl_shm || g_upper_len == 0 || !guest || guest[0] != '/') return 1;
+    uint64_t cur_gen = __atomic_load_n(&g_ovl_shm->gen, __ATOMIC_ACQUIRE);
+    if (cur_gen == 0) return 1;
+
+    // Extract top-level component: "/usr/lib/foo" -> "usr"
+    const char *p = guest + 1;
+    while (*p == '/') p++;
+    if (*p == '\0') return 1;
+    char top[256];
+    size_t tl = 0;
+    while (p[tl] && p[tl] != '/' && tl + 1 < sizeof(top)) {
+        top[tl] = p[tl];
+        tl++;
+    }
+    top[tl] = '\0';
+    if (p[tl] != '\0' && p[tl] != '/') return 1; // unusually long component -> safe fallback
+
+    char wh_top[264];
+    k_memcpy(wh_top, ".wh.", 4);
+    k_strlcpy(wh_top + 4, top, sizeof(wh_top) - 4);
+    uint64_t h_top = k_fnv1a(top);
+    uint64_t h_wh = k_fnv1a(wh_top);
+
+    while (__atomic_test_and_set(&g_upper_top_lock, __ATOMIC_ACQUIRE)) {}
+    if (g_upper_top.gen != cur_gen) {
+        ovl_upper_top_refresh_locked(cur_gen);
+    }
+    int res = 0;
+    if (g_upper_top.overflow || g_upper_top.has_root_opq) {
+        res = 1;
+    } else {
+        for (int i = 0; i < g_upper_top.count; i++) {
+            if (g_upper_top.hashes[i] == h_top || g_upper_top.hashes[i] == h_wh) {
+                res = 1;
+                break;
+            }
+        }
+    }
+    __atomic_clear(&g_upper_top_lock, __ATOMIC_RELEASE);
+    return res;
 }
 
 static int is_bind_mounted(const char *guest) {
@@ -645,7 +742,7 @@ void guest_to_host(const char *guest, char *host, size_t hsz) {
         }
     }
     // True Userspace OverlayFS lookup: upperdir beats lowerdir; whiteouts hide lowerdir!
-    if (g_upper_len > 0) {
+    if (g_upper_len > 0 && ovl_upper_may_contain(guest)) {
         char up[MAX_PATH];
         ovl_join(g_upper, g_upper_len, guest, up, sizeof(up));
         if (ovl_lstat_exists(up, NULL) || ovl_is_hidden_lower(guest)) {

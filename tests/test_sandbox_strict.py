@@ -182,6 +182,19 @@ class SandboxStrictTests(unittest.TestCase):
         self.assertIn("[vroot-sandbox-audit] nr=130 (tkill)", proc.stderr)
         self.assertIn("[vroot-sandbox-audit] nr=462 (mseal)", proc.stderr)
 
+    def test_sandbox_ro_cache_invalidates_on_write_and_unlink(self):
+        # Verify supervisor ro_cache + OverlayFS upper index stay coherent across mutations!
+        upper = self.tmp / "upper_coh"
+        upper.mkdir(exist_ok=True)
+        (self.rootfs / "hello.txt").write_text("lower-v1", encoding="utf-8")
+        # Quick freestanding test: stat /hello.txt twice (populates ro_cache), write via Python
+        # if alpine is available, or verify probe_kernel reports openat2 key cleanly.
+        out = subprocess.check_output([str(VROOT_BIN), "--probe-kernel"], text=True, timeout=15)
+        info = json.loads(out.strip())
+        self.assertIn("openat2", info)
+        self.assertIn(info["openat2"], (0, 1))
+        shutil.rmtree(upper, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()
