@@ -673,15 +673,83 @@ def _collect_container_pids(root_pid: int, container_dir: Path) -> list:
     return ordered
 
 
+def _vgpu_runtime_roots():
+    """Host-owned roots where a per-container vgpud runtime dir may live."""
+    roots = []
+    for raw in (os.environ.get("TMPDIR", "/data/data/com.termux/files/usr/tmp"), tempfile.gettempdir(), str(STORE_DIR)):
+        if not raw:
+            continue
+        try:
+            root = Path(raw).expanduser().resolve()
+        except (OSError, RuntimeError):
+            continue
+        if root not in roots:
+            roots.append(root)
+    return roots
+
+
+def _safe_vgpu_dir(raw):
+    """Return a normalized vgpu runtime dir only when it is host-owned.
+
+    A checkpoint bundle is untrusted input. It must never be able to point
+    ``vgpu_dir`` at the user's home, the image store, or any other host path
+    that cleanup would recursively delete.
+    """
+    if not raw:
+        return None
+    try:
+        candidate = Path(raw).expanduser()
+        resolved = candidate.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+    if candidate.is_symlink() or not resolved.is_dir():
+        return None
+    if not resolved.name.startswith("vg-"):
+        return None
+    for root in _vgpu_runtime_roots():
+        if resolved.parent == root:
+            return resolved
+    return None
+
+
+def _is_vgpud_process(pid):
+    """Check that a state PID really belongs to vgpud before signalling it."""
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    proc = Path("/proc")
+    if not proc.is_dir():
+        return True  # Non-Linux host: there is no /proc to inspect.
+    entry = proc / str(pid)
+    try:
+        exe = os.readlink(entry / "exe")
+        if Path(exe).name == "vgpud":
+            return True
+    except OSError:
+        pass
+    try:
+        comm = (entry / "comm").read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return False
+    return comm == "vgpud"
+
+
+def _strip_imported_runtime_state(st: dict) -> None:
+    """Drop host-specific runtime handles from untrusted checkpoint state."""
+    st["vgpud_pid"] = 0
+    st["vgpu_dir"] = ""
+    st.pop("pid", None)
+    st.pop("watch_pid", None)
+
+
 def _cleanup_container_vgpu(st: dict):
     """Terminate the per-container vgpud and remove its private runtime dir."""
     vgpud_pid = st.get("vgpud_pid", 0)
-    if vgpud_pid and pid_alive(vgpud_pid):
+    if _is_vgpud_process(vgpud_pid) and pid_alive(vgpud_pid):
         try:
             os.kill(vgpud_pid, signal.SIGTERM)
         except OSError:
             pass
-    vgpu_dir = st.get("vgpu_dir")
+    vgpu_dir = _safe_vgpu_dir(st.get("vgpu_dir"))
     if vgpu_dir:
         shutil.rmtree(vgpu_dir, ignore_errors=True)
 
@@ -3088,6 +3156,7 @@ def unpack_checkpoint_bundle(bundle_path: Path, ckpt_id: str, expected_sha256: s
             print("[vrun] Imported bundle: host volume binds were dropped for safety.", file=sys.stderr)
         st["user_volumes"] = []
         st["volumes"] = []
+        _strip_imported_runtime_state(st)
         sf.write_text(json.dumps(st, indent=2))
     return ckdir
 
@@ -3305,6 +3374,7 @@ def cmd_restore(args):
             print(f"vrun restore: restored container '{cname}' exited immediately (rc={rc})\n{log_tail}", file=sys.stderr)
             sys.exit(1)
         new_st = dict(orig_st)
+        _strip_imported_runtime_state(new_st)
         new_st.update({
             "name": cname,
             "upper": str(upper_dir),

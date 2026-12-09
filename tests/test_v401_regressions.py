@@ -41,7 +41,7 @@ class PruneVgpuCleanupTests(unittest.TestCase):
         cname = "prune-vgpu-test"
         cdir = vrun.CONTAINERS_DIR / cname
         cdir.mkdir(parents=True, exist_ok=True)
-        vdir = Path(tempfile.mkdtemp(prefix="vg-", dir=TEST_STORE))
+        vdir = Path(tempfile.mkdtemp(prefix="vg-", dir=tempfile.gettempdir()))
         (vdir / "token").write_text("stale", encoding="utf-8")
         (cdir / "state.json").write_text(json.dumps({
             "name": cname,
