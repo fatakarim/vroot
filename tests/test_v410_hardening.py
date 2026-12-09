@@ -13,6 +13,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -113,6 +114,63 @@ def _free_port():
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
+
+
+VWAKE_BIN = REPO_ROOT / "vwake"
+
+
+@unittest.skipUnless(VWAKE_BIN.exists(), "requires compiled vwake binary")
+class VwakeHealthPathTests(unittest.TestCase):
+    def test_health_path_waits_past_503_until_200(self):
+        lport = _free_port()
+        bport = _free_port()
+        while bport == lport:
+            bport = _free_port()
+        # Tiny backend that returns 503 on first 3 /health probes, then 200 OK!
+        backend_code = (
+            "import http.server, sys\n"
+            "n = [0]\n"
+            "class H(http.server.BaseHTTPRequestHandler):\n"
+            "    def log_message(self, *a): pass\n"
+            "    def do_GET(self):\n"
+            "        if self.path == '/health':\n"
+            "            n[0] += 1\n"
+            "            code = 503 if n[0] < 4 else 200\n"
+            "            body = b'loading' if code == 503 else b'ok'\n"
+            "        else:\n"
+            "            code, body = (200, b'READY_PAYLOAD') if n[0] >= 4 else (503, b'TOO_EARLY')\n"
+            "        self.send_response(code)\n"
+            "        self.send_header('Content-Length', str(len(body)))\n"
+            "        self.end_headers()\n"
+            "        self.wfile.write(body)\n"
+            f"http.server.HTTPServer(('127.0.0.1', {bport}), H).serve_forever()\n"
+        )
+        proc = subprocess.Popen(
+            [
+                str(VWAKE_BIN), "--host", "127.0.0.1", "--port", str(lport),
+                "--backend-port", str(bport), "--idle", "0", "--ready-timeout", "10",
+                "--health-path", "/health", "--name", "hp-test", "--",
+                sys.executable, "-c", backend_code,
+            ],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            # Give vwake a moment to bind its listening socket without triggering an empty wake connect
+            time.sleep(0.15)
+            conn = http.client.HTTPConnection("127.0.0.1", lport, timeout=10)
+            conn.request("GET", "/v1/completions")
+            resp = conn.getresponse()
+            body = resp.read()
+            conn.close()
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(body, b"READY_PAYLOAD")
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
 
 
 if __name__ == "__main__":

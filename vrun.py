@@ -3795,8 +3795,10 @@ def cmd_wake(args):
             "--ready-timeout", str(ready_timeout),
             "--name", cname,
             "--log", str(cdir / "container.log"),
-            "--",
-        ] + vroot_cmd
+        ]
+        if getattr(args, "health_path", ""):
+            vwake_argv.extend(["--health-path", args.health_path])
+        vwake_argv += ["--"] + vroot_cmd
         os.execve(str(VWAKE_BIN), vwake_argv, env)
 
     # Mode B: Mini-CRIU v5 checkpoint wake
@@ -3908,8 +3910,10 @@ def cmd_wake(args):
             "--ready-timeout", str(ready_timeout),
             "--name", cname,
             "--log", str(cdir / "container.log"),
-            "--",
-        ] + vroot_cmd
+        ]
+        if getattr(args, "health_path", ""):
+            vwake_argv.extend(["--health-path", args.health_path])
+        vwake_argv += ["--"] + vroot_cmd
         os.execve(str(VWAKE_BIN), vwake_argv, env)
 
     stop_event = threading.Event()
@@ -4276,6 +4280,7 @@ def main():
     sp_wake.add_argument("--host", default="127.0.0.1", help="Proxy bind address (default: 127.0.0.1)")
     sp_wake.add_argument("--idle", type=float, default=30.0, help="Idle seconds before auto-scaling back to 0 B RAM (default: 30, 0=never)")
     sp_wake.add_argument("--ready-timeout", type=float, default=15.0, help="Max seconds to wait for backend readiness after wake (default: 15)")
+    sp_wake.add_argument("--health-path", default="", help="Wait for HTTP 2xx on GET <PATH> before forwarding first request (e.g. /health for llama-server)")
     sp_wake.add_argument("--name", help="Container name when woken")
     sp_wake.add_argument("-v", "--volume", action="append", help="Bind mount HOST_DIR:CONTAINER_DIR (--image mode)")
     sp_wake.add_argument("-e", "--env", action="append", help="Set env KEY=VAL (--image mode)")

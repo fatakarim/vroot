@@ -103,6 +103,83 @@ static int probe_backend_tcp(uint16_t backend_port, int timeout_ms) {
     return ok;
 }
 
+static int probe_backend_http(uint16_t backend_port, const char *health_path, int timeout_ms) {
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) return 0;
+    struct sockaddr_in sin;
+    memset(&sin, 0, sizeof(sin));
+    sin.sin_family = AF_INET;
+    sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sin.sin_port = htons(backend_port);
+    int rc = connect(fd, (struct sockaddr *)&sin, sizeof(sin));
+    if (rc < 0 && errno != EINPROGRESS) {
+        close(fd);
+        return 0;
+    }
+    if (rc < 0) {
+        struct pollfd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
+        if (poll(&pfd, 1, timeout_ms) <= 0 || !(pfd.revents & POLLOUT)) {
+            close(fd);
+            return 0;
+        }
+        int so_err = 0;
+        socklen_t sl = sizeof(so_err);
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &sl) != 0 || so_err != 0) {
+            close(fd);
+            return 0;
+        }
+    }
+    char req[512];
+    int rlen = snprintf(req, sizeof(req),
+                        "GET %s HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+                        health_path);
+    if (rlen <= 0 || (size_t)rlen >= sizeof(req)) {
+        close(fd);
+        return 0;
+    }
+    size_t sent = 0;
+    while (sent < (size_t)rlen) {
+        ssize_t nw = send(fd, req + sent, (size_t)rlen - sent, MSG_NOSIGNAL);
+        if (nw > 0) {
+            sent += (size_t)nw;
+        } else if (nw < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            struct pollfd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
+            if (poll(&pfd, 1, timeout_ms) <= 0) { close(fd); return 0; }
+        } else {
+            close(fd);
+            return 0;
+        }
+    }
+    char resp[128];
+    size_t got = 0;
+    uint64_t dl = mono_ms() + (uint64_t)(timeout_ms > 0 ? timeout_ms : 100);
+    while (got + 1 < sizeof(resp) && mono_ms() < dl) {
+        struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
+        int rem = (int)(dl - mono_ms());
+        if (rem <= 0) break;
+        if (poll(&pfd, 1, rem) <= 0) break;
+        ssize_t nr = recv(fd, resp + got, sizeof(resp) - 1 - got, 0);
+        if (nr > 0) {
+            got += (size_t)nr;
+            resp[got] = '\0';
+            if (strchr(resp, '\n') != NULL) break;
+        } else {
+            break;
+        }
+    }
+    close(fd);
+    resp[got] = '\0';
+    // Accept any HTTP/1.x 2xx status code (rejects 503 Loading model, 500, 404, etc.)
+    if (strncmp(resp, "HTTP/1.", 7) == 0) {
+        const char *sp = strchr(resp, ' ');
+        if (sp) {
+            int code = atoi(sp + 1);
+            if (code >= 200 && code < 300) return 1;
+        }
+    }
+    return 0;
+}
+
 static void sleep_child(pid_t *child_pid, const char *cname, const char *reason) {
     if (*child_pid <= 0) return;
     pid_t pid = *child_pid;
@@ -129,7 +206,8 @@ static void sleep_child(pid_t *child_pid, const char *cname, const char *reason)
 }
 
 static int ensure_child_awake(pid_t *child_pid, char *const *cmd_argv, const char *log_path,
-                              uint16_t backend_port, uint64_t ready_timeout_ms,
+                              uint16_t backend_port, const char *health_path,
+                              uint64_t ready_timeout_ms,
                               const char *cname, unsigned int *wakes_count) {
     if (*child_pid > 0) {
         int st = 0;
@@ -187,14 +265,17 @@ static int ensure_child_awake(pid_t *child_pid, char *const *cmd_argv, const cha
                         WIFEXITED(st) ? WEXITSTATUS(st) : -WTERMSIG(st));
                 return -1;
             }
-            if (probe_backend_tcp(backend_port, 15)) {
+            int ready = (health_path && health_path[0])
+                            ? probe_backend_http(backend_port, health_path, 150)
+                            : probe_backend_tcp(backend_port, 15);
+            if (ready) {
                 (*wakes_count)++;
                 fprintf(stdout, "[vwake] COLD WAKE '%s' from 0 B RAM in %.1f ms (pid=%d, wakes=%u)\n",
                         cname, (double)(mono_ms() - t0), (int)pid, *wakes_count);
                 fflush(stdout);
                 return 0;
             }
-            usleep(5000);
+            usleep((health_path && health_path[0]) ? 25000 : 5000);
         }
         if (retry_aslr) continue;
         sleep_child(child_pid, cname, "wake-timeout");
@@ -373,6 +454,7 @@ static void print_usage(FILE *out) {
             "  --backend-port <PORT>   Container backend port on 127.0.0.1 (required)\n"
             "  --idle <SECONDS>        Idle seconds before scaling to 0 B RAM (default: 30, 0=never)\n"
             "  --ready-timeout <SEC>   Max seconds to wait for backend after wake (default: 15)\n"
+            "  --health-path <PATH>    Wait for HTTP 2xx on GET <PATH> before forwarding (e.g. /health)\n"
             "  --name <NAME>           Container label for logs (default: container)\n"
             "  --log <PATH>            Redirect container stdout/stderr to file\n"
             "  -h, --help              Show this help\n");
@@ -386,6 +468,7 @@ int main(int argc, char **argv) {
     double ready_timeout_sec = 15.0;
     const char *cname = "container";
     const char *log_path = NULL;
+    const char *health_path = NULL;
     char **cmd_argv = NULL;
 
     for (int i = 1; i < argc; i++) {
@@ -402,6 +485,8 @@ int main(int argc, char **argv) {
             idle_sec = atof(argv[++i]);
         } else if (strcmp(argv[i], "--ready-timeout") == 0 && i + 1 < argc) {
             ready_timeout_sec = atof(argv[++i]);
+        } else if (strcmp(argv[i], "--health-path") == 0 && i + 1 < argc) {
+            health_path = argv[++i];
         } else if (strcmp(argv[i], "--name") == 0 && i + 1 < argc) {
             cname = argv[++i];
         } else if (strcmp(argv[i], "--log") == 0 && i + 1 < argc) {
@@ -512,7 +597,7 @@ int main(int argc, char **argv) {
                         continue;
                     }
                     if (ensure_child_awake(&child_pid, cmd_argv, log_path, (uint16_t)backend_port,
-                                           ready_ms, cname, &wakes) != 0) {
+                                           health_path, ready_ms, cname, &wakes) != 0) {
                         send_502(cli_fd, "vwake: failed to wake container backend\n");
                         close(cli_fd);
                         continue;
