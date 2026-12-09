@@ -164,11 +164,21 @@ int main(int argc, char **argv) {
                 allow_lb[allow_lb_count++] = (uint16_t)lp;
             }
         } else if (strcmp(argv[i], "--map-port") == 0 && i + 1 < argc) {
-            // format: GUEST:HOST (e.g. 80:8080)
+            // format: GUEST:HOST (defaults to 127.0.0.1) or GUEST:HOST:BIND_IP (e.g. 80:8080:0.0.0.0)
             unsigned int gp = 0, hp = 0;
-            if (sscanf(argv[++i], "%u:%u", &gp, &hp) == 2 && pmap_count < MAX_PORT_MAPS) {
+            char bip[64];
+            bip[0] = '\0';
+            int nscan = sscanf(argv[++i], "%u:%u:%63s", &gp, &hp, bip);
+            if (nscan >= 2 && pmap_count < MAX_PORT_MAPS) {
                 pmaps[pmap_count].guest_port = (uint16_t)gp;
                 pmaps[pmap_count].host_port = (uint16_t)hp;
+                pmaps[pmap_count].bind_ip = htonl(INADDR_LOOPBACK);
+                if (nscan == 3 && bip[0]) {
+                    struct in_addr ina;
+                    if (inet_pton(AF_INET, bip, &ina) == 1) {
+                        pmaps[pmap_count].bind_ip = ina.s_addr;
+                    }
+                }
                 pmap_count++;
             }
         } else if (strcmp(argv[i], "--bind") == 0 && i + 1 < argc) {

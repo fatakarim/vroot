@@ -1257,9 +1257,10 @@ def cmd_exec(args):
     if getattr(args, "no_rewrite", False) or st.get("no_rewrite", False):
         vroot_cmd.append("--no-rewrite")
     for pm in st.get("ports") or []:
-        if ":" in pm:
-            hp, gp = pm.split(":", 1)
-            vroot_cmd.extend(["--map-port", f"{gp}:{hp}"])
+        parsed = parse_publish_spec(pm)
+        if parsed:
+            bip, hp, gp = parsed
+            vroot_cmd.extend(["--map-port", f"{gp}:{hp}:{bip}"])
     for vol in st.get("volumes") or []:
         if ":" in vol:
             hp, gp = vol.split(":", 1)
@@ -1268,6 +1269,18 @@ def cmd_exec(args):
     vroot_cmd.append(rootfs)
     vroot_cmd.extend(args.cmd if args.cmd else ["/bin/sh"])
     os.execve(str(VROOT_BIN), vroot_cmd, env)
+
+
+def parse_publish_spec(spec: str):
+    """Parse -p spec: 'HOST:GUEST' (default bind 127.0.0.1) or 'BIND_IP:HOST:GUEST'."""
+    parts = str(spec).strip().split(":")
+    if len(parts) == 2:
+        hp, gp = parts
+        return ("127.0.0.1", hp, gp)
+    if len(parts) == 3:
+        bip, hp, gp = parts
+        return (bip or "127.0.0.1", hp, gp)
+    return None
 
 
 def _wire_vgpu_compute(volumes: list, env: dict, is_sandbox: bool, is_gui: bool, watch_pid: int = 0):
@@ -2472,9 +2485,10 @@ def cmd_run(args):
     if getattr(args, "no_rewrite", False):
         vroot_cmd.append("--no-rewrite")
     for pm in args.publish or []:
-        if ":" in pm:
-            hp, gp = pm.split(":", 1)
-            vroot_cmd.extend(["--map-port", f"{gp}:{hp}"])
+        parsed = parse_publish_spec(pm)
+        if parsed:
+            bip, hp, gp = parsed
+            vroot_cmd.extend(["--map-port", f"{gp}:{hp}:{bip}"])
     all_volumes = list(overlay_binds)
     for vol in args.volume or []:
         if ":" in vol:
@@ -3328,9 +3342,10 @@ def cmd_restore(args):
         vroot_cmd.append("--debug")
     ports = args.publish if args.publish is not None else (orig_st.get("ports") or [])
     for pm in ports:
-        if ":" in pm:
-            hp, gp = pm.split(":", 1)
-            vroot_cmd.extend(["--map-port", f"{gp}:{hp}"])
+        parsed = parse_publish_spec(pm)
+        if parsed:
+            bip, hp, gp = parsed
+            vroot_cmd.extend(["--map-port", f"{gp}:{hp}:{bip}"])
     for b in binds:
         vroot_cmd.extend(["--bind", b])
     vroot_cmd.append(orig_st["rootfs"])
@@ -3876,9 +3891,10 @@ def cmd_wake(args):
         if args.debug:
             vroot_cmd.append("--debug")
         for pm in orig_st.get("ports") or []:
-            if ":" in pm:
-                hp, gp = pm.split(":", 1)
-                vroot_cmd.extend(["--map-port", f"{gp}:{hp}"])
+            parsed = parse_publish_spec(pm)
+            if parsed:
+                bip, hp, gp = parsed
+                vroot_cmd.extend(["--map-port", f"{gp}:{hp}:{bip}"])
         for b in binds:
             vroot_cmd.extend(["--bind", b])
         vroot_cmd.append(orig_st["rootfs"])

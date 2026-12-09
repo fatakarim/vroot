@@ -198,6 +198,7 @@ static inline void k_hex64(uint64_t v, char *buf) {
 struct port_map {
     uint16_t guest_port;
     uint16_t host_port;
+    uint32_t bind_ip; // network byte order; default htonl(INADDR_LOOPBACK), 0 = INADDR_ANY
 };
 
 struct bind_mount {

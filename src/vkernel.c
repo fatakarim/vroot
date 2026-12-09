@@ -1321,17 +1321,24 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
                 uint16_t port = ntohs(sin.sin_port);
                 uint16_t mapped = map_guest_to_host_port(port);
                 int changed = 0;
-                // Per-container virtual IP isolation (0.0.0.0 -> 127.10.x.y) for unmapped listening ports (port != 0!)
-                if (nr == __NR_bind && port != 0 && g_vstate && g_vstate->vnet_ip != 0 &&
+                // Per-container virtual IP isolation (0.0.0.0 -> 127.10.x.y) for unmapped listening ports (port != 0!),
+                // and safe loopback-by-default binding (127.0.0.1 unless -p 0.0.0.0:HOST:GUEST was explicit) for published ports!
+                if (nr == __NR_bind && port != 0 && g_vstate &&
                     sin.sin_addr.s_addr == htonl(INADDR_ANY)) {
-                    int explicitly_published = 0;
+                    int pub_idx = -1;
                     for (int k = 0; k < g_vstate->port_map_count; k++) {
                         if (g_vstate->port_maps[k].guest_port == port) {
-                            explicitly_published = 1;
+                            pub_idx = k;
                             break;
                         }
                     }
-                    if (!explicitly_published) {
+                    if (pub_idx >= 0) {
+                        uint32_t bip = g_vstate->port_maps[pub_idx].bind_ip;
+                        if (bip != htonl(INADDR_ANY)) {
+                            sin.sin_addr.s_addr = bip;
+                            changed = 1;
+                        }
+                    } else if (g_vstate->vnet_ip != 0) {
                         sin.sin_addr.s_addr = g_vstate->vnet_ip;
                         changed = 1;
                     }
@@ -1376,16 +1383,34 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
                 for (int k = 0; k < 16; k++) {
                     if (sin6.sin6_addr.s6_addr[k] != 0) { is_any6 = 0; break; }
                 }
-                // Per-container dual-stack IPv6 isolation: isolate [::]:PORT (port != 0!) to ::ffff:127.11.x.y
-                if (nr == __NR_bind && port != 0 && is_any6 && g_vstate && g_vstate->vnet_ip != 0) {
-                    int explicitly_published = 0;
+                // Per-container dual-stack IPv6 isolation:
+                // - Unmapped [::]:PORT -> ::ffff:127.11.x.y
+                // - Published [::]:PORT -> loopback (::1 if IPV6_V6ONLY, else ::ffff:<bind_ip>) unless 0.0.0.0 explicit!
+                if (nr == __NR_bind && port != 0 && is_any6 && g_vstate) {
+                    int pub_idx = -1;
                     for (int k = 0; k < g_vstate->port_map_count; k++) {
                         if (g_vstate->port_maps[k].guest_port == port) {
-                            explicitly_published = 1;
+                            pub_idx = k;
                             break;
                         }
                     }
-                    if (!explicitly_published) {
+                    if (pub_idx >= 0) {
+                        uint32_t bip = g_vstate->port_maps[pub_idx].bind_ip;
+                        if (bip != htonl(INADDR_ANY)) {
+                            int v6only = 0;
+                            socklen_t v6len = sizeof(v6only);
+                            (void)svc5(__NR_getsockopt, a0, IPPROTO_IPV6, IPV6_V6ONLY, (long)&v6only, (long)&v6len);
+                            k_memset(&sin6.sin6_addr, 0, 16);
+                            if (v6only) {
+                                sin6.sin6_addr.s6_addr[15] = 1; // ::1
+                            } else {
+                                sin6.sin6_addr.s6_addr[10] = 0xff;
+                                sin6.sin6_addr.s6_addr[11] = 0xff;
+                                k_memcpy(&sin6.sin6_addr.s6_addr[12], &bip, 4);
+                            }
+                            changed = 1;
+                        }
+                    } else if (g_vstate->vnet_ip != 0) {
                         int zero = 0;
                         svc5(__NR_setsockopt, a0, IPPROTO_IPV6, IPV6_V6ONLY, (long)&zero, sizeof(zero));
                         // Build ::ffff:127.11.x.y (distinct from IPv4 127.10.x.y so dual-socket apps never self-collide!)
