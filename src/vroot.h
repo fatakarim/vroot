@@ -245,6 +245,7 @@ struct vkernel_state {
     int no_rewrite;
     int gpu;
     int sandbox;
+    int sandbox_mode;
     int read_only;
     int pids_limit;
     volatile int pids_lock;
@@ -365,7 +366,10 @@ long vproc_getdents64(int fd, void *user_buf, size_t user_sz);
 int vproc_try_open_virtual(const char *guest_path, const char *host_path, long open_flags);
 
 // --- src/sandbox.c ---
-int enter_sandbox_supervisor(int no_net);
+#define SANDBOX_MODE_DEFAULT 0
+#define SANDBOX_MODE_STRICT  1
+#define SANDBOX_MODE_AUDIT   2
+int enter_sandbox_supervisor(int no_net, int sandbox_mode);
 int vroot_probe_kernel(void);
 
 // --- src/elf_loader.c ---

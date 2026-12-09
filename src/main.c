@@ -96,6 +96,7 @@ int main(int argc, char **argv) {
     int no_rewrite = 0;
     int enable_gpu = 0;
     int enable_sandbox = 0;
+    int sandbox_mode = SANDBOX_MODE_DEFAULT;
     int no_net = 0;
     int read_only = 0;
     int pids_limit = 0;
@@ -136,6 +137,12 @@ int main(int argc, char **argv) {
             enable_gpu = 1;
         } else if (strcmp(argv[i], "--sandbox") == 0) {
             enable_sandbox = 1;
+        } else if (strcmp(argv[i], "--sandbox-strict") == 0) {
+            enable_sandbox = 1;
+            sandbox_mode = SANDBOX_MODE_STRICT;
+        } else if (strcmp(argv[i], "--sandbox-audit") == 0) {
+            enable_sandbox = 1;
+            sandbox_mode = SANDBOX_MODE_AUDIT;
         } else if (strcmp(argv[i], "--no-net") == 0) {
             no_net = 1;
             enable_sandbox = 1; // --no-net enforces air-gap via kernel outer filter!
@@ -290,6 +297,7 @@ int main(int argc, char **argv) {
     g_vstate->no_rewrite = no_rewrite;
     g_vstate->gpu = enable_gpu;
     g_vstate->sandbox = enable_sandbox;
+    g_vstate->sandbox_mode = sandbox_mode;
     g_vstate->read_only = read_only;
     g_vstate->pids_limit = pids_limit;
     if (pids_limit > 0) {
@@ -392,7 +400,7 @@ int main(int argc, char **argv) {
         if (enable_gpu) {
             fprintf(stderr, "[vroot warning] --gpu exposes /dev/kgsl-3d0 kernel GPU driver IOCTLs to guest code, significantly weakening --sandbox isolation!\n");
         }
-        if (enter_sandbox_supervisor(no_net) != 0) {
+        if (enter_sandbox_supervisor(no_net, sandbox_mode) != 0) {
             fprintf(stderr, "vroot: failed to start --sandbox supervisor\n");
             return 1;
         }

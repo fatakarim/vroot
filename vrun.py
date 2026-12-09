@@ -2449,7 +2449,11 @@ def cmd_run(args):
         vroot_cmd.append("--debug")
     if getattr(args, "trace", False):
         vroot_cmd.append("--trace")
-    if getattr(args, "sandbox", False):
+    if getattr(args, "sandbox_audit", False):
+        vroot_cmd.append("--sandbox-audit")
+    elif getattr(args, "sandbox_strict", False):
+        vroot_cmd.append("--sandbox-strict")
+    elif getattr(args, "sandbox", False):
         vroot_cmd.append("--sandbox")
     if getattr(args, "no_net", False):
         vroot_cmd.append("--no-net")
@@ -2519,7 +2523,11 @@ def cmd_run(args):
     if getattr(args, "gpu", False):
         need_raw_kgsl, vgpu_meta = _wire_vgpu_compute(
             all_volumes, env,
-            is_sandbox=bool(getattr(args, "sandbox", False)),
+            is_sandbox=bool(
+                getattr(args, "sandbox", False)
+                or getattr(args, "sandbox_strict", False)
+                or getattr(args, "sandbox_audit", False)
+            ),
             is_gui=bool(getattr(args, "gui", False)),
             watch_pid=0 if args.detach else os.getpid(),
         )
@@ -2586,7 +2594,13 @@ def cmd_run(args):
             "stopped_by_user": False,
             "cmd": cmd_parts,
             "ckpt_ctl": str(ckpt_ctl),
-            "sandbox": bool(getattr(args, "sandbox", False) or getattr(args, "no_net", False)),
+            "sandbox": bool(
+                getattr(args, "sandbox", False)
+                or getattr(args, "sandbox_strict", False)
+                or getattr(args, "sandbox_audit", False)
+                or getattr(args, "no_net", False)
+            ),
+            "sandbox_strict": bool(getattr(args, "sandbox_strict", False)),
             "no_net": bool(getattr(args, "no_net", False)),
             "read_only": bool(getattr(args, "read_only", False)),
             "pids_limit": int(getattr(args, "pids_limit", 0) or 0),
@@ -4273,6 +4287,8 @@ def main():
     sp_run.add_argument("--debug", action="store_true", help="Log unhandled syscalls / crash info")
     sp_run.add_argument("--trace", action="store_true", help="Trace trapped syscalls to stderr")
     sp_run.add_argument("--sandbox", action="store_true", help="Out-of-process SECCOMP_RET_USER_NOTIF security supervisor (blocks in-process bypass!)")
+    sp_run.add_argument("--sandbox-strict", action="store_true", help="Default-deny allowlist --sandbox (denies unknown/new kernel syscalls with ENOSYS, known dangerous syscalls with EPERM)")
+    sp_run.add_argument("--sandbox-audit", action="store_true", help="Audit mode for --sandbox-strict: logs unallowlisted syscalls to stderr and continues (dev/testing only)")
     sp_run.add_argument("--no-net", action="store_true", help="Air-gap container (blocks AF_INET/AF_INET6 sockets in kernel BPF; implies --sandbox)")
     sp_run.add_argument("--read-only", action="store_true", help="Lock container rootfs read-only (-EROFS; explicit -v/--bind & /tmp stay writable)")
     sp_run.add_argument("--pids-limit", type=int, default=0, help="Max live processes/threads inside container without RLIMIT_NPROC (0=unlimited)")

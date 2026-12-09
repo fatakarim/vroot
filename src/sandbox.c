@@ -99,6 +99,8 @@ struct sandbox_policy {
     int no_net;
     int read_only;
     int pids_limit;
+    int sandbox_mode;
+    uint64_t audit_seen[10];
     uint16_t allow_ports[MAX_LOOPBACK_PORTS];
     int allow_port_count;
     uint16_t bound_ports[MAX_LOOPBACK_PORTS];
@@ -845,6 +847,112 @@ static int sup_signal_deny(const struct sandbox_policy *pol, pid_t rpid,
     return -EPERM;
 }
 
+static const char *sandbox_syscall_name(long nr) {
+    switch (nr) {
+    case 0: return "io_setup";
+    case 1: return "io_destroy";
+    case 2: return "io_submit";
+    case 3: return "io_cancel";
+    case 4: return "io_getevents";
+    case 7: return "fsetxattr";
+    case 10: return "fgetxattr";
+    case 13: return "flistxattr";
+    case 16: return "fremovexattr";
+    case 28: return "inotify_rm_watch";
+    case 30: return "ioprio_set";
+    case 31: return "ioprio_get";
+    case 42: return "nfsservctl";
+    case 45: return "truncate";
+    case 47: return "fallocate";
+    case 51: return "chroot";
+    case 58: return "vhangup";
+    case 60: return "quotactl";
+    case 75: return "vmsplice";
+    case 76: return "tee";
+    case 84: return "sync_file_range";
+    case 92: return "personality";
+    case 95: return "waitid";
+    case 97: return "unshare";
+    case 116: return "syslog";
+    case 125: return "sched_get_priority_max";
+    case 126: return "sched_get_priority_min";
+    case 130: return "tkill";
+    case 131: return "tgkill";
+    case 143: return "setregid";
+    case 144: return "setgid";
+    case 145: return "setreuid";
+    case 146: return "setuid";
+    case 147: return "setresuid";
+    case 149: return "setresgid";
+    case 151: return "setfsuid";
+    case 152: return "setfsgid";
+    case 153: return "times";
+    case 159: return "setgroups";
+    case 161: return "sethostname";
+    case 162: return "setdomainname";
+    case 164: return "setrlimit";
+    case 168: return "getcpu";
+    case 170: return "settimeofday";
+    case 171: return "adjtimex";
+    case 186: return "msgget";
+    case 187: return "msgctl";
+    case 188: return "msgrcv";
+    case 189: return "msgsnd";
+    case 190: return "semget";
+    case 191: return "semctl";
+    case 192: return "semtimedop";
+    case 193: return "semop";
+    case 228: return "mlock";
+    case 229: return "munlock";
+    case 230: return "mlockall";
+    case 231: return "munlockall";
+    case 232: return "mincore";
+    case 234: return "remap_file_pages";
+    case 235: return "mbind";
+    case 236: return "get_mempolicy";
+    case 237: return "set_mempolicy";
+    case 238: return "migrate_pages";
+    case 239: return "move_pages";
+    case 241: return "perf_event_open";
+    case 267: return "syncfs";
+    case 274: return "sched_setattr";
+    case 275: return "sched_getattr";
+    case 280: return "bpf";
+    case 284: return "mlock2";
+    case 288: return "pkey_mprotect";
+    case 289: return "pkey_alloc";
+    case 290: return "pkey_free";
+    case 292: return "io_pgetevents";
+    case 293: return "rseq";
+    case 294: return "kexec_file_load";
+    case 434: return "pidfd_open";
+    case 435: return "clone3";
+    case 436: return "close_range";
+    case 437: return "openat2";
+    case 438: return "pidfd_getfd";
+    case 439: return "faccessat2";
+    case 440: return "process_madvise";
+    case 441: return "epoll_pwait2";
+    case 442: return "mount_setattr";
+    case 443: return "quotactl_fd";
+    case 444: return "landlock_create_ruleset";
+    case 445: return "landlock_add_rule";
+    case 446: return "landlock_restrict_self";
+    case 447: return "memfd_secret";
+    case 448: return "process_mrelease";
+    case 449: return "futex_waitv";
+    case 450: return "set_mempolicy_home_node";
+    case 451: return "cachestat";
+    case 452: return "fchmodat2";
+    case 453: return "map_shadow_stack";
+    case 454: return "futex_wake";
+    case 455: return "futex_wait";
+    case 456: return "futex_requeue";
+    case 462: return "mseal";
+    default: return "unknown";
+    }
+}
+
 static int supervisor_loop(int nfd, struct sandbox_policy *pol, int *reaped_status) {
     struct seccomp_notif req;
     struct seccomp_notif_resp resp;
@@ -1537,7 +1645,23 @@ static int supervisor_loop(int nfd, struct sandbox_policy *pol, int *reaped_stat
             break;
         }
         default:
-            resp.flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
+            if (pol->sandbox_mode == SANDBOX_MODE_AUDIT) {
+                if (nr >= 0 && nr < 640) {
+                    uint64_t bit = 1ULL << (nr & 63);
+                    if (!(pol->audit_seen[nr >> 6] & bit)) {
+                        pol->audit_seen[nr >> 6] |= bit;
+                        fprintf(stderr, "[vroot-sandbox-audit] nr=%ld (%s) pid=%d\n",
+                                nr, sandbox_syscall_name(nr), (int)rpid);
+                    }
+                } else {
+                    fprintf(stderr, "[vroot-sandbox-audit] nr=%ld (%s) pid=%d\n",
+                            nr, sandbox_syscall_name(nr), (int)rpid);
+                }
+                resp.flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
+            } else {
+                // Production --sandbox / --sandbox-strict NEVER continues unexpected notifications!
+                resp.error = -ENOSYS;
+            }
             break;
         }
 
@@ -1548,7 +1672,102 @@ static int supervisor_loop(int nfd, struct sandbox_policy *pol, int *reaped_stat
     return reaped;
 }
 
-static int install_sandbox_unotif_filter(int no_net, int pids_limit) {
+static int cmp_u32_asc(const void *a, const void *b) {
+    uint32_t ua = *(const uint32_t *)a;
+    uint32_t ub = *(const uint32_t *)b;
+    return (ua > ub) - (ua < ub);
+}
+
+static size_t sort_u32_dedup(const uint32_t *src, size_t n, uint32_t *dst) {
+    if (n == 0) return 0;
+    memcpy(dst, src, n * sizeof(uint32_t));
+    qsort(dst, n, sizeof(uint32_t), cmp_u32_asc);
+    size_t out = 1;
+    for (size_t i = 1; i < n; i++) {
+        if (dst[i] != dst[out - 1]) dst[out++] = dst[i];
+    }
+    return out;
+}
+
+static void bpf_emit_bsearch_sub(struct sock_filter *f, size_t *idx,
+                                 const uint32_t *c, size_t lo, size_t hi,
+                                 size_t match_pos, size_t miss_pos) {
+    size_t cur = *idx;
+    if (lo == hi) {
+        f[(*idx)++] = (struct sock_filter)BPF_JUMP(
+            BPF_JMP | BPF_JEQ | BPF_K, c[lo],
+            (uint8_t)(match_pos - cur - 1),
+            (uint8_t)(miss_pos - cur - 1));
+        return;
+    }
+    size_t mid = lo + (hi - lo + 1) / 2;
+    size_t left_n = mid - lo;
+    size_t left_insns = 2 * left_n - 1;
+    f[(*idx)++] = (struct sock_filter)BPF_JUMP(
+        BPF_JMP | BPF_JGE | BPF_K, c[mid],
+        (uint8_t)left_insns, 0);
+    bpf_emit_bsearch_sub(f, idx, c, lo, mid - 1, match_pos, miss_pos);
+    bpf_emit_bsearch_sub(f, idx, c, mid, hi, match_pos, miss_pos);
+}
+
+// Emit O(log N) chunked binary search (chunks <= 64, max jump offset <= 128 < 255).
+// Assumes BPF accumulator A holds seccomp_data.nr. Returns 0 on success, -1 on overflow.
+static int bpf_emit_bsearch_table(struct sock_filter *f, size_t *idx, size_t cap,
+                                  const uint32_t *raw_arr, size_t raw_n, uint32_t ret_action) {
+    uint32_t sorted[256];
+    if (raw_n > sizeof(sorted) / sizeof(sorted[0])) return -1;
+    size_t n = sort_u32_dedup(raw_arr, raw_n, sorted);
+    if (n == 0) return 0;
+
+    const size_t CHUNK = 64;
+    for (size_t off = 0; off < n; off += CHUNK) {
+        size_t m = (n - off > CHUNK) ? CHUNK : (n - off);
+        int has_next = (off + m < n);
+        size_t need = (has_next ? 1U : 0U) + (2 * m);
+        if (*idx + need > cap) return -1;
+        if (has_next) {
+            f[(*idx)++] = (struct sock_filter)BPF_JUMP(
+                BPF_JMP | BPF_JGT | BPF_K, sorted[off + m - 1],
+                (uint8_t)(2 * m), 0);
+        }
+        size_t base = *idx;
+        size_t match_pos = base + (2 * m - 1);
+        size_t miss_pos = match_pos + 1;
+        bpf_emit_bsearch_sub(f, idx, sorted + off, 0, m - 1, match_pos, miss_pos);
+        f[(*idx)++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, ret_action);
+    }
+    return 0;
+}
+
+#ifndef __NR_memfd_create
+#define __NR_memfd_create 279
+#endif
+#ifndef __NR_getrandom
+#define __NR_getrandom 278
+#endif
+#ifndef __NR_membarrier
+#define __NR_membarrier 283
+#endif
+#ifndef __NR_copy_file_range
+#define __NR_copy_file_range 285
+#endif
+#ifndef __NR_preadv2
+#define __NR_preadv2 286
+#endif
+#ifndef __NR_pwritev2
+#define __NR_pwritev2 287
+#endif
+#ifndef __NR_rseq
+#define __NR_rseq 293
+#endif
+#ifndef __NR_close_range
+#define __NR_close_range 436
+#endif
+#ifndef __NR_epoll_pwait2
+#define __NR_epoll_pwait2 441
+#endif
+
+static int install_sandbox_unotif_filter(int no_net, int pids_limit, int sandbox_mode) {
     // Hard-deny dangerous escape/host-inspection syscalls directly in kernel!
     static const uint32_t deny_syscalls[] = {
         __NR_ptrace, __NR_process_vm_readv, __NR_process_vm_writev,
@@ -1596,8 +1815,56 @@ static int install_sandbox_unotif_filter(int no_net, int pids_limit) {
         __NR_kill, __NR_tgkill,
         __NR_inotify_add_watch,
     };
+    // Default-deny allowlist for --sandbox-strict (and baseline for --sandbox-audit).
+    // Only safe ARM64 Linux syscalls already disjoint from deny_syscalls & notif_syscalls.
+    static const uint32_t strict_allow_syscalls[] = {
+        // FD / I/O on already-authorized file descriptors
+        __NR_getcwd, __NR_eventfd2, __NR_epoll_create1, __NR_epoll_ctl, __NR_epoll_pwait,
+        __NR_dup, __NR_dup3, __NR_fcntl, __NR_inotify_init1, __NR_inotify_rm_watch,
+        __NR_ioctl, __NR_flock, __NR_fstatfs, __NR_ftruncate, __NR_fallocate,
+        __NR_fchdir, __NR_fchmod, __NR_fchown, __NR_close, __NR_pipe2,
+        __NR_getdents64, __NR_lseek, __NR_read, __NR_write, __NR_readv, __NR_writev,
+        __NR_pread64, __NR_pwrite64, __NR_preadv, __NR_pwritev, __NR_sendfile,
+        __NR_pselect6, __NR_ppoll, __NR_signalfd4, __NR_splice, __NR_tee,
+        __NR_fstat, __NR_fsync, __NR_fdatasync, __NR_sync_file_range,
+        __NR_timerfd_create, __NR_timerfd_settime, __NR_timerfd_gettime,
+        __NR_copy_file_range, __NR_preadv2, __NR_pwritev2, __NR_close_range, __NR_epoll_pwait2,
+        __NR_readahead, __NR_fadvise64, __NR_memfd_create,
+        // Process, threads, synchronization, signals
+        __NR_capget, __NR_exit, __NR_exit_group, __NR_waitid, __NR_set_tid_address,
+        __NR_futex, __NR_set_robust_list, __NR_get_robust_list,
+        __NR_nanosleep, __NR_clock_nanosleep, __NR_getitimer, __NR_setitimer,
+        __NR_timer_create, __NR_timer_gettime, __NR_timer_getoverrun,
+        __NR_timer_settime, __NR_timer_delete, __NR_clock_gettime, __NR_clock_getres,
+        __NR_sched_setparam, __NR_sched_setscheduler, __NR_sched_getscheduler,
+        __NR_sched_getparam, __NR_sched_setaffinity, __NR_sched_getaffinity,
+        __NR_sched_yield, __NR_sched_get_priority_max, __NR_sched_get_priority_min,
+        __NR_sched_rr_get_interval, __NR_restart_syscall,
+        __NR_sigaltstack, __NR_rt_sigsuspend, __NR_rt_sigaction,
+        __NR_rt_sigprocmask, __NR_rt_sigpending, __NR_rt_sigtimedwait,
+        __NR_rt_sigreturn,
+        __NR_setpriority, __NR_getpriority, __NR_setpgid, __NR_getpgid,
+        __NR_getsid, __NR_setsid, __NR_getgroups, __NR_uname, __NR_umask,
+        __NR_prctl, __NR_getcpu, __NR_gettimeofday, __NR_getrlimit, __NR_setrlimit,
+        __NR_getrusage, __NR_sysinfo, __NR_times,
+        __NR_getpid, __NR_getppid, __NR_getuid, __NR_geteuid,
+        __NR_getgid, __NR_getegid, __NR_gettid, __NR_getresuid, __NR_getresgid,
+        __NR_clone, __NR_wait4, __NR_prlimit64, __NR_getrandom, __NR_membarrier, __NR_rseq,
+        // Sockets (connect & bind are intercepted above by notif_syscalls; socket checked by no_net)
+        __NR_socket, __NR_socketpair, __NR_listen, __NR_accept, __NR_accept4,
+        __NR_getsockname, __NR_getpeername, __NR_sendto, __NR_recvfrom,
+        __NR_setsockopt, __NR_getsockopt, __NR_shutdown, __NR_sendmsg, __NR_recvmsg,
+        __NR_sendmmsg, __NR_recvmmsg,
+        // Memory management & seccomp (vseccomp traps guest seccomp via inner filter)
+        __NR_brk, __NR_munmap, __NR_mremap, __NR_mmap, __NR_mprotect,
+        __NR_msync, __NR_mlock, __NR_munlock, __NR_madvise, __NR_mincore,
+        __NR_seccomp,
+        // Misc safe POSIX
+        __NR_mlock2,
+    };
 
-    struct sock_filter f[320];
+    struct sock_filter f[768];
+    const size_t f_cap = sizeof(f) / sizeof(f[0]);
     size_t idx = 0;
 
 #ifndef AUDIT_ARCH_AARCH64
@@ -1626,19 +1893,38 @@ static int install_sandbox_unotif_filter(int no_net, int pids_limit) {
         f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EACCES);
         f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
     }
-    for (size_t i = 0; i < sizeof(deny_syscalls) / sizeof(deny_syscalls[0]); i++) {
-        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, deny_syscalls[i], 0, 1);
-        f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM);
+    if (bpf_emit_bsearch_table(f, &idx, f_cap, deny_syscalls,
+                               sizeof(deny_syscalls) / sizeof(deny_syscalls[0]),
+                               SECCOMP_RET_ERRNO | EPERM) != 0) {
+        errno = E2BIG;
+        return -1;
     }
-    for (size_t i = 0; i < sizeof(notif_syscalls) / sizeof(notif_syscalls[0]); i++) {
-        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, notif_syscalls[i], 0, 1);
-        f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_USER_NOTIF);
+    if (bpf_emit_bsearch_table(f, &idx, f_cap, notif_syscalls,
+                               sizeof(notif_syscalls) / sizeof(notif_syscalls[0]),
+                               SECCOMP_RET_USER_NOTIF) != 0) {
+        errno = E2BIG;
+        return -1;
     }
     if (pids_limit > 0) {
         f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_clone, 0, 1);
         f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_USER_NOTIF);
     }
-    f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+    if (sandbox_mode == SANDBOX_MODE_STRICT || sandbox_mode == SANDBOX_MODE_AUDIT) {
+        if (bpf_emit_bsearch_table(f, &idx, f_cap, strict_allow_syscalls,
+                                   sizeof(strict_allow_syscalls) / sizeof(strict_allow_syscalls[0]),
+                                   SECCOMP_RET_ALLOW) != 0) {
+            errno = E2BIG;
+            return -1;
+        }
+        // Strict default-deny returns ENOSYS (clean fallback for modern optional syscalls while
+        // denying execution); audit mode routes unallowlisted syscalls to supervisor logger.
+        uint32_t def_act = (sandbox_mode == SANDBOX_MODE_AUDIT)
+                               ? SECCOMP_RET_USER_NOTIF
+                               : (SECCOMP_RET_ERRNO | ENOSYS);
+        f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, def_act);
+    } else {
+        f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+    }
 
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) return -1;
     struct sock_fprog prog = { .len = (unsigned short)idx, .filter = f };
@@ -1652,7 +1938,7 @@ static void probe_user_notif_all(int *has_unotif, int *has_addfd, int *has_addfd
 // Called in main() right before install_vroot_seccomp() when --sandbox is enabled!
 // Forks an out-of-process supervisor; parent NEVER returns (waits for child exit code),
 // child returns 0 with the kernel-enforced SECCOMP_RET_USER_NOTIF filter armed!
-int enter_sandbox_supervisor(int no_net) {
+int enter_sandbox_supervisor(int no_net, int sandbox_mode) {
     // Fast fail-fast guard on kernels < 5.9 (e.g. Linux 4.19 / 5.4 on Android 8-10):
     // Linux 5.0-5.8 accepts SECCOMP_FILTER_FLAG_NEW_LISTENER, so probing ADDFD + pidfd_getfd
     // up front avoids entering the supervisor only to fail cryptically on the first openat().
@@ -1683,6 +1969,7 @@ int enter_sandbox_supervisor(int no_net) {
     pol.sock_dir_fd = -1;
     for (int i = 0; i < MAX_BIND_MOUNTS; i++) pol.bind_fds[i] = -1;
     pol.no_net = no_net;
+    pol.sandbox_mode = sandbox_mode;
     snprintf(pol.rootfs, sizeof(pol.rootfs), "%s", g_rootfs);
     pol.rootfs_len = g_rootfs_len;
     snprintf(pol.upper, sizeof(pol.upper), "%s", g_upper);
@@ -1729,7 +2016,7 @@ int enter_sandbox_supervisor(int no_net) {
             g_vstate->init_pid = getpid();
             prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
         }
-        int nfd = install_sandbox_unotif_filter(no_net, pol.pids_limit);
+        int nfd = install_sandbox_unotif_filter(no_net, pol.pids_limit, sandbox_mode);
         if (nfd < 0) {
             int e = errno;
             fprintf(stderr,
