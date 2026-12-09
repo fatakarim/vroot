@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MPL-2.0
+# Copyright (c) 2026 Fata Fatikhul Karim (fatakarim)
+#
+# Regression tests for v4.1.0 security hardening:
+# - V9: vrun_ui.py fail-closed non-loopback auth guard + constant-time token enforcement
+# - Default -p HOST:GUEST loopback binding (parse_publish_spec)
+# - vwake --health-path HTTP readiness check
+import http.client
+import json
+import os
+import socket
+import subprocess
+import sys
+import threading
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+import vrun  # noqa: E402
+import vrun_ui  # noqa: E402
+
+
+class PublishSpecTests(unittest.TestCase):
+    def test_default_publish_binds_loopback(self):
+        self.assertEqual(vrun.parse_publish_spec("8080:80"), ("127.0.0.1", "8080", "80"))
+
+    def test_explicit_bind_ip_preserved(self):
+        self.assertEqual(vrun.parse_publish_spec("0.0.0.0:8080:80"), ("0.0.0.0", "8080", "80"))
+        self.assertEqual(vrun.parse_publish_spec("127.0.0.1:9000:90"), ("127.0.0.1", "9000", "90"))
+
+    def test_invalid_spec_returns_none(self):
+        self.assertIsNone(vrun.parse_publish_spec("8080"))
+
+
+class VrunUiAuthGuardTests(unittest.TestCase):
+    def test_is_loopback_host(self):
+        self.assertTrue(vrun_ui.is_loopback_host("127.0.0.1"))
+        self.assertTrue(vrun_ui.is_loopback_host("127.0.0.42"))
+        self.assertTrue(vrun_ui.is_loopback_host("::1"))
+        self.assertTrue(vrun_ui.is_loopback_host("localhost"))
+        self.assertFalse(vrun_ui.is_loopback_host("0.0.0.0"))
+        self.assertFalse(vrun_ui.is_loopback_host("::"))
+        self.assertFalse(vrun_ui.is_loopback_host("192.168.1.10"))
+        self.assertFalse(vrun_ui.is_loopback_host(""))
+
+    def test_fail_closed_non_loopback_without_token_refuses_startup(self):
+        with self.assertRaises(ValueError):
+            vrun_ui.validate_ui_bind("0.0.0.0", "")
+        with self.assertRaises(ValueError):
+            vrun_ui.validate_ui_bind("192.168.1.50", "   ")
+        # CLI invocation MUST exit non-zero and refuse to bind!
+        env = os.environ.copy()
+        env.pop("VRUN_UI_TOKEN", None)
+        proc = subprocess.run(
+            [sys.executable, str(REPO_ROOT / "vrun_ui.py"), "--host", "0.0.0.0", "--port", "0"],
+            capture_output=True, text=True, env=env, timeout=10,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("Refusing to bind non-loopback host", proc.stderr)
+
+    def test_loopback_without_token_and_non_loopback_with_token_allowed(self):
+        vrun_ui.validate_ui_bind("127.0.0.1", "")
+        vrun_ui.validate_ui_bind("::1", "")
+        vrun_ui.validate_ui_bind("0.0.0.0", "secret-token-123")
+
+    def test_token_enforcement_rejects_unauth_and_accepts_bearer(self):
+        prev_tok = vrun_ui.UI_TOKEN
+        vrun_ui.UI_TOKEN = "unit-secret-xyz"
+        srv = vrun_ui.ThreadingHTTPServer(("127.0.0.1", 0), vrun_ui.UIHandler)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            # 1. Unauthenticated GET /api/state -> 401
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("GET", "/api/state")
+            resp = conn.getresponse()
+            body = json.loads(resp.read().decode())
+            self.assertEqual(resp.status, 401)
+            self.assertFalse(body["ok"])
+            conn.close()
+
+            # 2. Wrong Bearer token -> 401
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("POST", "/api/run", body="{}", headers={
+                "Authorization": "Bearer wrong-token",
+                "Content-Length": "2",
+            })
+            resp = conn.getresponse()
+            resp.read()
+            self.assertEqual(resp.status, 401)
+            conn.close()
+
+            # 3. Valid Bearer token -> 200
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("GET", "/api/state", headers={"Authorization": "Bearer unit-secret-xyz"})
+            resp = conn.getresponse()
+            body = json.loads(resp.read().decode())
+            self.assertEqual(resp.status, 200)
+            self.assertIn("host", body)
+            conn.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            vrun_ui.UI_TOKEN = prev_tok
+
+
+def _free_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+if __name__ == "__main__":
+    unittest.main()

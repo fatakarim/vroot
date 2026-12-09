@@ -10,7 +10,10 @@ vrun_ui.py - Zero-dependency Real-Time Web Control Panel for vroot/vrun!
 Works 100% offline (no external CDN), mobile & desktop responsive.
 """
 import argparse
+import hmac
+import http.cookies
 import http.server
+import ipaddress
 import json
 import os
 import platform
@@ -32,6 +35,28 @@ CONTAINERS_DIR = STORE_DIR / "containers"
 SNAPSHOTS_DIR = STORE_DIR / "snapshots"
 SWARM_MGR_CFG = STORE_DIR / "swarm" / "manager.json"
 DEFAULT_STACK = BASE_DIR / "stack.json"
+UI_TOKEN = ""
+
+
+def is_loopback_host(host: str) -> bool:
+    h = (host or "").strip().strip("[]")
+    if not h:
+        return False
+    if h.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
+
+
+def validate_ui_bind(host: str, token: str):
+    """Fail closed (V9): refuse non-loopback bind unless an explicit auth token is configured."""
+    if not is_loopback_host(host) and not (token or "").strip():
+        raise ValueError(
+            f"Refusing to bind non-loopback host '{host}' without authentication token. "
+            "Pass --token <SECRET> or set VRUN_UI_TOKEN."
+        )
 
 
 def pid_alive(pid: int) -> bool:
@@ -630,13 +655,49 @@ class UIHandler(http.server.BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length", "0"))
         return json.loads(self.rfile.read(n).decode("utf-8")) if n > 0 else {}
 
+    def _check_auth(self, query_token: str = "") -> bool:
+        if not UI_TOKEN:
+            return True
+        candidates = []
+        auth = self.headers.get("Authorization", "")
+        if auth.lower().startswith("bearer "):
+            candidates.append(auth[7:].strip())
+        hdr_tok = self.headers.get("X-Vrun-Token", "").strip()
+        if hdr_tok:
+            candidates.append(hdr_tok)
+        raw_cookie = self.headers.get("Cookie", "")
+        if raw_cookie:
+            c = http.cookies.SimpleCookie()
+            try:
+                c.load(raw_cookie)
+                if "vrun_token" in c:
+                    candidates.append(c["vrun_token"].value)
+            except Exception:
+                pass
+        if query_token:
+            candidates.append(query_token)
+        for cand in candidates:
+            if cand and hmac.compare_digest(cand, UI_TOKEN):
+                return True
+        return False
+
+    def _reject_unauthorized(self):
+        self.send_json({"ok": False, "error": "unauthorized"}, 401)
+
     def do_GET(self):
         u = urllib.parse.urlparse(self.path)
+        q = urllib.parse.parse_qs(u.query)
+        qtok = (q.get("token") or [""])[0]
+        if not self._check_auth(qtok if u.path == "/" else ""):
+            self._reject_unauthorized()
+            return
         if u.path == "/":
             data = HTML_PAGE.encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(data)))
+            if UI_TOKEN and qtok and hmac.compare_digest(qtok, UI_TOKEN):
+                self.send_header("Set-Cookie", f"vrun_token={UI_TOKEN}; Path=/; HttpOnly; SameSite=Strict")
             self.end_headers()
             self.wfile.write(data)
         elif u.path == "/api/state":
@@ -648,7 +709,6 @@ class UIHandler(http.server.BaseHTTPRequestHandler):
                 "swarm": get_swarm_state(),
             })
         elif u.path == "/api/logs":
-            q = urllib.parse.parse_qs(u.query)
             name = (q.get("name") or [""])[0]
             lf = CONTAINERS_DIR / name / "container.log"
             logs = lf.read_text(errors="replace")[-16000:] if lf.exists() else ""
@@ -658,6 +718,9 @@ class UIHandler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
 
     def do_POST(self):
+        if not self._check_auth():
+            self._reject_unauthorized()
+            return
         body = self.read_json()
         if self.path == "/api/container/stop":
             rc, out = run_vrun(["stop", body["name"]])
@@ -748,12 +811,22 @@ class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
 
 
 def main():
+    global UI_TOKEN
     p = argparse.ArgumentParser()
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=9000)
+    p.add_argument("--token", default="", help="Bearer auth token (or set VRUN_UI_TOKEN; required when --host is non-loopback)")
     args = p.parse_args()
+    token = (args.token or os.environ.get("VRUN_UI_TOKEN", "")).strip()
+    try:
+        validate_ui_bind(args.host, token)
+    except ValueError as e:
+        print(f"[vrun ui] ERROR: {e}", file=sys.stderr)
+        sys.exit(2)
+    UI_TOKEN = token
     srv = ThreadingHTTPServer((args.host, args.port), UIHandler)
-    print(f"[vrun ui] Control Panel live at http://{args.host}:{args.port} (Ctrl+C to stop)")
+    auth_note = " (token auth enabled)" if UI_TOKEN else " (loopback only)"
+    print(f"[vrun ui] Control Panel live at http://{args.host}:{args.port}{auth_note} (Ctrl+C to stop)")
     sys.stdout.flush()
     try:
         srv.serve_forever()

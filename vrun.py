@@ -4159,6 +4159,7 @@ def main():
     sp_ui = sub.add_parser("ui", help="Launch real-time Web Control Panel")
     sp_ui.add_argument("-p", "--port", type=int, default=9000, help="HTTP port (default: 9000)")
     sp_ui.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
+    sp_ui.add_argument("--token", default="", help="Auth token (or VRUN_UI_TOKEN env; required for non-loopback --host)")
 
     sp_daemon = sub.add_parser("daemon", help="Start vrootd Docker Engine API Unix socket daemon")
     sp_daemon.add_argument("--socket", default=str(BASE_DIR / "vroot.sock"), help="Unix socket path")
@@ -4362,7 +4363,10 @@ def main():
     elif args.action == "build":
         cmd_build(args)
     elif args.action == "ui":
-        os.execv(sys.executable, [sys.executable, str(BASE_DIR / "vrun_ui.py"), "--host", args.host, "--port", str(args.port)])
+        env = os.environ.copy()
+        if getattr(args, "token", ""):
+            env["VRUN_UI_TOKEN"] = args.token
+        os.execve(sys.executable, [sys.executable, str(BASE_DIR / "vrun_ui.py"), "--host", args.host, "--port", str(args.port)], env)
     elif args.action == "daemon":
         os.execv(sys.executable, [sys.executable, str(BASE_DIR / "vrootd.py"), "--socket", args.socket])
     elif args.action == "x11":
