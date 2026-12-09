@@ -370,6 +370,8 @@ int vproc_try_open_virtual(const char *guest_path, const char *host_path, long o
 #define SANDBOX_MODE_STRICT  1
 #define SANDBOX_MODE_AUDIT   2
 int enter_sandbox_supervisor(int no_net, int sandbox_mode);
+int install_hardened_fast_filter(int no_net);
+int sandbox_kernel_supported(void);
 int vroot_probe_kernel(void);
 
 // --- src/elf_loader.c ---

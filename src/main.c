@@ -96,6 +96,8 @@ int main(int argc, char **argv) {
     int no_rewrite = 0;
     int enable_gpu = 0;
     int enable_sandbox = 0;
+    int explicit_sandbox = 0;
+    int hardened_fast = 0;
     int sandbox_mode = SANDBOX_MODE_DEFAULT;
     int no_net = 0;
     int read_only = 0;
@@ -137,15 +139,19 @@ int main(int argc, char **argv) {
             enable_gpu = 1;
         } else if (strcmp(argv[i], "--sandbox") == 0) {
             enable_sandbox = 1;
+            explicit_sandbox = 1;
         } else if (strcmp(argv[i], "--sandbox-strict") == 0) {
             enable_sandbox = 1;
+            explicit_sandbox = 1;
             sandbox_mode = SANDBOX_MODE_STRICT;
         } else if (strcmp(argv[i], "--sandbox-audit") == 0) {
             enable_sandbox = 1;
+            explicit_sandbox = 1;
             sandbox_mode = SANDBOX_MODE_AUDIT;
+        } else if (strcmp(argv[i], "--hardened") == 0) {
+            hardened_fast = 1;
         } else if (strcmp(argv[i], "--no-net") == 0) {
             no_net = 1;
-            enable_sandbox = 1; // --no-net enforces air-gap via kernel outer filter!
         } else if (strcmp(argv[i], "--read-only") == 0) {
             read_only = 1;
         } else if (strcmp(argv[i], "--pids-limit") == 0 && i + 1 < argc) {
@@ -292,6 +298,25 @@ int main(int argc, char **argv) {
         g_vstate->init_pid = join_init_pid;
     }
     vproc_dir_reset();
+    // Decide --no-net execution mode:
+    // - If user asked for --hardened (without explicit --sandbox), stay in Hardened Fast Mode.
+    // - If user passed --no-net alone: use full --sandbox on kernels >= 5.9, or gracefully fall back
+    //   to Hardened Fast Mode on kernels < 5.9 with an explicit one-line warning (never silently
+    //   downgrade when --sandbox / --sandbox-strict was explicitly requested!).
+    if (no_net && !explicit_sandbox && !hardened_fast) {
+        if (sandbox_kernel_supported()) {
+            enable_sandbox = 1;
+        } else {
+            struct utsname u;
+            const char *rel = (uname(&u) == 0) ? u.release : "unknown";
+            fprintf(stderr,
+                    "[vroot --no-net] Host kernel %s lacks full --sandbox (requires 5.9+); "
+                    "activating Hardened Fast Mode (AF_INET/AF_INET6 + 62 syscalls blocked in kernel, NO filesystem isolation).\n",
+                    rel);
+            hardened_fast = 1;
+        }
+    }
+
     g_vstate->debug = debug;
     g_vstate->trace = trace;
     g_vstate->no_rewrite = no_rewrite;
@@ -402,6 +427,11 @@ int main(int argc, char **argv) {
         }
         if (enter_sandbox_supervisor(no_net, sandbox_mode) != 0) {
             fprintf(stderr, "vroot: failed to start --sandbox supervisor\n");
+            return 1;
+        }
+    } else if (hardened_fast) {
+        if (install_hardened_fast_filter(no_net) != 0) {
+            perror("install_hardened_fast_filter");
             return 1;
         }
     }

@@ -1928,45 +1928,80 @@ static int bpf_emit_bsearch_table(struct sock_filter *f, size_t *idx, size_t cap
 #define __NR_epoll_pwait2 441
 #endif
 
+// Shared 62 dangerous escape/host-inspection syscalls hard-denied in kernel
+// for BOTH --sandbox (5.9+) and Hardened Fast Mode (--hardened / --no-net on 4.14+).
+static const uint32_t g_sandbox_deny_syscalls[] = {
+    __NR_ptrace, __NR_process_vm_readv, __NR_process_vm_writev,
+    __NR_bpf, __NR_kexec_load, __NR_init_module, __NR_finit_module,
+    __NR_delete_module, __NR_perf_event_open, __NR_open_by_handle_at,
+    __NR_userfaultfd, __NR_openat2,
+    __NR_mount, __NR_umount2, __NR_pivot_root, __NR_chroot,
+    __NR_setns, __NR_unshare,
+    __NR_execve, __NR_execveat, __NR_chdir,
+    __NR_io_uring_setup, __NR_io_uring_enter, __NR_io_uring_register,
+    __NR_open_tree, __NR_move_mount, __NR_mount_setattr,
+    __NR_fsopen, __NR_fsconfig, __NR_fsmount, __NR_fspick,
+    __NR_name_to_handle_at,
+    __NR_keyctl, __NR_add_key, __NR_request_key, __NR_kcmp,
+    __NR_reboot, __NR_swapon, __NR_swapoff,
+    __NR_pidfd_getfd, __NR_pidfd_send_signal, __NR_process_madvise,
+    __NR_setxattr, __NR_lsetxattr, __NR_getxattr, __NR_lgetxattr,
+    __NR_listxattr, __NR_llistxattr, __NR_removexattr, __NR_lremovexattr,
+    __NR_fchownat, __NR_mknodat,
+    __NR_fanotify_init, __NR_fanotify_mark,
+    __NR_mq_open, __NR_mq_unlink,
+    __NR_quotactl, __NR_acct,
+    __NR_shmget, __NR_shmctl, __NR_shmat, __NR_shmdt,
+};
+
+// Pure-cBPF outer filter for Hardened Fast Mode (works down to Linux 4.14/4.19!):
+// No USER_NOTIF overhead and NO real_svc_start IP-range bypass — blocks 62 dangerous
+// syscalls (EPERM), enforces AUDIT_ARCH_AARCH64, and optionally blocks AF_INET/AF_INET6
+// (EACCES) while keeping AF_UNIX (local IPC + vgpud Vulkan RPC) allowed.
+int install_hardened_fast_filter(int no_net) {
+    struct sock_filter f[256];
+    const size_t f_cap = sizeof(f) / sizeof(f[0]);
+    size_t idx = 0;
+
+#ifndef AUDIT_ARCH_AARCH64
+#define AUDIT_ARCH_AARCH64 0xc00000b7U
+#endif
+#ifndef SECCOMP_RET_KILL_PROCESS
+#define SECCOMP_RET_KILL_PROCESS 0x80000000U
+#endif
+    f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch));
+    f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_AARCH64, 1, 0);
+    size_t arch_kill_idx = idx;
+    f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS);
+
+    f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
+    if (no_net) {
+        // Block AF_INET (2) & AF_INET6 (10) with EACCES; keep AF_UNIX (1) & others allowed!
+        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_socket, 0, 5);
+        f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0]));
+        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_INET, 1, 0);
+        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_INET6, 0, 1);
+        f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EACCES);
+        f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+    }
+    if (bpf_emit_bsearch_table(f, &idx, f_cap, g_sandbox_deny_syscalls,
+                               sizeof(g_sandbox_deny_syscalls) / sizeof(g_sandbox_deny_syscalls[0]),
+                               SECCOMP_RET_ERRNO | EPERM) != 0) {
+        errno = E2BIG;
+        return -1;
+    }
+    f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) return -1;
+    struct sock_fprog prog = { .len = (unsigned short)idx, .filter = f };
+    if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) != 0) {
+        f[arch_kill_idx] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL);
+        if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) != 0) return -1;
+    }
+    return 0;
+}
+
 static int install_sandbox_unotif_filter(int no_net, int pids_limit, int sandbox_mode) {
-    // Hard-deny dangerous escape/host-inspection syscalls directly in kernel!
-    static const uint32_t deny_syscalls[] = {
-        __NR_ptrace, __NR_process_vm_readv, __NR_process_vm_writev,
-        __NR_bpf, __NR_kexec_load, __NR_init_module, __NR_finit_module,
-        __NR_delete_module, __NR_perf_event_open, __NR_open_by_handle_at,
-        __NR_userfaultfd, __NR_openat2,
-        // Mount/namespace/chroot escapes (emulated as fake-success at the vkernel layer
-        // for rewritten sites; hard-deny the slipped-through sites here)!
-        __NR_mount, __NR_umount2, __NR_pivot_root, __NR_chroot,
-        __NR_setns, __NR_unshare,
-        // vroot executes execve/execveat 100% in-process and converts chdir into TOCTOU-free
-        // openat(O_PATH|O_DIRECTORY)+fchdir, so raw kernel execve/execveat/chdir only come from gadgets!
-        __NR_execve, __NR_execveat, __NR_chdir,
-        // io_uring submits work on kernel worker threads that bypass per-syscall
-        // seccomp argument inspection on 5.15 — deny setup/enter/register!
-        __NR_io_uring_setup, __NR_io_uring_enter, __NR_io_uring_register,
-        // Newer mount-API + file-handle oracle syscalls!
-        __NR_open_tree, __NR_move_mount, __NR_mount_setattr,
-        __NR_fsopen, __NR_fsconfig, __NR_fsmount, __NR_fspick,
-        __NR_name_to_handle_at,
-        // Kernel keyring + cross-process object introspection!
-        __NR_keyctl, __NR_add_key, __NR_request_key, __NR_kcmp,
-        // Host-disruptive capability-gated syscalls (kernel would EPERM anyway)!
-        __NR_reboot, __NR_swapon, __NR_swapoff,
-        // pidfd-based fd-stealing / cross-process signaling / remote madvise
-        // (same-UID processes pass kernel ptrace checks on Android)!
-        __NR_pidfd_getfd, __NR_pidfd_send_signal, __NR_process_madvise,
-        // Path oracle / xattr / direct node & ownership / fanotify / POSIX MQ / quota / acct
-        // (vkernel emulates fchownat in vmeta v2 via higher-priority RET_TRAP; never hits host)!
-        __NR_setxattr, __NR_lsetxattr, __NR_getxattr, __NR_lgetxattr,
-        __NR_listxattr, __NR_llistxattr, __NR_removexattr, __NR_lremovexattr,
-        __NR_fchownat, __NR_mknodat,
-        __NR_fanotify_init, __NR_fanotify_mark,
-        __NR_mq_open, __NR_mq_unlink,
-        __NR_quotactl, __NR_acct,
-        // Direct host SysV SHM (vkernel emulates guest SysV SHM in vshm via higher-priority RET_TRAP)!
-        __NR_shmget, __NR_shmctl, __NR_shmat, __NR_shmdt,
-    };
     // Enforce out-of-process supervisor execution (ZERO path/connect/bind CONTINUE TOCTOU!)
     static const uint32_t notif_syscalls[] = {
         __NR_openat, __NR_unlinkat, __NR_mkdirat, __NR_symlinkat, __NR_linkat,
@@ -2054,8 +2089,8 @@ static int install_sandbox_unotif_filter(int no_net, int pids_limit, int sandbox
         f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EACCES);
         f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
     }
-    if (bpf_emit_bsearch_table(f, &idx, f_cap, deny_syscalls,
-                               sizeof(deny_syscalls) / sizeof(deny_syscalls[0]),
+    if (bpf_emit_bsearch_table(f, &idx, f_cap, g_sandbox_deny_syscalls,
+                               sizeof(g_sandbox_deny_syscalls) / sizeof(g_sandbox_deny_syscalls[0]),
                                SECCOMP_RET_ERRNO | EPERM) != 0) {
         errno = E2BIG;
         return -1;
@@ -2096,6 +2131,19 @@ static int probe_isolated(int (*fn)(void));
 static int probe_pidfd_getfd_fn(void);
 static int probe_openat2_fn(void);
 static void probe_user_notif_all(int *has_unotif, int *has_addfd, int *has_addfd_send);
+
+int sandbox_kernel_supported(void) {
+    struct utsname u;
+    int maj = 0, min = 0;
+    if (uname(&u) == 0 && sscanf(u.release, "%d.%d", &maj, &min) == 2 &&
+        (maj > 5 || (maj == 5 && min >= 9))) {
+        return 1;
+    }
+    int has_unotif = 0, has_addfd = 0, has_addfd_send = 0;
+    probe_user_notif_all(&has_unotif, &has_addfd, &has_addfd_send);
+    int has_pgetfd = probe_isolated(probe_pidfd_getfd_fn);
+    return (has_unotif && has_addfd && has_pgetfd) ? 1 : 0;
+}
 
 // Called in main() right before install_vroot_seccomp() when --sandbox is enabled!
 // Forks an out-of-process supervisor; parent NEVER returns (waits for child exit code),

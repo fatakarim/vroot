@@ -81,6 +81,13 @@ void c_main(void) {
     long r_mseal  = sc6(462 /* mseal */, 0, 0, 0, 0, 0, 0);
     long r_tkill  = sc6(130 /* tkill */, 999999, 0, 0, 0, 0, 0);
     long r_bogus  = sc6(555 /* future syscall */, 0, 0, 0, 0, 0, 0);
+    // Socket family checks (AF_INET=2, AF_INET6=10, AF_UNIX=1; SOCK_STREAM=1)
+    long r_inet4  = sc6(198 /* socket */, 2, 1, 0, 0, 0, 0);
+    if (r_inet4 >= 0) sc6(57 /* close */, r_inet4, 0, 0, 0, 0, 0);
+    long r_inet6  = sc6(198 /* socket */, 10, 1, 0, 0, 0, 0);
+    if (r_inet6 >= 0) sc6(57 /* close */, r_inet6, 0, 0, 0, 0, 0);
+    long r_unix   = sc6(198 /* socket */, 1, 1, 0, 0, 0, 0);
+    if (r_unix >= 0) sc6(57 /* close */, r_unix, 0, 0, 0, 0, 0);
     // Safe allowlisted syscall -> must succeed (0 or positive)
     long r_getpid = sc6(172 /* getpid */, 0, 0, 0, 0, 0, 0);
 
@@ -95,6 +102,9 @@ void c_main(void) {
     put_str(" mseal="); put_i64(r_mseal);
     put_str(" tkill="); put_i64(r_tkill);
     put_str(" bogus="); put_i64(r_bogus);
+    put_str(" inet4="); put_i64(r_inet4);
+    put_str(" inet6="); put_i64(r_inet6);
+    put_str(" unix="); put_i64(r_unix);
     put_str(" getpid="); put_i64(r_getpid);
     put_str("\n");
     sc6(94 /* exit_group */, 0, 0, 0, 0, 0, 0);
@@ -194,6 +204,26 @@ class SandboxStrictTests(unittest.TestCase):
         self.assertIn("openat2", info)
         self.assertIn(info["openat2"], (0, 1))
         shutil.rmtree(upper, ignore_errors=True)
+
+    def test_hardened_fast_mode_blocks_dangerous_syscalls_and_nonet_keeps_af_unix(self):
+        # Hardened Fast Mode works without USER_NOTIF (4.14+ compatible) and still enforces
+        # the 62-syscall outer denylist + AF_INET/AF_INET6 air-gap while preserving AF_UNIX (vgpud/IPC)!
+        proc = subprocess.run(
+            [str(VROOT_BIN), "--no-rewrite", "--hardened", "--no-net", str(self.rootfs), "/bin/probe"],
+            capture_output=True, text=True, timeout=20,
+        )
+        self.assertEqual(proc.returncode, 0, msg=f"stderr={proc.stderr}")
+        kv = self._parse_kv(proc.stdout)
+        # 62 dangerous syscalls hard-denied (-EPERM = -1) even without USER_NOTIF
+        self.assertEqual(kv["ptrace"], -1)
+        self.assertEqual(kv["bpf"], -1)
+        self.assertEqual(kv["pgetfd"], -1)
+        self.assertEqual(kv["pvmr"], -1)
+        # --no-net blocks AF_INET & AF_INET6 (-EACCES = -13) while keeping AF_UNIX allowed (>= 0)!
+        self.assertEqual(kv["inet4"], -13)
+        self.assertEqual(kv["inet6"], -13)
+        self.assertGreaterEqual(kv["unix"], 0)
+        self.assertGreater(kv["getpid"], 0)
 
 
 if __name__ == "__main__":

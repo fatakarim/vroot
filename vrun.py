@@ -2230,7 +2230,8 @@ def cmd_doctor():
                 sbx_detail = (
                     f"USER_NOTIF+ADDFD(send={kp.get('addfd_send',0)})+pidfd_getfd ready"
                     if sbx_ok else
-                    f"NONE — Fast Mode only (no sandbox isolation on kernel <5.9: unotif={kp.get('user_notif',0)} "
+                    f"NONE — Fast Mode & Hardened Fast Mode (--hardened / --no-net) only "
+                    f"(no filesystem sandbox on kernel <5.9: unotif={kp.get('user_notif',0)} "
                     f"pidfd_getfd={kp.get('pidfd_getfd',0)} addfd={kp.get('addfd',0)})"
                 )
                 chk("ok" if sbx_ok else "warn", "Kernel --sandbox", sbx_detail)
@@ -2455,6 +2456,8 @@ def cmd_run(args):
         vroot_cmd.append("--sandbox-strict")
     elif getattr(args, "sandbox", False):
         vroot_cmd.append("--sandbox")
+    elif getattr(args, "hardened", False):
+        vroot_cmd.append("--hardened")
     if getattr(args, "no_net", False):
         vroot_cmd.append("--no-net")
     if getattr(args, "read_only", False):
@@ -4289,7 +4292,8 @@ def main():
     sp_run.add_argument("--sandbox", action="store_true", help="Out-of-process SECCOMP_RET_USER_NOTIF security supervisor (blocks in-process bypass!)")
     sp_run.add_argument("--sandbox-strict", action="store_true", help="Default-deny allowlist --sandbox (denies unknown/new kernel syscalls with ENOSYS, known dangerous syscalls with EPERM)")
     sp_run.add_argument("--sandbox-audit", action="store_true", help="Audit mode for --sandbox-strict: logs unallowlisted syscalls to stderr and continues (dev/testing only)")
-    sp_run.add_argument("--no-net", action="store_true", help="Air-gap container (blocks AF_INET/AF_INET6 sockets in kernel BPF; implies --sandbox)")
+    sp_run.add_argument("--hardened", action="store_true", help="Hardened Fast Mode (works on kernels 4.14+): blocks 62 dangerous syscalls + enforces AArch64 ABI in kernel at Fast Mode speed (NO filesystem isolation)")
+    sp_run.add_argument("--no-net", action="store_true", help="Air-gap container (blocks AF_INET/AF_INET6 in kernel while keeping AF_UNIX/vgpud; uses --sandbox on 5.9+ or Hardened Fast Mode on <5.9)")
     sp_run.add_argument("--read-only", action="store_true", help="Lock container rootfs read-only (-EROFS; explicit -v/--bind & /tmp stay writable)")
     sp_run.add_argument("--pids-limit", type=int, default=0, help="Max live processes/threads inside container without RLIMIT_NPROC (0=unlimited)")
     sp_run.add_argument("--allow-loopback", type=int, action="append", help="Allow --sandbox container to connect to specific host loopback TCP/UDP port (repeatable)")
