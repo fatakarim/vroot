@@ -26,8 +26,23 @@
 
 > **Security Boundary (Read [SECURITY.md](SECURITY.md) First):**
 > - **Default Fast Mode (`vrun run`)**: In-process virtualizer for **trusted developer workloads only** — **NOT** a security sandbox.
-> - **Hardened Mode (`vrun run --sandbox` / `--no-net`)**: **Best-effort defense-in-depth hardening** using an out-of-process `SECCOMP_RET_USER_NOTIF` supervisor (requires **Linux kernel `>= 5.9`**; devices on older kernels such as Linux `4.14` / `4.19` run **Fast Mode only with no sandbox isolation**). **Not formally audited, not guaranteed immune to escape** (see [SECURITY.md](SECURITY.md) for the exact breakdown of hard-denied vs supervisor-executed syscalls).
-> - **GPU Isolation (`--sandbox --gpu`)**: **`vrun run --sandbox --gpu`** keeps `/dev/kgsl-3d0` **blocked (`-EACCES`)** (reduced-surface default) and routes Vulkan Compute over an isolated per-container `/run/vgpu.sock` + `/run/vgpu.token` RPC v2 bridge (`libvulkan_vroot.so`) with per-session VRAM quotas (`VGPU_MAX_VRAM_MB`, default `min(2048 MiB, 25% host RAM)`) and fence timeout caps (`VGPU_MAX_FENCE_MS`, default `10000 ms`; raise e.g. `VGPU_MAX_FENCE_MS=60000` for long LLM prefills). Raw `/dev/kgsl-3d0` is **only** opened when `--gui` is also passed (for 3D Turnip+Zink graphics) or when invoking low-level `vroot --gpu --sandbox` directly — do not pass `--gui --gpu` to untrusted workloads.
+> - **Hardened Fast Mode (`--hardened`, or `--no-net` on `< 5.9`)**: Pure-cBPF outer filter (`AUDIT_ARCH_AARCH64`, 62 hard-denied syscalls, optional `--no-net` `AF_UNIX`+`AF_NETLINK` socket allowlist) at Fast Mode speed — reduces kernel attack surface, **NO filesystem isolation**.
+> - **Full / Strict Sandbox (`--sandbox` / `--sandbox-strict`)**: **Best-effort defense-in-depth confinement** using an out-of-process `SECCOMP_RET_USER_NOTIF` supervisor (requires **Linux kernel `>= 5.9`**; explicit `--sandbox`/`--sandbox-strict` fails fast with `rc=125` on `< 5.9`). **Not formally audited, not guaranteed immune to escape** (see [SECURITY.md](SECURITY.md)).
+> - **GPU Isolation (`--sandbox --gpu`)**: **`vrun run --sandbox --gpu`** keeps `/dev/kgsl-3d0` and `/dev/mali0` **blocked (`-EACCES`)** (reduced-surface default) and routes Vulkan Compute over an isolated per-container `/run/vgpu.sock` + `/run/vgpu.token` RPC v2 bridge (`libvulkan_vroot.so`) with per-session VRAM quotas (`VGPU_MAX_VRAM_MB`, default `min(2048 MiB, 25% host RAM)`) and fence timeout caps (`VGPU_MAX_FENCE_MS`, default `10000 ms`; raise e.g. `VGPU_MAX_FENCE_MS=60000` for long LLM prefills). Raw `/dev/kgsl-3d0` is **only** opened when `--gui` is also passed (for 3D Turnip+Zink graphics) or when invoking low-level `vroot --gpu --sandbox` directly — do not pass `--gui --gpu` to untrusted workloads.
+
+### Isolation Levels at a Glance (`main` / upcoming `v4.1.0`)
+
+| Mode | Kernel Requirement | Filesystem Isolation | Syscall / Network Filter | Performance Profile |
+|---|---|---|---|---|
+| **Fast Mode** *(default)* | Linux `4.14+` | None (in-process virtualizer) | `AUDIT_ARCH_AARCH64` only | Fastest (`~1.08–1.12×` native `stat`, `~1.0×` CPU) |
+| **Hardened Fast Mode** (`--hardened` / `--no-net` on `<5.9`) | Linux `4.14+` *(physical `4.19` test pending before `v4.1.0`)* | **None** (explicitly warned) | 62 kernel hard-denies (`EPERM`, no IP bypass); `--no-net` allows `AF_UNIX`+`AF_NETLINK` only (`EACCES` on `AF_INET`/`AF_INET6`/raw) | Fast Mode speed (`~1.1×` native) |
+| **Full Sandbox** (`--sandbox`) | Linux `5.9+` (`USER_NOTIF`+`ADDFD`+`pidfd_getfd`) | Out-of-process `O_NOFOLLOW` + `ADDFD` (`openat2(RESOLVE_IN_ROOT)` on native Linux) + `--read-only` | 62 hard-denies (`EPERM`), host loopback isolation, `--pids-limit`, `--no-net` socket allowlist | `~18.3×` native `stat` (supervisor IPC); native CPU/GPU |
+| **Strict Sandbox** (`--sandbox-strict`, opt-in) | Linux `5.9+` | Same as Full Sandbox | **Default-deny cBPF binary-search allowlist** (unknown/future syscalls → `ENOSYS` fallback, 62 dangerous → `EPERM`; `--sandbox-audit` logs misses to stderr) | Nearly identical to `--sandbox` (`~18.9×` native `stat`) |
+
+> **Notes on Networking & Web UI Defaults (`main` / upcoming `v4.1.0`):**
+> - **Published ports (`-p`) now default to `127.0.0.1`:** `-p 8080:80` binds **`127.0.0.1:8080`** (loopback only, safe on public Wi-Fi). To expose a port on LAN interfaces, pass the bind address explicitly: **`-p 0.0.0.0:8080:80`**.
+> - **`--no-net` allowlist note:** Permits `AF_UNIX` (local IPC & `vgpud`) and `AF_NETLINK` (so glibc/Go/Node interface probes do not crash; this allows reading host interface metadata but blocks all external network packets).
+> - **Web UI (`vrun ui`):** Defaults to `127.0.0.1:9000` and **fails closed** (refuses to start) if bound to any non-loopback `--host` without `--token <secret>` or `VRUN_UI_TOKEN`.
 
 ---
 
@@ -68,7 +83,7 @@ vrun --version && vrun doctor
 
 # Run your first OCI container in 10 seconds:
 vrun run --name hello alpine:latest /bin/sh -c 'echo "Hello from vroot! uid=$(id -u) pid=$$ arch=$(uname -m)"'
-# Or start a background Nginx server (add --sandbox on Linux 5.9+):
+# Or start a background Nginx server (binds 127.0.0.1:8080 by default; use -p 0.0.0.0:8080:80 for LAN):
 vrun run -d --name web -p 8080:80 nginx:alpine && curl -sI http://127.0.0.1:8080/ | head -n 1
 ```
 
@@ -99,16 +114,23 @@ vrun bench --markdown                                                  # Reprodu
 ### Advanced Workflows (`v4.0.2`)
 
 ```bash
-# Zero-SIGSYS binary rewriting + hardened controls (--read-only, --pids-limit, loopback isolation)
-vrun run -d --sandbox --read-only --pids-limit 64 --name web-fast -p 8081:80 nginx:alpine
+# Zero-SIGSYS binary rewriting + strict default-deny allowlist (--sandbox-strict) & hardened controls
+vrun run -d --sandbox-strict --read-only --pids-limit 64 --name web-fast -p 8081:80 nginx:alpine
+# Expose explicitly on LAN interfaces (default -p HOST:GUEST binds 127.0.0.1 only):
+vrun run -d --sandbox --name web-lan -p 0.0.0.0:8081:80 nginx:alpine
+# Hardened Fast Mode (62 kernel hard-denies + air-gap --no-net while keeping AF_UNIX/vgpud):
+vrun run --hardened --no-net alpine:latest /bin/sh -c 'echo "air-gapped at Fast Mode speed"'
 
 # Sandboxed Compute-Only Vulkan ICD (Alpine requires `vulkan-loader` alongside `vulkan-tools` / `llama.cpp-vulkan`)
 vrun run --gpu --sandbox --name vk alpine:latest /bin/sh -c 'apk add --no-cache vulkan-loader vulkan-tools && vulkaninfo --summary'
 vrun run --gpu --sandbox --name ai alpine:latest /bin/sh -c 'apk add --no-cache vulkan-loader llama.cpp llama.cpp-vulkan && llama-cli --list-devices'
 
-# Pocket AI Server: CRIU-free vwake Scale-to-Zero + --gpu --sandbox (0 B container RAM idle, < 1 MB vwake RSS)
-vrun wake --image pocket-llama:demo --port 8082 --backend-port 18082 --guest-port 8080 --idle 60 --gpu --sandbox \
+# Pocket AI Server: CRIU-free vwake Scale-to-Zero + --health-path /health (waits past 503 Loading model until 2xx)
+vrun wake --image pocket-llama:demo --port 8082 --backend-port 18082 --guest-port 8080 --idle 60 --health-path /health --gpu --sandbox \
   -v ~/models:/models -- /usr/bin/llama server -m /models/model.gguf --host 127.0.0.1 --port 8080 -ngl 99
+
+# Web Control Panel (loopback by default; non-loopback requires --token or VRUN_UI_TOKEN)
+vrun ui --host 0.0.0.0 --port 9000 --token "$(head -c 24 /dev/urandom | base64)"
 
 # Native C vwake Scale-to-Zero holding proxy (18 KB binary, ~560 kB private RSS, ~164 ms --sandbox Mini-CRIU wake)
 vrun run -d --name ngx-src -p 18081:80 nginx:alpine nginx -g "daemon off; master_process off;"

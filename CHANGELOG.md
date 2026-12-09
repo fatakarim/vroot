@@ -2,6 +2,31 @@
 
 All notable changes to `vroot` / `vrun` are documented in this file.
 
+## [Unreleased] (Queued for `v4.1.0`)
+### Behavior Change
+- **Loopback-by-Default Published Ports (`src/vroot.h`, `src/main.c`, `src/vkernel.c`, `vrun.py`)**: `-p HOST:GUEST` (e.g., `-p 8080:80`) now binds **`127.0.0.1`** (and loopback `::1` / `::ffff:127.0.0.1` for IPv6) by default instead of `0.0.0.0`, preventing accidental container exposure on public Wi-Fi. Users who intentionally want LAN access can pass an explicit bind address: **`-p 0.0.0.0:8080:80`**.
+
+### Security
+- **Opt-In `--sandbox-strict` Default-Deny Allowlist & `--sandbox-audit` (`src/sandbox.c`, `src/main.c`, `src/vroot.h`, `vrun.py`)**:
+  - Added `--sandbox-strict`, backed by an $O(\log N)$ chunked cBPF binary-search matcher (chunks `<= 64`, jump offsets `<= 128`) covering 62 hard-denied escape syscalls (`EPERM`), 22 supervisor `USER_NOTIF` syscalls, and a field-verified ARM64 allowlist (`ALLOW`) — denying all unallowlisted/future kernel syscalls (`futex_waitv`, `cachestat`, `mseal`, `pidfd_open`, `tkill`, `rt_sigqueueinfo`, `rt_tgsigqueueinfo`, etc.) with `ENOSYS` so libc/Go/Node fall back cleanly without crashing. Verified across 9 real OCI images (`alpine`, `debian`, `ubuntu`, `python`, `node`, `golang` `go run`, `nginx`, `redis`, `postgres initdb`).
+  - Added `--sandbox-audit` (dev/profiling mode only): routes unallowlisted syscalls to `USER_NOTIF`, logs deduplicated `nr + name` to `stderr`, and continues (locked strictly to `SANDBOX_MODE_AUDIT`; production `--sandbox`/`--sandbox-strict` never continues unexpected notifications).
+- **Hardened Fast Mode (`src/sandbox.c`, `src/main.c`, `vrun.py`)**:
+  - Added `--hardened` (pure-cBPF outer filter without `USER_NOTIF` or `real_svc_start` IP bypass: enforces `AUDIT_ARCH_AARCH64` and blocks 62 dangerous syscalls at Fast Mode speed, **no filesystem isolation**).
+  - Passing `--no-net` alone on `< 5.9` kernels now activates Hardened Fast Mode with a clear one-line warning that filesystem isolation is inactive (explicit `--sandbox`/`--sandbox-strict` still fails fast with `rc=125`). *Note: verified on Android 16 Linux `5.15` and CI Linux `7.0` ARM64; physical `< 5.9` (`4.19`) device verification is scheduled before tagging `v4.1.0`.*
+- **`--no-net` Socket-Domain Allowlist (`src/sandbox.c`)**: Switched `--no-net` in both `--sandbox` and Hardened Fast Mode from an `AF_INET`/`AF_INET6` denylist to an explicit `AF_UNIX` + `AF_NETLINK` allowlist (denying `AF_INET`, `AF_INET6`, `AF_PACKET`, `AF_VSOCK`, `AF_ALG`, etc. with `EACCES` while keeping local IPC and `vgpud` working; `AF_NETLINK` permits host interface metadata reads for libc/Go/Node without allowing outbound packets).
+- **Checkpoint Bundle Runtime State Sanitization (`vrun.py`, V13)**: Stripped untrusted `vgpud_pid`, `vgpu_dir`, `pid`, and `watch_pid` handles from imported `.vckpt.tar.gz` bundles in `unpack_checkpoint_bundle()` and `cmd_restore()`, and guarded `_cleanup_container_vgpu()` with `_safe_vgpu_dir()` (non-symlink `vg-*` under host runtime roots) and `_is_vgpud_process()` (`/proc/<pid>/exe` or `comm == vgpud`).
+- **Fail-Closed Non-Loopback Auth Guard for `vrun_ui.py` (`vrun_ui.py`, `vrun.py`, V9)**: Refuses startup (`exit 2`) if `--host` is non-loopback without `--token` / `VRUN_UI_TOKEN`, and enforces constant-time (`hmac.compare_digest`) auth across all GET/POST routes (`Authorization: Bearer`, `X-Vrun-Token`, or `HttpOnly; SameSite=Strict` cookie).
+- **SHA-Pinned GitHub Actions (`.github/workflows/`, V12)**: Pinned `actions/checkout`, `actions/upload-artifact`, and `actions/download-artifact` across all workflows to 40-character commit SHAs with version comments.
+
+### Performance & Added
+- **Supervisor `--sandbox` & OverlayFS Optimizations (`src/sandbox.c`, `src/overlayfs.c`)**:
+  - Added isolated `probe_openat2_fn()` probing `openat2(RESOLVE_IN_ROOT)` relative to `/dev` dirfd (live-verified `openat2: 1` on `ubuntu-24.04-arm` Linux `7.0.0` CI, clean `openat2: 0` fallback on Android where Zygote seccomp sends `SIGSYS`) and exposed `"openat2"` in `--probe-kernel`.
+  - Added 64-entry supervisor-private verified read-only `rootfs` LRU cache (`pol->ro_cache_gen`, invalidated in $O(1)$ on any mutating syscall) + cross-process coherent top-level `upper/` index in `overlayfs.c` (`g_ovl_shm->gen`). Reduced pinned `--sandbox` `stat50k` ratio on `CPH2631` from `27.52×` to `18.32×` native (~33% faster; `--sandbox-strict` `18.95×`).
+- **`vwake --health-path <PATH>` (`src/vwake.c`, `vrun.py`)**: Added HTTP `2xx` readiness probing to native C `vwake` and `vrun wake --health-path /health`, holding the waiting client request past transient `503 Loading model` responses (e.g., `llama-server`) until the backend reports healthy.
+
+### Testing
+- Expanded `make test-security` from `39` to **`55` regression tests** (`tests/test_checkpoint_state.py`, `tests/test_sandbox_strict.py`, `tests/test_v410_hardening.py`).
+
 ## [4.0.2] - 2026-12-09 (Host Python Extraction Security Hardening & v4.0.1 Regression Fixes)
 ### Security
 - **OCI Layer Extraction Hardening (`vrun.py`)**: Replaced `lstrip("./")` with component-based `PurePosixPath` normalization (`_safe_tar_rel()` / `_path_within()`) so root dotfiles (`.bashrc`) and root whiteouts (`.wh..wh..opq`) are preserved cleanly, while blocking whiteout path traversal (`V1`), hardlink escapes outside rootfs (`V2`, keeping Android/Termux `hasattr(os, "link")` copy fallback), and preserving setuid/setgid/sticky mode bits `0o7777` (`V5`).
