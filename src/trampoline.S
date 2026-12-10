@@ -152,7 +152,7 @@ vroot_rewriter_bridge:
     b.eq .L_leaf_getgid
     cmp  x8, #177                       // __NR_getegid
     b.eq .L_leaf_getegid
-    mov  x0, #0                         // brk, mount, umount2, chroot, setgroups, capset
+    mov  x0, #0                         // brk, mount, umount2, setgroups, capset
 .L_leaf_ret:
     msr  nzcv, x14
     ldp  x14, x15, [sp], #16
@@ -191,11 +191,11 @@ vroot_rewriter_bridge:
     b    .L_leaf_ret
 
 .L_got_slot:
-    // Pivot to 64 KB private vkernel stack slot: arena + (idx + 1) * 65536
+    // Pivot to 128 KB private vkernel stack slot: arena + (idx + 1) * 131072
     // All vroot C code is compiled with -mgeneral-regs-only -fno-builtin (0 NEON q0..q31 touches),
     // eliminating 384 bytes (48 SIMD stp/ldp ops) per handled syscall!
     add  x17, x12, #1
-    add  x17, x10, x17, lsl #16
+    add  x17, x10, x17, lsl #17
     mov  x15, sp                        // save guest sp
     mov  sp, x17
 
@@ -255,3 +255,46 @@ vroot_rewriter_bridge:
     ldp  x10, x11, [sp], #16
     ldp  x14, x15, [sp], #16
     br   x16
+
+// --- SIGSYS Private-Stack Wrapper ---
+// Pivots vroot_sigsys_handler(sig, info, uctx) onto a 128 KB private slot from g_vk_stack_arena
+// (using only 32 bytes on the caller's signal stack, preventing Go 32 KiB gsignal overflow under MAX_PATH=4096!).
+.balign 16
+.global vroot_sigsys_handler
+vroot_sigsys_handler:
+    adrp x10, g_vk_stack_arena
+    ldr  x10, [x10, :lo12:g_vk_stack_arena]
+    cbz  x10, .L_sig_direct
+    adrp x15, g_vk_stack_used
+    add  x15, x15, :lo12:g_vk_stack_used
+    mov  x12, #0
+    mov  w11, #1
+.L_sig_try:
+    add  x13, x15, x12
+.L_sig_cas:
+    ldaxrb w17, [x13]
+    cbnz w17, .L_sig_next
+    stlxrb w17, w11, [x13]
+    cbnz w17, .L_sig_cas
+    b    .L_sig_got
+.L_sig_next:
+    add  x12, x12, #1
+    cmp  x12, #64
+    b.lo .L_sig_try
+.L_sig_direct:
+    b    vroot_sigsys_handler_c
+.L_sig_got:
+    stp  x29, x30, [sp, #-32]!
+    stp  x19, x20, [sp, #16]
+    mov  x19, sp
+    mov  x20, x13
+    add  x17, x12, #1
+    add  x17, x10, x17, lsl #17
+    mov  sp, x17
+    mov  x29, #0
+    bl   vroot_sigsys_handler_c
+    mov  sp, x19
+    stlrb wzr, [x20]
+    ldp  x19, x20, [sp, #16]
+    ldp  x29, x30, [sp], #32
+    ret

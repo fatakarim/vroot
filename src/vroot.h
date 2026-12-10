@@ -173,9 +173,19 @@ static inline void k_hex64(uint64_t v, char *buf) {
     buf[18] = '\0';
 }
 
+#ifndef __NR_fchmodat2
+#define __NR_fchmodat2 452
+#endif
+#ifndef __NR_pwritev2
+#define __NR_pwritev2 287
+#endif
+
 // --- Virtual Kernel Constants & State ---
 #define VROOT_VERSION "4.0.2"
-#define MAX_PATH 1024
+#define MAX_PATH 4096
+#define CKPT_MAX_PATH 1024
+#define MAX_VPROC_CMDS 64
+#define MAX_VUNIX_MAPS 64
 #define MAX_GUEST_MAPS 64
 #define MAX_EXEC_ARGS 16384
 #define MAX_EXEC_ENVS 4096
@@ -227,6 +237,17 @@ struct ovl_shm_state {
 };
 #define OVL_SHM_MAGIC 0x56524F544F564C31ULL
 
+struct vproc_cmd_entry {
+    pid_t    host_pid;
+    uint16_t len;
+    char     data[512];
+};
+
+struct vunix_map {
+    char host_path[108];
+    char guest_path[108];
+};
+
 struct vkernel_state {
     char hostname[65];
     pid_t init_pid;
@@ -252,6 +273,11 @@ struct vkernel_state {
     volatile int pids_lock;
     int tracked_pid_count;
     pid_t tracked_pids[MAX_TRACKED_PIDS];
+    volatile int cmd_lock;
+    struct vproc_cmd_entry vproc_cmds[MAX_VPROC_CMDS];
+    volatile int unix_lock;
+    int unix_map_next;
+    struct vunix_map vunix_maps[MAX_VUNIX_MAPS];
 };
 #define VKERNEL_INIT_PID_OFF 68
 
@@ -310,6 +336,8 @@ static inline uintptr_t k_page_up(uintptr_t a) {
     return (a + (uintptr_t)(g_page_size - 1)) & ~(uintptr_t)(g_page_size - 1);
 }
 extern char g_current_exe[MAX_PATH];
+extern char g_current_cmdline[4096];
+extern size_t g_current_cmdline_len;
 extern uid_t g_virt_uid, g_virt_euid, g_virt_suid;
 extern gid_t g_virt_gid, g_virt_egid, g_virt_sgid;
 extern struct guest_map g_guest_maps[MAX_GUEST_MAPS];
@@ -369,6 +397,7 @@ int vproc_pid_in_container(long pid);
 int vproc_check_guest_path(const char *guest_path);
 long vproc_getdents64(int fd, void *user_buf, size_t user_sz);
 int vproc_try_open_virtual(const char *guest_path, const char *host_path, long open_flags);
+void vproc_record_cmdline(char *const argv[], int argc);
 
 // --- src/sandbox.c ---
 #define SANDBOX_MODE_DEFAULT 0
@@ -389,7 +418,9 @@ int stage_execve(const char *guest_path, char *const argv[], char *const envp[])
 long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, long a5,
                          int is_fast_path, int *need_fallback, ucontext_t *uc);
 void vroot_sigsys_handler(int sig, siginfo_t *info, void *uctx);
+void vroot_sigsys_handler_c(int sig, siginfo_t *info, void *uctx);
 int install_vroot_seccomp(void);
+void vkernel_on_exec_devfull(void);
 
 // --- src/vmeta.c (Dynamic Auto-Growing Persistent Virtual Ownership & Mode Sidecar) ---
 #define VMETA_HAS_UID  1U
@@ -418,6 +449,8 @@ int vseccomp_check(long nr, long a0, long a1, long a2, long a3, long a4, long a5
                    uint64_t ip, ucontext_t *uc, long *out_ret);
 
 // --- src/rewriter.c (ARM64 Dynamic Binary Syscall Rewriting / Zero-SIGSYS) ---
+#define RW_VK_STACK_SLOTS     64
+#define RW_VK_STACK_SZ        131072U
 #define RW_CLASS_FALLBACK     0
 #define RW_CLASS_FAST         1
 #define RW_CLASS_LEAF         2

@@ -140,8 +140,8 @@ struct ckpt_header {
     uint32_t epoll_count;
     uid_t    virt_uid, virt_euid, virt_suid;
     gid_t    virt_gid, virt_egid, virt_sgid;
-    char     current_exe[MAX_PATH];
-    char     cwd_guest[MAX_PATH];
+    char     current_exe[CKPT_MAX_PATH];
+    char     cwd_guest[CKPT_MAX_PATH];
     char     hostname[65];
     char     _pad1[3];
     uint32_t crc32;
@@ -194,7 +194,7 @@ struct ckpt_fd_desc {
     uint32_t kind;
     int32_t  pipe_idx;
     int64_t  offset;
-    char     guest_path[MAX_PATH];
+    char     guest_path[CKPT_MAX_PATH];
 };
 
 static uint8_t g_pipe_scratch[MAX_PIPE_BUF];
@@ -360,7 +360,7 @@ static int is_host_or_internal_vma(uintptr_t start, uintptr_t end, const char *p
     }
     if (g_vk_stack_arena) {
         uintptr_t lo = g_vk_stack_arena;
-        uintptr_t hi = lo + (64UL * 65536UL);
+        uintptr_t hi = lo + ((uintptr_t)RW_VK_STACK_SLOTS * (uintptr_t)RW_VK_STACK_SZ);
         if (start < hi && end > lo) return 1;
     }
     if (g_ovl_shm) {
@@ -410,7 +410,7 @@ static struct fpsimd_context *find_fpsimd_ctx(ucontext_t *uc) {
 
 static void write_ctl_status(const char *status) {
     if (!g_ckpt_ctl_path[0]) return;
-    char done_path[MAX_PATH];
+    static char done_path[MAX_PATH];
     k_strlcpy(done_path, g_ckpt_ctl_path, sizeof(done_path));
     size_t l = k_strlen(done_path);
     k_strlcpy(done_path + l, ".done", sizeof(done_path) - l);
@@ -833,7 +833,7 @@ static int capture_socket_desc(int gfd, uint64_t ino, struct ckpt_sock_desc *sd)
     return 0;
 }
 
-static void perform_live_checkpoint_coord(ucontext_t *uc) {
+static __attribute__((noinline)) void perform_live_checkpoint_coord(ucontext_t *uc) {
     if (!g_ckpt_ctl_path[0]) {
         __atomic_store_n(&g_mt_ckpt.phase, MT_IDLE, __ATOMIC_RELEASE);
         return;
@@ -899,7 +899,7 @@ static void perform_live_checkpoint_coord(ucontext_t *uc) {
     uint32_t thread_cnt = 1U + (uint32_t)__atomic_load_n(&g_mt_ckpt.captured_siblings, __ATOMIC_ACQUIRE);
 
     // 2. Read target checkpoint output file path from control file
-    char out_path[MAX_PATH];
+    static char out_path[MAX_PATH];
     k_memset(out_path, 0, sizeof(out_path));
     int cfd = (int)svc4(__NR_openat, AT_FDCWD, (long)g_ckpt_ctl_path, O_RDONLY | O_CLOEXEC, 0);
     if (cfd < 0) {
@@ -1010,7 +1010,8 @@ static void perform_live_checkpoint_coord(ucontext_t *uc) {
                 if (d->d_name[0] >= '0' && d->d_name[0] <= '9') {
                     int gfd = (int)k_atou(d->d_name);
                     if (gfd >= 3 && gfd != dfd && gfd != out_fd && gfd != vmeta_internal_fd()) {
-                        char lpath[64], htarget[MAX_PATH];
+                        char lpath[64];
+                        static char htarget[MAX_PATH];
                         k_strlcpy(lpath, "/proc/self/fd/", sizeof(lpath));
                         k_strlcpy(lpath + 14, d->d_name, sizeof(lpath) - 14);
                         long rl = svc4(__NR_readlinkat, AT_FDCWD, (long)lpath, (long)htarget, sizeof(htarget) - 1);
@@ -1156,7 +1157,7 @@ static void perform_live_checkpoint_coord(ucontext_t *uc) {
     hdr.virt_uid = g_virt_uid; hdr.virt_euid = g_virt_euid; hdr.virt_suid = g_virt_suid;
     hdr.virt_gid = g_virt_gid; hdr.virt_egid = g_virt_egid; hdr.virt_sgid = g_virt_sgid;
     k_strlcpy(hdr.current_exe, g_current_exe, sizeof(hdr.current_exe));
-    char host_cwd[MAX_PATH];
+    static char host_cwd[MAX_PATH];
     if (svc2(__NR_getcwd, (long)host_cwd, sizeof(host_cwd)) > 0) {
         host_to_guest(host_cwd, hdr.cwd_guest, sizeof(hdr.cwd_guest));
     } else {

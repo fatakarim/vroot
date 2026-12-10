@@ -21,8 +21,7 @@
 #define RW_STUB_SZ            32U
 #define RW_MAX_STUBS_PER_ISL  ((RW_ISLAND_SZ - RW_ISLAND_HDR_SZ) / RW_STUB_SZ) // 2047 stubs
 #define RW_MAX_ISLANDS        64
-#define RW_VK_STACK_SLOTS     64
-#define RW_VK_STACK_SZ        65536U
+// RW_VK_STACK_SLOTS (64) and RW_VK_STACK_SZ (131072U) are defined in vroot.h.
 
 uint8_t g_syscall_class[512];
 uint8_t g_vk_stack_used[RW_VK_STACK_SLOTS];
@@ -84,26 +83,28 @@ void vroot_rewriter_init(void) {
     g_rw_patched_sites = 0;
     g_rw_fast_hits = 0;
 
-    if (g_vstate && g_vstate->no_rewrite) return;
-
-    init_self_bounds();
-
-    // Reserve demand-paged 64 x 64 KB stack pool arena with page-sized PROT_NONE guard pages at both ends
-    // so Linux mm/mmap.c vma_merge() can NEVER merge guest stacks/heaps into g_vk_stack_arena!
+    // Reserve demand-paged 64 x 128 KB stack pool arena (used by BOTH Zero-SIGSYS AND SIGSYS,
+    // including --no-rewrite, so Go's 32 KiB gsignal stack never overflows with MAX_PATH=4096!)
+    // with page-sized PROT_NONE guard pages at both ends so vma_merge() never merges guest VMAs!
     if (!g_vk_stack_arena) {
         size_t arena_sz = (size_t)RW_VK_STACK_SLOTS * (size_t)RW_VK_STACK_SZ;
         size_t guard = g_page_size;
         uint8_t *m = mmap(NULL, arena_sz + 2 * guard, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (m == MAP_FAILED) return;
-        mprotect(m, guard, PROT_NONE);
-        mprotect(m + guard + arena_sz, guard, PROT_NONE);
-        g_vk_stack_arena = (uintptr_t)(m + guard);
+        if (m != MAP_FAILED) {
+            mprotect(m, guard, PROT_NONE);
+            mprotect(m + guard + arena_sz, guard, PROT_NONE);
+            g_vk_stack_arena = (uintptr_t)(m + guard);
+        }
     }
+
+    if (g_vstate && g_vstate->no_rewrite) return;
+
+    init_self_bounds();
 
     static const uint32_t leaf_syscalls[] = {
         __NR_getpid,
         __NR_getuid, __NR_geteuid, __NR_getgid, __NR_getegid,
-        __NR_mount, __NR_umount2, __NR_chroot,
+        __NR_mount, __NR_umount2,
         __NR_brk, __NR_setgroups, __NR_capset,
     };
     uint8_t leaf_cls = (g_vstate && g_vstate->trace) ? RW_CLASS_FAST : RW_CLASS_LEAF;
@@ -125,9 +126,9 @@ void vroot_rewriter_init(void) {
         __NR_openat, __NR_faccessat, __NR_faccessat2,
         __NR_newfstatat, __NR_fstat, __NR_statx, __NR_readlinkat,
         __NR_mkdirat, __NR_unlinkat, __NR_symlinkat, __NR_linkat, __NR_mknodat,
-        __NR_renameat, __NR_renameat2, __NR_fchmodat, __NR_fchmod,
+        __NR_renameat, __NR_renameat2, __NR_fchmodat, __NR_fchmodat2, __NR_fchmod,
         __NR_fchownat, __NR_fchown,
-        __NR_utimensat, __NR_truncate, __NR_statfs, __NR_chdir, __NR_getcwd,
+        __NR_utimensat, __NR_truncate, __NR_statfs, __NR_chdir, __NR_chroot, __NR_getcwd,
         __NR_inotify_add_watch,
         __NR_setxattr, __NR_lsetxattr, __NR_getxattr, __NR_lgetxattr,
         __NR_listxattr, __NR_llistxattr, __NR_removexattr, __NR_lremovexattr,
@@ -658,6 +659,7 @@ static inline int rw_needs_sandbox_sigshield(long nr) {
     case __NR_renameat2:
     case __NR_truncate:
     case __NR_fchmodat:
+    case __NR_fchmodat2:
     case __NR_utimensat:
     case __NR_newfstatat:
     case __NR_statx:

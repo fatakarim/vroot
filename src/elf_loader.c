@@ -718,6 +718,9 @@ void __attribute__((noreturn)) in_process_execve_trampoline(void) {
         k_memcpy((void *)sp, g_exec_argv[i], l);
         guest_argv[i] = (char *)sp;
     }
+    // Virtualize /proc/self/cmdline & /proc/<pid>/cmdline with the latest guest argv[]!
+    vproc_record_cmdline(g_exec_argv, g_exec_argc);
+    vkernel_on_exec_devfull();
 
     uint64_t auxv[] = {
         AT_PHDR,   main_elf.phdr_vaddr,
@@ -768,6 +771,22 @@ void __attribute__((noreturn)) in_process_execve_trampoline(void) {
     jump_to_guest(start_entry, sp);
 }
 
+// Check POSIX execute permission (+x in at least one of u/g/o, honoring vmeta overrides)
+static int check_exec_perm(const char *host_p, const char *canon_g) {
+    struct stat st;
+    long sr = svc4(__NR_newfstatat, AT_FDCWD, (long)host_p, (long)&st, 0);
+    if (sr < 0) return (int)sr;
+    if (!S_ISREG(st.st_mode)) return -EACCES;
+    mode_t eff_mode = st.st_mode;
+    uint32_t vu = 0, vg = 0, vm = 0, vfl = 0;
+    if (canon_g && vmeta_lookup(canon_g, &vu, &vg, &vm, &vfl) && (vfl & VMETA_HAS_MODE)) {
+        eff_mode = (eff_mode & ~(mode_t)07777) | (mode_t)(vm & 07777);
+    }
+    if ((eff_mode & 0111) == 0) return -EACCES;
+    if (svc4(__NR_faccessat, AT_FDCWD, (long)host_p, R_OK, 0) < 0) return -EACCES;
+    return 0;
+}
+
 // Validate target executable header before committing in-process execve trampoline:
 // returns 0 if valid ARM64 ELF64 (or shebang #! chain resolving to valid ARM64 ELF64),
 // -ENOEXEC for empty files / scripts without #! / foreign arch ELFs, or negative errno.
@@ -799,14 +818,12 @@ static int validate_exec_format(const char *initial_host) {
             while (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') p++;
             *p = '\0';
             if (!interp[0]) return -ENOEXEC;
-            char next_host[MAX_PATH];
-            int rc = resolve_path(AT_FDCWD, interp, next_host, sizeof(next_host), NULL, 0, 1);
+            char next_host[MAX_PATH], next_guest[MAX_PATH];
+            int rc = resolve_path(AT_FDCWD, interp, next_host, sizeof(next_host),
+                                  next_guest, sizeof(next_guest), 1);
             if (rc < 0) return rc;
-            struct stat ist;
-            long isr = svc4(__NR_newfstatat, AT_FDCWD, (long)next_host, (long)&ist, 0);
-            if (isr < 0) return (int)isr;
-            if (S_ISDIR(ist.st_mode)) return -EACCES;
-            if (svc4(__NR_faccessat, AT_FDCWD, (long)next_host, R_OK, 0) < 0) return -EACCES;
+            int prc = check_exec_perm(next_host, next_guest);
+            if (prc < 0) return prc;
             k_strlcpy(cur_host, next_host, sizeof(cur_host));
             continue;
         }
@@ -824,11 +841,8 @@ int stage_execve(const char *guest_path, char *const argv[], char *const envp[])
                           canon_g, sizeof(canon_g), 1);
     if (rc < 0) return rc;
 
-    struct stat st;
-    long sr = svc4(__NR_newfstatat, AT_FDCWD, (long)host_p, (long)&st, 0);
-    if (sr < 0) return (int)sr;
-    if (S_ISDIR(st.st_mode)) return -EACCES;
-    if (svc4(__NR_faccessat, AT_FDCWD, (long)host_p, R_OK, 0) < 0) return -EACCES;
+    int prc = check_exec_perm(host_p, canon_g);
+    if (prc < 0) return prc;
 
     // Validate ELF64 AArch64 magic or shebang (#!) BEFORE committing execve trampoline!
     int vrc = validate_exec_format(host_p);

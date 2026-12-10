@@ -24,6 +24,10 @@ struct vkernel_state *g_vstate = NULL;
 struct guest_map g_guest_maps[MAX_GUEST_MAPS];
 int g_guest_map_count = 0;
 char g_current_exe[MAX_PATH] = "/bin/sh";
+char g_current_cmdline[4096] = "/bin/sh";
+size_t g_current_cmdline_len = 8;
+void vproc_record_cmdline(char *const argv[], int argc) { (void)argv; (void)argc; }
+void vkernel_on_exec_devfull(void) {}
 uint8_t *g_loader_stack_mem = NULL;
 uint8_t *g_altstack_mem = NULL;
 char g_exec_host_path[MAX_PATH] = "";

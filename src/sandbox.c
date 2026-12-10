@@ -811,6 +811,7 @@ static int sandbox_path_allowed(const struct sandbox_policy *pol, pid_t req_pid,
     }
     // 5. Safe pseudo-devices (+ /dev/kgsl-3d0 ONLY when --gpu is explicitly enabled!)
     if (strcmp(canon, "/dev/null") == 0 || strcmp(canon, "/dev/zero") == 0 ||
+        strcmp(canon, "/dev/full") == 0 ||
         strcmp(canon, "/dev/random") == 0 || strcmp(canon, "/dev/urandom") == 0 ||
         strcmp(canon, "/dev/tty") == 0 || strcmp(canon, "/dev/ptmx") == 0 ||
         strncmp(canon, "/dev/pts/", 9) == 0) {

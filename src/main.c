@@ -26,6 +26,8 @@ volatile int g_ovl_dir_active = 0;
 volatile int g_ovl_lock = 0;
 size_t g_page_size = 4096;
 char g_current_exe[MAX_PATH] = "/bin/sh";
+char g_current_cmdline[4096] = "/bin/sh";
+size_t g_current_cmdline_len = 8;
 
 uid_t g_virt_uid = 0, g_virt_euid = 0, g_virt_suid = 0;
 gid_t g_virt_gid = 0, g_virt_egid = 0, g_virt_sgid = 0;

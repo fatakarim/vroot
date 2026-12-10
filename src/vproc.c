@@ -487,12 +487,107 @@ static int vproc_synth_status(const char *host_path, long open_flags) {
     return vproc_make_memfd(out, opos, open_flags);
 }
 
+static void vproc_publish_cmdline_slot(void) {
+    if (!g_vstate || g_current_cmdline_len == 0) return;
+    pid_t my_pid = (pid_t)svc1(__NR_getpid, 0);
+    if (my_pid <= 0) return;
+    size_t clen = g_current_cmdline_len;
+    if (clen > sizeof(g_vstate->vproc_cmds[0].data)) clen = sizeof(g_vstate->vproc_cmds[0].data);
+    k_lock(&g_vstate->cmd_lock);
+    int slot = -1;
+    int free_slot = -1;
+    int dead_slot = -1;
+    for (int i = 0; i < MAX_VPROC_CMDS; i++) {
+        pid_t hp = g_vstate->vproc_cmds[i].host_pid;
+        if (hp == my_pid) { slot = i; break; }
+        if (hp == 0 && free_slot < 0) free_slot = i;
+        else if (hp > 0 && dead_slot < 0 && svc2(__NR_kill, hp, 0) == -ESRCH) dead_slot = i;
+    }
+    if (slot < 0) slot = (free_slot >= 0) ? free_slot : ((dead_slot >= 0) ? dead_slot : 0);
+    g_vstate->vproc_cmds[slot].host_pid = my_pid;
+    g_vstate->vproc_cmds[slot].len = (uint16_t)clen;
+    k_memcpy(g_vstate->vproc_cmds[slot].data, g_current_cmdline, clen);
+    if (clen > 0) g_vstate->vproc_cmds[slot].data[clen - 1] = '\0';
+    k_unlock(&g_vstate->cmd_lock);
+}
+
+void vproc_record_cmdline(char *const argv[], int argc) {
+    if (!argv || argc <= 0) {
+        vproc_publish_cmdline_slot();
+        return;
+    }
+    size_t pos = 0;
+    for (int i = 0; i < argc && pos < sizeof(g_current_cmdline); i++) {
+        const char *s = argv[i] ? argv[i] : "";
+        while (*s && pos + 1 < sizeof(g_current_cmdline)) {
+            g_current_cmdline[pos++] = *s++;
+        }
+        g_current_cmdline[pos++] = '\0';
+    }
+    g_current_cmdline_len = pos;
+    vproc_publish_cmdline_slot();
+}
+
+static int vproc_synth_cmdline(long target_host_pid, long open_flags) {
+    long my_pid = svc1(__NR_getpid, 0);
+    if (target_host_pid == 0 || target_host_pid == my_pid) {
+        if (g_current_cmdline_len == 0) return -1;
+        return vproc_make_memfd(g_current_cmdline, g_current_cmdline_len, open_flags);
+    }
+    if (!g_vstate) return -1;
+    char buf[512];
+    size_t len = 0;
+    int found = 0;
+    k_lock(&g_vstate->cmd_lock);
+    for (int i = 0; i < MAX_VPROC_CMDS; i++) {
+        if ((long)g_vstate->vproc_cmds[i].host_pid == target_host_pid &&
+            g_vstate->vproc_cmds[i].len > 0) {
+            len = g_vstate->vproc_cmds[i].len;
+            if (len > sizeof(buf)) len = sizeof(buf);
+            k_memcpy(buf, g_vstate->vproc_cmds[i].data, len);
+            found = 1;
+            break;
+        }
+    }
+    k_unlock(&g_vstate->cmd_lock);
+    if (!found) return -1;
+    return vproc_make_memfd(buf, len, open_flags);
+}
+
 int vproc_try_open_virtual(const char *guest_path, const char *host_path, long open_flags) {
     if (!guest_path) return -1;
     if ((open_flags & (O_WRONLY | O_RDWR)) != 0) return -1;
 
     if (k_strcmp(guest_path, "/proc/stat") == 0) {
         return vproc_synth_proc_stat(open_flags);
+    }
+
+    // Virtualize /proc/self/cmdline & /proc/thread-self/cmdline even when --pid1 is off!
+    if (k_strcmp(guest_path, "/proc/self/cmdline") == 0 ||
+        k_strcmp(guest_path, "/proc/thread-self/cmdline") == 0) {
+        return vproc_synth_cmdline(0, open_flags);
+    }
+
+    if (k_strncmp(guest_path, "/proc/", 6) == 0) {
+        const char *p = guest_path + 6;
+        const char *slash = NULL;
+        for (size_t i = 0; p[i]; i++) {
+            if (p[i] == '/') { slash = p + i; break; }
+        }
+        if (slash && k_strcmp(slash, "/cmdline") == 0) {
+            size_t seg_len = (size_t)(slash - p);
+            int all_dig = (seg_len > 0);
+            for (size_t i = 0; i < seg_len; i++) {
+                if (p[i] < '0' || p[i] > '9') { all_dig = 0; break; }
+            }
+            if (all_dig) {
+                long qpid = 0;
+                for (size_t i = 0; i < seg_len; i++) qpid = qpid * 10 + (p[i] - '0');
+                if (qpid == 1 && g_vstate && g_vstate->init_pid > 0) qpid = (long)g_vstate->init_pid;
+                int cfd = vproc_synth_cmdline(qpid, open_flags);
+                if (cfd >= 0) return cfd;
+            }
+        }
     }
 
     if (!g_vstate || g_vstate->init_pid <= 0) return -1;
