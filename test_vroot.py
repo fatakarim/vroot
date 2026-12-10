@@ -2306,13 +2306,18 @@ void _start(void) {
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
             )
             try:
-                # Wait until wake proxy is listening
-                for _ in range(40):
+                # Wait until wake proxy is listening (delta materialization + copytree can take >2s on busy CI)
+                wake_listening = False
+                for _ in range(200):
+                    if wake_p.poll() is not None:
+                        break
                     try:
                         with socket.create_connection(("127.0.0.1", ngx_fe_port), timeout=0.05):
+                            wake_listening = True
                             break
                     except OSError:
                         time.sleep(0.05)
+                assert wake_listening, f"vwake did not start listening on port {ngx_fe_port} (rc={wake_p.poll()})"
                 # Confirm execv() replaced Python with tiny native C vwake binary (< 2 MB private RssAnon!)
                 vw_rss_kb = 0
                 vw_anon_kb = 0

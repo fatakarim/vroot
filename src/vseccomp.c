@@ -245,7 +245,7 @@ static uint32_t run_cbpf(const struct guest_bpf_prog *prog, const uint8_t *sd) {
         case BPF_ALU | BPF_XOR | BPF_X: A ^= X; break;
         case BPF_ALU | BPF_LSH | BPF_X: A <<= (X & 31U); break;
         case BPF_ALU | BPF_RSH | BPF_X: A >>= (X & 31U); break;
-        case BPF_ALU | BPF_NEG:         A = (uint32_t)(-(int32_t)A); break;
+        case BPF_ALU | BPF_NEG:         A = (uint32_t)(0U - A); break;
         case BPF_JMP | BPF_JA:
             pc += 1U + k;
             continue;
