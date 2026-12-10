@@ -1193,6 +1193,35 @@ static int supervisor_loop(int nfd, struct sandbox_policy *pol, int *reaped_stat
             if (pdir_owned) close(pdir);
             break;
         }
+        case __NR_mknodat: {
+            sup_ro_cache_invalidate(pol);
+            mode_t mode = (mode_t)a[2];
+            mode_t ftype = mode & S_IFMT;
+            // Only named pipes (S_IFIFO) are permitted inside --sandbox; device nodes (S_IFCHR/S_IFBLK) stay -EPERM!
+            if (ftype != S_IFIFO) {
+                resp.error = -EPERM;
+                break;
+            }
+            char raw[MAX_PATH], canon[MAX_PATH];
+            int rrc = read_guest_str(nfd, req.id, rpid, a[1], raw, sizeof(raw));
+            if (rrc < 0) { resp.error = rrc; break; }
+            int crc = canonicalize_host_path(pol, nfd, req.id, rpid, (int)a[0], raw, 0, canon, sizeof(canon));
+            if (crc < 0) { resp.error = crc; break; }
+            int al = sandbox_path_allowed(pol, rpid, canon, 1);
+            if (al != 1) {
+                if (al == 0 || pol->debug) supervisor_log_block(pol, rpid, "mknodat", canon);
+                resp.error = (al < 0) ? al : -EACCES;
+                break;
+            }
+            if (check_notif_valid(nfd, req.id) != 0) { resp.error = -ENOENT; break; }
+            int pdir = AT_FDCWD, pdir_owned = 0;
+            char leaf[MAX_PATH];
+            int rsc = safe_resolve_confined(pol, canon, &pdir, &pdir_owned, leaf, sizeof(leaf));
+            if (rsc < 0) { resp.error = rsc; break; }
+            if (mknodat(pdir, leaf, S_IFIFO | (mode & 0777), 0) != 0) resp.error = -errno;
+            if (pdir_owned) close(pdir);
+            break;
+        }
         case __NR_mkdirat: {
             sup_ro_cache_invalidate(pol);
             char raw[MAX_PATH], canon[MAX_PATH];
@@ -1948,7 +1977,7 @@ static const uint32_t g_sandbox_deny_syscalls[] = {
     __NR_pidfd_getfd, __NR_pidfd_send_signal, __NR_process_madvise,
     __NR_setxattr, __NR_lsetxattr, __NR_getxattr, __NR_lgetxattr,
     __NR_listxattr, __NR_llistxattr, __NR_removexattr, __NR_lremovexattr,
-    __NR_fchownat, __NR_mknodat,
+    __NR_fchownat,
     __NR_fanotify_init, __NR_fanotify_mark,
     __NR_mq_open, __NR_mq_unlink,
     __NR_quotactl, __NR_acct,
@@ -1976,6 +2005,13 @@ int install_hardened_fast_filter(int no_net) {
     f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS);
 
     f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
+    // Allow mknodat ONLY for S_IFIFO (named pipes / mkfifo); deny S_IFCHR/S_IFBLK device nodes with EPERM!
+    f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_mknodat, 0, 5);
+    f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[2]));
+    f[idx++] = (struct sock_filter)BPF_STMT(BPF_ALU | BPF_AND | BPF_K, (uint32_t)S_IFMT);
+    f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)S_IFIFO, 0, 1);
+    f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+    f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM);
     if (no_net) {
         // Air-gap allowlist: permit ONLY AF_UNIX (local IPC + vgpud) and AF_NETLINK (getifaddrs);
         // deny AF_INET, AF_INET6, AF_PACKET, AF_VSOCK, AF_BLUETOOTH, AF_ALG, etc. with EACCES!
@@ -2006,7 +2042,7 @@ int install_hardened_fast_filter(int no_net) {
 static int install_sandbox_unotif_filter(int no_net, int pids_limit, int sandbox_mode) {
     // Enforce out-of-process supervisor execution (ZERO path/connect/bind CONTINUE TOCTOU!)
     static const uint32_t notif_syscalls[] = {
-        __NR_openat, __NR_unlinkat, __NR_mkdirat, __NR_symlinkat, __NR_linkat,
+        __NR_openat, __NR_unlinkat, __NR_mkdirat, __NR_mknodat, __NR_symlinkat, __NR_linkat,
         __NR_renameat, __NR_renameat2, __NR_truncate, __NR_fchmodat, __NR_fchmodat2, __NR_utimensat,
         __NR_newfstatat, __NR_statx, __NR_faccessat, __NR_faccessat2, __NR_readlinkat, __NR_statfs,
         __NR_connect, __NR_bind,

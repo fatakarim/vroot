@@ -38,9 +38,13 @@ uint8_t *g_loader_stack_mem = NULL;
 
 char g_exec_host_path[MAX_PATH];
 char g_exec_guest_path[MAX_PATH];
-char *g_exec_argv[MAX_EXEC_ARGS];
-char *g_exec_envp[MAX_EXEC_ENVS];
-char g_exec_strbuf[EXEC_STRBUF_SZ];
+void *g_exec_stage_buf = NULL;
+size_t g_exec_stage_sz = 0;
+char **g_exec_argv = NULL;
+char **g_exec_envp = NULL;
+char **g_exec_guest_argv = NULL;
+char **g_exec_guest_envp = NULL;
+int g_exec_argc_cap = 0;
 int g_exec_argc = 0;
 int g_exec_envc = 0;
 
@@ -257,6 +261,15 @@ int main(int argc, char **argv) {
         if (!read_only) {
             ovl_init_shm();
             vmeta_init();
+            // Ensure / (0755) and /tmp (1777) present POSIX modes inside containers (even under Termux 0077 host perms)
+            uint32_t tu = 0, tg = 0, tm = 0, tfl = 0;
+            if (!vmeta_lookup("/", &tu, &tg, &tm, &tfl) || !(tfl & VMETA_HAS_MODE)) {
+                vmeta_set_mode("/", 0755);
+            }
+            tu = tg = tm = tfl = 0;
+            if (!vmeta_lookup("/tmp", &tu, &tg, &tm, &tfl) || !(tfl & VMETA_HAS_MODE)) {
+                vmeta_set_mode("/tmp", 01777);
+            }
         }
     }
     i++;
@@ -445,6 +458,10 @@ int main(int argc, char **argv) {
             return 1;
         }
     }
+
+    // Normalize container default umask to POSIX/OCI standard 0022 (Termux host defaults to 0077,
+    // which otherwise breaks Debian dpkg-deb -b and world-readable temp files).
+    umask(0022);
 
     if (install_vroot_seccomp() != 0) {
         perror("install_vroot_seccomp");

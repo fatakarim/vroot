@@ -24,8 +24,17 @@ All notable changes to `vroot` / `vrun` are documented in this file.
   - Added 64-entry supervisor-private verified read-only `rootfs` LRU cache (`pol->ro_cache_gen`, invalidated in $O(1)$ on any mutating syscall) + cross-process coherent top-level `upper/` index in `overlayfs.c` (`g_ovl_shm->gen`). Reduced pinned `--sandbox` `stat50k` ratio on `CPH2631` from `27.52×` to `18.32×` native (~33% faster; `--sandbox-strict` `18.95×`).
 - **`vwake --health-path <PATH>` (`src/vwake.c`, `vrun.py`)**: Added HTTP `2xx` readiness probing to native C `vwake` and `vrun wake --health-path /health`, holding the waiting client request past transient `503 Loading model` responses (e.g., `llama-server`) until the backend reports healthy.
 
+### Fixed
+- **Issue #1 Compatibility & Syscall Fixes (reported by `@wahyuzero` on Debian 12 / Android 14 Linux `5.10`, `#1`)**:
+  - **`execve` Dynamic Staging & `-E2BIG` (`src/vroot.h`, `src/elf_loader.c`, `src/main.c`)**: Replaced fixed `255` argv/envp and `64 KiB` string buffers (which previously truncated silently) with dynamic `mmap`-backed staging up to `16384` argv / `4096` envp / `2 MiB` strings (freed before jumping to guest, zero loader-stack growth), returning `-E2BIG` cleanly when limits are exceeded.
+  - **`execve` Format Validation (`-ENOEXEC`, `src/elf_loader.c`)**: Validated ELF64 AArch64 headers and `#!` shebang chains (up to 4 hops) inside `stage_execve()` *before* committing the trampoline, returning `-ENOEXEC` cleanly on scripts without `#!` or 0-byte files (fixing `/bin/sh` script fallback and eliminating host path leaks on failed loads).
+  - **Path-Based `*xattr` Translation & SELinux Masking (`src/vkernel.c`, `src/rewriter.c`)**: Trapped and path-translated `getxattr`/`lgetxattr`/`setxattr`/`lsetxattr`/`listxattr`/`llistxattr`/`removexattr`/`lremovexattr`, suppressing Android host `security.*` labels (`-ENODATA` / `0` / `-EOPNOTSUPP`) so Debian `ls -l` (`libselinux.so.1`) produces zero stderr noise and never leaks host `security.selinux` contexts.
+  - **`inotify_add_watch` in Fast Mode (`src/vkernel.c`, `src/rewriter.c`)**: Added Fast Mode path translation for `__NR_inotify_add_watch` (matching `--sandbox`), unblocking Node `fs.watch`/`chokidar`/Vite and Go `fsnotify` on absolute container paths.
+  - **`mknodat` Named Pipe (`S_IFIFO`) Support (`src/vkernel.c`, `src/rewriter.c`, `src/sandbox.c`)**: Path-translated `__NR_mknodat` in Fast Mode (with OverlayFS + `vmeta`) and allowed `S_IFIFO` (`mkfifo`, GNU Make jobserver) in `--hardened` and `--sandbox` while still denying `S_IFCHR`/`S_IFBLK` device nodes with `-EPERM`.
+  - **Container `umask 0022` & POSIX `/` / `/tmp` Modes (`src/main.c`, `README.md`)**: Normalized container startup `umask` to `0022` (instead of inheriting Termux host `0077`) and seeded `vmeta` defaults `/` (`0755`) and `/tmp` (`1777`), fixing Debian `dpkg-deb -b`; documented Android SELinux `link()`/`linkat()` copy-fallback (`st_nlink == 1`) in `README.md`.
+
 ### Testing
-- Expanded `make test-security` from `39` to **`55` regression tests** (`tests/test_checkpoint_state.py`, `tests/test_sandbox_strict.py`, `tests/test_v410_hardening.py`).
+- Expanded `make test-security` from `39` to **`58` regression tests** (`tests/test_checkpoint_state.py`, `tests/test_sandbox_strict.py`, `tests/test_v410_hardening.py`, `tests/test_issue1_regressions.py`).
 
 ## [4.0.2] - 2026-12-09 (Host Python Extraction Security Hardening & v4.0.1 Regression Fixes)
 ### Security

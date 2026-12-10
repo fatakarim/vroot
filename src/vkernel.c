@@ -108,6 +108,16 @@ static const char *vtrace_name(long nr) {
     case __NR_unlinkat: return "unlinkat";
     case __NR_symlinkat: return "symlinkat";
     case __NR_linkat: return "linkat";
+    case __NR_mknodat: return "mknodat";
+    case __NR_inotify_add_watch: return "inotify_add_watch";
+    case __NR_getxattr: return "getxattr";
+    case __NR_lgetxattr: return "lgetxattr";
+    case __NR_listxattr: return "listxattr";
+    case __NR_llistxattr: return "llistxattr";
+    case __NR_setxattr: return "setxattr";
+    case __NR_lsetxattr: return "lsetxattr";
+    case __NR_removexattr: return "removexattr";
+    case __NR_lremovexattr: return "lremovexattr";
     case __NR_renameat: return "renameat";
     case __NR_renameat2: return "renameat2";
     case __NR_fchmodat: return "fchmodat";
@@ -1066,6 +1076,106 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         }
         break;
     }
+    case __NR_mknodat: {
+        char gpath[MAX_PATH];
+        int rc = resolve_path((int)a0, (const char *)a1, p1, sizeof(p1), gpath, sizeof(gpath), 0);
+        if (rc < 0) { ret = rc; break; }
+        if (vk_is_ro_guest(gpath)) { ret = -EROFS; break; }
+        if (g_upper_len > 0 && is_overlay_path(gpath)) {
+            char up[MAX_PATH], lo[MAX_PATH];
+            ovl_join(g_upper, g_upper_len, gpath, up, sizeof(up));
+            ovl_join(g_rootfs, g_rootfs_len, gpath, lo, sizeof(lo));
+            if (ovl_lstat_exists(up, NULL) || (!ovl_is_hidden_lower(gpath) && ovl_lstat_exists(lo, NULL))) {
+                ret = -EEXIST;
+                break;
+            }
+            if (!ovl_parent_exists(gpath)) { ret = -ENOENT; break; }
+            ovl_mkdir_parents(up);
+            ovl_clear_whiteout(gpath);
+            k_strlcpy(p1, up, sizeof(p1));
+        }
+        long host_mode = (a2 & ~0777L) | ((a2 & 0777L) | 0600L);
+        ret = svc4(__NR_mknodat, AT_FDCWD, (long)p1, host_mode, a3);
+        if (ret == 0) {
+            vmeta_set_mode(gpath, (uint32_t)(a2 & 07777));
+            ovl_bump_gen();
+        }
+        break;
+    }
+    case __NR_inotify_add_watch: {
+        int rc = resolve_path(AT_FDCWD, (const char *)a1, p1, sizeof(p1), NULL, 0, 1);
+        if (rc < 0) { ret = rc; break; }
+        ret = svc3(__NR_inotify_add_watch, a0, (long)p1, a2);
+        break;
+    }
+    case __NR_getxattr:
+    case __NR_lgetxattr: {
+        int follow = (nr == __NR_getxattr);
+        int rc = resolve_path(AT_FDCWD, (const char *)a0, p1, sizeof(p1), NULL, 0, follow);
+        if (rc < 0) { ret = rc; break; }
+        // Verify container target exists (so missing container paths return -ENOENT/-ENOTDIR, never host fallback!)
+        struct stat xst;
+        long st_rc = svc4(__NR_newfstatat, AT_FDCWD, (long)p1, (long)&xst, follow ? 0 : AT_SYMLINK_NOFOLLOW);
+        if (st_rc < 0) {
+            ret = st_rc;
+            break;
+        }
+        const char *xname = (const char *)a1;
+        // Suppress Android host SELinux labels (e.g. security.selinux) so Debian ls -l / cp -a stay clean!
+        if (!xname || k_strncmp(xname, "security.", 9) == 0 || (g_vstate && g_vstate->sandbox)) {
+            ret = -ENODATA;
+            break;
+        }
+        ret = svc4(nr, (long)p1, a1, a2, a3);
+        break;
+    }
+    case __NR_listxattr:
+    case __NR_llistxattr: {
+        int follow = (nr == __NR_listxattr);
+        int rc = resolve_path(AT_FDCWD, (const char *)a0, p1, sizeof(p1), NULL, 0, follow);
+        if (rc < 0) { ret = rc; break; }
+        struct stat xst;
+        long st_rc = svc4(__NR_newfstatat, AT_FDCWD, (long)p1, (long)&xst, follow ? 0 : AT_SYMLINK_NOFOLLOW);
+        if (st_rc < 0) {
+            ret = st_rc;
+            break;
+        }
+        // Return empty attribute list (0 bytes) so Android host SELinux xattrs never leak into cp -a / tar / ls!
+        ret = 0;
+        break;
+    }
+    case __NR_setxattr:
+    case __NR_lsetxattr:
+    case __NR_removexattr:
+    case __NR_lremovexattr: {
+        int follow = (nr == __NR_setxattr || nr == __NR_removexattr);
+        char gpath[MAX_PATH];
+        int rc = resolve_path(AT_FDCWD, (const char *)a0, p1, sizeof(p1), gpath, sizeof(gpath), follow);
+        if (rc < 0) { ret = rc; break; }
+        if (vk_is_ro_guest(gpath)) { ret = -EROFS; break; }
+        struct stat xst;
+        long st_rc = svc4(__NR_newfstatat, AT_FDCWD, (long)p1, (long)&xst, follow ? 0 : AT_SYMLINK_NOFOLLOW);
+        if (st_rc < 0) {
+            ret = st_rc;
+            break;
+        }
+        const char *xname = (const char *)a1;
+        if (!xname || k_strncmp(xname, "security.", 9) == 0 || (g_vstate && g_vstate->sandbox)) {
+            ret = -EOPNOTSUPP;
+            break;
+        }
+        if (g_upper_len > 0 && is_overlay_path(gpath)) {
+            int cu = ovl_copy_up(gpath, 0);
+            if (cu < 0) { ret = cu; break; }
+            ovl_join(g_upper, g_upper_len, gpath, p1, sizeof(p1));
+        }
+        if (nr == __NR_setxattr || nr == __NR_lsetxattr) {
+            ret = svc5(nr, (long)p1, a1, a2, a3, a4);
+        } else {
+            ret = svc2(nr, (long)p1, a1);
+        }
+        break;
+    }
     case __NR_symlinkat: {
         char gpath[MAX_PATH];
         int rc = resolve_path((int)a1, (const char *)a2, p1, sizeof(p1), gpath, sizeof(gpath), 0);
@@ -1971,10 +2081,13 @@ int install_vroot_seccomp(void) {
         __NR_clone, __NR_clone3, __NR_execve, __NR_execveat,
         __NR_openat, __NR_faccessat, __NR_faccessat2,
         __NR_newfstatat, __NR_fstat, __NR_statx, __NR_readlinkat,
-        __NR_mkdirat, __NR_unlinkat, __NR_symlinkat, __NR_linkat,
+        __NR_mkdirat, __NR_unlinkat, __NR_symlinkat, __NR_linkat, __NR_mknodat,
         __NR_renameat, __NR_renameat2, __NR_fchmodat, __NR_fchmod,
         __NR_fchownat, __NR_fchown,
         __NR_utimensat, __NR_truncate, __NR_statfs, __NR_chdir, __NR_getcwd,
+        __NR_inotify_add_watch,
+        __NR_setxattr, __NR_lsetxattr, __NR_getxattr, __NR_lgetxattr,
+        __NR_listxattr, __NR_llistxattr, __NR_removexattr, __NR_lremovexattr,
         __NR_bind, __NR_connect, __NR_getsockname, __NR_getpeername,
         __NR_sendto, __NR_recvfrom, __NR_sendmsg, __NR_recvmsg, __NR_sendmmsg, __NR_recvmmsg,
         __NR_shmget, __NR_shmat, __NR_shmdt, __NR_shmctl,
@@ -1982,7 +2095,7 @@ int install_vroot_seccomp(void) {
     };
     const size_t n_trapped = sizeof(trapped_syscalls) / sizeof(trapped_syscalls[0]);
 
-    struct sock_filter f[256];
+    struct sock_filter f[384];
     size_t idx = 0;
 
 #ifndef AUDIT_ARCH_AARCH64

@@ -124,10 +124,13 @@ void vroot_rewriter_init(void) {
         __NR_uname, __NR_sethostname,
         __NR_openat, __NR_faccessat, __NR_faccessat2,
         __NR_newfstatat, __NR_fstat, __NR_statx, __NR_readlinkat,
-        __NR_mkdirat, __NR_unlinkat, __NR_symlinkat, __NR_linkat,
+        __NR_mkdirat, __NR_unlinkat, __NR_symlinkat, __NR_linkat, __NR_mknodat,
         __NR_renameat, __NR_renameat2, __NR_fchmodat, __NR_fchmod,
         __NR_fchownat, __NR_fchown,
         __NR_utimensat, __NR_truncate, __NR_statfs, __NR_chdir, __NR_getcwd,
+        __NR_inotify_add_watch,
+        __NR_setxattr, __NR_lsetxattr, __NR_getxattr, __NR_lgetxattr,
+        __NR_listxattr, __NR_llistxattr, __NR_removexattr, __NR_lremovexattr,
         __NR_bind, __NR_connect, __NR_getsockname, __NR_getpeername,
         __NR_sendto, __NR_recvfrom, __NR_sendmsg, __NR_recvmsg, __NR_sendmmsg, __NR_recvmmsg,
         __NR_prlimit64, __NR_prctl, __NR_seccomp,
@@ -647,7 +650,9 @@ static inline int rw_needs_sandbox_sigshield(long nr) {
     case __NR_openat:
     case __NR_unlinkat:
     case __NR_mkdirat:
+    case __NR_mknodat:
     case __NR_symlinkat:
+    case __NR_inotify_add_watch:
     case __NR_linkat:
     case __NR_renameat:
     case __NR_renameat2:

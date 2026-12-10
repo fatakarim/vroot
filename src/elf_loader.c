@@ -637,7 +637,7 @@ void __attribute__((noreturn)) in_process_execve_trampoline(void) {
         sb_off += glen;
 
         int shift = opt_arg ? 2 : 1;
-        if (g_exec_argc + shift < MAX_EXEC_ARGS - 1) {
+        if (g_exec_argc + shift < g_exec_argc_cap) {
             for (int i = g_exec_argc; i >= 1; i--) g_exec_argv[i + shift] = g_exec_argv[i];
             g_exec_argv[shift] = s_script;
             g_exec_argv[0] = s_interp;
@@ -665,7 +665,7 @@ void __attribute__((noreturn)) in_process_execve_trampoline(void) {
     struct loaded_elf main_elf, interp_elf;
     if (load_elf_file(final_host, &main_elf) != 0) {
         k_write_str(2, "vroot: failed to load ELF: ");
-        k_write_str(2, final_host);
+        k_write_str(2, final_guest);
         k_write_str(2, "\n");
         svc1(__NR_exit_group, 127);
     }
@@ -703,7 +703,7 @@ void __attribute__((noreturn)) in_process_execve_trampoline(void) {
     char *execfn_ptr = (char *)sp;
     k_memcpy(execfn_ptr, final_guest, exlen);
 
-    char *guest_envp[MAX_EXEC_ENVS];
+    char **guest_envp = g_exec_guest_envp;
     for (int i = g_exec_envc - 1; i >= 0; i--) {
         size_t l = k_strlen(g_exec_envp[i]) + 1;
         sp -= l;
@@ -711,7 +711,7 @@ void __attribute__((noreturn)) in_process_execve_trampoline(void) {
         guest_envp[i] = (char *)sp;
     }
 
-    char *guest_argv[MAX_EXEC_ARGS];
+    char **guest_argv = g_exec_guest_argv;
     for (int i = g_exec_argc - 1; i >= 0; i--) {
         size_t l = k_strlen(g_exec_argv[i]) + 1;
         sp -= l;
@@ -751,7 +751,68 @@ void __attribute__((noreturn)) in_process_execve_trampoline(void) {
     *w++ = 0;
     for (size_t i = 0; i < auxv_words; i++) *w++ = auxv[i];
 
+    // Release temporary dynamic staging buffer now that guest stack holds all strings & pointers!
+    if (g_exec_stage_buf && g_exec_stage_sz > 0) {
+        void *sbuf = g_exec_stage_buf;
+        size_t ssz = g_exec_stage_sz;
+        g_exec_stage_buf = NULL;
+        g_exec_stage_sz = 0;
+        g_exec_argv = NULL;
+        g_exec_envp = NULL;
+        g_exec_guest_argv = NULL;
+        g_exec_guest_envp = NULL;
+        g_exec_argc_cap = 0;
+        svc2(__NR_munmap, (long)sbuf, (long)ssz);
+    }
+
     jump_to_guest(start_entry, sp);
+}
+
+// Validate target executable header before committing in-process execve trampoline:
+// returns 0 if valid ARM64 ELF64 (or shebang #! chain resolving to valid ARM64 ELF64),
+// -ENOEXEC for empty files / scripts without #! / foreign arch ELFs, or negative errno.
+static int validate_exec_format(const char *initial_host) {
+    char cur_host[MAX_PATH];
+    k_strlcpy(cur_host, initial_host, sizeof(cur_host));
+    for (int depth = 0; depth < 5; depth++) {
+        int fd = (int)svc4(__NR_openat, AT_FDCWD, (long)cur_host, O_RDONLY | O_CLOEXEC, 0);
+        if (fd < 0) return fd;
+        unsigned char hdr[256];
+        long n = pread_all(fd, hdr, sizeof(hdr) - 1, 0);
+        svc1(__NR_close, fd);
+        if (n < 2) return -ENOEXEC;
+        if (n >= (long)sizeof(Elf64_Ehdr) &&
+            hdr[0] == 0x7f && hdr[1] == 'E' && hdr[2] == 'L' && hdr[3] == 'F') {
+            Elf64_Ehdr eh;
+            k_memcpy(&eh, hdr, sizeof(eh));
+            if (eh.e_ident[EI_CLASS] != ELFCLASS64 || eh.e_machine != EM_AARCH64) {
+                return -ENOEXEC;
+            }
+            return 0;
+        }
+        if (hdr[0] == '#' && hdr[1] == '!') {
+            if (depth >= 4) return -ELOOP;
+            hdr[n] = '\0';
+            char *p = (char *)hdr + 2;
+            while (*p == ' ' || *p == '\t') p++;
+            char *interp = p;
+            while (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') p++;
+            *p = '\0';
+            if (!interp[0]) return -ENOEXEC;
+            char next_host[MAX_PATH];
+            int rc = resolve_path(AT_FDCWD, interp, next_host, sizeof(next_host), NULL, 0, 1);
+            if (rc < 0) return rc;
+            struct stat ist;
+            long isr = svc4(__NR_newfstatat, AT_FDCWD, (long)next_host, (long)&ist, 0);
+            if (isr < 0) return (int)isr;
+            if (S_ISDIR(ist.st_mode)) return -EACCES;
+            if (svc4(__NR_faccessat, AT_FDCWD, (long)next_host, R_OK, 0) < 0) return -EACCES;
+            k_strlcpy(cur_host, next_host, sizeof(cur_host));
+            continue;
+        }
+        return -ENOEXEC;
+    }
+    return -ELOOP;
 }
 
 int stage_execve(const char *guest_path, char *const argv[], char *const envp[]) {
@@ -769,39 +830,99 @@ int stage_execve(const char *guest_path, char *const argv[], char *const envp[])
     if (S_ISDIR(st.st_mode)) return -EACCES;
     if (svc4(__NR_faccessat, AT_FDCWD, (long)host_p, R_OK, 0) < 0) return -EACCES;
 
-    k_strlcpy(g_exec_host_path, host_p, sizeof(g_exec_host_path));
-    k_strlcpy(g_exec_guest_path, canon_g, sizeof(g_exec_guest_path));
+    // Validate ELF64 AArch64 magic or shebang (#!) BEFORE committing execve trampoline!
+    int vrc = validate_exec_format(host_p);
+    if (vrc < 0) return vrc;
 
-    size_t off = 0;
-    g_exec_argc = 0;
+    // Pass 1: count argv/envp entries & exact string bytes; NEVER silently truncate -> return -E2BIG!
+    int argc = 0;
+    size_t str_bytes = 0;
     if (argv) {
-        for (int i = 0; argv[i] && g_exec_argc < MAX_EXEC_ARGS - 1; i++) {
-            size_t l = k_strlen(argv[i]) + 1;
-            if (off + l >= EXEC_STRBUF_SZ) break;
-            k_memcpy(g_exec_strbuf + off, argv[i], l);
-            g_exec_argv[g_exec_argc++] = g_exec_strbuf + off;
-            off += l;
+        while (argv[argc]) {
+            if (argc >= MAX_EXEC_ARGS - 8) return -E2BIG;
+            size_t l = k_strlen(argv[argc]) + 1;
+            if (l > EXEC_STRBUF_MAX || str_bytes + l > EXEC_STRBUF_MAX) return -E2BIG;
+            str_bytes += l;
+            argc++;
         }
     }
-    if (g_exec_argc == 0) {
+    int synth_argv0 = (argc == 0);
+    if (synth_argv0) {
         size_t l = k_strlen(guest_path) + 1;
-        k_memcpy(g_exec_strbuf + off, guest_path, l);
-        g_exec_argv[g_exec_argc++] = g_exec_strbuf + off;
+        if (l > EXEC_STRBUF_MAX || str_bytes + l > EXEC_STRBUF_MAX) return -E2BIG;
+        str_bytes += l;
+        argc = 1;
+    }
+
+    int envc = 0;
+    if (envp) {
+        while (envp[envc]) {
+            if (envc >= MAX_EXEC_ENVS - 1) return -E2BIG;
+            size_t l = k_strlen(envp[envc]) + 1;
+            if (l > EXEC_STRBUF_MAX || str_bytes + l > EXEC_STRBUF_MAX) return -E2BIG;
+            str_bytes += l;
+            envc++;
+        }
+    }
+
+    // Reserve room for up to 4 levels of #! interpreter+optarg shifts (8 extra slots)
+    int argc_cap = argc + 9;
+    int envc_cap = envc + 1;
+    // Ensure guest initial stack (GUEST_STACK_SZ = 4 MiB) always keeps >= 1 MiB free headroom
+    size_t stack_need = str_bytes + (size_t)(argc_cap + envc_cap + 64) * sizeof(uint64_t) + MAX_PATH + 4096;
+    if (stack_need > GUEST_STACK_SZ - (1024 * 1024)) return -E2BIG;
+
+    size_t ptr_slots = 2U * (size_t)argc_cap + 2U * (size_t)envc_cap;
+    size_t raw_sz = ptr_slots * sizeof(char *) + str_bytes;
+    size_t map_sz = (raw_sz + g_page_size - 1) & ~(g_page_size - 1);
+    long mbuf = svc6(__NR_mmap, 0, (long)map_sz, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mbuf < 0 && mbuf > -4096) return (int)mbuf;
+
+    // Free any previous staged buffer (e.g. if an earlier execve never jumped)
+    if (g_exec_stage_buf && g_exec_stage_sz > 0) {
+        svc2(__NR_munmap, (long)g_exec_stage_buf, (long)g_exec_stage_sz);
+    }
+
+    char **base = (char **)mbuf;
+    g_exec_stage_buf = (void *)mbuf;
+    g_exec_stage_sz = map_sz;
+    g_exec_argv = base;
+    g_exec_envp = base + argc_cap;
+    g_exec_guest_argv = base + argc_cap + envc_cap;
+    g_exec_guest_envp = base + 2 * argc_cap + envc_cap;
+    g_exec_argc_cap = argc_cap;
+
+    char *strbuf = (char *)(base + ptr_slots);
+    size_t off = 0;
+
+    g_exec_argc = 0;
+    if (synth_argv0) {
+        size_t l = k_strlen(guest_path) + 1;
+        k_memcpy(strbuf + off, guest_path, l);
+        g_exec_argv[g_exec_argc++] = strbuf + off;
         off += l;
+    } else {
+        for (int i = 0; i < argc; i++) {
+            size_t l = k_strlen(argv[i]) + 1;
+            k_memcpy(strbuf + off, argv[i], l);
+            g_exec_argv[g_exec_argc++] = strbuf + off;
+            off += l;
+        }
     }
     g_exec_argv[g_exec_argc] = NULL;
 
     g_exec_envc = 0;
-    if (envp) {
-        for (int i = 0; envp[i] && g_exec_envc < MAX_EXEC_ENVS - 1; i++) {
-            size_t l = k_strlen(envp[i]) + 1;
-            if (off + l >= EXEC_STRBUF_SZ) break;
-            k_memcpy(g_exec_strbuf + off, envp[i], l);
-            g_exec_envp[g_exec_envc++] = g_exec_strbuf + off;
-            off += l;
-        }
+    for (int i = 0; i < envc; i++) {
+        size_t l = k_strlen(envp[i]) + 1;
+        k_memcpy(strbuf + off, envp[i], l);
+        g_exec_envp[g_exec_envc++] = strbuf + off;
+        off += l;
     }
     g_exec_envp[g_exec_envc] = NULL;
+
+    k_strlcpy(g_exec_host_path, host_p, sizeof(g_exec_host_path));
+    k_strlcpy(g_exec_guest_path, canon_g, sizeof(g_exec_guest_path));
     return 0;
 }
 

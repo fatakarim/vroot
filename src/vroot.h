@@ -177,9 +177,9 @@ static inline void k_hex64(uint64_t v, char *buf) {
 #define VROOT_VERSION "4.0.2"
 #define MAX_PATH 1024
 #define MAX_GUEST_MAPS 64
-#define MAX_EXEC_ARGS 256
-#define MAX_EXEC_ENVS 256
-#define EXEC_STRBUF_SZ 65536
+#define MAX_EXEC_ARGS 16384
+#define MAX_EXEC_ENVS 4096
+#define EXEC_STRBUF_MAX (2 * 1024 * 1024)
 #define MAX_PORT_MAPS 32
 #define MAX_LOOPBACK_PORTS 64
 #define MAX_TRACKED_PIDS 512
@@ -318,9 +318,13 @@ extern uint8_t *g_altstack_mem;
 extern uint8_t *g_loader_stack_mem;
 extern char g_exec_host_path[MAX_PATH];
 extern char g_exec_guest_path[MAX_PATH];
-extern char *g_exec_argv[MAX_EXEC_ARGS];
-extern char *g_exec_envp[MAX_EXEC_ENVS];
-extern char g_exec_strbuf[EXEC_STRBUF_SZ];
+extern void *g_exec_stage_buf;
+extern size_t g_exec_stage_sz;
+extern char **g_exec_argv;
+extern char **g_exec_envp;
+extern char **g_exec_guest_argv;
+extern char **g_exec_guest_envp;
+extern int g_exec_argc_cap;
 extern int g_exec_argc;
 extern int g_exec_envc;
 
