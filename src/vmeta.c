@@ -550,9 +550,10 @@ void vmeta_rename(const char *old_gpath, const char *new_gpath) {
         }
 
         // 2. Move direct/nested child entries under old_gpath/... -> new_gpath/... (for full-path slots)
+        //    Stored in static .bss under vmeta_lock() (0 bytes stack -> safe on 128 KiB vkernel stack!).
         if (olen > 1 && olen < 118 && nlen < 118) {
-            struct vmeta_slot moved[64];
-            char moved_paths[64][MAX_PATH];
+            static struct vmeta_slot moved[64];
+            static char moved_paths[64][256];
             int nmoved = 0;
             uint32_t cap = g_vmeta_local_cap;
             for (uint32_t i = 0; i < cap && nmoved < 64; i++) {

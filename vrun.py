@@ -192,12 +192,17 @@ def get_token(repo: str, registry: str = DEFAULT_REGISTRY, www_auth: str = "") -
     if www_auth:
         scheme, params = _parse_www_authenticate(www_auth)
         if scheme.lower() == "bearer" and params.get("realm"):
+            realm = params["realm"].strip()
+            rp = urllib.parse.urlparse(realm)
+            # M9: Reject cleartext HTTP/non-HTTPS realm redirects (prevents credential leak/SSRF!)
+            if rp.scheme.lower() != "https" or not rp.netloc:
+                raise RuntimeError(f"vrun: rejected insecure WWW-Authenticate realm {realm!r} (must use https://)")
             q = {}
             if params.get("service"):
                 q["service"] = params["service"]
             q["scope"] = params.get("scope") or f"repository:{repo}:pull"
-            sep = "&" if "?" in params["realm"] else "?"
-            url = params["realm"] + sep + urllib.parse.urlencode(q)
+            sep = "&" if "?" in realm else "?"
+            url = realm + sep + urllib.parse.urlencode(q)
             data = http_json(url, auth_hdrs)
             return data.get("token") or data.get("access_token") or ""
         if scheme.lower() == "basic":
@@ -229,9 +234,29 @@ def _registry_auth_header(repo: str, registry: str = DEFAULT_REGISTRY, www_auth:
     return ""
 
 
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as vf:
+        for chunk in iter(lambda: vf.read(256 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _write_json_atomic(path: Path, data: dict):
+    """M9: Atomic JSON write (temp file + os.replace) so interrupted writes never corrupt state.json."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.tmp.{os.getpid()}"
+    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
 def download_blob(repo: str, digest: str, auth_header: str, dest: Path, registry: str = DEFAULT_REGISTRY):
+    expected_hex = digest.split(":", 1)[1] if ":" in digest else digest
     if dest.exists() and dest.stat().st_size > 0:
-        return
+        # M9: Re-verify cached blob SHA-256 so tampered/corrupted cache files are never trusted!
+        if _sha256_file(dest) == expected_hex:
+            return
+        dest.unlink(missing_ok=True)
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_suffix(".tmp")
     reg = _normalize_registry(registry)
@@ -244,13 +269,10 @@ def download_blob(repo: str, digest: str, auth_header: str, dest: Path, registry
         shutil.copyfileobj(resp, f, length=256 * 1024)
     # Content-addressed integrity: the registry digest is the blob's identity —
     # a truncated or tampered layer must never reach the OCI store!
-    h = hashlib.sha256()
-    with open(tmp, "rb") as vf:
-        for chunk in iter(lambda: vf.read(256 * 1024), b""):
-            h.update(chunk)
-    if h.hexdigest() != digest.split(":", 1)[1]:
+    got_hex = _sha256_file(tmp)
+    if got_hex != expected_hex:
         tmp.unlink(missing_ok=True)
-        raise RuntimeError(f"blob digest mismatch for {digest}: downloaded sha256:{h.hexdigest()}")
+        raise RuntimeError(f"blob digest mismatch for {digest}: downloaded sha256:{got_hex}")
     tmp.replace(dest)
 
 
@@ -522,6 +544,8 @@ def cmd_login(args):
     password = getattr(args, "password", None)
     if getattr(args, "password_stdin", False):
         password = sys.stdin.read().rstrip("\r\n")
+    elif password is not None:
+        print("WARNING: Using --password via CLI is insecure (visible in /proc/cmdline); use --password-stdin.", file=sys.stderr)
     elif password is None:
         try:
             password = getpass.getpass("Password: ")
@@ -2447,6 +2471,19 @@ def cmd_run(args):
     cfg = meta.get("config", {})
 
     cname = validate_safe_name(args.name or f"{repo.split('/')[-1]}-{int(time.time()) % 10000}", "container name")
+    # M9: Refuse overwriting an already-running container of the same name!
+    existing_sf = CONTAINERS_DIR / cname / "state.json"
+    if existing_sf.exists():
+        try:
+            old_st = json.loads(existing_sf.read_text(encoding="utf-8"))
+            if pid_alive(old_st.get("pid", 0)):
+                print(
+                    f"vrun: container '{cname}' is already running (pid {old_st['pid']}); stop or rm it first",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+        except (OSError, ValueError):
+            pass
     vnet_ip = args.ip or alloc_vnet_ip(cname)
 
     upper_dir, overlay_binds = prepare_container_overlay(
@@ -2672,7 +2709,7 @@ def cmd_run(args):
             "no_rewrite": bool(getattr(args, "no_rewrite", False)),
             "started_at": time.time(),
         }
-        (cdir / "state.json").write_text(json.dumps(state, indent=2))
+        _write_json_atomic(cdir / "state.json", state)
         extra_info = []
         if cores_spec:
             extra_info.append(f"cores={cores_spec}")

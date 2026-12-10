@@ -1731,7 +1731,8 @@ static uint8_t *cmdbuf_reserve(struct vroot_vk_cmdbuf *cb, size_t nbytes) {
 static int32_t vroot_vkCreateShaderModule(struct vroot_vk_device *dev, const struct vk_shader_mod_ci *ci,
                                           const void *al, uint64_t *pShaderModule) {
     (void)al;
-    if (!dev || !dev->inst || !ci || !ci->pCode || ci->codeSize == 0 || !pShaderModule) {
+    if (!dev || !dev->inst || !ci || !ci->pCode || ci->codeSize == 0 ||
+        ci->codeSize > (size_t)VGPU_VK_MAX_PAYLOAD || (ci->codeSize & 3U) != 0 || !pShaderModule) {
         return VGPU_VK_ERROR_INITIALIZATION_FAILED;
     }
     struct vgpu_vk_create_shader_req q;
@@ -1885,7 +1886,9 @@ static int32_t vroot_vkCreateComputePipelines(struct vroot_vk_device *dev, uint6
             ci->stage.pSpecializationInfo->pMapEntries && ci->stage.pSpecializationInfo->pData &&
             ci->stage.pSpecializationInfo->dataSize > 0) {
             scnt = ci->stage.pSpecializationInfo->mapEntryCount;
-            if (scnt > 64U) return VGPU_VK_ERROR_INITIALIZATION_FAILED;
+            if (scnt > 64U || ci->stage.pSpecializationInfo->dataSize > (size_t)VGPU_VK_MAX_PAYLOAD) {
+                return VGPU_VK_ERROR_INITIALIZATION_FAILED;
+            }
             for (uint32_t i = 0; i < scnt; i++) {
                 smap[i].constant_id = ci->stage.pSpecializationInfo->pMapEntries[i].constantID;
                 smap[i].offset = ci->stage.pSpecializationInfo->pMapEntries[i].offset;

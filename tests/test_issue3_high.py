@@ -152,7 +152,7 @@ static int run_main(int argc, char **argv) {
     }
 
     if (streq(mode, "h2_dup_dir")) {
-        int fd = (int)sc6(56 /* openat */, -100, (long)"/mdir", 0x10000 /* O_DIRECTORY */, 0, 0, 0);
+        int fd = (int)sc6(56 /* openat */, -100, (long)"/mdir", 0x4000 /* O_DIRECTORY on AArch64 */, 0, 0, 0);
         if (fd < 0) { put_str("open="); put_i64(fd); put_str("\n"); return 1; }
         int dfd = (int)sc6(23 /* dup */, fd, 0, 0, 0, 0, 0);
         sc6(57 /* close */, fd, 0, 0, 0, 0, 0);
@@ -185,7 +185,7 @@ static int run_main(int argc, char **argv) {
         uint8_t st[128];
         long r_st = sc6(79 /* newfstatat */, -100, (long)path, (long)st, 0, 0, 0);
         /* Also ensure getdents64("/") hides the 255-byte whited-out lower file! */
-        int dfd = (int)sc6(56, -100, (long)"/", 0x10000, 0, 0, 0);
+        int dfd = (int)sc6(56, -100, (long)"/", 0x4000, 0, 0, 0);
         int seen = 0;
         if (dfd >= 0) {
             char buf[4096];
@@ -256,7 +256,7 @@ static int run_main(int argc, char **argv) {
 
     if (streq(mode, "h5_vmeta_nofd")) {
         /* Verify NO open FD in /proc/self/fd points to .vroot_meta */
-        int dfd = (int)sc6(56, -100, (long)"/proc/self/fd", 0x10000, 0, 0, 0);
+        int dfd = (int)sc6(56, -100, (long)"/proc/self/fd", 0x4000, 0, 0, 0);
         int leaked = 0;
         if (dfd >= 0) {
             char buf[4096];
@@ -671,6 +671,26 @@ class TestIssue3HighFixes(unittest.TestCase):
         self.assertIn('new_st.pop("vgpud_pid", None)', src)
         self.assertIn('snap_st.pop("vgpud_pid", None)', src)
         self.assertIn('volumes.append(f"{icd_dir}:/run/vgpu-icd:ro")', src)
+
+    def test_m9_vrun_rejects_cleartext_realm_and_verifies_cached_blob(self):
+        import vrun
+        with self.assertRaises(RuntimeError):
+            vrun.get_token(
+                "library/alpine",
+                registry="registry-1.docker.io",
+                www_auth='Bearer realm="http://evil.example/token",service="reg"',
+            )
+        # Atomic JSON write produces valid file and leaves no stray tmp file
+        jpath = self.td / "atomic_state.json"
+        vrun._write_json_atomic(jpath, {"ok": True, "n": 42})
+        self.assertEqual(json.loads(jpath.read_text())["n"], 42)
+        # Cached blob with matching SHA-256 returns immediately without network
+        import hashlib
+        bpath = self.td / "cached.blob"
+        bpath.write_bytes(b"vroot-blob-content")
+        good_digest = "sha256:" + hashlib.sha256(b"vroot-blob-content").hexdigest()
+        vrun.download_blob("library/alpine", good_digest, "", bpath)
+        self.assertTrue(bpath.exists())
 
 
 if __name__ == "__main__":

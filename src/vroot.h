@@ -228,7 +228,7 @@ struct vshm_entry {
     int rmid;
     pid_t cpid;
     pid_t lpid;
-    char backing_path[256];
+    char backing_path[MAX_PATH];
 };
 
 struct ovl_shm_state {

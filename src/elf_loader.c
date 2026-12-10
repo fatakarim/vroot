@@ -104,6 +104,18 @@ static int elf_validate_plan(const Elf64_Ehdr *eh, const Elf64_Phdr *phdrs, size
         (eh->e_type == ET_EXEC && min_v < page_sz)) {
         return -ENOEXEC;
     }
+    // M6: Validate e_entry lies inside mapped range and PT_PHDR has sane bounds
+    if (eh->e_entry != 0 && (eh->e_entry < min_v || eh->e_entry >= max_v)) {
+        return -ENOEXEC;
+    }
+    for (int i = 0; i < eh->e_phnum; i++) {
+        if (phdrs[i].p_type == PT_PHDR) {
+            if (phdrs[i].p_filesz > phdrs[i].p_memsz ||
+                phdrs[i].p_vaddr + phdrs[i].p_memsz < phdrs[i].p_vaddr) {
+                return -ENOEXEC;
+            }
+        }
+    }
     if (min_v_out) *min_v_out = min_v;
     if (max_v_out) *max_v_out = max_v;
     if (overlap_out) *overlap_out = overlap;
@@ -430,40 +442,45 @@ static int load_elf_file(const char *host_path, struct loaded_elf *out) {
 }
 
 static void close_cloexec_fds(void) {
-    // Enumerate /proc/self/fd so FDs >= 256 with FD_CLOEXEC are closed reliably!
+    // M6: Enumerate /proc/self/fd in batches of 512 so processes with > 512 FD_CLOEXEC FDs close ALL of them!
     int keep_vmeta = vmeta_internal_fd();
-    int dfd = (int)svc4(__NR_openat, AT_FDCWD, (long)"/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
-    if (dfd < 0) {
-        for (int fd = 3; fd < 1024; fd++) {
-            if (fd == keep_vmeta) continue;
-            long fl = svc2(__NR_fcntl, fd, F_GETFD);
-            if (fl >= 0 && (fl & FD_CLOEXEC)) svc1(__NR_close, fd);
-        }
-        return;
-    }
-    int to_close[512];
-    int nclose = 0;
-    char buf[4096];
-    for (;;) {
-        long n = svc3(__NR_getdents64, dfd, (long)buf, sizeof(buf));
-        if (n <= 0) break;
-        long pos = 0;
-        while (pos < n) {
-            struct v_dirent64 *d = (struct v_dirent64 *)(buf + pos);
-            if (d->d_name[0] >= '0' && d->d_name[0] <= '9') {
-                int fd = (int)k_atou(d->d_name);
-                if (fd >= 3 && fd != dfd && fd != keep_vmeta) {
+    for (int pass = 0; pass < 64; pass++) {
+        int dfd = (int)svc4(__NR_openat, AT_FDCWD, (long)"/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+        if (dfd < 0) {
+            if (pass == 0) {
+                for (int fd = 3; fd < 1024; fd++) {
+                    if (fd == keep_vmeta) continue;
                     long fl = svc2(__NR_fcntl, fd, F_GETFD);
-                    if (fl >= 0 && (fl & FD_CLOEXEC) && nclose < 512) {
-                        to_close[nclose++] = fd;
-                    }
+                    if (fl >= 0 && (fl & FD_CLOEXEC)) svc1(__NR_close, fd);
                 }
             }
-            pos += d->d_reclen;
+            return;
         }
+        int to_close[512];
+        int nclose = 0;
+        char buf[4096];
+        for (;;) {
+            long n = svc3(__NR_getdents64, dfd, (long)buf, sizeof(buf));
+            if (n <= 0) break;
+            long pos = 0;
+            while (pos < n) {
+                struct v_dirent64 *d = (struct v_dirent64 *)(buf + pos);
+                if (d->d_name[0] >= '0' && d->d_name[0] <= '9') {
+                    int fd = (int)k_atou(d->d_name);
+                    if (fd >= 3 && fd != dfd && fd != keep_vmeta) {
+                        long fl = svc2(__NR_fcntl, fd, F_GETFD);
+                        if (fl >= 0 && (fl & FD_CLOEXEC) && nclose < 512) {
+                            to_close[nclose++] = fd;
+                        }
+                    }
+                }
+                pos += d->d_reclen;
+            }
+        }
+        svc1(__NR_close, dfd);
+        for (int i = 0; i < nclose; i++) svc1(__NR_close, to_close[i]);
+        if (nclose < 512) break;
     }
-    svc1(__NR_close, dfd);
-    for (int i = 0; i < nclose; i++) svc1(__NR_close, to_close[i]);
 }
 
 void debug_segv_handler(int sig, siginfo_t *info, void *uctx) {

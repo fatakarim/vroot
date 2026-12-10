@@ -922,6 +922,23 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         }
         if (ret == 0 && !(flags & CLONE_THREAD)) {
             vproc_record_cmdline(NULL, 0);
+            // M3: Increment vshm nattch for every inherited SysV SHM attachment across fork()
+            // so shmdt() in child never unlinks a segment still attached by parent!
+            if (g_vstate) {
+                k_lock(&g_vstate->shm_lock);
+                for (int k = 0; k < MAX_VSHM_ATTACH; k++) {
+                    if (g_shm_attaches[k].addr != NULL) {
+                        int sid = g_shm_attaches[k].shmid;
+                        for (int s = 0; s < MAX_VSHM; s++) {
+                            if (g_vstate->shms[s].in_use && g_vstate->shms[s].id == sid) {
+                                g_vstate->shms[s].nattch++;
+                                break;
+                            }
+                        }
+                    }
+                }
+                k_unlock(&g_vstate->shm_lock);
+            }
         }
         if (ret == 0 && orig_stack != 0) {
             // Newly forked process (isolated CoW memory!) may use a tiny posix_spawn child_stack:
