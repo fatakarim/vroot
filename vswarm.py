@@ -14,6 +14,7 @@ Turn 2+ Android phones (or local nodes) on the same Wi-Fi/LAN into a native cont
 """
 import argparse
 import hashlib
+import hmac
 import http.client
 import http.server
 import json
@@ -161,48 +162,116 @@ class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     allow_reuse_address = True
 
 
+def _is_safe_name(name: str) -> bool:
+    if not isinstance(name, str) or not name or len(name) > 128:
+        return False
+    if name.startswith("-") or "/" in name or "\\" in name or ".." in name or "\x00" in name:
+        return False
+    return all(32 < ord(c) < 127 for c in name)
+
+
+def _is_safe_arg(val: str) -> bool:
+    return isinstance(val, str) and bool(val) and not val.startswith("-") and "\x00" not in val
+
+
+def _validate_advertise_url(url: str) -> bool:
+    if not isinstance(url, str) or not url:
+        return False
+    u = urllib.parse.urlparse(url)
+    if u.scheme not in ("http", "https"):
+        return False
+    if u.username or u.password or u.path not in ("", "/") or u.query or u.fragment:
+        return False
+    if not u.hostname or not u.port or not (1 <= u.port <= 65535):
+        return False
+    return True
+
+
+def _write_secret_json(path: Path, obj: dict):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(obj, f, indent=2)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
 # ---------------- Local Agent Endpoints (shared by both Manager & Worker!) ----------------
 
 def handle_agent_post(path: str, body: dict):
     if path == "/agent/run":
         argv = ["run", "-d"]
         if body.get("name"):
+            if not _is_safe_name(body["name"]):
+                return {"ok": False, "rc": 1, "output": "invalid container name"}
             argv += ["--name", body["name"]]
         for pm in body.get("ports") or []:
+            if not _is_safe_arg(pm):
+                return {"ok": False, "rc": 1, "output": "invalid port spec"}
             argv += ["-p", pm]
         for vol in body.get("volumes") or []:
+            if not _is_safe_arg(vol):
+                return {"ok": False, "rc": 1, "output": "invalid volume spec"}
             argv += ["-v", vol]
         for kv in body.get("env") or []:
+            if not _is_safe_arg(kv):
+                return {"ok": False, "rc": 1, "output": "invalid env spec"}
             argv += ["-e", kv]
         for lb in body.get("labels") or []:
+            if not _is_safe_arg(lb):
+                return {"ok": False, "rc": 1, "output": "invalid label spec"}
             argv += ["-l", lb]
-        argv.append(body["image"])
+        image = body.get("image", "")
+        if not _is_safe_arg(image):
+            return {"ok": False, "rc": 1, "output": "invalid image reference"}
+        argv.append(image)
         if body.get("cmd"):
-            argv += body["cmd"]
+            argv += list(body["cmd"])
         rc, out = run_vrun(argv, timeout=300)
         return {"ok": rc == 0, "rc": rc, "output": out}
 
     if path == "/agent/stop":
-        rc, out = run_vrun(["stop", body["name"]])
+        cname = body.get("name", "")
+        if not _is_safe_name(cname):
+            return {"ok": False, "rc": 1, "output": "invalid container name"}
+        rc, out = run_vrun(["stop", cname])
         return {"ok": rc == 0, "rc": rc, "output": out}
 
     if path == "/agent/rm":
-        rc, out = run_vrun(["rm", "-f", body["name"]])
+        cname = body.get("name", "")
+        if not _is_safe_name(cname):
+            return {"ok": False, "rc": 1, "output": "invalid container name"}
+        rc, out = run_vrun(["rm", "-f", cname])
         return {"ok": rc == 0, "rc": rc, "output": out}
 
     if path == "/agent/logs":
-        lf = CONTAINERS_DIR / body["name"] / "container.log"
+        cname = body.get("name", "")
+        if not _is_safe_name(cname):
+            return {"ok": False, "output": "invalid container name"}
+        lf = CONTAINERS_DIR / cname / "container.log"
         txt = lf.read_text(errors="replace")[-16000:] if lf.exists() else ""
         return {"ok": True, "output": txt}
 
     if path == "/agent/exec":
+        cname = body.get("name", "")
+        if not _is_safe_name(cname):
+            return {"ok": False, "rc": 1, "output": "invalid container name"}
         cmd = body.get("cmd") or ["/bin/sh", "-c", "id"]
-        rc, out = run_vrun(["exec", body["name"]] + cmd, timeout=30)
+        rc, out = run_vrun(["exec", cname] + list(cmd), timeout=30)
         return {"ok": rc == 0, "rc": rc, "output": out}
 
     if path == "/agent/migrate-push":
-        argv = ["migrate", body["name"], body["target_url"], "--token", body["token"]]
+        cname = body.get("name", "")
+        turl = body.get("target_url", "")
+        tok = body.get("token", "")
+        if not _is_safe_name(cname) or not _validate_advertise_url(turl) or not _is_safe_arg(tok):
+            return {"ok": False, "rc": 1, "output": "invalid migrate parameters"}
+        argv = ["migrate", cname, turl, "--token", tok]
         if body.get("dest_name"):
+            if not _is_safe_name(body["dest_name"]):
+                return {"ok": False, "rc": 1, "output": "invalid dest_name"}
             argv += ["--name", body["dest_name"]]
         if body.get("sandbox"):
             argv.append("--sandbox")
@@ -211,6 +280,8 @@ def handle_agent_post(path: str, body: dict):
         if body.get("leave_running"):
             argv.append("--leave-running")
         for pm in body.get("ports") or []:
+            if not _is_safe_arg(pm):
+                return {"ok": False, "rc": 1, "output": "invalid port spec"}
             argv += ["-p", pm]
         rc, out = run_vrun(argv, timeout=180)
         return {"ok": rc == 0, "rc": rc, "output": out}
@@ -231,10 +302,13 @@ def handle_migrate_receive(handler, node_name: str):
         return
 
     dest_name = (handler.headers.get("X-Migrate-Name") or "").strip()
-    if not dest_name or "/" in dest_name or ".." in dest_name:
+    if not _is_safe_name(dest_name):
         handler._send_json({"ok": False, "error": "invalid X-Migrate-Name"}, 400)
         return
     exp_sha = (handler.headers.get("X-Migrate-Sha256") or "").strip().lower()
+    if len(exp_sha) != 64 or not all(c in "0123456789abcdef" for c in exp_sha):
+        handler._send_json({"ok": False, "error": "missing or invalid X-Migrate-Sha256"}, 400)
+        return
     use_sandbox = handler.headers.get("X-Migrate-Sandbox", "0") == "1"
     use_nonet = handler.headers.get("X-Migrate-NoNet", "0") == "1"
     ports_hdr = (handler.headers.get("X-Migrate-Ports") or "").strip()
@@ -256,7 +330,7 @@ def handle_migrate_receive(handler, node_name: str):
             handler._send_json({"ok": False, "error": "truncated bundle stream"}, 400)
             return
         actual_sha = h.hexdigest()
-        if exp_sha and actual_sha != exp_sha:
+        if not hmac.compare_digest(actual_sha, exp_sha):
             handler._send_json({"ok": False, "error": f"SHA-256 mismatch ({actual_sha[:12]} != {exp_sha[:12]})"}, 400)
             return
 
@@ -269,6 +343,9 @@ def handle_migrate_receive(handler, node_name: str):
             for pm in ports_hdr.split(","):
                 pm = pm.strip()
                 if pm:
+                    if not _is_safe_arg(pm):
+                        handler._send_json({"ok": False, "error": "invalid X-Migrate-Ports"}, 400)
+                        return
                     argv += ["-p", pm]
         rc, out = run_vrun(argv, timeout=180)
         dt_ms = round((time.monotonic() - t0) * 1000.0, 1)
@@ -412,11 +489,19 @@ class SwarmManagerState:
             }
 
     def register_node(self, info: dict):
+        name = info.get("name", "")
+        adv = info.get("advertise_url", "")
+        if not _is_safe_name(name):
+            raise ValueError("invalid node name")
+        if not _validate_advertise_url(adv):
+            raise ValueError("invalid advertise_url")
         with self.lock:
+            if name == self.node_name:
+                raise ValueError("cannot overwrite manager node")
             n = dict(info)
             n["last_seen"] = time.time()
-            n.setdefault("role", "worker")
-            self.nodes[n["name"]] = n
+            n["role"] = "worker"
+            self.nodes[name] = n
 
     def get_nodes_snapshot(self):
         self.refresh_self()
@@ -462,7 +547,7 @@ def start_manager_daemon(args):
             self.wfile.write(data)
 
         def _auth_ok(self):
-            return self.headers.get("X-Swarm-Token", "") == state.token
+            return hmac.compare_digest(self.headers.get("X-Swarm-Token", ""), state.token)
 
         def _read_json(self):
             n = int(self.headers.get("Content-Length", "0"))
@@ -490,7 +575,11 @@ def start_manager_daemon(args):
             body = self._read_json()
 
             if self.path in ("/swarm/register", "/swarm/heartbeat"):
-                state.register_node(body)
+                try:
+                    state.register_node(body)
+                except ValueError as e:
+                    self._send_json({"ok": False, "error": str(e)}, 400)
+                    return
                 self._send_json({"ok": True, "manager": state.node_name})
                 return
 
@@ -671,7 +760,7 @@ def start_manager_daemon(args):
         "pid": os.getpid(),
         "started_at": time.time(),
     }
-    MANAGER_CFG.write_text(json.dumps(cfg, indent=2))
+    _write_secret_json(MANAGER_CFG, cfg)
     print(f"[vswarm] Manager '{args.name}' listening on {args.host}:{args.port} (LAN: {adv_url})")
     print("[vswarm] Join other Android phones on the same Wi-Fi with:")
     print(f"    vrun swarm join {lan_ip}:{args.port} --token {token} --name phone-2")
@@ -733,7 +822,7 @@ def start_worker_daemon(args):
             self.wfile.write(data)
 
         def _auth_ok(self):
-            return self.headers.get("X-Swarm-Token", "") == token
+            return hmac.compare_digest(self.headers.get("X-Swarm-Token", ""), token)
 
         def _read_json(self):
             n = int(self.headers.get("Content-Length", "0"))
@@ -958,7 +1047,7 @@ def main():
 
     sp_init = sub.add_parser("init", help="Initialize Swarm Manager on this phone")
     sp_init.add_argument("--name", default="phone-1", help="Manager node name (default: phone-1)")
-    sp_init.add_argument("--host", default="0.0.0.0", help="Bind address (default: 0.0.0.0)")
+    sp_init.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1; pass 0.0.0.0 for LAN)")
     sp_init.add_argument("--port", type=int, default=2377, help="Manager port (default: 2377)")
     sp_init.add_argument("--advertise-ip", help="Override advertised LAN IP")
     sp_init.add_argument("--token", help="Custom cluster join token")
@@ -968,7 +1057,7 @@ def main():
     sp_join.add_argument("manager", help="Manager address (IP:PORT)")
     sp_join.add_argument("--token", required=True, help="Cluster join token")
     sp_join.add_argument("--name", default="", help="Worker node name (e.g. phone-2)")
-    sp_join.add_argument("--host", default="0.0.0.0")
+    sp_join.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1; pass 0.0.0.0 for LAN)")
     sp_join.add_argument("--port", type=int, default=2378, help="Worker agent port (default: 2378)")
     sp_join.add_argument("--advertise-ip", help="Override advertised LAN IP")
     sp_join.add_argument("-d", "--detach", action="store_true", help="Run worker in background")

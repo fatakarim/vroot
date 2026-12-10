@@ -323,23 +323,28 @@ def extract_oci_layer(blob_path: Path, rootfs: Path):
                 continue
             parts = PurePosixPath(rel).parts
             name = parts[-1]
+            if not name.startswith(".wh."):
+                continue
             parent = rootfs if len(parts) == 1 else rootfs.joinpath(*parts[:-1])
+            # Validate parent (and ensure no symlinked ancestor escapes rootfs) for BOTH
+            # opaque (.wh..wh..opq) AND single (.wh.<target>) whiteouts!
+            cur_anc = rootfs
+            for comp in parts[:-1]:
+                cur_anc = cur_anc / comp
+                if cur_anc.is_symlink():
+                    raise RuntimeError(f"whiteout parent traverses symlink {m.name!r}")
+            require_inside(parent, m.name)
             if name == ".wh..wh..opq":
-                require_inside(parent, m.name)
                 if parent.exists() and parent.is_dir():
                     for child in list(parent.iterdir()):
                         if child.is_dir() and not child.is_symlink():
                             shutil.rmtree(child, ignore_errors=True)
                         else:
                             child.unlink(missing_ok=True)
-            elif name.startswith(".wh."):
+            else:
                 victim_name = name[4:]
                 if victim_name in ("", ".", "..") or "/" in victim_name:
                     raise RuntimeError(f"unsafe whiteout member {m.name!r}")
-                # parent is validated above and victim_name cannot contain a
-                # separator, so the target cannot escape without following a
-                # link. Unlinking never follows the final component; a symlink
-                # that points outside rootfs is still safe to remove.
                 target = parent / victim_name
                 if target.is_dir() and not target.is_symlink():
                     shutil.rmtree(target, ignore_errors=True)
@@ -734,9 +739,15 @@ def _is_vgpud_process(pid):
 
 
 def _strip_imported_runtime_state(st: dict) -> None:
-    """Drop host-specific runtime handles from untrusted checkpoint state."""
+    """Drop host-specific runtime handles & untrusted privileges from imported checkpoint state."""
     st["vgpud_pid"] = 0
     st["vgpu_dir"] = ""
+    st["gpu"] = False
+    st["gpu_raw_kgsl"] = False
+    st["allow_loopback"] = []
+    st["ports"] = []
+    st["no_rewrite"] = False
+    st.pop("ip", None)
     st.pop("pid", None)
     st.pop("watch_pid", None)
 
@@ -1124,10 +1135,13 @@ def cmd_build(args):
                     "USER": "root",
                     "TERM": "xterm-256color",
                 }
+                raw_cfg_env = {}
                 for kv in cur_cfg["Env"]:
                     if "=" in kv:
                         k, v = kv.split("=", 1)
-                        cur_env[k] = v
+                        raw_cfg_env[k] = v
+                clean_cfg_env, _ = _sanitize_imported_env(raw_cfg_env)
+                cur_env.update(clean_cfg_env)
 
             elif op == "WORKDIR":
                 wd = arg.strip()
@@ -1252,7 +1266,7 @@ def cmd_exec(args):
         vroot_cmd.extend(["--pids-limit", str(pl)])
     for lp in st.get("allow_loopback") or []:
         vroot_cmd.extend(["--allow-loopback", str(lp)])
-    if getattr(args, "gpu", False) or st.get("gpu", False):
+    if getattr(args, "gpu", False) or st.get("gpu_raw_kgsl", False):
         vroot_cmd.append("--gpu")
     if getattr(args, "no_rewrite", False) or st.get("no_rewrite", False):
         vroot_cmd.append("--no-rewrite")
@@ -2429,10 +2443,19 @@ def cmd_run(args):
         "USER": "root",
         "TERM": "xterm-256color",
     }
+    raw_cfg_env = {}
     for kv in cfg.get("Env") or []:
         if "=" in kv:
             k, v = kv.split("=", 1)
-            env[k] = v
+            raw_cfg_env[k] = v
+    clean_cfg_env, dropped_img_env = _sanitize_imported_env(raw_cfg_env)
+    if dropped_img_env:
+        print(
+            "[vrun] Image Config.Env: dropped unsafe host-loader variables: "
+            + ", ".join(sorted(dropped_img_env)),
+            file=sys.stderr,
+        )
+    env.update(clean_cfg_env)
     for kv in args.env or []:
         if "=" in kv:
             k, v = kv.split("=", 1)
@@ -2537,6 +2560,7 @@ def cmd_run(args):
 
     # Auto-wire Compute-Only Vulkan ICD (/run/vgpu-icd) + isolated per-container vgpud (/run/vgpu.sock + /run/vgpu.token)
     vgpu_meta = {}
+    need_raw_kgsl = False
     if getattr(args, "gpu", False):
         need_raw_kgsl, vgpu_meta = _wire_vgpu_compute(
             all_volumes, env,
@@ -2625,6 +2649,7 @@ def cmd_run(args):
             "vgpu_dir": vgpu_meta.get("vgpu_dir", ""),
             "allow_loopback": [int(p) for p in (getattr(args, "allow_loopback", None) or [])],
             "gpu": bool(getattr(args, "gpu", False)),
+            "gpu_raw_kgsl": bool(need_raw_kgsl),
             "gui": bool(getattr(args, "gui", False)),
             "no_rewrite": bool(getattr(args, "no_rewrite", False)),
             "started_at": time.time(),
@@ -2974,7 +2999,8 @@ _UNSAFE_IMPORTED_ENV = frozenset({
     # Dynamic loader / libc injection into the host vroot process.
     "LD_PRELOAD", "LD_AUDIT", "LD_LIBRARY_PATH", "LD_DEBUG", "LD_DEBUG_OUTPUT",
     "LD_PROFILE", "LD_PROFILE_OUTPUT", "LD_ORIGIN_PATH", "LD_DYNAMIC_WEAK",
-    "LD_ASSUME_KERNEL", "GLIBC_TUNABLES", "GCONV_PATH", "LOCPATH",
+    "LD_ASSUME_KERNEL", "LD_CONFIG_FILE", "LD_PREFER_MAP_32BIT_EXEC",
+    "GLIBC_TUNABLES", "GCONV_PATH", "LOCPATH",
     "MALLOC_CHECK_", "MALLOC_PERTURB_", "MALLOC_TRACE",
     "MALLOC_MMAP_THRESHOLD_", "MALLOC_TRIM_THRESHOLD_",
     "MALLOC_TOP_PAD_", "MALLOC_MMAP_MAX_",
@@ -2982,17 +3008,18 @@ _UNSAFE_IMPORTED_ENV = frozenset({
     "PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "PYTHONINSPECT",
     "PYTHONWARNINGS", "PERL5OPT", "PERL5LIB", "RUBYOPT", "RUBYLIB",
     "BASH_ENV", "ENV", "NODE_OPTIONS", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS",
-    # Host temp directory used by vroot/vgpud for sockets and staging files.
+    # Host temp directory & Vulkan/vgpud control vars used before seccomp.
     "TMPDIR",
+    "VK_ICD_FILENAMES", "VK_DRIVER_FILES", "VK_LAYER_PATH", "VK_INSTANCE_LAYERS",
+    "VGPU_SOCK", "VGPU_TOKEN_FILE", "VGPU_MAX_VRAM_MB", "VGPU_MAX_FENCE_MS",
 })
+_UNSAFE_IMPORTED_ENV_PREFIXES = ("LD_", "VK_", "VGPU_")
 
 
 def _sanitize_imported_env(env):
-    """Drop host-injection variables from a checkpoint bundle's environment.
+    """Drop host-injection variables from an untrusted OCI config or checkpoint bundle.
 
-    The bundle is untrusted input, but its env is passed to the host vroot
-    process as well as the guest. Loader/interpreter hooks therefore must not
-    survive import. Returns (clean_env, dropped_names).
+    Returns (clean_env, dropped_names).
     """
     if not isinstance(env, dict):
         return {}, []
@@ -3000,7 +3027,8 @@ def _sanitize_imported_env(env):
     dropped = []
     for key, value in env.items():
         key = str(key)
-        if key.upper() in _UNSAFE_IMPORTED_ENV:
+        ku = key.upper()
+        if ku in _UNSAFE_IMPORTED_ENV or ku.startswith(_UNSAFE_IMPORTED_ENV_PREFIXES):
             dropped.append(key)
             continue
         clean[key] = str(value)
@@ -3027,6 +3055,10 @@ def _safe_extract_tar(tf: tarfile.TarFile, dest: Path):
             raise RuntimeError(f"special file in checkpoint bundle: {m.name!r}")
         if not (m.isdir() or m.isreg() or m.issym() or m.islnk()):
             raise RuntimeError(f"unsupported checkpoint bundle member type: {m.name!r}")
+        if m.issym():
+            p0 = PurePosixPath(rel).parts[0]
+            if rel in ("state.json", "ckpt.json", "ckpt.img", "ckpt.delta", "upper", "rw") or p0 == "rw":
+                raise RuntimeError(f"symlink not allowed in checkpoint bundle control/rw path: {rel!r}")
         prepared.append((m, rel))
 
     # 1) Directories first, so parents are real directories during file writes.
@@ -3107,12 +3139,12 @@ def _safe_extract_tar(tf: tarfile.TarFile, dest: Path):
             target.unlink()
         os.symlink(m.linkname, target)
 
-    # 4) Restore directory modes last, after all writes have completed.
+    # 4) Restore directory modes last (preserving owner 0700 so host Python can inspect & clean up).
     for m, rel in prepared:
         if not m.isdir():
             continue
         try:
-            os.chmod(dest / rel, m.mode & 0o7777)
+            os.chmod(dest / rel, (m.mode & 0o7777) | 0o700)
         except OSError:
             pass
 
@@ -3137,9 +3169,16 @@ def unpack_checkpoint_bundle(bundle_path: Path, ckpt_id: str, expected_sha256: s
     # Control entries are consumed by host Python after extraction. They must
     # be real files/dirs inside ckdir, never symlinks that redirect reads,
     # writes or safe_copytree() to a host path.
-    for control in ("state.json", "ckpt.json", "ckpt.img", "upper", "rw"):
+    for control in ("state.json", "ckpt.json", "ckpt.img", "ckpt.delta", "upper", "rw", "rw/tmp", "rw/run"):
         if (ckdir / control).is_symlink():
             raise RuntimeError(f"checkpoint bundle control entry is a symlink: {control}")
+    rw_ck = ckdir / "rw"
+    if rw_ck.exists() and rw_ck.is_dir():
+        for root_p, dirs, files in os.walk(rw_ck, followlinks=False):
+            for entry in list(dirs) + list(files):
+                ep = Path(root_p) / entry
+                if ep.is_symlink():
+                    raise RuntimeError(f"symlink not allowed in checkpoint bundle rw/: {ep.relative_to(ckdir)}")
 
     sf = ckdir / "state.json"
     if sf.exists():
@@ -3298,8 +3337,11 @@ def cmd_restore(args):
         safe_copytree(ckdir / "rw", rw_dir)
     else:
         rw_dir.mkdir(parents=True, exist_ok=True)
-    (rw_dir / "tmp").mkdir(parents=True, exist_ok=True)
-    (rw_dir / "run").mkdir(parents=True, exist_ok=True)
+    for sub in ("tmp", "run"):
+        sp = rw_dir / sub
+        if sp.is_symlink():
+            raise RuntimeError(f"refusing to bind symlinked rw/{sub} in restore")
+        sp.mkdir(parents=True, exist_ok=True)
 
     # Rebuild binds (remapping old container rw/tmp & rw/run to this restored container's rw/)
     binds = [f"{rw_dir / 'tmp'}:/tmp", f"{rw_dir / 'run'}:/run"]
@@ -3321,7 +3363,7 @@ def cmd_restore(args):
     ]
     use_sandbox = bool(getattr(args, "sandbox", False) or orig_st.get("sandbox", False))
     use_no_net = bool(getattr(args, "no_net", False) or orig_st.get("no_net", False))
-    use_gpu = bool(getattr(args, "gpu", False) or orig_st.get("gpu", False))
+    use_gpu_raw = bool(getattr(args, "gpu", False) or orig_st.get("gpu_raw_kgsl", False))
     if use_sandbox:
         vroot_cmd.append("--sandbox")
     if use_no_net:
@@ -3334,7 +3376,7 @@ def cmd_restore(args):
     allow_lb = [int(p) for p in (getattr(args, "allow_loopback", None) or orig_st.get("allow_loopback") or [])]
     for lp in allow_lb:
         vroot_cmd.extend(["--allow-loopback", str(lp)])
-    if use_gpu:
+    if use_gpu_raw:
         vroot_cmd.append("--gpu")
     if getattr(args, "no_rewrite", False) or orig_st.get("no_rewrite", False):
         vroot_cmd.append("--no-rewrite")
@@ -3350,7 +3392,13 @@ def cmd_restore(args):
         vroot_cmd.extend(["--bind", b])
     vroot_cmd.append(orig_st["rootfs"])
 
-    env = orig_st.get("env") or os.environ.copy()
+    _default_env = {
+        "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "HOME": "/root",
+        "USER": "root",
+        "TERM": "xterm-256color",
+    }
+    env = orig_st.get("env") if isinstance(orig_st.get("env"), dict) else dict(_default_env)
 
     if args.detach:
         log_path = cdir / "container.log"
@@ -3417,7 +3465,8 @@ def cmd_restore(args):
             "ckpt_ctl": str(ckpt_ctl),
             "sandbox": bool(use_sandbox or use_no_net),
             "no_net": use_no_net,
-            "gpu": use_gpu,
+            "gpu": use_gpu_raw,
+            "gpu_raw_kgsl": use_gpu_raw,
             "stopped_by_user": False,
             "restored_from": ckpt_id,
             "started_at": time.time(),
@@ -3500,6 +3549,10 @@ def cmd_checkpoints(args):
 
 def cmd_warm(args):
     """Boot an image once until warm, freeze into a reusable Mini-CRIU v4 snapshot, and clean up temp container."""
+    validate_safe_name(args.ckpt_name, "checkpoint name")
+    if str(args.image).startswith("-"):
+        print(f"vrun warm: invalid image reference {args.image!r}", file=sys.stderr)
+        sys.exit(1)
     t0 = time.monotonic()
     tmp_name = f"__warm-{args.ckpt_name}-{os.getpid()}"
     cmd_args = list(args.cmd or [])
@@ -3569,7 +3622,7 @@ def cmd_warm(args):
 
 def cmd_migrate(args):
     """Live-migrate a running container (RAM + threads + pipes + OverlayFS) with atomic rollback on transfer failure."""
-    cname = args.container
+    cname = validate_safe_name(args.container, "container name")
     cdir = CONTAINERS_DIR / cname
     sf = cdir / "state.json"
     if not sf.exists():
@@ -3869,7 +3922,7 @@ def cmd_wake(args):
         ckpt_ctl = cdir / "ckpt.ctl"
         eff_sandbox = bool(use_sandbox or orig_st.get("sandbox", False))
         eff_no_net = bool(orig_st.get("no_net", False))
-        eff_gpu = bool(getattr(args, "gpu", False) or orig_st.get("gpu", False))
+        eff_gpu_raw = bool(getattr(args, "gpu", False) or orig_st.get("gpu_raw_kgsl", False))
         vroot_cmd = [
             str(VROOT_BIN),
             "--hostname", orig_st.get("name", cname),
@@ -3886,7 +3939,7 @@ def cmd_wake(args):
             vroot_cmd.append("--no-net")
         for lp in (getattr(args, "allow_loopback", None) or orig_st.get("allow_loopback") or []):
             vroot_cmd.extend(["--allow-loopback", str(lp)])
-        if eff_gpu:
+        if eff_gpu_raw:
             vroot_cmd.append("--gpu")
         if args.no_rewrite or orig_st.get("no_rewrite", False):
             vroot_cmd.append("--no-rewrite")
@@ -3900,7 +3953,13 @@ def cmd_wake(args):
         for b in binds:
             vroot_cmd.extend(["--bind", b])
         vroot_cmd.append(orig_st["rootfs"])
-        env = orig_st.get("env") or os.environ.copy()
+        _def_wenv = {
+            "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            "HOME": "/root",
+            "USER": "root",
+            "TERM": "xterm-256color",
+        }
+        env = orig_st.get("env") if isinstance(orig_st.get("env"), dict) else dict(_def_wenv)
         vwake_argv = [
             str(VWAKE_BIN),
             "--host", args.host,

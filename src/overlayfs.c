@@ -981,17 +981,36 @@ int resolve_path(int dirfd, const char *in_path, char *host_out, size_t host_sz,
 
     if (k_strncmp(in_path, g_rootfs, g_rootfs_len) == 0 &&
         (in_path[g_rootfs_len] == '/' || in_path[g_rootfs_len] == '\0')) {
-        if (in_len >= host_sz) return -ENAMETOOLONG;
-        k_memcpy(host_out, in_path, in_len + 1);
-        if (guest_out) host_to_guest(in_path, guest_out, guest_sz);
-        return 0;
+        // Never bypass ".." normalization when a guest passes a path prefixed with g_rootfs!
+        int has_dd = 0;
+        for (const char *p = in_path + g_rootfs_len; *p; p++) {
+            if (p[0] == '.' && p[1] == '.' && (p == in_path + g_rootfs_len || p[-1] == '/') &&
+                (p[2] == '\0' || p[2] == '/')) { has_dd = 1; break; }
+        }
+        if (!has_dd) {
+            if (in_len >= host_sz) return -ENAMETOOLONG;
+            k_memcpy(host_out, in_path, in_len + 1);
+            if (guest_out) host_to_guest(in_path, guest_out, guest_sz);
+            return 0;
+        }
+        in_path = (in_path[g_rootfs_len] == '\0') ? "/" : (in_path + g_rootfs_len);
+        in_len = k_strlen(in_path);
     }
     if (g_upper_len > 0 && k_strncmp(in_path, g_upper, g_upper_len) == 0 &&
         (in_path[g_upper_len] == '/' || in_path[g_upper_len] == '\0')) {
-        if (in_len >= host_sz) return -ENAMETOOLONG;
-        k_memcpy(host_out, in_path, in_len + 1);
-        if (guest_out) host_to_guest(in_path, guest_out, guest_sz);
-        return 0;
+        int has_dd = 0;
+        for (const char *p = in_path + g_upper_len; *p; p++) {
+            if (p[0] == '.' && p[1] == '.' && (p == in_path + g_upper_len || p[-1] == '/') &&
+                (p[2] == '\0' || p[2] == '/')) { has_dd = 1; break; }
+        }
+        if (!has_dd) {
+            if (in_len >= host_sz) return -ENAMETOOLONG;
+            k_memcpy(host_out, in_path, in_len + 1);
+            if (guest_out) host_to_guest(in_path, guest_out, guest_sz);
+            return 0;
+        }
+        in_path = (in_path[g_upper_len] == '\0') ? "/" : (in_path + g_upper_len);
+        in_len = k_strlen(in_path);
     }
 
     if (in_path[0] == '/' && is_host_passthrough(in_path)) {

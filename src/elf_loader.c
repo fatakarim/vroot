@@ -586,7 +586,7 @@ void __attribute__((noreturn)) in_process_execve_trampoline(void) {
     k_strlcpy(final_host, g_exec_host_path, sizeof(final_host));
     k_strlcpy(final_guest, g_exec_guest_path, sizeof(final_guest));
 
-    static char sb_buf[2048];
+    static char sb_buf[20480];
     size_t sb_off = 0;
 
     int shebang_depth = 0;
@@ -619,19 +619,24 @@ void __attribute__((noreturn)) in_process_execve_trampoline(void) {
         if (!interp[0]) break;
 
         size_t ilen = k_strlen(interp) + 1;
+        size_t olen = opt_arg ? (k_strlen(opt_arg) + 1) : 0;
+        size_t glen = k_strlen(final_guest) + 1;
+        if (ilen > sizeof(sb_buf) || olen > sizeof(sb_buf) || glen > sizeof(sb_buf) ||
+            sb_off + ilen + olen + glen > sizeof(sb_buf)) {
+            k_write_str(2, "vroot: shebang buffer overflow\n");
+            svc1(__NR_exit_group, 126);
+        }
         char *s_interp = sb_buf + sb_off;
         k_memcpy(s_interp, interp, ilen);
         sb_off += ilen;
 
         char *s_opt = NULL;
         if (opt_arg) {
-            size_t olen = k_strlen(opt_arg) + 1;
             s_opt = sb_buf + sb_off;
             k_memcpy(s_opt, opt_arg, olen);
             sb_off += olen;
         }
 
-        size_t glen = k_strlen(final_guest) + 1;
         char *s_script = sb_buf + sb_off;
         k_memcpy(s_script, final_guest, glen);
         sb_off += glen;

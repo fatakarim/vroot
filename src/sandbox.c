@@ -677,7 +677,7 @@ static int canonicalize_host_path(const struct sandbox_policy *pol, int nfd, uin
             }
 
             int base_idx = 2;
-            if (!is_self && !is_thrd && np >= 4 && strcmp(parts[2], "task") == 0) base_idx = 4;
+            if (!is_thrd && np >= 4 && strcmp(parts[2], "task") == 0) base_idx = 4;
 
             if (base_idx < np) {
                 const char *comp = parts[base_idx];
@@ -765,8 +765,14 @@ realpath_resolve:
         char rp[MAX_PATH];
         if (realpath(par, rp)) {
             const char *tail = slash + 1;
-            // Reject any ".." in remaining non-existent tail!
-            if (strstr(tail, "..") != NULL) return -EACCES;
+            // Reject any path component equal to ".." in remaining non-existent tail (allows "foo..bar.txt"!)
+            for (const char *tp = tail; *tp; ) {
+                while (*tp == '/') tp++;
+                const char *te = tp;
+                while (*te && *te != '/') te++;
+                if ((te - tp) == 2 && tp[0] == '.' && tp[1] == '.') return -EACCES;
+                tp = te;
+            }
             if (strcmp(rp, "/") == 0) snprintf(canon_out, csz, "/%s", tail);
             else snprintf(canon_out, csz, "%s/%s", rp, tail);
             return 0;
@@ -834,15 +840,23 @@ static int sandbox_path_allowed(const struct sandbox_policy *pol, pid_t req_pid,
             strncmp(canon, "/proc/sys/", 10) == 0 || strncmp(canon, "/sys/devices/system/cpu", 23) == 0) {
             return 1;
         }
-        // /proc/<pid>/... allowed ONLY if <pid> belongs to this sandbox (and never /root, /mem, /map_files)!
+        // /proc/<pid>/... allowed ONLY if <pid> belongs to this sandbox (never /root, /mem, /map_files
+        // at either /proc/<pid>/... OR /proc/<pid>/task/<tid>/...!)
         if (strncmp(canon, "/proc/", 6) == 0 && canon[6] >= '0' && canon[6] <= '9') {
             pid_t tpid = (pid_t)atoi(canon + 6);
             if (tpid == req_pid || sup_pid_in_sandbox(pol, tpid)) {
                 const char *sl = strchr(canon + 6, '/');
-                if (sl && (strcmp(sl, "/root") == 0 || strncmp(sl, "/root/", 6) == 0 ||
-                           strcmp(sl, "/mem") == 0 || strncmp(sl, "/mem/", 5) == 0 ||
-                           strcmp(sl, "/map_files") == 0 || strncmp(sl, "/map_files/", 11) == 0)) {
-                    return 0;
+                if (sl) {
+                    const char *sub = sl;
+                    if (strncmp(sl, "/task/", 6) == 0) {
+                        const char *tsl = strchr(sl + 6, '/');
+                        sub = tsl ? tsl : "";
+                    }
+                    if (strcmp(sub, "/root") == 0 || strncmp(sub, "/root/", 6) == 0 ||
+                        strcmp(sub, "/mem") == 0 || strncmp(sub, "/mem/", 5) == 0 ||
+                        strcmp(sub, "/map_files") == 0 || strncmp(sub, "/map_files/", 11) == 0) {
+                        return 0;
+                    }
                 }
                 return 1;
             }
@@ -859,6 +873,97 @@ static void supervisor_log_block(const struct sandbox_policy *pol, pid_t pid, co
         if (sl && strcmp(sl, "/stat") == 0) return;
     }
     fprintf(stderr, "[vroot-sandbox BLOCKED] pid=%d %s(\"%s\") -> -EACCES\n", (int)pid, op, arg ? arg : "");
+}
+
+static int sup_validate_dest_sockaddr(const struct sandbox_policy *pol, int nfd, uint64_t id,
+                                      pid_t rpid, int dom, uint64_t uaddr, size_t alen,
+                                      struct sockaddr_storage *out_ss, socklen_t *out_len,
+                                      const char *op_name) {
+    if (!uaddr || alen < sizeof(sa_family_t) || alen > sizeof(struct sockaddr_storage)) {
+        return uaddr ? -EINVAL : -EFAULT;
+    }
+    memset(out_ss, 0, sizeof(*out_ss));
+    int mrc = read_guest_mem(nfd, id, rpid, uaddr, out_ss, alen);
+    if (mrc < 0) return mrc;
+    if (pol->no_net && (dom == AF_INET || dom == AF_INET6)) {
+        supervisor_log_block(pol, rpid, op_name, "AF_INET/6 (--no-net)");
+        return -EACCES;
+    }
+    if (dom == AF_INET || dom == AF_INET6) {
+        char lb_desc[64];
+        if (!sup_loopback_connect_allowed(pol, out_ss, alen, lb_desc, sizeof(lb_desc))) {
+            supervisor_log_block(pol, rpid, op_name, lb_desc);
+            return -EACCES;
+        }
+        *out_len = (socklen_t)alen;
+        return 0;
+    }
+    if (dom == AF_UNIX) {
+        if (alen > sizeof(struct sockaddr_un)) return -EINVAL;
+        struct sockaddr_un *su = (struct sockaddr_un *)out_ss;
+        if (su->sun_family != AF_UNIX) return -EINVAL;
+        if (alen <= offsetof(struct sockaddr_un, sun_path) || su->sun_path[0] == '\0') {
+            supervisor_log_block(pol, rpid, op_name, "@abstract");
+            return -EACCES;
+        }
+        size_t plen = alen - offsetof(struct sockaddr_un, sun_path);
+        char raw_u[sizeof(su->sun_path) + 1];
+        memcpy(raw_u, su->sun_path, plen);
+        raw_u[plen] = '\0';
+        char canon[MAX_PATH];
+        int crc = canonicalize_host_path(pol, nfd, id, rpid, AT_FDCWD, raw_u, 0, canon, sizeof(canon));
+        if (crc < 0 || sandbox_path_allowed(pol, rpid, canon, 1) != 1) {
+            supervisor_log_block(pol, rpid, op_name, crc == 0 ? canon : raw_u);
+            return -EACCES;
+        }
+        size_t cl = strlen(canon);
+        if (cl >= sizeof(su->sun_path)) return -ENAMETOOLONG;
+        memset(su, 0, sizeof(*su));
+        su->sun_family = AF_UNIX;
+        memcpy(su->sun_path, canon, cl + 1);
+        *out_len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + cl + 1);
+        return 0;
+    }
+    *out_len = (socklen_t)alen;
+    return 0;
+}
+
+static ssize_t sup_read_iov_flat(int nfd, uint64_t id, pid_t rpid,
+                                 uint64_t iov_addr, size_t iovlen,
+                                 uint8_t **buf_out, size_t max_bytes) {
+    *buf_out = NULL;
+    if (iovlen == 0) return 0;
+    if (iovlen > 64) return -EINVAL;
+    struct iovec iovs[64];
+    int rc = read_guest_mem(nfd, id, rpid, iov_addr, iovs, iovlen * sizeof(struct iovec));
+    if (rc < 0) return rc;
+    size_t total = 0;
+    for (size_t i = 0; i < iovlen; i++) {
+        if (iovs[i].iov_len > max_bytes || total + iovs[i].iov_len > max_bytes) return -EMSGSIZE;
+        total += iovs[i].iov_len;
+    }
+    if (total == 0) return 0;
+    uint8_t *buf = (uint8_t *)malloc(total);
+    if (!buf) return -ENOMEM;
+    size_t off = 0;
+    for (size_t i = 0; i < iovlen; i++) {
+        if (iovs[i].iov_len == 0) continue;
+        rc = read_guest_mem(nfd, id, rpid, (uint64_t)(uintptr_t)iovs[i].iov_base, buf + off, iovs[i].iov_len);
+        if (rc < 0) { free(buf); return rc; }
+        off += iovs[i].iov_len;
+    }
+    *buf_out = buf;
+    return (ssize_t)total;
+}
+
+static int sup_sock_is_connected_stream(int sfd) {
+    int stype = 0;
+    socklen_t stl = sizeof(stype);
+    if (getsockopt(sfd, SOL_SOCKET, SO_TYPE, &stype, &stl) != 0) return 0;
+    if (stype != SOCK_STREAM && stype != SOCK_SEQPACKET) return 0;
+    struct sockaddr_storage peer;
+    socklen_t plen = sizeof(peer);
+    return (getpeername(sfd, (struct sockaddr *)&peer, &plen) == 0);
 }
 
 static int sup_signal_deny(const struct sandbox_policy *pol, pid_t rpid,
@@ -1768,6 +1873,134 @@ static int supervisor_loop(int nfd, struct sandbox_policy *pol, int *reaped_stat
             close(sfd);
             break;
         }
+        case __NR_sendto: {
+            // Unconnected sendto(fd, buf, len, flags, dest_addr, addrlen) with non-NULL dest_addr:
+            // validate dest_addr with exact connect() loopback + AF_UNIX policy & execute on borrowed FD!
+            int sfd = dup_guest_fd(nfd, req.id, rpid, (int)a[0], 0);
+            if (sfd < 0) { resp.error = sfd; break; }
+            int dom = -1;
+            socklen_t dl = sizeof(dom);
+            if (getsockopt(sfd, SOL_SOCKET, SO_DOMAIN, &dom, &dl) != 0) {
+                int e = errno; close(sfd); resp.error = -e; break;
+            }
+            struct sockaddr_storage dst_ss;
+            socklen_t dst_len = 0;
+            struct sockaddr *dst_ptr = NULL;
+            if (a[4] && a[5] > 0) {
+                int vrc = sup_validate_dest_sockaddr(pol, nfd, req.id, rpid, dom,
+                                                     a[4], (size_t)a[5], &dst_ss, &dst_len, "sendto");
+                if (vrc < 0) { close(sfd); resp.error = vrc; break; }
+                dst_ptr = (struct sockaddr *)&dst_ss;
+            }
+            size_t len = (size_t)a[2];
+            if (len > 262144) { close(sfd); resp.error = -EMSGSIZE; break; }
+            uint8_t *payload = NULL;
+            if (len > 0) {
+                payload = (uint8_t *)malloc(len);
+                if (!payload) { close(sfd); resp.error = -ENOMEM; break; }
+                int mrc = read_guest_mem(nfd, req.id, rpid, a[1], payload, len);
+                if (mrc < 0) { free(payload); close(sfd); resp.error = mrc; break; }
+            }
+            ssize_t sn = sendto(sfd, payload ? (const void *)payload : (const void *)"", len,
+                                (int)a[3], dst_ptr, dst_len);
+            if (sn < 0) resp.error = -errno;
+            else resp.val = (int64_t)sn;
+            free(payload);
+            close(sfd);
+            break;
+        }
+        case __NR_sendmsg: {
+            int sfd = dup_guest_fd(nfd, req.id, rpid, (int)a[0], 0);
+            if (sfd < 0) { resp.error = sfd; break; }
+            // Connected SOCK_STREAM / SOCK_SEQPACKET ignores msg_name in kernel (zero TOCTOU, keeps SCM_RIGHTS!)
+            if (sup_sock_is_connected_stream(sfd)) {
+                close(sfd);
+                resp.flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
+                break;
+            }
+            int dom = -1;
+            socklen_t dl = sizeof(dom);
+            if (getsockopt(sfd, SOL_SOCKET, SO_DOMAIN, &dom, &dl) != 0) {
+                int e = errno; close(sfd); resp.error = -e; break;
+            }
+            struct msghdr gmsg;
+            int mrc = read_guest_mem(nfd, req.id, rpid, a[1], &gmsg, sizeof(gmsg));
+            if (mrc < 0) { close(sfd); resp.error = mrc; break; }
+            struct sockaddr_storage dst_ss;
+            socklen_t dst_len = 0;
+            struct sockaddr *dst_ptr = NULL;
+            if (gmsg.msg_name && gmsg.msg_namelen > 0) {
+                int vrc = sup_validate_dest_sockaddr(pol, nfd, req.id, rpid, dom,
+                                                     (uint64_t)(uintptr_t)gmsg.msg_name, gmsg.msg_namelen,
+                                                     &dst_ss, &dst_len, "sendmsg");
+                if (vrc < 0) { close(sfd); resp.error = vrc; break; }
+                dst_ptr = (struct sockaddr *)&dst_ss;
+            }
+            uint8_t *payload = NULL;
+            ssize_t plen = sup_read_iov_flat(nfd, req.id, rpid,
+                                             (uint64_t)(uintptr_t)gmsg.msg_iov, gmsg.msg_iovlen,
+                                             &payload, 262144);
+            if (plen < 0) { close(sfd); resp.error = (int)plen; break; }
+            ssize_t sn = sendto(sfd, payload ? (const void *)payload : (const void *)"", (size_t)plen,
+                                (int)a[2], dst_ptr, dst_len);
+            if (sn < 0) resp.error = -errno;
+            else resp.val = (int64_t)sn;
+            free(payload);
+            close(sfd);
+            break;
+        }
+        case __NR_sendmmsg: {
+            int sfd = dup_guest_fd(nfd, req.id, rpid, (int)a[0], 0);
+            if (sfd < 0) { resp.error = sfd; break; }
+            if (sup_sock_is_connected_stream(sfd)) {
+                close(sfd);
+                resp.flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
+                break;
+            }
+            int dom = -1;
+            socklen_t dl = sizeof(dom);
+            if (getsockopt(sfd, SOL_SOCKET, SO_DOMAIN, &dom, &dl) != 0) {
+                int e = errno; close(sfd); resp.error = -e; break;
+            }
+            unsigned int vlen = (unsigned int)a[2];
+            if (vlen > 32) vlen = 32;
+            if (vlen == 0) { close(sfd); resp.val = 0; break; }
+            struct mmsghdr vec[32];
+            int mrc = read_guest_mem(nfd, req.id, rpid, a[1], vec, vlen * sizeof(struct mmsghdr));
+            if (mrc < 0) { close(sfd); resp.error = mrc; break; }
+            unsigned int sent_cnt = 0;
+            int first_err = 0;
+            for (unsigned int k = 0; k < vlen; k++) {
+                struct msghdr *gm = &vec[k].msg_hdr;
+                struct sockaddr_storage dst_ss;
+                socklen_t dst_len = 0;
+                struct sockaddr *dst_ptr = NULL;
+                if (gm->msg_name && gm->msg_namelen > 0) {
+                    int vrc = sup_validate_dest_sockaddr(pol, nfd, req.id, rpid, dom,
+                                                         (uint64_t)(uintptr_t)gm->msg_name, gm->msg_namelen,
+                                                         &dst_ss, &dst_len, "sendmmsg");
+                    if (vrc < 0) { first_err = vrc; break; }
+                    dst_ptr = (struct sockaddr *)&dst_ss;
+                }
+                uint8_t *payload = NULL;
+                ssize_t plen = sup_read_iov_flat(nfd, req.id, rpid,
+                                                 (uint64_t)(uintptr_t)gm->msg_iov, gm->msg_iovlen,
+                                                 &payload, 262144);
+                if (plen < 0) { first_err = (int)plen; break; }
+                ssize_t sn = sendto(sfd, payload ? (const void *)payload : (const void *)"", (size_t)plen,
+                                    (int)a[3], dst_ptr, dst_len);
+                free(payload);
+                if (sn < 0) { first_err = -errno; break; }
+                unsigned int ulen = (unsigned int)sn;
+                uint64_t dst_off = a[1] + (uint64_t)k * sizeof(struct mmsghdr) + offsetof(struct mmsghdr, msg_len);
+                write_guest_mem(nfd, req.id, rpid, dst_off, &ulen, sizeof(ulen));
+                sent_cnt++;
+            }
+            close(sfd);
+            if (sent_cnt > 0) resp.val = (int64_t)sent_cnt;
+            else resp.error = first_err ? first_err : -EIO;
+            break;
+        }
         case __NR_clone: {
             if (pol->pids_limit > 0) {
                 int live = sup_count_sandbox_tasks(pol);
@@ -2046,7 +2279,7 @@ static int install_sandbox_unotif_filter(int no_net, int pids_limit, int sandbox
         __NR_openat, __NR_unlinkat, __NR_mkdirat, __NR_mknodat, __NR_symlinkat, __NR_linkat,
         __NR_renameat, __NR_renameat2, __NR_truncate, __NR_fchmodat, __NR_fchmodat2, __NR_utimensat,
         __NR_newfstatat, __NR_statx, __NR_faccessat, __NR_faccessat2, __NR_readlinkat, __NR_statfs,
-        __NR_connect, __NR_bind,
+        __NR_connect, __NR_bind, __NR_sendmsg, __NR_sendmmsg,
         __NR_kill, __NR_tgkill,
         __NR_inotify_add_watch,
     };
@@ -2087,9 +2320,9 @@ static int install_sandbox_unotif_filter(int no_net, int pids_limit, int sandbox
         __NR_clone, __NR_wait4, __NR_prlimit64, __NR_getrandom, __NR_membarrier, __NR_rseq,
         // Sockets (connect & bind are intercepted above by notif_syscalls; socket checked by no_net)
         __NR_socket, __NR_socketpair, __NR_listen, __NR_accept, __NR_accept4,
-        __NR_getsockname, __NR_getpeername, __NR_sendto, __NR_recvfrom,
-        __NR_setsockopt, __NR_getsockopt, __NR_shutdown, __NR_sendmsg, __NR_recvmsg,
-        __NR_sendmmsg, __NR_recvmmsg,
+        __NR_getsockname, __NR_getpeername, __NR_recvfrom,
+        __NR_setsockopt, __NR_getsockopt, __NR_shutdown, __NR_recvmsg,
+        __NR_recvmmsg,
         // Memory management & seccomp (vseccomp traps guest seccomp via inner filter)
         __NR_brk, __NR_munmap, __NR_mremap, __NR_mmap, __NR_mprotect,
         __NR_msync, __NR_mlock, __NR_munlock, __NR_madvise, __NR_mincore,
@@ -2129,6 +2362,15 @@ static int install_sandbox_unotif_filter(int no_net, int pids_limit, int sandbox
         f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
         f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EACCES);
     }
+    // Fast-path connected sendto(fd, buf, len, flags, NULL, 0) in kernel; route any non-NULL
+    // dest_addr (args[4]) to USER_NOTIF so unconnected UDP/AF_UNIX obeys loopback & @abstract policy!
+    f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_sendto, 0, 6);
+    f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[4]));
+    f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 3);
+    f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[4]) + 4);
+    f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 1);
+    f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+    f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_USER_NOTIF);
     if (bpf_emit_bsearch_table(f, &idx, f_cap, g_sandbox_deny_syscalls,
                                sizeof(g_sandbox_deny_syscalls) / sizeof(g_sandbox_deny_syscalls[0]),
                                SECCOMP_RET_ERRNO | EPERM) != 0) {
@@ -2277,15 +2519,16 @@ int enter_sandbox_supervisor(int no_net, int sandbox_mode) {
                     strerror(e));
             _exit(125);
         }
-        if (send_fd_scm(sp[1], nfd) != 0) {
+        // Pass nfd number via plain write() (never sendmsg, which is trapped by USER_NOTIF!)
+        // and keep nfd open until supervisor borrows it via pidfd_getfd() and sends ready ack!
+        if (write(sp[1], &nfd, sizeof(nfd)) != (ssize_t)sizeof(nfd)) {
             close(nfd);
             close(sp[1]);
             _exit(125);
         }
-        close(nfd);
-        // Wait for supervisor ready ack byte before continuing!
         char ack = 0;
         (void)read(sp[1], &ack, 1);
+        close(nfd);
         close(sp[1]);
         return 0; // Child proceeds to install_vroot_seccomp() + in_process_execve_trampoline()!
     }
@@ -2311,7 +2554,15 @@ int enter_sandbox_supervisor(int no_net, int sandbox_mode) {
         pol.bind_fds[i] = open(pol.binds[i].host_prefix, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     }
     pol.root_child_pid = cpid;
-    int nfd = recv_fd_scm(sp[0]);
+    int child_nfd = -1;
+    int nfd = -1;
+    if (read(sp[0], &child_nfd, sizeof(child_nfd)) == (ssize_t)sizeof(child_nfd) && child_nfd >= 0) {
+        int cpfd = (int)syscall(__NR_pidfd_open, cpid, 0);
+        if (cpfd >= 0) {
+            nfd = (int)syscall(__NR_pidfd_getfd, cpfd, child_nfd, 0);
+            close(cpfd);
+        }
+    }
     if (nfd < 0) {
         close(sp[0]);
         int st = 0;

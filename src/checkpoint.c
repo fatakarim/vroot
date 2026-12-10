@@ -42,7 +42,7 @@ static uint32_t ckpt_crc32_update(uint32_t crc, const uint8_t *buf, size_t n) {
     return crc;
 }
 #define VROOT_CKPT_CRC_OFF (__builtin_offsetof(struct ckpt_header, crc32))
-#define MAX_HOST_VMAS      256
+#define MAX_HOST_VMAS      1024
 #define MAX_CKPT_VMAS      512
 #define MAX_CKPT_FDS       128
 #define MAX_CKPT_PIPES     32
@@ -358,9 +358,11 @@ static int is_host_or_internal_vma(uintptr_t start, uintptr_t end, const char *p
         uintptr_t lo = (uintptr_t)g_loader_stack_mem;
         if (start < lo + LOADER_STACK_SZ && end > lo) return 1;
     }
+    if (g_self_lo && g_self_hi && start < g_self_hi && end > g_self_lo) return 1;
     if (g_vk_stack_arena) {
-        uintptr_t lo = g_vk_stack_arena;
-        uintptr_t hi = lo + ((uintptr_t)RW_VK_STACK_SLOTS * (uintptr_t)RW_VK_STACK_SZ);
+        // Include both PROT_NONE guard pages surrounding g_vk_stack_arena!
+        uintptr_t lo = (g_vk_stack_arena >= g_page_size) ? (g_vk_stack_arena - g_page_size) : 0;
+        uintptr_t hi = g_vk_stack_arena + ((uintptr_t)RW_VK_STACK_SLOTS * (uintptr_t)RW_VK_STACK_SZ) + g_page_size;
         if (start < hi && end > lo) return 1;
     }
     if (g_ovl_shm) {
@@ -1463,12 +1465,66 @@ static void __attribute__((noreturn)) restore_on_loader_stack(void) {
         }
     }
 
-    // 1. Verify zero address-space collision with this process's host/vroot VMAs!
+    // 1. Strict VMA bounds/alignment/non-overlap/data_bytes validation + full live /proc/self/maps check!
     for (uint32_t i = 0; i < g_restore_hdr.vma_count; i++) {
-        if (is_host_or_internal_vma((uintptr_t)vmas[i].start, (uintptr_t)vmas[i].end, NULL)) {
+        uint64_t st = vmas[i].start;
+        uint64_t en = vmas[i].end;
+        uint64_t db = vmas[i].data_bytes;
+        uint32_t pr = vmas[i].prot;
+        if (st < (uint64_t)g_page_size || en <= st ||
+            (st & ((uint64_t)g_page_size - 1ULL)) != 0 ||
+            (en & ((uint64_t)g_page_size - 1ULL)) != 0 ||
+            (db != 0 && db != (en - st)) ||
+            (pr & ~(uint32_t)(PROT_READ | PROT_WRITE | PROT_EXEC)) != 0) {
+            k_write_str(2, "vroot-restore: invalid/corrupt vma descriptor\n");
+            svc1(__NR_close, fd);
+            svc1(__NR_exit_group, 125);
+        }
+        for (uint32_t j = 0; j < i; j++) {
+            if (st < vmas[j].end && en > vmas[j].start) {
+                k_write_str(2, "vroot-restore: overlapping vma descriptors\n");
+                svc1(__NR_close, fd);
+                svc1(__NR_exit_group, 125);
+            }
+        }
+        if (is_host_or_internal_vma((uintptr_t)st, (uintptr_t)en, NULL)) {
             k_write_str(2, "vroot-restore: EADDRINUSE VA collision with host ASLR (retry restore)\n");
             svc1(__NR_close, fd);
             svc1(__NR_exit_group, 75); // EX_TEMPFAIL -> vrun restore auto-retries!
+        }
+    }
+    // Live /proc/self/maps sweep (never truncated even if process has > MAX_HOST_VMAS mappings!)
+    {
+        int mfd = (int)svc4(__NR_openat, AT_FDCWD, (long)"/proc/self/maps", O_RDONLY | O_CLOEXEC, 0);
+        if (mfd >= 0) {
+            char rbuf[4096], line[512];
+            size_t lpos = 0;
+            for (;;) {
+                long nr = svc3(__NR_read, mfd, (long)rbuf, sizeof(rbuf));
+                if (nr <= 0) break;
+                for (long k = 0; k < nr; k++) {
+                    if (rbuf[k] != '\n') {
+                        if (lpos + 1 < sizeof(line)) line[lpos++] = rbuf[k];
+                        continue;
+                    }
+                    line[lpos] = '\0';
+                    lpos = 0;
+                    const char *p = line;
+                    uint64_t mlo = 0, mhi = 0;
+                    if (!parse_hex_u64(&p, &mlo) || *p != '-') continue;
+                    p++;
+                    if (!parse_hex_u64(&p, &mhi) || mhi <= mlo) continue;
+                    for (uint32_t i = 0; i < g_restore_hdr.vma_count; i++) {
+                        if (vmas[i].start < mhi && vmas[i].end > mlo) {
+                            svc1(__NR_close, mfd);
+                            svc1(__NR_close, fd);
+                            k_write_str(2, "vroot-restore: EADDRINUSE live-map collision (retry restore)\n");
+                            svc1(__NR_exit_group, 75);
+                        }
+                    }
+                }
+            }
+            svc1(__NR_close, mfd);
         }
     }
 

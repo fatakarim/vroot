@@ -130,7 +130,7 @@ static int validate_cbpf(const struct sock_filter *f, uint16_t len) {
         switch (cls) {
         case BPF_LD:
             if (code == (BPF_LD | BPF_W | BPF_ABS)) {
-                if ((k & 3U) != 0 || k + 4U > sizeof(struct seccomp_data)) return -EINVAL;
+                if ((k & 3U) != 0 || k > sizeof(struct seccomp_data) - 4U) return -EINVAL;
             } else if (code == (BPF_LD | BPF_W | BPF_LEN) || code == (BPF_LD | BPF_IMM)) {
                 // OK
             } else if (code == (BPF_LD | BPF_MEM)) {
