@@ -122,25 +122,56 @@ def find_container(ref: str):
     return None
 
 
-def container_rss_mb(root_pid: int) -> float:
-    """Sum VmRSS (MB) across container root_pid and its process group/children."""
+def _proc_stat_info(pid: int):
+    """Return (ppid, pgrp, sess, starttime) from /proc/<pid>/stat or None."""
+    try:
+        stxt = Path(f"/proc/{pid}/stat").read_text()
+        fields = stxt[stxt.rfind(")") + 2:].split()
+        if len(fields) >= 20:
+            return int(fields[1]), int(fields[2]), int(fields[3]), int(fields[19])
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def container_descendant_pids(root_pid: int) -> set:
+    """H6.5: Walk full multi-level descendant tree (including grandchildren & setsid() children)
+    with start-time verification to avoid PID reuse."""
     if not pid_alive(root_pid):
-        return 0.0
-    pids = {root_pid}
+        return set()
+    root_info = _proc_stat_info(root_pid)
+    root_start = root_info[3] if root_info else 0
+    proc_map = {}
     try:
         for entry in os.listdir("/proc"):
             if not entry.isdigit():
                 continue
             p = int(entry)
-            try:
-                stxt = Path(f"/proc/{p}/stat").read_text()
-                fields = stxt[stxt.rfind(")") + 2:].split()
-                if int(fields[1]) == root_pid or int(fields[2]) == root_pid:
-                    pids.add(p)
-            except OSError:
-                continue
+            info = _proc_stat_info(p)
+            if info is not None:
+                proc_map[p] = info
     except OSError:
         pass
+    pids = {root_pid}
+    changed = True
+    while changed:
+        changed = False
+        for p, (ppid, pgrp, sess, stime) in proc_map.items():
+            if p in pids:
+                continue
+            if root_start and stime < root_start:
+                continue
+            if ppid in pids or pgrp in pids or sess in pids:
+                pids.add(p)
+                changed = True
+    return pids
+
+
+def container_rss_mb(root_pid: int) -> float:
+    """Sum VmRSS (MB) across container root_pid and ALL multi-level descendants."""
+    pids = container_descendant_pids(root_pid)
+    if not pids:
+        return 0.0
     rss_kb = 0
     for p in pids:
         try:
@@ -196,6 +227,11 @@ def container_watcher_loop():
                             print(f"[vrootd watchdog] OOM: '{name}' RSS {rss_mb:.1f} MB > limit {mem_lim} MB -> SIGKILL")
                             sys.stdout.flush()
                             broadcast_event("oom", st)
+                            for dp in container_descendant_pids(st["pid"]):
+                                try:
+                                    os.kill(dp, _sig.SIGKILL)
+                                except OSError:
+                                    pass
                             try:
                                 os.killpg(st["pid"], _sig.SIGKILL)
                             except OSError:
@@ -636,14 +672,28 @@ def build_dns_empty_reply(req: bytes, qend: int) -> bytes:
     return header + req[12:qend + 4]
 
 
+_dns_worker_sem = threading.BoundedSemaphore(64)
+
+
 def forward_dns_upstream(req: bytes) -> bytes:
+    if len(req) < 12:
+        return b""
+    req_txid = req[:2]
     for upstream in ("8.8.8.8", "1.1.1.1"):
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
             s.settimeout(2.5)
             s.sendto(req, (upstream, 53))
-            resp, _ = s.recvfrom(4096)
-            return resp
+            deadline = time.monotonic() + 2.5
+            while True:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                s.settimeout(rem)
+                resp, raddr = s.recvfrom(4096)
+                # H6.5: Verify exact upstream (ip, 53) AND matching 16-bit DNS txid!
+                if raddr == (upstream, 53) and len(resp) >= 12 and resp[:2] == req_txid:
+                    return resp
         except OSError:
             continue
         finally:
@@ -695,15 +745,19 @@ def micro_dns_server_loop(bind_host="127.0.0.1", bind_port=10053):
                     resp = build_dns_empty_reply(req, qend)
                 sock.sendto(resp, addr)
             else:
-                # Forward external domain queries in a daemon thread so internal DNS never blocks!
-                def _fwd(pkt=req, client=addr):
-                    ans = forward_dns_upstream(pkt)
-                    if ans:
+                # Forward external domain queries in a bounded daemon thread pool (max 64 concurrent)!
+                if _dns_worker_sem.acquire(blocking=False):
+                    def _fwd(pkt=req, client=addr):
                         try:
-                            sock.sendto(ans, client)
-                        except OSError:
-                            pass
-                threading.Thread(target=_fwd, daemon=True).start()
+                            ans = forward_dns_upstream(pkt)
+                            if ans:
+                                try:
+                                    sock.sendto(ans, client)
+                                except OSError:
+                                    pass
+                        finally:
+                            _dns_worker_sem.release()
+                    threading.Thread(target=_fwd, daemon=True).start()
         except OSError:
             break
         except Exception:

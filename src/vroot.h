@@ -199,6 +199,7 @@ static inline void k_hex64(uint64_t v, char *buf) {
 #define DEFAULT_PORT_OFFSET 10000
 #define MAX_OVL_DIRS 64
 #define MAX_OVL_SEEN 2048
+#define OVL_SEEN_HT_MAX 65536
 #define ALTSTACK_SZ (128 * 1024)
 #define LOADER_STACK_SZ (256 * 1024)
 #define GUEST_STACK_SZ (4 * 1024 * 1024)
@@ -215,6 +216,7 @@ struct bind_mount {
     char guest_prefix[256];
     size_t guest_len;
     char host_prefix[MAX_PATH];
+    int read_only;
 };
 
 struct vshm_entry {
@@ -305,6 +307,8 @@ struct ovl_dir_slot {
     int bind_idx;
     char guest_path[MAX_PATH];
     int seen_count;
+    int seen_cap;
+    uint64_t *seen_ext;
     uint64_t seen_hashes[MAX_OVL_SEEN];
 };
 
@@ -323,6 +327,7 @@ extern size_t g_rootfs_len;
 extern char g_upper[MAX_PATH];
 extern size_t g_upper_len;
 extern char g_sock_dir[128];
+extern int g_sock_dir_ephemeral;
 extern struct ovl_dir_slot g_ovl_dirs[MAX_OVL_DIRS];
 extern volatile int g_ovl_dir_active;
 extern volatile int g_ovl_lock;
@@ -373,10 +378,12 @@ void ovl_clear_whiteout(const char *guest);
 void ovl_create_whiteout(const char *guest);
 int ovl_copy_up(const char *guest, int skip_file_contents);
 void ovl_dir_close_slot(int fd);
+void ovl_dir_dup_slot(int oldfd, int newfd);
 void ovl_dir_track(int fd, const char *guest, int open_lower);
 int ovl_has_child_bind(const char *guest_dir);
 int ovl_seen_has(struct ovl_dir_slot *s, const char *name);
 void ovl_seen_add(struct ovl_dir_slot *s, const char *name);
+void ovl_seen_add_hash(struct ovl_dir_slot *s, uint64_t h);
 void ovl_mark_opaque(const char *guest_dir);
 int ovl_parent_exists(const char *guest);
 int ovl_dir_is_empty(const char *guest_dir);
@@ -427,6 +434,8 @@ void vkernel_on_exec_devfull(void);
 #define VMETA_HAS_GID  2U
 #define VMETA_HAS_MODE 4U
 void vmeta_init(void);
+void vmeta_init_ro(void);
+void vmeta_swap(const char *g1, const char *g2);
 int vmeta_internal_fd(void);
 int vmeta_is_internal_vma(uintptr_t start, uintptr_t end);
 int vmeta_has_entries(void);
@@ -469,6 +478,7 @@ extern uint32_t vroot_island_hdr_template[];
 extern uint32_t vroot_stub_template[];
 extern void vroot_rewriter_bridge(void);
 
+void vroot_init_self_bounds(void);
 void vroot_rewriter_init(void);
 void vroot_rewriter_on_guest_seccomp(void);
 void vroot_rewriter_reset_on_exec(void);

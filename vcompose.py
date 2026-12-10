@@ -276,11 +276,21 @@ def wait_for_healthy(cname: str, hc: dict) -> bool:
     return False
 
 
+def expand_vars_tree(obj, env_map: dict):
+    """H6.4: Expand ${VAR} per scalar string AFTER YAML parsing (prevents YAML injection!)."""
+    if isinstance(obj, str):
+        return expand_vars(obj, env_map)
+    if isinstance(obj, list):
+        return [expand_vars_tree(x, env_map) for x in obj]
+    if isinstance(obj, dict):
+        return {k: expand_vars_tree(v, env_map) for k, v in obj.items()}
+    return obj
+
+
 def compose_up(compose_file: Path, debug: bool = False):
     base_dir = compose_file.parent.resolve()
     dot_env = load_env_file(base_dir / ".env")
-    raw_text = expand_vars(compose_file.read_text(encoding="utf-8"), dot_env)
-    doc = parse_yaml(raw_text)
+    doc = expand_vars_tree(parse_yaml(compose_file.read_text(encoding="utf-8")), dot_env)
     services = doc.get("services") or {}
     if not services:
         print("vrun compose: no services defined", file=sys.stderr)
@@ -367,8 +377,10 @@ def compose_up(compose_file: Path, debug: bool = False):
         for v in scfg.get("volumes") or []:
             vs = str(v)
             if ":" in vs:
-                hp, gp = vs.split(":", 1)
-                gp = gp.split(":")[0]  # strip :ro/:rw suffix
+                parts = vs.split(":")
+                hp = parts[0]
+                gp = parts[1]
+                mode_opt = parts[2].strip().lower() if len(parts) >= 3 else ""
                 if hp.startswith(".") or hp.startswith("~") or hp.startswith("/"):
                     hp_res = str((base_dir / os.path.expanduser(hp)).resolve())
                 else:
@@ -376,7 +388,9 @@ def compose_up(compose_file: Path, debug: bool = False):
                     vol_dir = BASE_DIR / "oci-store" / "volumes" / hp
                     vol_dir.mkdir(parents=True, exist_ok=True)
                     hp_res = str(vol_dir)
-                argv += ["-v", f"{hp_res}:{gp}"]
+                # H6.4: Preserve :ro read-only bind mount flag end-to-end into vrun/vroot!
+                spec_out = f"{hp_res}:{gp}:ro" if mode_opt == "ro" else f"{hp_res}:{gp}"
+                argv += ["-v", spec_out]
         for k, v in env_merged.items():
             argv += ["-e", f"{k}={v}"]
         labels = scfg.get("labels") or {}

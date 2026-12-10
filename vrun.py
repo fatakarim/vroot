@@ -926,6 +926,9 @@ def cmd_start(args):
         debug=False,
         trace=False,
         sandbox=bool(st.get("sandbox", False)),
+        sandbox_strict=bool(st.get("sandbox_strict", False)),
+        sandbox_audit=bool(st.get("sandbox_audit", False)),
+        hardened=bool(st.get("hardened", False)),
         no_net=bool(st.get("no_net", False)),
         read_only=bool(st.get("read_only", False)),
         pids_limit=int(st.get("pids_limit") or 0),
@@ -1255,8 +1258,14 @@ def cmd_exec(args):
         vroot_cmd.append("--debug")
     if getattr(args, "trace", False):
         vroot_cmd.append("--trace")
-    if getattr(args, "sandbox", False) or st.get("sandbox", False):
+    if getattr(args, "sandbox_audit", False) or st.get("sandbox_audit", False):
+        vroot_cmd.append("--sandbox-audit")
+    elif getattr(args, "sandbox_strict", False) or st.get("sandbox_strict", False):
+        vroot_cmd.append("--sandbox-strict")
+    elif getattr(args, "sandbox", False) or st.get("sandbox", False):
         vroot_cmd.append("--sandbox")
+    elif getattr(args, "hardened", False) or st.get("hardened", False):
+        vroot_cmd.append("--hardened")
     if getattr(args, "no_net", False) or st.get("no_net", False):
         vroot_cmd.append("--no-net")
     if getattr(args, "read_only", False) or st.get("read_only", False):
@@ -1345,7 +1354,7 @@ def _wire_vgpu_compute(volumes: list, env: dict, is_sandbox: bool, is_gui: bool,
     if vgpu_sock is not None and unix_sock_alive(vgpu_sock):
         volumes.append(f"{vgpu_sock}:/run/vgpu.sock")
         if vgpu_tok is not None and vgpu_tok.exists():
-            volumes.append(f"{vgpu_tok}:/run/vgpu.token")
+            volumes.append(f"{vgpu_tok}:/run/vgpu.token:ro")
         env["VGPU_SOCK"] = "/run/vgpu.sock"
         env["VROOT_VGPU_SOCK"] = "/run/vgpu.sock"
         icd_src = BASE_DIR / "libvulkan_vroot.so"
@@ -1365,7 +1374,8 @@ def _wire_vgpu_compute(volumes: list, env: dict, is_sandbox: bool, is_gui: bool,
                     "api_version": "1.3.0",
                 },
             }))
-            volumes.append(f"{icd_dir}:/run/vgpu-icd")
+            # H6.4: Bind vgpu-icd strictly read-only so no container can tamper with shared ICD files!
+            volumes.append(f"{icd_dir}:/run/vgpu-icd:ro")
             env["VK_DRIVER_FILES"] = "/run/vgpu-icd/vroot_icd.json"
             env["VK_ICD_FILENAMES"] = "/run/vgpu-icd/vroot_icd.json"
             icd_wired = True
@@ -1922,6 +1932,9 @@ def cmd_snapshot(args):
         snap_st = json.loads((sdir / "state.json").read_text())
         snap_st["name"] = cname
         snap_st["pid"] = 0
+        # H6.2: Never inherit source container's live vgpud_pid/vgpu_dir across snapshot restore!
+        snap_st.pop("vgpud_pid", None)
+        snap_st.pop("vgpu_dir", None)
         if cname != meta.get("container"):
             snap_st["ip"] = alloc_vnet_ip(cname)
         (cdir / "state.json").write_text(json.dumps(snap_st, indent=2))
@@ -2019,6 +2032,9 @@ def cmd_clone(args):
     new_st["cloned_from"] = src_name
     new_st["started_at"] = time.time()
     new_st.pop("health", None)
+    # H6.2: Strip live vgpud_pid/vgpu_dir so `vrun rm` on clone never kills source container's vgpud!
+    new_st.pop("vgpud_pid", None)
+    new_st.pop("vgpu_dir", None)
     (dst_dir / "state.json").write_text(json.dumps(new_st, indent=2))
 
     dt_ms = (time.monotonic() - t0) * 1000
@@ -2642,6 +2658,8 @@ def cmd_run(args):
                 or getattr(args, "no_net", False)
             ),
             "sandbox_strict": bool(getattr(args, "sandbox_strict", False)),
+            "sandbox_audit": bool(getattr(args, "sandbox_audit", False)),
+            "hardened": bool(getattr(args, "hardened", False)),
             "no_net": bool(getattr(args, "no_net", False)),
             "read_only": bool(getattr(args, "read_only", False)),
             "pids_limit": int(getattr(args, "pids_limit", 0) or 0),
@@ -2705,11 +2723,13 @@ def cmd_checkpoint(args):
     ckpt_done = Path(str(ckpt_ctl) + ".done")
     ckpt_id = validate_safe_name(args.name or f"{cname}-ckpt-{time.strftime('%Y%m%d-%H%M%S')}", "checkpoint name")
     ckdir = CHECKPOINTS_DIR / ckpt_id
-    if ckdir.exists():
-        shutil.rmtree(ckdir, ignore_errors=True)
-    ckdir.mkdir(parents=True, exist_ok=True)
+    # H6.3: Stage into a temporary directory and atomically swap ONLY after dump succeeds!
+    stage_dir = CHECKPOINTS_DIR / f".{ckpt_id}.tmp-{os.getpid()}-{int(time.time() * 1000)}"
+    if stage_dir.exists():
+        shutil.rmtree(stage_dir, ignore_errors=True)
+    stage_dir.mkdir(parents=True, exist_ok=True)
 
-    img_file = ckdir / "ckpt.img"
+    img_file = stage_dir / "ckpt.img"
     t0 = time.monotonic()
 
     # Trigger cooperative in-process live dump via VROOT_CKPT_SIG (63)
@@ -2720,6 +2740,7 @@ def cmd_checkpoint(args):
         try:
             os.kill(pid, VROOT_CKPT_SIG)
         except OSError as e:
+            shutil.rmtree(stage_dir, ignore_errors=True)
             print(f"vrun checkpoint: signal failed: {e}", file=sys.stderr)
             sys.exit(1)
         deadline = time.monotonic() + 2.0
@@ -2739,16 +2760,16 @@ def cmd_checkpoint(args):
 
     ckpt_done.unlink(missing_ok=True)
     if not status_line.startswith("OK") or not img_file.exists():
-        shutil.rmtree(ckdir, ignore_errors=True)
+        shutil.rmtree(stage_dir, ignore_errors=True)
         print(f"vrun checkpoint: dump failed (status='{status_line or 'TIMEOUT'}')", file=sys.stderr)
         sys.exit(1)
 
     # Snapshot OverlayFS upper/ and rw/ right alongside live RAM image
-    shutil.copy2(sf, ckdir / "state.json")
+    shutil.copy2(sf, stage_dir / "state.json")
     if (cdir / "upper").exists():
-        safe_copytree(cdir / "upper", ckdir / "upper")
+        safe_copytree(cdir / "upper", stage_dir / "upper")
     if (cdir / "rw").exists():
-        safe_copytree(cdir / "rw", ckdir / "rw")
+        safe_copytree(cdir / "rw", stage_dir / "rw")
 
     parent_id = getattr(args, "parent", None)
     full_img_bytes = img_file.stat().st_size
@@ -2757,9 +2778,9 @@ def cmd_checkpoint(args):
         pdir = CHECKPOINTS_DIR / parent_id
         if not (pdir / "ckpt.json").exists():
             print(f"vrun checkpoint: parent checkpoint '{parent_id}' not found", file=sys.stderr)
-            shutil.rmtree(ckdir, ignore_errors=True)
+            shutil.rmtree(stage_dir, ignore_errors=True)
             sys.exit(1)
-        delta_path = ckdir / "ckpt.delta"
+        delta_path = stage_dir / "ckpt.delta"
         delta_info = create_delta_ckpt(pdir, img_file, delta_path)
         img_file.unlink(missing_ok=True)
 
@@ -2772,10 +2793,24 @@ def cmd_checkpoint(args):
         "full_img_bytes": full_img_bytes,
         "parent": parent_id or "",
         "delta": delta_info,
-        "total_bytes": dir_size_bytes(ckdir),
+        "total_bytes": dir_size_bytes(stage_dir),
         "status": status_line,
     }
-    (ckdir / "ckpt.json").write_text(json.dumps(meta, indent=2))
+    (stage_dir / "ckpt.json").write_text(json.dumps(meta, indent=2))
+    # Atomic swap into final ckdir (keep previous checkpoint intact if any earlier step failed!)
+    old_bak = None
+    if ckdir.exists():
+        old_bak = CHECKPOINTS_DIR / f".{ckpt_id}.old-{os.getpid()}-{int(time.time() * 1000)}"
+        os.rename(ckdir, old_bak)
+    try:
+        os.rename(stage_dir, ckdir)
+    except Exception:
+        if old_bak and old_bak.exists() and not ckdir.exists():
+            os.rename(old_bak, ckdir)
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        raise
+    if old_bak and old_bak.exists():
+        shutil.rmtree(old_bak, ignore_errors=True)
     dt_ms = (time.monotonic() - t0) * 1000
 
     if not args.leave_running:
@@ -4244,6 +4279,10 @@ def main():
     sp_exec.add_argument("--debug", action="store_true")
     sp_exec.add_argument("--trace", action="store_true", help="Enable non-root syscall trace")
     sp_exec.add_argument("--no-rewrite", action="store_true", help="Disable experimental Zero-SIGSYS binary rewriting (use stable SIGSYS mode)")
+    sp_exec.add_argument("--sandbox", action="store_true")
+    sp_exec.add_argument("--sandbox-strict", action="store_true")
+    sp_exec.add_argument("--sandbox-audit", action="store_true")
+    sp_exec.add_argument("--hardened", action="store_true")
     sp_exec.add_argument("name")
     sp_exec.add_argument("cmd", nargs=argparse.REMAINDER)
 

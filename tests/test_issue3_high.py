@@ -1,0 +1,677 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MPL-2.0
+# Copyright (c) 2026 Fata Fatikhul Karim (fatakarim)
+#
+# Regression tests for GitHub Issue #3 Wave 2 (High Security & Reliability Fixes H1-H6 + L2/L3/M4/M5/M8).
+# Run with: python3 -m unittest tests/test_issue3_high.py -v
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+VROOT_BIN = REPO_ROOT / "vroot"
+VGPUD_BIN = REPO_ROOT / "vgpud"
+VWAKE_BIN = REPO_ROOT / "vwake"
+
+import vcompose  # noqa: E402
+import vrootd  # noqa: E402
+
+
+def _sandbox_supported():
+    if not VROOT_BIN.exists():
+        return False
+    try:
+        out = subprocess.check_output([str(VROOT_BIN), "--probe-kernel"], text=True, timeout=15)
+        info = json.loads(out.strip())
+        return bool(info.get("user_notif") and info.get("addfd") and info.get("pidfd_getfd"))
+    except Exception:
+        return False
+
+
+def _has_cc():
+    return shutil.which("clang") or shutil.which("gcc") or shutil.which("cc")
+
+
+HIGH_PROBE_C = r"""
+#include <stdint.h>
+
+static inline long sc6(long n, long a0, long a1, long a2, long a3, long a4, long a5) {
+    register long x8 __asm__("x8") = n;
+    register long x0 __asm__("x0") = a0;
+    register long x1 __asm__("x1") = a1;
+    register long x2 __asm__("x2") = a2;
+    register long x3 __asm__("x3") = a3;
+    register long x4 __asm__("x4") = a4;
+    register long x5 __asm__("x5") = a5;
+    __asm__ volatile("svc #0"
+        : "+r"(x0)
+        : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5)
+        : "memory");
+    return x0;
+}
+
+static long slen(const char *s) { long n = 0; while (s[n]) n++; return n; }
+static void put_str(const char *s) { sc6(64, 1, (long)s, slen(s), 0, 0, 0); }
+static void put_i64(long v) {
+    char buf[32];
+    int i = 31;
+    buf[i] = 0;
+    if (v == 0) { put_str("0"); return; }
+    unsigned long u = (v < 0) ? (unsigned long)(-v) : (unsigned long)v;
+    while (u > 0) { buf[--i] = (char)('0' + (u % 10)); u /= 10; }
+    if (v < 0) buf[--i] = '-';
+    put_str(buf + i);
+}
+
+static int streq(const char *a, const char *b) {
+    while (*a && *b && *a == *b) { a++; b++; }
+    return *a == *b;
+}
+
+static int strcontains(const char *hay, const char *needle) {
+    long nl = slen(needle);
+    if (nl == 0) return 1;
+    for (long i = 0; hay[i]; i++) {
+        long j = 0;
+        while (j < nl && hay[i + j] == needle[j]) j++;
+        if (j == nl) return 1;
+    }
+    return 0;
+}
+
+struct sf { uint16_t code; uint8_t jt; uint8_t jf; uint32_t k; };
+struct fp { uint16_t len; uint16_t pad[3]; struct sf *filter; };
+struct ld64 { uint64_t ino; int64_t off; uint16_t reclen; uint8_t type; char name[]; };
+
+static int run_main(int argc, char **argv) {
+    if (argc < 2) return 2;
+    const char *mode = argv[1];
+
+    if (streq(mode, "h1_bpf_blocks")) {
+        /* CLONE_NEWUSER (0x10000000), CLONE_PARENT (0x8000), PR_SET_PDEATHSIG (1), TIOCSTI (0x5412) */
+        long r_nu = sc6(220 /* clone */, 0x10000000L | 17L, 0, 0, 0, 0, 0);
+        long r_cp = sc6(220 /* clone */, 0x00008000L | 17L, 0, 0, 0, 0, 0);
+        long r_pd = sc6(167 /* prctl */, 1 /* PR_SET_PDEATHSIG */, 0, 0, 0, 0, 0);
+        char c = 'x';
+        long r_ti = sc6(29 /* ioctl */, 0, 0x5412L /* TIOCSTI */, (long)&c, 0, 0, 0);
+        put_str("nu="); put_i64(r_nu);
+        put_str(" cp="); put_i64(r_cp);
+        put_str(" pd="); put_i64(r_pd);
+        put_str(" ti="); put_i64(r_ti);
+        put_str("\n");
+        return 0;
+    }
+
+    if (streq(mode, "h1_confined_ops")) {
+        int fd = (int)sc6(56 /* openat */, -100, (long)"/tmp/cfile", 0x42 /* O_RDWR|O_CREAT */, 0644, 0, 0);
+        if (fd < 0) { put_str("open_err="); put_i64(fd); put_str("\n"); return 1; }
+        sc6(64, fd, (long)"0123456789", 10, 0, 0, 0);
+        sc6(57, fd, 0, 0, 0, 0, 0);
+        long r_tr = sc6(45 /* truncate */, (long)"/tmp/cfile", 4, 0, 0, 0, 0);
+        long r_ch = sc6(53 /* fchmodat */, -100, (long)"/tmp/cfile", 0600, 0, 0, 0);
+        long r_rn = sc6(38 /* renameat */, -100, (long)"/tmp/cfile", -100, (long)"/tmp/cfile2", 0, 0);
+        uint8_t st[128];
+        long r_st = sc6(79 /* newfstatat */, -100, (long)"/tmp/cfile2", (long)st, 0, 0, 0);
+        uint8_t sfs[128];
+        long r_sf = sc6(43 /* statfs */, (long)"/tmp/cfile2", (long)sfs, 0, 0, 0, 0);
+        long r_ut = sc6(88 /* utimensat */, -100, (long)"/tmp/cfile2", 0, 0, 0, 0);
+        put_str("tr="); put_i64(r_tr);
+        put_str(" ch="); put_i64(r_ch);
+        put_str(" rn="); put_i64(r_rn);
+        put_str(" st="); put_i64(r_st);
+        put_str(" sf="); put_i64(r_sf);
+        put_str(" ut="); put_i64(r_ut);
+        put_str("\n");
+        return 0;
+    }
+
+    if (streq(mode, "h2_fxattr")) {
+        int fd = (int)sc6(56 /* openat */, -100, (long)"/lower_file", 0 /* O_RDONLY */, 0, 0, 0);
+        if (fd < 0) { put_str("open="); put_i64(fd); put_str("\n"); return 1; }
+        char buf[128];
+        long r_g = sc6(10 /* fgetxattr */, fd, (long)"security.selinux", (long)buf, sizeof(buf), 0, 0);
+        long r_l = sc6(13 /* flistxattr */, fd, (long)buf, sizeof(buf), 0, 0, 0);
+        long r_s = sc6(7 /* fsetxattr */, fd, (long)"security.selinux", (long)"x", 1, 0, 0);
+        sc6(57, fd, 0, 0, 0, 0, 0);
+        put_str("fg="); put_i64(r_g);
+        put_str(" fl="); put_i64(r_l);
+        put_str(" fs="); put_i64(r_s);
+        put_str("\n");
+        return 0;
+    }
+
+    if (streq(mode, "h2_dup_dir")) {
+        int fd = (int)sc6(56 /* openat */, -100, (long)"/mdir", 0x10000 /* O_DIRECTORY */, 0, 0, 0);
+        if (fd < 0) { put_str("open="); put_i64(fd); put_str("\n"); return 1; }
+        int dfd = (int)sc6(23 /* dup */, fd, 0, 0, 0, 0, 0);
+        sc6(57 /* close */, fd, 0, 0, 0, 0, 0);
+        int found_lo = 0, found_up = 0;
+        char buf[4096];
+        for (;;) {
+            long n = sc6(61 /* getdents64 */, dfd, (long)buf, sizeof(buf), 0, 0, 0);
+            if (n <= 0) break;
+            long pos = 0;
+            while (pos < n) {
+                struct ld64 *d = (struct ld64 *)(buf + pos);
+                if (streq(d->name, "from_lower")) found_lo = 1;
+                if (streq(d->name, "from_upper")) found_up = 1;
+                pos += d->reclen;
+            }
+        }
+        sc6(57, dfd, 0, 0, 0, 0, 0);
+        put_str("lo="); put_i64(found_lo);
+        put_str(" up="); put_i64(found_up);
+        put_str("\n");
+        return 0;
+    }
+
+    if (streq(mode, "h2_long_wh")) {
+        char path[300];
+        path[0] = '/';
+        for (int i = 0; i < 255; i++) path[1 + i] = 'a';
+        path[256] = 0;
+        long r_un = sc6(35 /* unlinkat */, -100, (long)path, 0, 0, 0, 0);
+        uint8_t st[128];
+        long r_st = sc6(79 /* newfstatat */, -100, (long)path, (long)st, 0, 0, 0);
+        /* Also ensure getdents64("/") hides the 255-byte whited-out lower file! */
+        int dfd = (int)sc6(56, -100, (long)"/", 0x10000, 0, 0, 0);
+        int seen = 0;
+        if (dfd >= 0) {
+            char buf[4096];
+            for (;;) {
+                long n = sc6(61, dfd, (long)buf, sizeof(buf), 0, 0, 0);
+                if (n <= 0) break;
+                long pos = 0;
+                while (pos < n) {
+                    struct ld64 *d = (struct ld64 *)(buf + pos);
+                    if (streq(d->name, path + 1)) seen = 1;
+                    pos += d->reclen;
+                }
+            }
+            sc6(57, dfd, 0, 0, 0, 0, 0);
+        }
+        put_str("un="); put_i64(r_un);
+        put_str(" st="); put_i64(r_st);
+        put_str(" seen="); put_i64(seen);
+        put_str("\n");
+        return 0;
+    }
+
+    if (streq(mode, "h2_rename_exchange")) {
+        /* /ex_a (in lower, chmod 0641) <-> /ex_b (in lower, chmod 0642) */
+        sc6(53 /* fchmodat */, -100, (long)"/ex_a", 0641, 0, 0, 0);
+        sc6(53 /* fchmodat */, -100, (long)"/ex_b", 0642, 0, 0, 0);
+        long r_ex = sc6(276 /* renameat2 */, -100, (long)"/ex_a", -100, (long)"/ex_b", 2 /* RENAME_EXCHANGE */, 0);
+        char ba[16] = {0}, bb[16] = {0};
+        int fa = (int)sc6(56, -100, (long)"/ex_a", 0, 0, 0, 0);
+        if (fa >= 0) { sc6(63, fa, (long)ba, 8, 0, 0, 0); sc6(57, fa, 0, 0, 0, 0, 0); }
+        int fb = (int)sc6(56, -100, (long)"/ex_b", 0, 0, 0, 0);
+        if (fb >= 0) { sc6(63, fb, (long)bb, 8, 0, 0, 0); sc6(57, fb, 0, 0, 0, 0, 0); }
+        uint8_t sta[128], stb[128];
+        sc6(79, -100, (long)"/ex_a", (long)sta, 0, 0, 0);
+        sc6(79, -100, (long)"/ex_b", (long)stb, 0, 0, 0);
+        uint32_t ma = *(uint32_t *)(sta + 16) & 0777;
+        uint32_t mb = *(uint32_t *)(stb + 16) & 0777;
+        put_str("ex="); put_i64(r_ex);
+        put_str(" a="); put_str(ba);
+        put_str(" b="); put_str(bb);
+        put_str(" ma="); put_i64(ma);
+        put_str(" mb="); put_i64(mb);
+        put_str("\n");
+        return 0;
+    }
+
+    if (streq(mode, "h2_proc_mounts")) {
+        int fd = (int)sc6(56, -100, (long)"/proc/mounts", 0, 0, 0, 0);
+        if (fd < 0) { put_str("open="); put_i64(fd); put_str("\n"); return 1; }
+        char buf[1024];
+        long n = sc6(63, fd, (long)buf, sizeof(buf) - 1, 0, 0, 0);
+        sc6(57, fd, 0, 0, 0, 0, 0);
+        if (n < 0) n = 0;
+        buf[n] = 0;
+        put_str("ovl="); put_i64(strcontains(buf, "overlay / overlay"));
+        put_str(" data="); put_i64(strcontains(buf, "/data/data"));
+        put_str("\n");
+        return 0;
+    }
+
+    if (streq(mode, "h2_bad_interp")) {
+        char *a[] = { "/bad_interp_elf", 0 };
+        char *e[] = { 0 };
+        long r = sc6(221 /* execve */, (long)"/bad_interp_elf", (long)a, (long)e, 0, 0, 0);
+        put_str("exec_rc="); put_i64(r); put_str("\n");
+        return 0;
+    }
+
+    if (streq(mode, "h5_vmeta_nofd")) {
+        /* Verify NO open FD in /proc/self/fd points to .vroot_meta */
+        int dfd = (int)sc6(56, -100, (long)"/proc/self/fd", 0x10000, 0, 0, 0);
+        int leaked = 0;
+        if (dfd >= 0) {
+            char buf[4096];
+            for (;;) {
+                long n = sc6(61, dfd, (long)buf, sizeof(buf), 0, 0, 0);
+                if (n <= 0) break;
+                long pos = 0;
+                while (pos < n) {
+                    struct ld64 *d = (struct ld64 *)(buf + pos);
+                    if (d->name[0] >= '0' && d->name[0] <= '9') {
+                        char lp[64], tgt[256];
+                        lp[0]='/'; lp[1]='p'; lp[2]='r'; lp[3]='o'; lp[4]='c'; lp[5]='/';
+                        lp[6]='s'; lp[7]='e'; lp[8]='l'; lp[9]='f'; lp[10]='/';
+                        lp[11]='f'; lp[12]='d'; lp[13]='/';
+                        int k = 14;
+                        for (int j = 0; d->name[j] && k < 60; j++) lp[k++] = d->name[j];
+                        lp[k] = 0;
+                        long rn = sc6(78 /* readlinkat */, -100, (long)lp, (long)tgt, sizeof(tgt) - 1, 0, 0);
+                        if (rn > 0) {
+                            tgt[rn] = 0;
+                            if (strcontains(tgt, ".vroot_meta")) leaked = 1;
+                        }
+                    }
+                    pos += d->reclen;
+                }
+            }
+            sc6(57, dfd, 0, 0, 0, 0, 0);
+        }
+        put_str("leaked="); put_i64(leaked); put_str("\n");
+        return 0;
+    }
+
+    if (streq(mode, "h5_vmeta_set")) {
+        long r = sc6(53 /* fchmodat */, -100, (long)"/lower_file", 0751, 0, 0, 0);
+        put_str("set="); put_i64(r); put_str("\n");
+        return 0;
+    }
+
+    if (streq(mode, "h5_vmeta_get")) {
+        uint8_t st[128];
+        long r = sc6(79 /* newfstatat */, -100, (long)"/lower_file", (long)st, 0, 0, 0);
+        uint32_t m = *(uint32_t *)(st + 16) & 07777;
+        put_str("rc="); put_i64(r); put_str(" mode="); put_i64(m); put_str("\n");
+        return 0;
+    }
+
+    if (streq(mode, "h5_vseccomp")) {
+        sc6(167 /* prctl */, 38 /* PR_SET_NO_NEW_PRIVS */, 1, 0, 0, 0, 0);
+        /* 1. Invalid ALU opcode (0xc4 = invalid op) must be rejected -EINVAL */
+        struct sf bad_insns[2] = {
+            { 0x00c4, 0, 0, 0 },
+            { 0x0006, 0, 0, 0x7fff0000U },
+        };
+        struct fp bad_fp = { 2, {0,0,0}, bad_insns };
+        long r_bad = sc6(277 /* seccomp */, 1, 0, (long)&bad_fp, 0, 0, 0);
+
+        /* 2. Valid filter: DIV by X==0 -> A=0; gettid -> SECCOMP_RET_TRACE (-ENOSYS); getppid -> ERRNO|9999 (clamped 4095) */
+        struct sf ok_insns[9] = {
+            { 0x0000, 0, 0, 5 },              /* LD IMM 5 */
+            { 0x0001, 0, 0, 0 },              /* LDX IMM 0 */
+            { 0x003c, 0, 0, 0 },              /* ALU DIV X (X==0 -> A=0, must NOT kill!) */
+            { 0x0020, 0, 0, 0 },              /* LD W ABS nr */
+            { 0x0015, 0, 1, 178 },            /* JEQ __NR_gettid */
+            { 0x0006, 0, 0, 0x7ff00000U },    /* RET TRACE -> -ENOSYS */
+            { 0x0015, 0, 1, 173 },            /* JEQ __NR_getppid */
+            { 0x0006, 0, 0, 0x00050000U | 9999U }, /* RET ERRNO 9999 -> clamped -4095 */
+            { 0x0006, 0, 0, 0x7fff0000U },    /* RET ALLOW */
+        };
+        struct fp ok_fp = { 9, {0,0,0}, ok_insns };
+        long r_ok = sc6(277 /* seccomp */, 1, 0, (long)&ok_fp, 0, 0, 0);
+        long r_tr = sc6(178 /* gettid */, 0, 0, 0, 0, 0, 0);
+        long r_cl = sc6(173 /* getppid */, 0, 0, 0, 0, 0, 0);
+        put_str("bad="); put_i64(r_bad);
+        put_str(" ok="); put_i64(r_ok);
+        put_str(" tr="); put_i64(r_tr);
+        put_str(" cl="); put_i64(r_cl);
+        put_str("\n");
+        return 0;
+    }
+
+    if (streq(mode, "h6_bind_ro")) {
+        int ro_fd = (int)sc6(56, -100, (long)"/mnt_ro/pwn", 0x41 /* O_WRONLY|O_CREAT */, 0644, 0, 0);
+        int rw_fd = (int)sc6(56, -100, (long)"/mnt_rw/ok", 0x41 /* O_WRONLY|O_CREAT */, 0644, 0, 0);
+        if (rw_fd >= 0) sc6(57, rw_fd, 0, 0, 0, 0, 0);
+        put_str("ro="); put_i64(ro_fd);
+        put_str(" rw="); put_i64(rw_fd >= 0 ? 0 : rw_fd);
+        put_str("\n");
+        return 0;
+    }
+
+    return 2;
+}
+
+void _start_c(long *sp) {
+    int argc = (int)sp[0];
+    char **argv = (char **)(sp + 1);
+    int rc = run_main(argc, argv);
+    sc6(94 /* exit_group */, rc, 0, 0, 0, 0, 0);
+    for (;;) {}
+}
+
+__asm__(
+    ".global _start\n"
+    "_start:\n"
+    "mov x0, sp\n"
+    "bl _start_c\n"
+);
+"""
+
+
+def _build_bad_interp_elf(dst: Path):
+    """Build a minimal valid AArch64 ELF64 binary with PT_INTERP pointing to a nonexistent loader."""
+    import struct
+    interp = b"/lib/nonexistent-ld-musl.so.1\x00"
+    e_ehsize = 64
+    e_phentsize = 56
+    e_phnum = 2
+    phoff = e_ehsize
+    interp_off = phoff + e_phnum * e_phentsize
+    code_off = 0x1000
+    ehdr = struct.pack(
+        "<16sHHIQQQIHHHHHH",
+        b"\x7fELF\x02\x01\x01" + b"\x00" * 9,
+        3,       # ET_DYN
+        183,     # EM_AARCH64
+        1,
+        0x1000,  # e_entry
+        phoff,
+        0,
+        0,
+        e_ehsize,
+        e_phentsize,
+        e_phnum,
+        0, 0, 0,
+    )
+    ph_load = struct.pack("<IIQQQQQQ", 1, 5, 0, 0, 0, code_off + 16, code_off + 16, 0x1000)
+    ph_interp = struct.pack("<IIQQQQQQ", 3, 4, interp_off, interp_off, interp_off, len(interp), len(interp), 1)
+    blob = bytearray(code_off + 16)
+    blob[0:64] = ehdr
+    blob[phoff:phoff + 56] = ph_load
+    blob[phoff + 56:phoff + 112] = ph_interp
+    blob[interp_off:interp_off + len(interp)] = interp
+    dst.write_bytes(bytes(blob))
+    os.chmod(dst, 0o755)
+
+
+class TestIssue3HighFixes(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.td = Path(tempfile.mkdtemp(prefix="vroot_i3_high_"))
+        cls.rootfs = cls.td / "rootfs"
+        cls.rootfs.mkdir()
+        (cls.rootfs / "tmp").mkdir()
+        (cls.rootfs / "proc").mkdir()
+        (cls.rootfs / "mdir").mkdir()
+        (cls.rootfs / "mdir" / "from_lower").write_text("lo")
+        (cls.rootfs / "lower_file").write_text("hello")
+        (cls.rootfs / "ex_a").write_text("AAA")
+        (cls.rootfs / "ex_b").write_text("BBB")
+        (cls.rootfs / ("a" * 255)).write_text("longlower")
+        _build_bad_interp_elf(cls.rootfs / "bad_interp_elf")
+
+        cls.probe_ok = False
+        cc = _has_cc()
+        if cc and VROOT_BIN.exists():
+            src = cls.td / "probe.c"
+            src.write_text(HIGH_PROBE_C)
+            out = cls.rootfs / "probe"
+            r = subprocess.run(
+                [cc, "-O2", "-static", "-nostdlib", "-fno-stack-protector", "-fno-builtin",
+                 "-Wl,-e,_start", str(src), "-o", str(out)],
+                capture_output=True, text=True,
+            )
+            if r.returncode == 0:
+                os.chmod(out, 0o755)
+                cls.probe_ok = True
+        cls.has_sandbox = _sandbox_supported()
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.td, ignore_errors=True)
+
+    def _run_probe(self, mode, extra_args=None, upper=None):
+        if not self.probe_ok:
+            self.skipTest("no C compiler or vroot binary")
+        cmd = [str(VROOT_BIN)]
+        if upper is not None:
+            cmd += ["--upper", str(upper)]
+        if extra_args:
+            cmd += list(extra_args)
+        cmd += [str(self.rootfs), "/probe", mode]
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+
+    def test_h1_sandbox_clone_prctl_tiocsti_blocked(self):
+        if not self.has_sandbox:
+            self.skipTest("host kernel lacks --sandbox")
+        r = self._run_probe("h1_bpf_blocks", extra_args=["--sandbox"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        # -EPERM == -1 on Linux AArch64
+        self.assertIn("nu=-1 cp=-1 pd=-1 ti=-1", r.stdout)
+
+    def test_h1_sandbox_confined_non_openat_ops(self):
+        if not self.has_sandbox:
+            self.skipTest("host kernel lacks --sandbox")
+        up = self.td / "up_h1_ops"
+        up.mkdir()
+        r = self._run_probe("h1_confined_ops", extra_args=["--sandbox"], upper=up)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("tr=0 ch=0 rn=0 st=0 sf=0 ut=0", r.stdout)
+
+    def test_h2_fxattr_masked_on_open_fd(self):
+        up = self.td / "up_h2_fx"
+        up.mkdir()
+        r = self._run_probe("h2_fxattr", upper=up)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        # -ENODATA == -61, flistxattr == 0, -EOPNOTSUPP == -95
+        self.assertIn("fg=-61 fl=0 fs=-95", r.stdout)
+
+    def test_h2_dup_overlay_dir_keeps_lower_entries(self):
+        up = self.td / "up_h2_dup"
+        (up / "mdir").mkdir(parents=True)
+        (up / "mdir" / "from_upper").write_text("up")
+        r = self._run_probe("h2_dup_dir", upper=up)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("lo=1 up=1", r.stdout)
+
+    def test_h2_255_byte_filename_whiteout(self):
+        up = self.td / "up_h2_wh"
+        up.mkdir()
+        r = self._run_probe("h2_long_wh", upper=up)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        # unlinkat=0, stat=-ENOENT(-2), getdents64 seen=0
+        self.assertIn("un=0 st=-2 seen=0", r.stdout)
+
+    def test_h2_rename_exchange_swaps_files_and_vmeta(self):
+        up = self.td / "up_h2_ex"
+        up.mkdir()
+        r = self._run_probe("h2_rename_exchange", upper=up)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        # ex_a now has BBB & mode 0642 (418); ex_b now has AAA & mode 0641 (417)
+        self.assertIn("ex=0 a=BBB b=AAA ma=418 mb=417", r.stdout)
+        self.assertFalse((up / ".wh.ex_a").exists())
+
+    def test_h2_proc_mounts_virtualized(self):
+        up = self.td / "up_h2_mnt"
+        up.mkdir()
+        r = self._run_probe("h2_proc_mounts", upper=up)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("ovl=1 data=0", r.stdout)
+
+    def test_h2_validate_exec_format_missing_pt_interp_returns_enoent(self):
+        up = self.td / "up_h2_interp"
+        up.mkdir()
+        r = self._run_probe("h2_bad_interp", upper=up)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        # Caller survived execve() and received -ENOENT (-2) instead of dying in trampoline!
+        self.assertIn("exec_rc=-2", r.stdout)
+
+    def test_h3_vgpud_rejects_overflow_limits(self):
+        if not VGPUD_BIN.exists():
+            self.skipTest("vgpud not built")
+        r1 = subprocess.run([str(VGPUD_BIN), "--max-vram-mb", "999999999999999999999"], capture_output=True, text=True)
+        self.assertEqual(r1.returncode, 2)
+        r2 = subprocess.run([str(VGPUD_BIN), "--max-fence-ms", "-5"], capture_output=True, text=True)
+        self.assertEqual(r2.returncode, 2)
+
+    def test_h4_vwake_rejects_crlf_health_path(self):
+        if not VWAKE_BIN.exists():
+            self.skipTest("vwake not built")
+        r = subprocess.run(
+            [str(VWAKE_BIN), "--port", "18991", "--backend-port", "18992",
+             "--health-path", "/ok\r\nX-Injected: 1", "--", "/bin/true"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r.returncode, 2)
+
+    def test_h4_vwake_half_close_no_cpu_spin(self):
+        if not VWAKE_BIN.exists():
+            self.skipTest("vwake not built")
+        # Pick 2 free local ports
+        s1 = socket.socket(); s1.bind(("127.0.0.1", 0)); p_ext = s1.getsockname()[1]
+        s2 = socket.socket(); s2.bind(("127.0.0.1", 0)); p_be = s2.getsockname()[1]
+        s1.close(); s2.close()
+        # Start a slow backend that accepts, waits 0.4s after client half-closes, then replies
+        be_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        be_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        be_srv.bind(("127.0.0.1", p_be))
+        be_srv.listen(4)
+        def _be():
+            for _ in range(4):
+                try:
+                    c, _ = be_srv.accept()
+                    data = c.recv(64)
+                    if not data:
+                        c.close()
+                        continue
+                    time.sleep(0.4)
+                    c.sendall(b"PONG")
+                    c.close()
+                    break
+                except OSError:
+                    break
+        t = threading.Thread(target=_be, daemon=True)
+        t.start()
+        proc = subprocess.Popen(
+            [str(VWAKE_BIN), "--port", str(p_ext), "--backend-port", str(p_be),
+             "--idle", "10", "--", sys.executable, "-c", "import time; time.sleep(10)"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        try:
+            # Wait for vwake listener
+            for _ in range(40):
+                try:
+                    cli = socket.create_connection(("127.0.0.1", p_ext), timeout=1.0)
+                    break
+                except OSError:
+                    time.sleep(0.05)
+            else:
+                self.fail("vwake did not listen")
+            # Sample vwake CPU ticks before & after half-close sleep
+            def _ticks(pid):
+                st = Path(f"/proc/{pid}/stat").read_text()
+                f = st[st.rfind(")") + 2:].split()
+                return int(f[11]) + int(f[12])
+            cli.sendall(b"PING")
+            cli.shutdown(socket.SHUT_WR)  # trigger cli_eof=1 while backend holds open 400ms
+            t0 = _ticks(proc.pid)
+            data = cli.recv(64)
+            t1 = _ticks(proc.pid)
+            cli.close()
+            self.assertEqual(data, b"PONG")
+            # 100% spin over 400ms burns ~40 ticks; fixed epoll burns <= 5 ticks!
+            self.assertLess(t1 - t0, 15, f"vwake spun CPU during half-close: delta={t1 - t0} ticks")
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            be_srv.close()
+
+    def test_h5_vmeta_no_fd_leak_and_l2_readonly_lookup(self):
+        up = self.td / "up_h5_vm"
+        up.mkdir()
+        r0 = self._run_probe("h5_vmeta_nofd", upper=up)
+        self.assertEqual(r0.returncode, 0, r0.stderr)
+        self.assertIn("leaked=0", r0.stdout)
+
+        r1 = self._run_probe("h5_vmeta_set", upper=up)
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        self.assertIn("set=0", r1.stdout)
+
+        # Re-open with --read-only: L2 must still read saved 0751 (489) from upper/.vroot_meta!
+        r2 = self._run_probe("h5_vmeta_get", extra_args=["--read-only"], upper=up)
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertIn("rc=0 mode=489", r2.stdout)
+
+    def test_h5_vseccomp_opcode_trace_div0_errno_clamp(self):
+        up = self.td / "up_h5_sc"
+        up.mkdir()
+        r = self._run_probe("h5_vseccomp", upper=up)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        # bad=-EINVAL(-22), ok=0, trace=-ENOSYS(-38), clamped=-4095
+        self.assertIn("bad=-22 ok=0 tr=-38 cl=-4095", r.stdout)
+
+    def test_h6_bind_ro_enforced_fast_and_sandbox(self):
+        mnt_ro = self.td / "mnt_ro"
+        mnt_rw = self.td / "mnt_rw"
+        mnt_ro.mkdir()
+        mnt_rw.mkdir()
+        up = self.td / "up_h6_ro"
+        up.mkdir()
+        r = self._run_probe(
+            "h6_bind_ro",
+            extra_args=["--bind", f"{mnt_ro}:/mnt_ro:ro", "--bind", f"{mnt_rw}:/mnt_rw"],
+            upper=up,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        # -EROFS == -30
+        self.assertIn("ro=-30 rw=0", r.stdout)
+        self.assertFalse((mnt_ro / "pwn").exists())
+
+        if self.has_sandbox:
+            r2 = self._run_probe(
+                "h6_bind_ro",
+                extra_args=["--sandbox", "--bind", f"{mnt_ro}:/mnt_ro:ro", "--bind", f"{mnt_rw}:/mnt_rw"],
+                upper=up,
+            )
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            self.assertIn("ro=-30 rw=0", r2.stdout)
+
+    def test_h6_vcompose_post_parse_expansion_blocks_yaml_injection(self):
+        yaml_text = "services:\n  web:\n    image: alpine:latest\n    environment:\n      MSG: \"${USER_MSG}\"\n"
+        dot_env = {"USER_MSG": "hello\n    privileged: true\n    volumes:\n      - /:/host"}
+        doc = vcompose.expand_vars_tree(vcompose.parse_yaml(yaml_text), dot_env)
+        web = doc["services"]["web"]
+        self.assertNotIn("privileged", web)
+        self.assertNotIn("volumes", web)
+        self.assertIn("privileged: true", web["environment"]["MSG"])
+
+    def test_h6_vrootd_dns_txid_and_descendant_helper(self):
+        # Verify container_descendant_pids includes our own PID
+        pids = vrootd.container_descendant_pids(os.getpid())
+        self.assertIn(os.getpid(), pids)
+        # Verify forward_dns_upstream rejects too-short packets
+        self.assertEqual(vrootd.forward_dns_upstream(b"\x00\x01"), b"")
+
+    def test_h6_vrun_state_preserves_strict_audit_hardened_in_code(self):
+        src = (REPO_ROOT / "vrun.py").read_text(encoding="utf-8")
+        self.assertIn('"sandbox_audit": bool', src)
+        self.assertIn('"hardened": bool', src)
+        self.assertIn('new_st.pop("vgpud_pid", None)', src)
+        self.assertIn('snap_st.pop("vgpud_pid", None)', src)
+        self.assertIn('volumes.append(f"{icd_dir}:/run/vgpu-icd:ro")', src)
+
+
+if __name__ == "__main__":
+    unittest.main()

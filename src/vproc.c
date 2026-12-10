@@ -121,7 +121,7 @@ int vproc_pid_in_container(long pid) {
     if (pid <= 1) return 0;
 
     long cur = pid;
-    for (int hop = 0; hop < 10; hop++) {
+    for (int hop = 0; hop < 64; hop++) {
         long ppid = 0, pgrp = 0, sess = 0;
         if (!vproc_read_stat_lineage(cur, &ppid, &pgrp, &sess)) return 0;
         if (ppid == init_pid || pgrp == init_pid || sess == init_pid ||
@@ -560,6 +560,23 @@ int vproc_try_open_virtual(const char *guest_path, const char *host_path, long o
 
     if (k_strcmp(guest_path, "/proc/stat") == 0) {
         return vproc_synth_proc_stat(open_flags);
+    }
+
+    // H2.6: Virtualize /proc/mounts (and /proc/self/mounts) so host Android mounts never leak!
+    if (k_strcmp(guest_path, "/proc/mounts") == 0 ||
+        k_strcmp(guest_path, "/proc/self/mounts") == 0 ||
+        k_strcmp(guest_path, "/proc/thread-self/mounts") == 0) {
+        char mb[512];
+        size_t pos = 0;
+        mb[0] = '\0';
+        int ro = (g_vstate && g_vstate->read_only) ? 1 : 0;
+        buf_append_str(mb, sizeof(mb), &pos,
+                       ro ? "overlay / overlay ro,relatime 0 0\n"
+                          : "overlay / overlay rw,relatime 0 0\n");
+        buf_append_str(mb, sizeof(mb), &pos, "proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0\n");
+        buf_append_str(mb, sizeof(mb), &pos, "tmpfs /dev tmpfs rw,nosuid,mode=755 0 0\n");
+        buf_append_str(mb, sizeof(mb), &pos, "tmpfs /tmp tmpfs rw,nosuid,nodev 0 0\n");
+        return vproc_make_memfd(mb, pos, open_flags);
     }
 
     // Virtualize /proc/self/cmdline & /proc/thread-self/cmdline even when --pid1 is off!

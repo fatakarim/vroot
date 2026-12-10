@@ -23,6 +23,7 @@ size_t g_rootfs_len = 17;
 char g_upper[MAX_PATH] = "/var/vroot/upper";
 size_t g_upper_len = 16;
 char g_sock_dir[128] = "/tmp";
+int g_sock_dir_ephemeral = 0;
 size_t g_page_size = 4096;
 struct vkernel_state *g_vstate = NULL;
 long real_svc6(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {

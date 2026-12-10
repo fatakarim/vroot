@@ -38,7 +38,21 @@ static uint16_t map_host_to_guest_port(uint16_t hport) {
 
 
 static inline int vk_is_ro_guest(const char *gpath) {
-    return (g_vstate && g_vstate->read_only && gpath && gpath[0] && is_overlay_path(gpath));
+    if (!g_vstate || !gpath || !gpath[0]) return 0;
+    // Per-mount :ro bind enforcement (longest prefix match)
+    int best_len = 0;
+    int best_ro = 0;
+    for (int i = 0; i < g_vstate->bind_count; i++) {
+        size_t bl = g_vstate->binds[i].guest_len;
+        if (bl > (size_t)best_len &&
+            k_strncmp(gpath, g_vstate->binds[i].guest_prefix, bl) == 0 &&
+            (gpath[bl] == '\0' || gpath[bl] == '/')) {
+            best_len = (int)bl;
+            best_ro = g_vstate->binds[i].read_only;
+        }
+    }
+    if (best_len > 0) return best_ro;
+    return (g_vstate->read_only && is_overlay_path(gpath));
 }
 
 static __attribute__((noinline)) int vk_pids_prune_locked(void) {
@@ -270,7 +284,22 @@ static __attribute__((noinline)) long vk_handle_getdents64(long a0, long a1, lon
                 struct v_dirent64 *d = (struct v_dirent64 *)(tmp + pos);
                 if (k_strncmp(d->d_name, ".wh.", 4) == 0) {
                     if (k_strncmp(d->d_name, ".wh..wh.", 8) != 0) {
-                        ovl_seen_add(slot, d->d_name + 4);
+                        if (d->d_name[4] == '~' && k_strlen(d->d_name + 5) == 16) {
+                            // H2.4: Hashed whiteout ".wh.~<16hex>" for 252..255-byte filenames
+                            uint64_t hh = 0;
+                            int valid_hex = 1;
+                            for (int hi = 0; hi < 16; hi++) {
+                                char c = d->d_name[5 + hi];
+                                uint64_t nib = 0;
+                                if (c >= '0' && c <= '9') nib = (uint64_t)(c - '0');
+                                else if (c >= 'a' && c <= 'f') nib = (uint64_t)(c - 'a' + 10);
+                                else { valid_hex = 0; break; }
+                                hh = (hh << 4) | nib;
+                            }
+                            if (valid_hex) ovl_seen_add_hash(slot, hh);
+                        } else {
+                            ovl_seen_add(slot, d->d_name + 4);
+                        }
                     }
                 } else if (k_strncmp(d->d_name, ".vroot_", 7) == 0) {
                     // Hide internal vroot sidecar files (.vroot_meta, .vroot_ovl_shm)
@@ -1131,22 +1160,36 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         break;
     case __NR_dup:
         ret = svc1(__NR_dup, a0);
-        if (ret >= 0 && __atomic_load_n(&g_devfull_active, __ATOMIC_ACQUIRE) > 0 && devfull_fd_is_set((int)a0)) {
-            devfull_fd_set((int)ret);
+        if (ret >= 0) {
+            if (__atomic_load_n(&g_devfull_active, __ATOMIC_ACQUIRE) > 0 && devfull_fd_is_set((int)a0)) {
+                devfull_fd_set((int)ret);
+            }
+            if (__atomic_load_n(&g_ovl_dir_active, __ATOMIC_ACQUIRE) > 0) {
+                ovl_dir_dup_slot((int)a0, (int)ret);
+            }
         }
         break;
     case __NR_dup3:
         ret = svc3(__NR_dup3, a0, a1, a2);
-        if (ret >= 0 && __atomic_load_n(&g_devfull_active, __ATOMIC_ACQUIRE) > 0) {
-            if (devfull_fd_is_set((int)a0)) devfull_fd_set((int)ret);
-            else devfull_fd_clear((int)ret);
+        if (ret >= 0) {
+            if (__atomic_load_n(&g_devfull_active, __ATOMIC_ACQUIRE) > 0) {
+                if (devfull_fd_is_set((int)a0)) devfull_fd_set((int)ret);
+                else devfull_fd_clear((int)ret);
+            }
+            if (__atomic_load_n(&g_ovl_dir_active, __ATOMIC_ACQUIRE) > 0) {
+                ovl_dir_dup_slot((int)a0, (int)ret);
+            }
         }
         break;
     case __NR_fcntl:
         ret = svc3(__NR_fcntl, a0, a1, a2);
-        if (ret >= 0 && (a1 == F_DUPFD || a1 == F_DUPFD_CLOEXEC) &&
-            __atomic_load_n(&g_devfull_active, __ATOMIC_ACQUIRE) > 0 && devfull_fd_is_set((int)a0)) {
-            devfull_fd_set((int)ret);
+        if (ret >= 0 && (a1 == F_DUPFD || a1 == F_DUPFD_CLOEXEC)) {
+            if (__atomic_load_n(&g_devfull_active, __ATOMIC_ACQUIRE) > 0 && devfull_fd_is_set((int)a0)) {
+                devfull_fd_set((int)ret);
+            }
+            if (__atomic_load_n(&g_ovl_dir_active, __ATOMIC_ACQUIRE) > 0) {
+                ovl_dir_dup_slot((int)a0, (int)ret);
+            }
         }
         break;
     case __NR_faccessat:
@@ -1437,6 +1480,38 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         }
         break;
     }
+    case __NR_fgetxattr: {
+        long fl = svc3(__NR_fcntl, a0, F_GETFD, 0);
+        if (fl < 0) { ret = fl; break; }
+        const char *xname = (const char *)a1;
+        if (!xname || k_strncmp(xname, "security.", 9) == 0 || (g_vstate && g_vstate->sandbox)) {
+            ret = -ENODATA;
+            break;
+        }
+        ret = svc4(__NR_fgetxattr, a0, a1, a2, a3);
+        break;
+    }
+    case __NR_flistxattr: {
+        long fl = svc3(__NR_fcntl, a0, F_GETFD, 0);
+        if (fl < 0) { ret = fl; break; }
+        // Mask host Android SELinux labels on open FDs (consistent with listxattr/llistxattr!)
+        ret = 0;
+        break;
+    }
+    case __NR_fsetxattr:
+    case __NR_fremovexattr: {
+        long fl = svc3(__NR_fcntl, a0, F_GETFD, 0);
+        if (fl < 0) { ret = fl; break; }
+        if (g_vstate && g_vstate->read_only) { ret = -EROFS; break; }
+        const char *xname = (const char *)a1;
+        if (!xname || k_strncmp(xname, "security.", 9) == 0 || (g_vstate && g_vstate->sandbox)) {
+            ret = -EOPNOTSUPP;
+            break;
+        }
+        if (nr == __NR_fsetxattr) ret = svc5(__NR_fsetxattr, a0, a1, a2, a3, a4);
+        else ret = svc2(__NR_fremovexattr, a0, a1);
+        break;
+    }
     case __NR_symlinkat: {
         char gpath[MAX_PATH];
         int rc = resolve_path((int)a1, (const char *)a2, p1, sizeof(p1), gpath, sizeof(gpath), 0);
@@ -1514,6 +1589,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         if (rc1 < 0) { ret = rc1; break; }
         if (rc2 < 0) { ret = rc2; break; }
         if (vk_is_ro_guest(g1) || vk_is_ro_guest(g2)) { ret = -EROFS; break; }
+        int is_exchange = (nr == __NR_renameat2 && (a4 & 2U /* RENAME_EXCHANGE */) != 0);
         if (g_upper_len > 0 && (is_overlay_path(g1) || is_overlay_path(g2))) {
             int src_ovl = is_overlay_path(g1);
             int dst_ovl = is_overlay_path(g2);
@@ -1542,25 +1618,45 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
                 char up2[MAX_PATH], lo2[MAX_PATH];
                 ovl_join(g_upper, g_upper_len, g2, up2, sizeof(up2));
                 ovl_join(g_rootfs, g_rootfs_len, g2, lo2, sizeof(lo2));
-                if (!ovl_parent_exists(g2)) { ret = -ENOENT; break; }
-                ovl_mkdir_parents(up2);
-                ovl_clear_whiteout(g2);
-                struct stat lst2;
-                if (ovl_lstat_exists(lo2, &lst2) && S_ISDIR(lst2.st_mode)) dst_lo_dir = 1;
+                if (is_exchange) {
+                    struct stat st2;
+                    if (!ovl_lstat_exists(up2, &st2)) {
+                        if (ovl_is_hidden_lower(g2) || !ovl_lstat_exists(lo2, &st2)) {
+                            ret = -ENOENT;
+                            break;
+                        }
+                        if (S_ISDIR(st2.st_mode)) ovl_copy_up_tree(g2, 0);
+                        else {
+                            int cu = ovl_copy_up(g2, 0);
+                            if (cu < 0) { ret = cu; break; }
+                        }
+                    }
+                } else {
+                    if (!ovl_parent_exists(g2)) { ret = -ENOENT; break; }
+                    ovl_mkdir_parents(up2);
+                    ovl_clear_whiteout(g2);
+                    struct stat lst2;
+                    if (ovl_lstat_exists(lo2, &lst2) && S_ISDIR(lst2.st_mode)) dst_lo_dir = 1;
+                }
                 k_strlcpy(p2, up2, sizeof(p2));
             }
             ret = svc5(nr, AT_FDCWD, (long)p1, AT_FDCWD, (long)p2, a4);
             if (ret == 0) {
-                if (src_ovl && src_lo_ex) ovl_create_whiteout(g1);
-                if (dst_ovl && dst_lo_dir && S_ISDIR(st1.st_mode)) ovl_mark_opaque(g2);
-                vmeta_rename(g1, g2);
+                if (is_exchange) {
+                    vmeta_swap(g1, g2);
+                } else {
+                    if (src_ovl && src_lo_ex) ovl_create_whiteout(g1);
+                    if (dst_ovl && dst_lo_dir && S_ISDIR(st1.st_mode)) ovl_mark_opaque(g2);
+                    vmeta_rename(g1, g2);
+                }
                 ovl_bump_gen();
             }
             break;
         }
         ret = svc5(nr, AT_FDCWD, (long)p1, AT_FDCWD, (long)p2, a4);
         if (ret == 0) {
-            vmeta_rename(g1, g2);
+            if (is_exchange) vmeta_swap(g1, g2);
+            else vmeta_rename(g1, g2);
             ovl_bump_gen();
         }
         break;
@@ -2385,8 +2481,8 @@ int install_vroot_seccomp(void) {
         __NR_fchownat, __NR_fchown,
         __NR_utimensat, __NR_truncate, __NR_statfs, __NR_chdir, __NR_getcwd,
         __NR_inotify_add_watch,
-        __NR_setxattr, __NR_lsetxattr, __NR_getxattr, __NR_lgetxattr,
-        __NR_listxattr, __NR_llistxattr, __NR_removexattr, __NR_lremovexattr,
+        __NR_setxattr, __NR_lsetxattr, __NR_fsetxattr, __NR_getxattr, __NR_lgetxattr, __NR_fgetxattr,
+        __NR_listxattr, __NR_llistxattr, __NR_flistxattr, __NR_removexattr, __NR_lremovexattr, __NR_fremovexattr,
         __NR_bind, __NR_connect, __NR_getsockname, __NR_getpeername,
         __NR_sendto, __NR_recvfrom, __NR_sendmsg, __NR_recvmsg, __NR_sendmmsg, __NR_recvmmsg,
         __NR_shmget, __NR_shmat, __NR_shmdt, __NR_shmctl,
@@ -2454,6 +2550,16 @@ int install_vroot_seccomp(void) {
     }
     if (g_upper_len > 0) {
         f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_lseek, 0, 1);
+        f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP);
+        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_dup, 0, 1);
+        f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP);
+        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_dup3, 0, 1);
+        f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP);
+        // Only trap fcntl for F_DUPFD / F_DUPFD_CLOEXEC so F_GETFL/F_SETFL/F_SETLK stay native!
+        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_fcntl, 0, 4);
+        f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[1]));
+        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, F_DUPFD, 1, 0);
+        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, F_DUPFD_CLOEXEC, 0, 1);
         f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP);
     }
 

@@ -40,6 +40,7 @@ struct wake_conn {
     int be_connecting;
     int cli_eof;
     int be_eof;
+    uint64_t last_io_ms;
     uint8_t c2b[BUF_SZ];
     size_t c2b_off;
     size_t c2b_len;
@@ -237,7 +238,7 @@ static int ensure_child_awake(pid_t *child_pid, char *const *cmd_argv, const cha
             }
             int out_fd = -1;
             if (log_path && log_path[0]) {
-                out_fd = open(log_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                out_fd = open(log_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
             }
             if (out_fd < 0) out_fd = open("/dev/null", O_WRONLY);
             if (out_fd >= 0) {
@@ -299,19 +300,26 @@ static void conn_update_epoll(int epfd, int idx) {
     struct wake_conn *c = &g_conns[idx];
     if (c->cli_fd >= 0) {
         struct epoll_event ev;
-        ev.events = EPOLLRDHUP;
-        if (!c->cli_eof && c->c2b_len < BUF_SZ) ev.events |= EPOLLIN;
+        // H4.2: Never keep EPOLLRDHUP armed after cli_eof (prevents level-triggered 100% CPU spin!)
+        ev.events = 0;
+        if (!c->cli_eof) {
+            ev.events |= EPOLLRDHUP;
+            if (c->c2b_len < BUF_SZ) ev.events |= EPOLLIN;
+        }
         if (c->b2c_len > c->b2c_off) ev.events |= EPOLLOUT;
         ev.data.u64 = ((uint64_t)idx << 1) | 0ULL;
         (void)epoll_ctl(epfd, EPOLL_CTL_MOD, c->cli_fd, &ev);
     }
     if (c->be_fd >= 0) {
         struct epoll_event ev;
-        ev.events = EPOLLRDHUP;
+        ev.events = 0;
         if (c->be_connecting) {
-            ev.events |= EPOLLOUT;
+            ev.events |= EPOLLOUT | EPOLLRDHUP;
         } else {
-            if (!c->be_eof && c->b2c_len < BUF_SZ) ev.events |= EPOLLIN;
+            if (!c->be_eof) {
+                ev.events |= EPOLLRDHUP;
+                if (c->b2c_len < BUF_SZ) ev.events |= EPOLLIN;
+            }
             if (c->c2b_len > c->c2b_off) ev.events |= EPOLLOUT;
         }
         ev.data.u64 = ((uint64_t)idx << 1) | 1ULL;
@@ -358,12 +366,8 @@ static void handle_conn_event(int epfd, int idx, int is_be, uint32_t events) {
     struct wake_conn *c = &g_conns[idx];
     if (!c->active) return;
 
-    if (events & EPOLLERR) {
-        conn_close(epfd, idx);
-        return;
-    }
-
-    if (is_be && c->be_connecting && (events & EPOLLOUT)) {
+    // M8: Check async connect completion BEFORE EPOLLERR so refused backends send clean HTTP 502!
+    if (is_be && c->be_connecting && (events & (EPOLLOUT | EPOLLERR | EPOLLHUP))) {
         int so_err = 0;
         socklen_t sl = sizeof(so_err);
         if (getsockopt(c->be_fd, SOL_SOCKET, SO_ERROR, &so_err, &sl) != 0 || so_err != 0) {
@@ -372,7 +376,14 @@ static void handle_conn_event(int epfd, int idx, int is_be, uint32_t events) {
             return;
         }
         c->be_connecting = 0;
+        c->last_io_ms = mono_ms();
     }
+
+    if (events & EPOLLERR) {
+        conn_close(epfd, idx);
+        return;
+    }
+    c->last_io_ms = mono_ms();
 
     if (!is_be) {
         // Client readable -> c2b
@@ -506,6 +517,20 @@ int main(int argc, char **argv) {
         print_usage(stderr);
         return 2;
     }
+    // M8: Reject CRLF/whitespace/control chars in --health-path (prevents HTTP header injection!)
+    if (health_path && health_path[0]) {
+        if (health_path[0] != '/' || strlen(health_path) > 256) {
+            fprintf(stderr, "vwake: invalid --health-path (must start with '/' and be <= 256 bytes)\n");
+            return 2;
+        }
+        for (const char *p = health_path; *p; p++) {
+            unsigned char ch = (unsigned char)*p;
+            if (ch < 0x21U || ch >= 0x7fU) {
+                fprintf(stderr, "vwake: invalid character in --health-path\n");
+                return 2;
+            }
+        }
+    }
 
     signal(SIGPIPE, SIG_IGN);
     struct sigaction sa;
@@ -632,6 +657,7 @@ int main(int argc, char **argv) {
                     c->cli_fd = cli_fd;
                     c->be_fd = be_fd;
                     c->be_connecting = connecting;
+                    c->last_io_ms = mono_ms();
                     g_active_conns++;
 
                     struct epoll_event cev, bev;
@@ -659,6 +685,15 @@ int main(int argc, char **argv) {
             int wst = 0;
             pid_t w = waitpid(child_pid, &wst, WNOHANG);
             if (w == child_pid) child_pid = -1;
+        }
+
+        // H4.2: Evict stalled/idle connections so slowloris sockets cannot block scale-to-zero forever!
+        uint64_t conn_idle_ms = (idle_ms > 0) ? (idle_ms < 5000ULL ? 5000ULL : idle_ms) : 300000ULL;
+        for (int s = 0; s < MAX_CONNS; s++) {
+            if (g_conns[s].active && now >= g_conns[s].last_io_ms &&
+                (now - g_conns[s].last_io_ms) >= conn_idle_ms) {
+                conn_close(epfd, s);
+            }
         }
 
         // Idle scale-to-zero check

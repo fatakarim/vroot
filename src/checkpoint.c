@@ -594,11 +594,15 @@ static int resolve_restore_slot(uintptr_t stack_addr) {
 
 static void mt_release_and_reset(int phase_out) {
     __atomic_store_n(&g_mt_ckpt.phase, phase_out, __ATOMIC_RELEASE);
-    for (int w = 0; w < 5000 && __atomic_load_n(&g_mt_ckpt.parked_siblings, __ATOMIC_ACQUIRE) > 0; w++) {
+    // H4.1: Wait cleanly for all parked siblings to leave handle_sibling_capture()
+    // before resetting phase to MT_IDLE (up to ~5s, never resetting while parked > 0!).
+    for (int w = 0; w < 50000 && __atomic_load_n(&g_mt_ckpt.parked_siblings, __ATOMIC_ACQUIRE) > 0; w++) {
         svc1(__NR_sched_yield, 0);
         if ((w & 63) == 63) ckpt_pause_us(100);
     }
-    __atomic_store_n(&g_mt_ckpt.phase, MT_IDLE, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&g_mt_ckpt.parked_siblings, __ATOMIC_ACQUIRE) == 0) {
+        __atomic_store_n(&g_mt_ckpt.phase, MT_IDLE, __ATOMIC_RELEASE);
+    }
 }
 
 static void handle_sibling_capture(ucontext_t *uc) {
@@ -980,7 +984,8 @@ static __attribute__((noinline)) void perform_live_checkpoint_coord(ucontext_t *
     }
 
     // 4. Open checkpoint image output file BEFORE enumerating FDs so we skip out_fd itself
-    int out_fd = (int)svc4(__NR_openat, AT_FDCWD, (long)out_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    //    O_RDWR | O_NOFOLLOW allows CRC-32 hashing directly on the same FD (zero path TOCTOU!)
+    int out_fd = (int)svc4(__NR_openat, AT_FDCWD, (long)out_path, O_RDWR | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (out_fd < 0) {
         mt_release_and_reset(MT_RELEASE);
         write_ctl_status("ERR_OPEN_OUT\n");
@@ -1221,39 +1226,33 @@ static __attribute__((noinline)) void perform_live_checkpoint_coord(ucontext_t *
 
     // 8. Stamp whole-image CRC-32 (the crc32 header field itself is hashed as
     // zero on both sides, so truncation/tampering is detected at restore) —
-    // written via pwrite64 into the already-serialized header!
+    // hashed directly from the already-open out_fd (zero path TOCTOU!)
     if (ok) {
-        int rfd = (int)svc4(__NR_openat, AT_FDCWD, (long)out_path, O_RDONLY | O_CLOEXEC, 0);
-        if (rfd < 0) {
-            ok = 0;
-        } else {
-            uint32_t crc = 0xFFFFFFFFu;
-            static uint8_t cb[65536];
-            uint64_t foff = 0;
-            for (;;) {
-                long r = svc4(__NR_pread64, rfd, (long)cb, (long)sizeof(cb), (long)foff);
-                if (r < 0) { ok = 0; break; }
-                if (r == 0) break;
-                size_t zs = 0, zn = 0; // zero the crc32 field bytes wherever they land in this chunk!
-                if (foff <= (uint64_t)VROOT_CKPT_CRC_OFF) {
-                    if (foff + (uint64_t)r > (uint64_t)VROOT_CKPT_CRC_OFF) {
-                        zs = (size_t)((uint64_t)VROOT_CKPT_CRC_OFF - foff);
-                        uint64_t avail = (uint64_t)r - zs;
-                        zn = (avail < 4) ? (size_t)avail : 4;
-                    }
-                } else if (foff < (uint64_t)VROOT_CKPT_CRC_OFF + 4) {
-                    uint64_t avail = (uint64_t)(VROOT_CKPT_CRC_OFF + 4) - foff;
-                    zn = (avail < (uint64_t)r) ? (size_t)avail : (size_t)r;
+        uint32_t crc = 0xFFFFFFFFu;
+        static uint8_t cb[65536];
+        uint64_t foff = 0;
+        for (;;) {
+            long r = svc4(__NR_pread64, out_fd, (long)cb, (long)sizeof(cb), (long)foff);
+            if (r < 0) { ok = 0; break; }
+            if (r == 0) break;
+            size_t zs = 0, zn = 0; // zero the crc32 field bytes wherever they land in this chunk!
+            if (foff <= (uint64_t)VROOT_CKPT_CRC_OFF) {
+                if (foff + (uint64_t)r > (uint64_t)VROOT_CKPT_CRC_OFF) {
+                    zs = (size_t)((uint64_t)VROOT_CKPT_CRC_OFF - foff);
+                    uint64_t avail = (uint64_t)r - zs;
+                    zn = (avail < 4) ? (size_t)avail : 4;
                 }
-                for (size_t z = 0; z < zn; z++) cb[zs + z] = 0;
-                crc = ckpt_crc32_update(crc, cb, (size_t)r);
-                foff += (uint64_t)r;
+            } else if (foff < (uint64_t)VROOT_CKPT_CRC_OFF + 4) {
+                uint64_t avail = (uint64_t)(VROOT_CKPT_CRC_OFF + 4) - foff;
+                zn = (avail < (uint64_t)r) ? (size_t)avail : (size_t)r;
             }
-            svc1(__NR_close, rfd);
-            if (ok) {
-                hdr.crc32 = crc ^ 0xFFFFFFFFu;
-                if (svc4(__NR_pwrite64, out_fd, (long)&hdr.crc32, 4, (long)VROOT_CKPT_CRC_OFF) != 4) ok = 0;
-            }
+            for (size_t z = 0; z < zn; z++) cb[zs + z] = 0;
+            crc = ckpt_crc32_update(crc, cb, (size_t)r);
+            foff += (uint64_t)r;
+        }
+        if (ok) {
+            hdr.crc32 = crc ^ 0xFFFFFFFFu;
+            if (svc4(__NR_pwrite64, out_fd, (long)&hdr.crc32, 4, (long)VROOT_CKPT_CRC_OFF) != 4) ok = 0;
         }
     }
 
@@ -1295,6 +1294,10 @@ void vroot_ckpt_signal_handler(int sig, siginfo_t *info, void *uctx) {
             __atomic_exchange_n(&g_restore_slot_armed[slot], 0, __ATOMIC_ACQ_REL)) {
             apply_desc_to_ucontext(&g_restore_threads[slot], uc);
             __atomic_fetch_sub(&g_restore_pending, 1, __ATOMIC_ACQ_REL);
+            // H4.1: Signal ready AFTER sibling has entered handler and applied ucontext!
+            if (slot > 0) {
+                __atomic_fetch_add(&g_restore_ready_cnt, 1, __ATOMIC_ACQ_REL);
+            }
             return;
         }
     }
@@ -1324,7 +1327,6 @@ static void __attribute__((noreturn, used)) restore_sibling_entry(int slot) {
     (void)slot;
     uint64_t unblock = (1ULL << (VROOT_CKPT_SIG - 1)) | (1ULL << (SIGSYS - 1));
     svc4(__NR_rt_sigprocmask, SIG_UNBLOCK, (long)&unblock, 0, 8);
-    __atomic_fetch_add(&g_restore_ready_cnt, 1, __ATOMIC_ACQ_REL);
     long pid = svc1(__NR_getpid, 0);
     long tid = svc1(__NR_gettid, 0);
     svc3(__NR_tgkill, pid, tid, VROOT_CKPT_SIG);
@@ -1658,6 +1660,31 @@ static void __attribute__((noreturn)) restore_on_loader_stack(void) {
             if (ulen >= sizeof(upath)) ulen = sizeof(upath) - 1;
             k_memcpy(upath, sd->addr + 2, ulen);
             upath[ulen] = '\0';
+            // H4.1: Never unlinkat/bind arbitrary host paths from untrusted checkpoint images!
+            int safe_u = 0;
+            size_t sdl = k_strlen(g_sock_dir);
+            if (sdl > 0 && k_strncmp(upath, g_sock_dir, sdl) == 0 &&
+                k_strncmp(upath + sdl, "/vr-", 4) == 0) {
+                safe_u = 1;
+            } else if (g_upper_len > 0 && k_strncmp(upath, g_upper, g_upper_len) == 0 &&
+                       upath[g_upper_len] == '/') {
+                safe_u = 1;
+            } else if (g_rootfs_len > 0 && k_strncmp(upath, g_rootfs, g_rootfs_len) == 0 &&
+                       upath[g_rootfs_len] == '/') {
+                safe_u = 1;
+            }
+            for (const char *p = upath; safe_u && *p; ) {
+                while (*p == '/') p++;
+                const char *e = p;
+                while (*e && *e != '/') e++;
+                if ((e - p) == 2 && p[0] == '.' && p[1] == '.') safe_u = 0;
+                p = e;
+            }
+            if (!safe_u) {
+                k_write_str(2, "vroot-restore: rejected unsafe AF_UNIX socket path\n");
+                svc1(__NR_close, ns);
+                continue;
+            }
             svc3(__NR_unlinkat, AT_FDCWD, (long)upath, 0);
         }
         if (svc3(__NR_bind, ns, (long)sd->addr, (long)sd->addr_len) < 0) {
@@ -1682,6 +1709,8 @@ static void __attribute__((noreturn)) restore_on_loader_stack(void) {
     }
 
     for (uint32_t i = 0; i < g_restore_hdr.fd_count; i++) {
+        // H4.1: Never allow checkpoint FD replay to overwrite stdio (0..2) or staging FDs (>= 256)!
+        if (fds[i].fd < 3 || fds[i].fd >= 256) continue;
         if (fds[i].kind == CKPT_FD_EPOLL) continue; // Pass 2 after all target FDs exist!
         if (fds[i].kind == CKPT_FD_PIPE_RD || fds[i].kind == CKPT_FD_PIPE_WR) {
             int pi = fds[i].pipe_idx;
@@ -1750,6 +1779,7 @@ static void __attribute__((noreturn)) restore_on_loader_stack(void) {
 
     // Pass 2: Recreate epoll FDs and re-register all saved target FDs with exact events & 64-bit data!
     for (uint32_t i = 0; i < g_restore_hdr.fd_count; i++) {
+        if (fds[i].fd < 3 || fds[i].fd >= 256) continue;
         if (fds[i].kind != CKPT_FD_EPOLL) continue;
         int ei = fds[i].pipe_idx;
         if (ei < 0 || (uint32_t)ei >= g_restore_hdr.epoll_count) continue;

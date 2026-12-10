@@ -149,23 +149,39 @@ static int validate_cbpf(const struct sock_filter *f, uint16_t len) {
             }
             break;
         case BPF_ST:
+            if (code != BPF_ST || k >= 16U) return -EINVAL;
+            break;
         case BPF_STX:
-            if (k >= 16U) return -EINVAL;
+            if (code != BPF_STX || k >= 16U) return -EINVAL;
             break;
         case BPF_ALU: {
             uint16_t op = code & 0xf0U;
-            if ((op == BPF_DIV || op == BPF_MOD) && (code & 0x08U) == BPF_K && k == 0) {
+            uint16_t src = code & 0x08U;
+            if ((code & ~0xffU) != 0) return -EINVAL;
+            if (op == BPF_NEG) {
+                if (src != BPF_K) return -EINVAL;
+            } else if (op == BPF_ADD || op == BPF_SUB || op == BPF_MUL ||
+                       op == BPF_DIV || op == BPF_MOD || op == BPF_AND ||
+                       op == BPF_OR  || op == BPF_XOR || op == BPF_LSH || op == BPF_RSH) {
+                if ((op == BPF_DIV || op == BPF_MOD) && src == BPF_K && k == 0) {
+                    return -EINVAL;
+                }
+            } else {
                 return -EINVAL;
             }
             break;
         }
         case BPF_JMP: {
             uint16_t op = code & 0xf0U;
+            if ((code & ~0xffU) != 0) return -EINVAL;
             if (op == BPF_JA) {
+                if ((code & 0x08U) != BPF_K) return -EINVAL;
                 if ((uint64_t)pc + 1ULL + (uint64_t)k >= (uint64_t)len) return -EINVAL;
-            } else {
+            } else if (op == BPF_JEQ || op == BPF_JGT || op == BPF_JGE || op == BPF_JSET) {
                 if ((uint64_t)pc + 1ULL + (uint64_t)f[pc].jt >= (uint64_t)len ||
                     (uint64_t)pc + 1ULL + (uint64_t)f[pc].jf >= (uint64_t)len) return -EINVAL;
+            } else {
+                return -EINVAL;
             }
             break;
         }
@@ -238,8 +254,8 @@ static uint32_t run_cbpf(const struct guest_bpf_prog *prog, const uint8_t *sd) {
         case BPF_ALU | BPF_ADD | BPF_X: A += X; break;
         case BPF_ALU | BPF_SUB | BPF_X: A -= X; break;
         case BPF_ALU | BPF_MUL | BPF_X: A *= X; break;
-        case BPF_ALU | BPF_DIV | BPF_X: if (!X) return SECCOMP_RET_KILL_PROCESS; A /= X; break;
-        case BPF_ALU | BPF_MOD | BPF_X: if (!X) return SECCOMP_RET_KILL_PROCESS; A %= X; break;
+        case BPF_ALU | BPF_DIV | BPF_X: A = X ? (A / X) : 0; break;
+        case BPF_ALU | BPF_MOD | BPF_X: A = X ? (A % X) : 0; break;
         case BPF_ALU | BPF_AND | BPF_X: A &= X; break;
         case BPF_ALU | BPF_OR  | BPF_X: A |= X; break;
         case BPF_ALU | BPF_XOR | BPF_X: A ^= X; break;
@@ -396,7 +412,13 @@ int vseccomp_check(long nr, long a0, long a1, long a2, long a3, long a4, long a5
     }
     if (action == SECCOMP_RET_ERRNO) {
         uint32_t err = best & SECCOMP_RET_DATA;
+        if (err > 4095U) err = 4095U; // L3: match Linux kernel SECCOMP_RET_ERRNO clamp
         *out_ret = err ? -(long)err : 0;
+        return 1;
+    }
+    if (action == SECCOMP_RET_TRACE) {
+        // H5.2: Without a ptrace tracer attached, Linux SECCOMP_RET_TRACE returns -ENOSYS!
+        *out_ret = -ENOSYS;
         return 1;
     }
     if (action == SECCOMP_RET_TRAP) {
@@ -445,12 +467,20 @@ int vseccomp_check(long nr, long a0, long a1, long a2, long a3, long a4, long a5
                 uc_local.uc_mcontext.pc = ip;
                 ucp = &uc_local;
             }
+            uint64_t old_sigmask = 0;
+            uint64_t blk_mask = ga.mask;
+            if (!(ga.flags & SA_NODEFER)) blk_mask |= (1ULL << (SIGSYS - 1));
+            blk_mask &= ~((1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)));
+            int masked_ok = (svc4(__NR_rt_sigprocmask, SIG_BLOCK, (long)&blk_mask, (long)&old_sigmask, 8) == 0);
             if (ga.flags & SA_SIGINFO) {
                 void (*fn)(int, siginfo_t *, void *) = (void (*)(int, siginfo_t *, void *))ga.handler;
                 fn(SIGSYS, &si, ucp);
             } else {
                 void (*fn)(int) = (void (*)(int))ga.handler;
                 fn(SIGSYS);
+            }
+            if (masked_ok) {
+                (void)svc4(__NR_rt_sigprocmask, SIG_SETMASK, (long)&old_sigmask, 0, 8);
             }
             *out_ret = (long)ucp->uc_mcontext.regs[0];
             return 1;

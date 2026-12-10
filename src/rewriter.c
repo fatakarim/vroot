@@ -75,6 +75,10 @@ static void init_self_bounds(void) {
     fclose(fp);
 }
 
+void vroot_init_self_bounds(void) {
+    init_self_bounds();
+}
+
 void vroot_rewriter_init(void) {
     k_memset(g_syscall_class, RW_CLASS_FALLBACK, sizeof(g_syscall_class));
     k_memset(g_vk_stack_used, 0, sizeof(g_vk_stack_used));
@@ -82,6 +86,10 @@ void vroot_rewriter_init(void) {
     g_rw_lock = 0;
     g_rw_patched_sites = 0;
     g_rw_fast_hits = 0;
+
+    // H4.1: Always populate g_self_lo..g_self_hi even under --no-rewrite so checkpoint
+    // resolve_dump_pc() never captures a thread running inside vroot's own C/asm bridge!
+    init_self_bounds();
 
     // Reserve demand-paged 64 x 128 KB stack pool arena (used by BOTH Zero-SIGSYS AND SIGSYS,
     // including --no-rewrite, so Go's 32 KiB gsignal stack never overflows with MAX_PATH=4096!)
@@ -98,8 +106,6 @@ void vroot_rewriter_init(void) {
     }
 
     if (g_vstate && g_vstate->no_rewrite) return;
-
-    init_self_bounds();
 
     static const uint32_t leaf_syscalls[] = {
         __NR_getpid,
@@ -130,8 +136,8 @@ void vroot_rewriter_init(void) {
         __NR_fchownat, __NR_fchown,
         __NR_utimensat, __NR_truncate, __NR_statfs, __NR_chdir, __NR_chroot, __NR_getcwd,
         __NR_inotify_add_watch,
-        __NR_setxattr, __NR_lsetxattr, __NR_getxattr, __NR_lgetxattr,
-        __NR_listxattr, __NR_llistxattr, __NR_removexattr, __NR_lremovexattr,
+        __NR_setxattr, __NR_lsetxattr, __NR_fsetxattr, __NR_getxattr, __NR_lgetxattr, __NR_fgetxattr,
+        __NR_listxattr, __NR_llistxattr, __NR_flistxattr, __NR_removexattr, __NR_lremovexattr, __NR_fremovexattr,
         __NR_bind, __NR_connect, __NR_getsockname, __NR_getpeername,
         __NR_sendto, __NR_recvfrom, __NR_sendmsg, __NR_recvmsg, __NR_sendmmsg, __NR_recvmmsg,
         __NR_prlimit64, __NR_prctl, __NR_seccomp,
@@ -146,6 +152,8 @@ void vroot_rewriter_init(void) {
     }
     if (g_upper_len > 0) {
         g_syscall_class[__NR_lseek] = RW_CLASS_FAST;
+        g_syscall_class[__NR_dup] = RW_CLASS_FAST;
+        g_syscall_class[__NR_dup3] = RW_CLASS_FAST;
     }
 
     // Hook mmap & mprotect (only enters C if prot & PROT_EXEC!) to auto-rewrite shared libraries

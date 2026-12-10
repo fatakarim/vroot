@@ -20,6 +20,7 @@ size_t g_rootfs_len = 0;
 char g_upper[MAX_PATH];
 size_t g_upper_len = 0;
 char g_sock_dir[128] = "/data/data/com.termux/files/usr/tmp";
+int g_sock_dir_ephemeral = 0;
 
 struct ovl_dir_slot g_ovl_dirs[MAX_OVL_DIRS];
 volatile int g_ovl_dir_active = 0;
@@ -65,9 +66,16 @@ static char *find_in_path(const char *cmd, char *buf, size_t bufsz) {
         snprintf(cand_guest, sizeof(cand_guest), "%s/%s", tok, cmd);
         if (resolve_path(AT_FDCWD, cand_guest, cand_host, sizeof(cand_host), NULL, 0, 1) == 0) {
             struct stat st;
-            if (stat(cand_host, &st) == 0 && !S_ISDIR(st.st_mode)) {
-                snprintf(buf, bufsz, "%s", cand_guest);
-                return buf;
+            if (stat(cand_host, &st) == 0 && S_ISREG(st.st_mode)) {
+                mode_t eff_mode = st.st_mode;
+                uint32_t vu = 0, vg = 0, vm = 0, vfl = 0;
+                if (vmeta_lookup(cand_guest, &vu, &vg, &vm, &vfl) && (vfl & VMETA_HAS_MODE)) {
+                    eff_mode = (eff_mode & ~(mode_t)07777) | (mode_t)(vm & 07777);
+                }
+                if ((eff_mode & 0111) != 0) {
+                    snprintf(buf, bufsz, "%s", cand_guest);
+                    return buf;
+                }
             }
         }
     }
@@ -188,32 +196,41 @@ int main(int argc, char **argv) {
                 pmap_count++;
             }
         } else if (strcmp(argv[i], "--bind") == 0 && i + 1 < argc) {
-            // format: HOST_PATH:GUEST_PATH
+            // format: HOST_PATH:GUEST_PATH[:ro|:rw]
             const char *spec = argv[++i];
             const char *colon = strchr(spec, ':');
             if (colon && bind_count < MAX_BIND_MOUNTS) {
-                char hraw[MAX_PATH], hreal[MAX_PATH];
+                char hraw[MAX_PATH], hreal[MAX_PATH], gbuf[256];
                 size_t hl = (size_t)(colon - spec);
                 if (hl >= sizeof(hraw)) hl = sizeof(hraw) - 1;
                 memcpy(hraw, spec, hl);
                 hraw[hl] = '\0';
-                const char *gp = colon + 1;
-                if (realpath(hraw, hreal) && gp[0] == '/') {
+                const char *gp_raw = colon + 1;
+                int bind_ro = 0;
+                const char *opt = strchr(gp_raw, ':');
+                size_t gl_raw = opt ? (size_t)(opt - gp_raw) : strlen(gp_raw);
+                if (opt && strcmp(opt + 1, "ro") == 0) bind_ro = 1;
+                if (gl_raw >= sizeof(gbuf)) gl_raw = sizeof(gbuf) - 1;
+                memcpy(gbuf, gp_raw, gl_raw);
+                gbuf[gl_raw] = '\0';
+                if (realpath(hraw, hreal) && gbuf[0] == '/') {
                     snprintf(binds[bind_count].host_prefix, sizeof(binds[bind_count].host_prefix), "%s", hreal);
-                    snprintf(binds[bind_count].guest_prefix, sizeof(binds[bind_count].guest_prefix), "%s", gp);
+                    snprintf(binds[bind_count].guest_prefix, sizeof(binds[bind_count].guest_prefix), "%s", gbuf);
                     size_t gl = strlen(binds[bind_count].guest_prefix);
                     while (gl > 1 && binds[bind_count].guest_prefix[gl - 1] == '/') {
                         binds[bind_count].guest_prefix[--gl] = '\0';
                     }
                     binds[bind_count].guest_len = gl;
+                    binds[bind_count].read_only = bind_ro;
                     bind_count++;
                     // Also alias /var/run/... <-> /run/... since Alpine/Debian symlink /var/run -> /run!
-                    if (strncmp(gp, "/var/run/", 9) == 0 && bind_count < MAX_BIND_MOUNTS) {
+                    if (strncmp(gbuf, "/var/run/", 9) == 0 && bind_count < MAX_BIND_MOUNTS) {
                         snprintf(binds[bind_count].host_prefix, sizeof(binds[bind_count].host_prefix), "%s", hreal);
-                        snprintf(binds[bind_count].guest_prefix, sizeof(binds[bind_count].guest_prefix), "/run/%s", gp + 9);
+                        snprintf(binds[bind_count].guest_prefix, sizeof(binds[bind_count].guest_prefix), "/run/%s", gbuf + 9);
                         size_t al = strlen(binds[bind_count].guest_prefix);
                         while (al > 1 && binds[bind_count].guest_prefix[al - 1] == '/') binds[bind_count].guest_prefix[--al] = '\0';
                         binds[bind_count].guest_len = al;
+                        binds[bind_count].read_only = bind_ro;
                         bind_count++;
                     }
                 }
@@ -230,16 +247,6 @@ int main(int argc, char **argv) {
     if (i >= argc) {
         fprintf(stderr, "Usage: %s [--hostname H] [--workdir W] [--upper DIR] [--map-port G:H] [--inherit-env] <rootfs> [cmd args...]\n", argv[0]);
         return 1;
-    }
-
-    // Auto-detect writable temp dir for AF_UNIX short-path sockets (works on Termux AND standard ARM64 Linux!)
-    const char *env_tmp = getenv("TMPDIR");
-    if (env_tmp && env_tmp[0] == '/' && strlen(env_tmp) < 90) {
-        snprintf(g_sock_dir, sizeof(g_sock_dir), "%s", env_tmp);
-    } else if (access("/data/data/com.termux/files/usr/tmp", W_OK) == 0) {
-        snprintf(g_sock_dir, sizeof(g_sock_dir), "/data/data/com.termux/files/usr/tmp");
-    } else {
-        snprintf(g_sock_dir, sizeof(g_sock_dir), "/tmp");
     }
 
     if (!realpath(argv[i], g_rootfs)) {
@@ -272,6 +279,55 @@ int main(int argc, char **argv) {
             if (!vmeta_lookup("/tmp", &tu, &tg, &tm, &tfl) || !(tfl & VMETA_HAS_MODE)) {
                 vmeta_set_mode("/tmp", 01777);
             }
+        } else {
+            // L2: Honor saved upper/.vroot_meta ownership/modes even in --read-only mode!
+            vmeta_init_ro();
+        }
+    }
+
+    // Auto-detect writable base temp dir and create a per-container 0700 isolated socket subdir
+    // so --sandbox containers can NEVER touch or delete sibling containers' vr-*.sock files!
+    {
+        const char *base_tmp = "/tmp";
+        const char *env_tmp = getenv("TMPDIR");
+        if (env_tmp && env_tmp[0] == '/' && strlen(env_tmp) <= 64 && access(env_tmp, W_OK) == 0) {
+            base_tmp = env_tmp;
+        } else if (access("/data/data/com.termux/files/usr/tmp", W_OK) == 0) {
+            base_tmp = "/data/data/com.termux/files/usr/tmp";
+        }
+        char iso_dir[128];
+        if (g_upper_len > 0) {
+            // Deterministic per-container hash of upper/ so `vrun exec` shares the exact isolated dir!
+            uint64_t h = 1469598103934665603ULL;
+            for (size_t k = 0; g_upper[k]; k++) h = (h ^ (uint8_t)g_upper[k]) * 1099511628211ULL;
+            snprintf(iso_dir, sizeof(iso_dir), "%s/vrs-%012llx", base_tmp,
+                     (unsigned long long)(h & 0xffffffffffffULL));
+            g_sock_dir_ephemeral = 0;
+        } else if (enable_sandbox) {
+            uint64_t rnd = (uint64_t)getpid() ^ ((uint64_t)(uintptr_t)&iso_dir >> 4);
+            (void)syscall(__NR_getrandom, &rnd, sizeof(rnd), 0);
+            snprintf(iso_dir, sizeof(iso_dir), "%s/vrs-%012llx", base_tmp,
+                     (unsigned long long)(rnd & 0xffffffffffffULL));
+            g_sock_dir_ephemeral = 1;
+        } else {
+            snprintf(iso_dir, sizeof(iso_dir), "%s", base_tmp);
+            g_sock_dir_ephemeral = 0;
+        }
+        if (g_upper_len > 0 || enable_sandbox) {
+            mode_t old_um = umask(0077);
+            int mrc = mkdir(iso_dir, 0700);
+            umask(old_um);
+            struct stat dst;
+            if ((mrc == 0 || errno == EEXIST) && lstat(iso_dir, &dst) == 0 &&
+                S_ISDIR(dst.st_mode) && dst.st_uid == getuid()) {
+                (void)chmod(iso_dir, 0700);
+                snprintf(g_sock_dir, sizeof(g_sock_dir), "%s", iso_dir);
+            } else {
+                snprintf(g_sock_dir, sizeof(g_sock_dir), "%s", base_tmp);
+                g_sock_dir_ephemeral = 0;
+            }
+        } else {
+            snprintf(g_sock_dir, sizeof(g_sock_dir), "%s", base_tmp);
         }
     }
     i++;

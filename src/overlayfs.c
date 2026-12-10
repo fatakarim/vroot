@@ -236,6 +236,7 @@ static int ovl_upper_may_contain(const char *guest) {
     }
     top[tl] = '\0';
     if (p[tl] != '\0' && p[tl] != '/') return 1; // unusually long component -> safe fallback
+    if (tl > 251) return 1; // 252..255B components use hashed ".wh.~<16hex>" whiteouts -> probe upper!
 
     char wh_top[264];
     k_memcpy(wh_top, ".wh.", 4);
@@ -305,6 +306,8 @@ int ovl_lstat_exists(const char *hpath, struct stat *st_out) {
 
 static void ovl_whiteout_path(const char *guest, char *wh_out, size_t osz) {
     // /a/b/c -> <g_upper>/a/b/.wh.c
+    // H2.4: For 252..255-byte filenames where ".wh.<name>" exceeds NAME_MAX (255),
+    // use a deterministic 21-byte hashed whiteout ".wh.~<16hex(fnv1a(name))>"!
     size_t gl = k_strlen(guest);
     while (gl > 1 && guest[gl - 1] == '/') gl--;
     size_t slash = gl;
@@ -319,9 +322,22 @@ static void ovl_whiteout_path(const char *guest, char *wh_out, size_t osz) {
         k_memcpy(wh_out + pos, guest, plen);
         pos += plen;
     }
+    size_t nlen = gl - slash;
+    if (nlen > 251) {
+        uint64_t h = 1469598103934665603ULL;
+        for (size_t i = 0; i < nlen; i++) {
+            h = (h ^ (uint8_t)guest[slash + i]) * 1099511628211ULL;
+        }
+        static const char hex[] = "0123456789abcdef";
+        char full[24];
+        full[0] = '/'; full[1] = '.'; full[2] = 'w'; full[3] = 'h'; full[4] = '.'; full[5] = '~';
+        for (int i = 15; i >= 0; i--) { full[6 + i] = hex[h & 0xf]; h >>= 4; }
+        full[22] = '\0';
+        k_strlcpy(wh_out + pos, full, osz - pos);
+        return;
+    }
     k_strlcpy(wh_out + pos, "/.wh.", osz - pos);
     pos = k_strlen(wh_out);
-    size_t nlen = gl - slash;
     if (pos + nlen >= osz) nlen = osz - 1 - pos;
     k_memcpy(wh_out + pos, guest + slash, nlen);
     wh_out[pos + nlen] = '\0';
@@ -457,6 +473,12 @@ static void ovl_dir_close_slot_locked(int fd) {
     for (int i = 0; i < MAX_OVL_DIRS; i++) {
         if (g_ovl_dirs[i].in_use && g_ovl_dirs[i].fd == fd) {
             if (g_ovl_dirs[i].lower_fd >= 0) svc1(__NR_close, g_ovl_dirs[i].lower_fd);
+            if (g_ovl_dirs[i].seen_ext && g_ovl_dirs[i].seen_cap > 0) {
+                size_t msz = (size_t)k_page_up((uintptr_t)g_ovl_dirs[i].seen_cap * sizeof(uint64_t));
+                svc2(__NR_munmap, (long)g_ovl_dirs[i].seen_ext, (long)msz);
+            }
+            g_ovl_dirs[i].seen_ext = NULL;
+            g_ovl_dirs[i].seen_cap = 0;
             g_ovl_dirs[i].in_use = 0;
             g_ovl_dirs[i].fd = -1;
             g_ovl_dirs[i].lower_fd = -1;
@@ -471,6 +493,58 @@ void ovl_dir_close_slot(int fd) {
     uint64_t sm = k_async_sig_shield_enter();
     k_lock(&g_ovl_lock);
     ovl_dir_close_slot_locked(fd);
+    k_unlock(&g_ovl_lock);
+    k_async_sig_shield_exit(sm);
+}
+
+void ovl_dir_dup_slot(int oldfd, int newfd) {
+    if (oldfd == newfd || newfd < 0) return;
+    if (__atomic_load_n(&g_ovl_dir_active, __ATOMIC_ACQUIRE) <= 0) return;
+    uint64_t sm = k_async_sig_shield_enter();
+    k_lock(&g_ovl_lock);
+    ovl_dir_close_slot_locked(newfd);
+    struct ovl_dir_slot *src = NULL;
+    for (int i = 0; i < MAX_OVL_DIRS; i++) {
+        if (g_ovl_dirs[i].in_use && g_ovl_dirs[i].fd == oldfd) {
+            src = &g_ovl_dirs[i];
+            break;
+        }
+    }
+    if (src) {
+        for (int i = 0; i < MAX_OVL_DIRS; i++) {
+            if (!g_ovl_dirs[i].in_use) {
+                struct ovl_dir_slot *dst = &g_ovl_dirs[i];
+                dst->in_use = 1;
+                dst->fd = newfd;
+                dst->lower_fd = (src->lower_fd >= 0) ? (int)svc3(__NR_fcntl, src->lower_fd, F_DUPFD_CLOEXEC, 0) : -1;
+                dst->phase = src->phase;
+                dst->is_opaque = src->is_opaque;
+                dst->open_lower = src->open_lower;
+                dst->bind_idx = src->bind_idx;
+                k_strlcpy(dst->guest_path, src->guest_path, sizeof(dst->guest_path));
+                dst->seen_count = src->seen_count;
+                dst->seen_cap = 0;
+                dst->seen_ext = NULL;
+                if (src->seen_ext && src->seen_cap > 0) {
+                    size_t msz = (size_t)k_page_up((uintptr_t)src->seen_cap * sizeof(uint64_t));
+                    long m = svc6(__NR_mmap, 0, (long)msz, PROT_READ | PROT_WRITE,
+                                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                    if (m > 0 || m <= -4096) {
+                        k_memcpy((void *)m, src->seen_ext, (size_t)src->seen_cap * sizeof(uint64_t));
+                        dst->seen_ext = (uint64_t *)m;
+                        dst->seen_cap = src->seen_cap;
+                    } else {
+                        dst->seen_count = 0;
+                    }
+                } else if (src->seen_count > 0) {
+                    int n = src->seen_count <= MAX_OVL_SEEN ? src->seen_count : MAX_OVL_SEEN;
+                    k_memcpy(dst->seen_hashes, src->seen_hashes, (size_t)n * sizeof(uint64_t));
+                }
+                g_ovl_dir_active++;
+                break;
+            }
+        }
+    }
     k_unlock(&g_ovl_lock);
     k_async_sig_shield_exit(sm);
 }
@@ -515,6 +589,8 @@ void ovl_dir_track(int fd, const char *guest, int open_lower) {
             g_ovl_dirs[i].bind_idx = 0;
             k_strlcpy(g_ovl_dirs[i].guest_path, guest, sizeof(g_ovl_dirs[i].guest_path));
             g_ovl_dirs[i].seen_count = 0;
+            g_ovl_dirs[i].seen_cap = 0;
+            g_ovl_dirs[i].seen_ext = NULL;
             g_ovl_dir_active++;
             break;
         }
@@ -523,21 +599,91 @@ void ovl_dir_track(int fd, const char *guest, int open_lower) {
     k_async_sig_shield_exit(sm);
 }
 
+static int ovl_seen_grow_ext(struct ovl_dir_slot *s, int new_cap) {
+    if (new_cap > OVL_SEEN_HT_MAX) return -1;
+    size_t new_sz = (size_t)k_page_up((uintptr_t)new_cap * sizeof(uint64_t));
+    long m = svc6(__NR_mmap, 0, (long)new_sz, PROT_READ | PROT_WRITE,
+                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (m < 0 && m > -4096) return -1;
+    uint64_t *nt = (uint64_t *)m;
+    uint32_t mask = (uint32_t)(new_cap - 1);
+    if (s->seen_ext && s->seen_cap > 0) {
+        for (int i = 0; i < s->seen_cap; i++) {
+            uint64_t h = s->seen_ext[i];
+            if (!h) continue;
+            uint32_t idx = (uint32_t)h & mask;
+            while (nt[idx]) idx = (idx + 1U) & mask;
+            nt[idx] = h;
+        }
+        size_t old_sz = (size_t)k_page_up((uintptr_t)s->seen_cap * sizeof(uint64_t));
+        svc2(__NR_munmap, (long)s->seen_ext, (long)old_sz);
+    } else {
+        for (int i = 0; i < s->seen_count; i++) {
+            uint64_t h = s->seen_hashes[i];
+            if (!h) h = 1ULL;
+            uint32_t idx = (uint32_t)h & mask;
+            while (nt[idx]) idx = (idx + 1U) & mask;
+            nt[idx] = h;
+        }
+    }
+    s->seen_ext = nt;
+    s->seen_cap = new_cap;
+    return 0;
+}
+
 int ovl_seen_has(struct ovl_dir_slot *s, const char *name) {
     uint64_t h = k_fnv1a(name);
+    if (h == 0) h = 1ULL;
+    if (s->seen_ext && s->seen_cap > 0) {
+        uint32_t mask = (uint32_t)(s->seen_cap - 1);
+        uint32_t idx = (uint32_t)h & mask;
+        for (int p = 0; p < s->seen_cap; p++) {
+            uint64_t v = s->seen_ext[idx];
+            if (v == 0) return 0;
+            if (v == h) return 1;
+            idx = (idx + 1U) & mask;
+        }
+        return 0;
+    }
     for (int i = 0; i < s->seen_count; i++) {
         if (s->seen_hashes[i] == h) return 1;
     }
     return 0;
 }
 
-void ovl_seen_add(struct ovl_dir_slot *s, const char *name) {
-    if (s->seen_count >= MAX_OVL_SEEN) return;
-    uint64_t h = k_fnv1a(name);
-    for (int i = 0; i < s->seen_count; i++) {
-        if (s->seen_hashes[i] == h) return;
+void ovl_seen_add_hash(struct ovl_dir_slot *s, uint64_t h) {
+    if (h == 0) h = 1ULL;
+    if (!s->seen_ext) {
+        for (int i = 0; i < s->seen_count; i++) {
+            if (s->seen_hashes[i] == h) return;
+        }
+        if (s->seen_count < MAX_OVL_SEEN) {
+            s->seen_hashes[s->seen_count++] = h;
+            return;
+        }
+        // Automatically spill from inline array to O(1) open-addressed mmap hash table!
+        if (ovl_seen_grow_ext(s, 8192) != 0) return;
     }
-    s->seen_hashes[s->seen_count++] = h;
+    if (s->seen_count * 10 >= s->seen_cap * 7) {
+        (void)ovl_seen_grow_ext(s, s->seen_cap * 2);
+    }
+    if (!s->seen_ext || s->seen_cap <= 0 || s->seen_count >= s->seen_cap - 1) return;
+    uint32_t mask = (uint32_t)(s->seen_cap - 1);
+    uint32_t idx = (uint32_t)h & mask;
+    for (int p = 0; p < s->seen_cap; p++) {
+        uint64_t v = s->seen_ext[idx];
+        if (v == h) return;
+        if (v == 0) {
+            s->seen_ext[idx] = h;
+            s->seen_count++;
+            return;
+        }
+        idx = (idx + 1U) & mask;
+    }
+}
+
+void ovl_seen_add(struct ovl_dir_slot *s, const char *name) {
+    ovl_seen_add_hash(s, k_fnv1a(name));
 }
 
 void ovl_mark_opaque(const char *guest_dir) {

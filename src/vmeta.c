@@ -11,6 +11,7 @@
 // two-region MAP_SHARED open-addressing hash table (2048 -> 4096 -> ... -> 65536 slots)
 // with cross-process auto-remap, tombstone reclamation, and 4K/16K/64K page portability.
 #include "vroot.h"
+#include <sys/file.h>
 
 #define VMETA_MAGIC      0x324154454D5256ULL // "VRMETA2"
 #define VMETA_VERSION    2U
@@ -41,15 +42,60 @@ struct vmeta_header {
     uint32_t gen;
 };
 
-static int g_vmeta_fd = -1;
 static struct vmeta_header *g_vmeta_hdr = NULL;
 static size_t g_vmeta_hdr_len = 0;
 static struct vmeta_slot *g_vmeta_slots = NULL;
 static uint32_t g_vmeta_local_cap = 0;
 static size_t g_vmeta_local_len = 0;
+static int g_vmeta_readonly = 0;
+static volatile int g_vmeta_local_lock = 0;
+
+static void vmeta_lock(void) {
+    k_lock(&g_vmeta_local_lock);
+    if (g_vmeta_readonly || !g_vmeta_hdr) return;
+    int32_t my_pid = (int32_t)svc1(__NR_getpid, 0);
+    if (my_pid <= 0) my_pid = 1;
+    int spins = 0;
+    for (;;) {
+        int32_t zero = 0;
+        if (__atomic_compare_exchange_n(&g_vmeta_hdr->lock, &zero, my_pid,
+                                        1, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+            return;
+        }
+        if (++spins >= 20000) {
+            int32_t holder = __atomic_load_n(&g_vmeta_hdr->lock, __ATOMIC_RELAXED);
+            if (holder > 0 && holder != my_pid && svc2(__NR_kill, holder, 0) == -ESRCH) {
+                // Previous lock holder died (e.g. SIGKILL) — recover lock instead of deadlocking!
+                if (__atomic_compare_exchange_n(&g_vmeta_hdr->lock, &holder, my_pid,
+                                                0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+                    return;
+                }
+            }
+            svc1(__NR_sched_yield, 0);
+            spins = 0;
+        }
+    }
+}
+
+static void vmeta_unlock(void) {
+    if (!g_vmeta_readonly && g_vmeta_hdr) {
+        __atomic_store_n(&g_vmeta_hdr->lock, 0, __ATOMIC_RELEASE);
+    }
+    k_unlock(&g_vmeta_local_lock);
+}
+
+static int vmeta_open_backing_svc(int flags) {
+    if (g_upper_len == 0) return -1;
+    char mpath[MAX_PATH];
+    k_strlcpy(mpath, g_upper, sizeof(mpath));
+    size_t pos = k_strlen(mpath);
+    k_strlcpy(mpath + pos, "/.vroot_meta", sizeof(mpath) - pos);
+    return (int)svc4(__NR_openat, AT_FDCWD, (long)mpath, flags | O_CLOEXEC, 0600);
+}
 
 int vmeta_internal_fd(void) {
-    return g_vmeta_fd;
+    // Backing FD is never kept open in guest FD table (H5.1)!
+    return -1;
 }
 
 int vmeta_is_internal_vma(uintptr_t start, uintptr_t end) {
@@ -74,13 +120,17 @@ static int vmeta_valid_cap(uint32_t cap) {
 }
 
 static int vmeta_ensure_slots_locked(void) {
-    if (!g_vmeta_hdr || g_vmeta_fd < 0) return -1;
+    if (!g_vmeta_hdr) return -1;
     uint32_t cap = __atomic_load_n(&g_vmeta_hdr->capacity, __ATOMIC_ACQUIRE);
     if (!vmeta_valid_cap(cap)) return -1;
     if (g_vmeta_slots && g_vmeta_local_cap == cap) return 0;
 
+    int fd = vmeta_open_backing_svc(g_vmeta_readonly ? O_RDONLY : O_RDWR);
+    if (fd < 0) return -1;
     size_t slen = (size_t)k_page_up((uintptr_t)cap * sizeof(struct vmeta_slot));
-    long m = svc6(__NR_mmap, 0, (long)slen, PROT_READ | PROT_WRITE, MAP_SHARED, g_vmeta_fd, (long)VMETA_SLOTS_OFF);
+    int prot = g_vmeta_readonly ? PROT_READ : (PROT_READ | PROT_WRITE);
+    long m = svc6(__NR_mmap, 0, (long)slen, prot, MAP_SHARED, fd, (long)VMETA_SLOTS_OFF);
+    svc1(__NR_close, fd);
     if (m < 0 && m > -4096) return -1;
 
     if (g_vmeta_slots && g_vmeta_local_len > 0) {
@@ -93,6 +143,7 @@ static int vmeta_ensure_slots_locked(void) {
 }
 
 static int vmeta_rehash_or_grow_locked(void) {
+    if (g_vmeta_readonly) return -1;
     uint32_t old_cap = g_vmeta_hdr->capacity;
     if (!vmeta_valid_cap(old_cap)) return -1;
     uint32_t new_cap = old_cap;
@@ -124,12 +175,19 @@ static int vmeta_rehash_or_grow_locked(void) {
     }
 
     if (new_cap > old_cap) {
-        if (svc2(__NR_ftruncate, g_vmeta_fd, (long)(VMETA_SLOTS_OFF + new_slen)) != 0) {
+        int fd = vmeta_open_backing_svc(O_RDWR);
+        if (fd < 0) {
+            svc2(__NR_munmap, tmp_m, (long)new_slen);
+            return -1;
+        }
+        if (svc2(__NR_ftruncate, fd, (long)(VMETA_SLOTS_OFF + new_slen)) != 0) {
+            svc1(__NR_close, fd);
             svc2(__NR_munmap, tmp_m, (long)new_slen);
             return -1;
         }
         long nm = svc6(__NR_mmap, 0, (long)new_slen, PROT_READ | PROT_WRITE,
-                       MAP_SHARED, g_vmeta_fd, (long)VMETA_SLOTS_OFF);
+                       MAP_SHARED, fd, (long)VMETA_SLOTS_OFF);
+        svc1(__NR_close, fd);
         if (nm < 0 && nm > -4096) {
             svc2(__NR_munmap, tmp_m, (long)new_slen);
             return -1;
@@ -159,12 +217,8 @@ void vmeta_init(void) {
     int fd = open(mpath, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
     if (fd < 0) return;
 
-    // Move internal store FD above 300 so guest FDs never collide with it
-    int hfd = fcntl(fd, F_DUPFD_CLOEXEC, 300);
-    if (hfd >= 0) {
-        close(fd);
-        fd = hfd;
-    }
+    // H5.1: Serialize concurrent cold-start initialization across processes via flock()!
+    (void)flock(fd, LOCK_EX);
 
     size_t hdr_len = g_page_size;
     size_t init_slen = (size_t)k_page_up((uintptr_t)VMETA_INIT_SLOTS * sizeof(struct vmeta_slot));
@@ -173,6 +227,7 @@ void vmeta_init(void) {
     int fresh = 0;
     if (fstat(fd, &st) != 0 || (size_t)st.st_size < min_file) {
         if (ftruncate(fd, (off_t)min_file) != 0) {
+            (void)flock(fd, LOCK_UN);
             close(fd);
             return;
         }
@@ -180,6 +235,7 @@ void vmeta_init(void) {
     }
     void *hm = mmap(NULL, hdr_len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (hm == MAP_FAILED) {
+        (void)flock(fd, LOCK_UN);
         close(fd);
         return;
     }
@@ -189,6 +245,7 @@ void vmeta_init(void) {
         if ((size_t)st.st_size < min_file) {
             if (ftruncate(fd, (off_t)min_file) != 0) {
                 munmap(hm, hdr_len);
+                (void)flock(fd, LOCK_UN);
                 close(fd);
                 return;
             }
@@ -196,6 +253,7 @@ void vmeta_init(void) {
         void *sm = mmap(NULL, init_slen, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)VMETA_SLOTS_OFF);
         if (sm == MAP_FAILED) {
             munmap(hm, hdr_len);
+            (void)flock(fd, LOCK_UN);
             close(fd);
             return;
         }
@@ -215,6 +273,7 @@ void vmeta_init(void) {
         if ((size_t)st.st_size < VMETA_SLOTS_OFF + slen) {
             if (ftruncate(fd, (off_t)(VMETA_SLOTS_OFF + slen)) != 0) {
                 munmap(hm, hdr_len);
+                (void)flock(fd, LOCK_UN);
                 close(fd);
                 return;
             }
@@ -222,6 +281,7 @@ void vmeta_init(void) {
         void *sm = mmap(NULL, slen, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)VMETA_SLOTS_OFF);
         if (sm == MAP_FAILED) {
             munmap(hm, hdr_len);
+            (void)flock(fd, LOCK_UN);
             close(fd);
             return;
         }
@@ -230,9 +290,55 @@ void vmeta_init(void) {
         g_vmeta_local_len = slen;
     }
 
-    g_vmeta_fd = fd;
+    // Close backing FD immediately after mmap (MAP_SHARED stays live; zero leaked FD in guest!)
+    (void)flock(fd, LOCK_UN);
+    close(fd);
+    g_vmeta_readonly = 0;
     g_vmeta_hdr = hdr;
     g_vmeta_hdr_len = hdr_len;
+}
+
+void vmeta_init_ro(void) {
+    if (g_upper_len == 0) return;
+    char mpath[MAX_PATH];
+    snprintf(mpath, sizeof(mpath), "%s/.vroot_meta", g_upper);
+    int fd = open(mpath, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    struct stat st;
+    size_t hdr_len = g_page_size;
+    if (fstat(fd, &st) != 0 || (size_t)st.st_size < VMETA_SLOTS_OFF) {
+        close(fd);
+        return;
+    }
+    void *hm = mmap(NULL, hdr_len, PROT_READ, MAP_SHARED, fd, 0);
+    if (hm == MAP_FAILED) {
+        close(fd);
+        return;
+    }
+    struct vmeta_header *hdr = (struct vmeta_header *)hm;
+    if (hdr->magic != VMETA_MAGIC || hdr->version != VMETA_VERSION || !vmeta_valid_cap(hdr->capacity)) {
+        munmap(hm, hdr_len);
+        close(fd);
+        return;
+    }
+    size_t slen = (size_t)k_page_up((uintptr_t)hdr->capacity * sizeof(struct vmeta_slot));
+    if ((size_t)st.st_size < VMETA_SLOTS_OFF + slen) {
+        munmap(hm, hdr_len);
+        close(fd);
+        return;
+    }
+    void *sm = mmap(NULL, slen, PROT_READ, MAP_SHARED, fd, (off_t)VMETA_SLOTS_OFF);
+    close(fd);
+    if (sm == MAP_FAILED) {
+        munmap(hm, hdr_len);
+        return;
+    }
+    g_vmeta_readonly = 1;
+    g_vmeta_hdr = hdr;
+    g_vmeta_hdr_len = hdr_len;
+    g_vmeta_slots = (struct vmeta_slot *)sm;
+    g_vmeta_local_cap = hdr->capacity;
+    g_vmeta_local_len = slen;
 }
 
 static uint64_t vmeta_norm_hash(const char *gpath, char key_out[120]) {
@@ -310,7 +416,7 @@ static int vmeta_upsert_locked(uint64_t h, const char key[120]) {
 }
 
 void vmeta_set_owner(const char *gpath, uid_t uid, gid_t gid) {
-    if (!g_vmeta_hdr || !gpath || !gpath[0]) return;
+    if (!g_vmeta_hdr || g_vmeta_readonly || !gpath || !gpath[0]) return;
     if (g_vstate && g_vstate->read_only) return;
     if (uid == (uid_t)-1 && gid == (gid_t)-1) return;
     char key[120];
@@ -318,7 +424,7 @@ void vmeta_set_owner(const char *gpath, uid_t uid, gid_t gid) {
     if (!h) return;
 
     uint64_t sm = k_async_sig_shield_enter();
-    k_lock((volatile int *)&g_vmeta_hdr->lock);
+    vmeta_lock();
     int pos = vmeta_upsert_locked(h, key);
     if (pos >= 0) {
         if (uid != (uid_t)-1) {
@@ -330,25 +436,25 @@ void vmeta_set_owner(const char *gpath, uid_t uid, gid_t gid) {
             g_vmeta_slots[pos].flags |= VMETA_HAS_GID;
         }
     }
-    k_unlock((volatile int *)&g_vmeta_hdr->lock);
+    vmeta_unlock();
     k_async_sig_shield_exit(sm);
 }
 
 void vmeta_set_mode(const char *gpath, uint32_t mode_bits) {
-    if (!g_vmeta_hdr || !gpath || !gpath[0]) return;
+    if (!g_vmeta_hdr || g_vmeta_readonly || !gpath || !gpath[0]) return;
     if (g_vstate && g_vstate->read_only) return;
     char key[120];
     uint64_t h = vmeta_norm_hash(gpath, key);
     if (!h) return;
 
     uint64_t sm = k_async_sig_shield_enter();
-    k_lock((volatile int *)&g_vmeta_hdr->lock);
+    vmeta_lock();
     int pos = vmeta_upsert_locked(h, key);
     if (pos >= 0) {
         g_vmeta_slots[pos].mode = mode_bits & 07777U;
         g_vmeta_slots[pos].flags |= VMETA_HAS_MODE;
     }
-    k_unlock((volatile int *)&g_vmeta_hdr->lock);
+    vmeta_unlock();
     k_async_sig_shield_exit(sm);
 }
 
@@ -361,7 +467,7 @@ int vmeta_lookup(const char *gpath, uint32_t *uid_out, uint32_t *gid_out,
     if (!h) return 0;
 
     uint64_t sm = k_async_sig_shield_enter();
-    k_lock((volatile int *)&g_vmeta_hdr->lock);
+    vmeta_lock();
     int found = 0;
     if (vmeta_ensure_slots_locked() == 0) {
         int pos = vmeta_find_locked(h, key, NULL);
@@ -373,13 +479,13 @@ int vmeta_lookup(const char *gpath, uint32_t *uid_out, uint32_t *gid_out,
             found = 1;
         }
     }
-    k_unlock((volatile int *)&g_vmeta_hdr->lock);
+    vmeta_unlock();
     k_async_sig_shield_exit(sm);
     return found;
 }
 
 void vmeta_delete(const char *gpath) {
-    if (!g_vmeta_hdr || !gpath || !gpath[0]) return;
+    if (!g_vmeta_hdr || g_vmeta_readonly || !gpath || !gpath[0]) return;
     if (g_vstate && g_vstate->read_only) return;
     if (__atomic_load_n(&g_vmeta_hdr->count, __ATOMIC_ACQUIRE) == 0) return;
     char key[120];
@@ -387,7 +493,7 @@ void vmeta_delete(const char *gpath) {
     if (!h) return;
 
     uint64_t sm = k_async_sig_shield_enter();
-    k_lock((volatile int *)&g_vmeta_hdr->lock);
+    vmeta_lock();
     if (vmeta_ensure_slots_locked() == 0) {
         int pos = vmeta_find_locked(h, key, NULL);
         if (pos >= 0) {
@@ -396,26 +502,134 @@ void vmeta_delete(const char *gpath) {
             if (g_vmeta_hdr->count > 0) __atomic_sub_fetch(&g_vmeta_hdr->count, 1, __ATOMIC_RELEASE);
         }
     }
-    k_unlock((volatile int *)&g_vmeta_hdr->lock);
+    vmeta_unlock();
     k_async_sig_shield_exit(sm);
 }
 
+static void vmeta_delete_locked(uint64_t h, const char key[120]) {
+    int pos = vmeta_find_locked(h, key, NULL);
+    if (pos >= 0) {
+        g_vmeta_slots[pos].hash = 1ULL;
+        g_vmeta_slots[pos].flags = 0;
+        if (g_vmeta_hdr->count > 0) __atomic_sub_fetch(&g_vmeta_hdr->count, 1, __ATOMIC_RELEASE);
+    }
+}
+
 void vmeta_rename(const char *old_gpath, const char *new_gpath) {
-    if (!g_vmeta_hdr || !old_gpath || !new_gpath || !old_gpath[0] || !new_gpath[0]) return;
+    if (!g_vmeta_hdr || g_vmeta_readonly || !old_gpath || !new_gpath || !old_gpath[0] || !new_gpath[0]) return;
     if (g_vstate && g_vstate->read_only) return;
     if (__atomic_load_n(&g_vmeta_hdr->count, __ATOMIC_ACQUIRE) == 0) return;
-    uint32_t u = 0, g = 0, m = 0, fl = 0;
-    if (!vmeta_lookup(old_gpath, &u, &g, &m, &fl)) {
-        vmeta_delete(new_gpath);
-        return;
+
+    char okey[120], nkey[120];
+    uint64_t oh = vmeta_norm_hash(old_gpath, okey);
+    uint64_t nh = vmeta_norm_hash(new_gpath, nkey);
+    if (!oh || !nh || (oh == nh && k_strcmp(okey, nkey) == 0)) return;
+
+    size_t olen = k_strlen(old_gpath);
+    while (olen > 1 && old_gpath[olen - 1] == '/') olen--;
+    size_t nlen = k_strlen(new_gpath);
+    while (nlen > 1 && new_gpath[nlen - 1] == '/') nlen--;
+
+    uint64_t sm = k_async_sig_shield_enter();
+    vmeta_lock();
+    if (vmeta_ensure_slots_locked() == 0) {
+        // 1. Atomically move exact entry old_gpath -> new_gpath
+        int opos = vmeta_find_locked(oh, okey, NULL);
+        if (opos >= 0 && g_vmeta_slots[opos].flags != 0) {
+            struct vmeta_slot saved = g_vmeta_slots[opos];
+            vmeta_delete_locked(oh, okey);
+            int npos = vmeta_upsert_locked(nh, nkey);
+            if (npos >= 0) {
+                g_vmeta_slots[npos].uid = saved.uid;
+                g_vmeta_slots[npos].gid = saved.gid;
+                g_vmeta_slots[npos].mode = saved.mode;
+                g_vmeta_slots[npos].flags = saved.flags;
+            }
+        } else {
+            vmeta_delete_locked(nh, nkey);
+        }
+
+        // 2. Move direct/nested child entries under old_gpath/... -> new_gpath/... (for full-path slots)
+        if (olen > 1 && olen < 118 && nlen < 118) {
+            struct vmeta_slot moved[64];
+            char moved_paths[64][MAX_PATH];
+            int nmoved = 0;
+            uint32_t cap = g_vmeta_local_cap;
+            for (uint32_t i = 0; i < cap && nmoved < 64; i++) {
+                if (g_vmeta_slots[i].hash < 2ULL || g_vmeta_slots[i].flags == 0) continue;
+                const char *sp = g_vmeta_slots[i].path;
+                if (sp[0] == '/' && k_strncmp(sp, old_gpath, olen) == 0 && sp[olen] == '/') {
+                    moved[nmoved] = g_vmeta_slots[i];
+                    size_t slen = k_strlen(sp + olen);
+                    if (nlen + slen < sizeof(moved_paths[0])) {
+                        k_memcpy(moved_paths[nmoved], new_gpath, nlen);
+                        k_memcpy(moved_paths[nmoved] + nlen, sp + olen, slen + 1);
+                        g_vmeta_slots[i].hash = 1ULL;
+                        g_vmeta_slots[i].flags = 0;
+                        if (g_vmeta_hdr->count > 0) __atomic_sub_fetch(&g_vmeta_hdr->count, 1, __ATOMIC_RELEASE);
+                        nmoved++;
+                    }
+                }
+            }
+            for (int k = 0; k < nmoved; k++) {
+                char ck[120];
+                uint64_t ch = vmeta_norm_hash(moved_paths[k], ck);
+                if (!ch) continue;
+                int cpos = vmeta_upsert_locked(ch, ck);
+                if (cpos >= 0) {
+                    g_vmeta_slots[cpos].uid = moved[k].uid;
+                    g_vmeta_slots[cpos].gid = moved[k].gid;
+                    g_vmeta_slots[cpos].mode = moved[k].mode;
+                    g_vmeta_slots[cpos].flags = moved[k].flags;
+                }
+            }
+        }
     }
-    vmeta_delete(old_gpath);
-    vmeta_delete(new_gpath);
-    if (fl & (VMETA_HAS_UID | VMETA_HAS_GID)) {
-        vmeta_set_owner(new_gpath, (fl & VMETA_HAS_UID) ? (uid_t)u : (uid_t)-1,
-                                   (fl & VMETA_HAS_GID) ? (gid_t)g : (gid_t)-1);
+    vmeta_unlock();
+    k_async_sig_shield_exit(sm);
+}
+
+void vmeta_swap(const char *g1, const char *g2) {
+    if (!g_vmeta_hdr || g_vmeta_readonly || !g1 || !g2 || !g1[0] || !g2[0]) return;
+    if (g_vstate && g_vstate->read_only) return;
+    if (__atomic_load_n(&g_vmeta_hdr->count, __ATOMIC_ACQUIRE) == 0) return;
+
+    char k1[120], k2[120];
+    uint64_t h1 = vmeta_norm_hash(g1, k1);
+    uint64_t h2 = vmeta_norm_hash(g2, k2);
+    if (!h1 || !h2 || (h1 == h2 && k_strcmp(k1, k2) == 0)) return;
+
+    uint64_t sm = k_async_sig_shield_enter();
+    vmeta_lock();
+    if (vmeta_ensure_slots_locked() == 0) {
+        int p1 = vmeta_find_locked(h1, k1, NULL);
+        int p2 = vmeta_find_locked(h2, k2, NULL);
+        int has1 = (p1 >= 0 && g_vmeta_slots[p1].flags != 0);
+        int has2 = (p2 >= 0 && g_vmeta_slots[p2].flags != 0);
+        struct vmeta_slot s1, s2;
+        if (has1) s1 = g_vmeta_slots[p1];
+        if (has2) s2 = g_vmeta_slots[p2];
+        if (has1) vmeta_delete_locked(h1, k1);
+        if (has2) vmeta_delete_locked(h2, k2);
+        if (has2) {
+            int np1 = vmeta_upsert_locked(h1, k1);
+            if (np1 >= 0) {
+                g_vmeta_slots[np1].uid = s2.uid;
+                g_vmeta_slots[np1].gid = s2.gid;
+                g_vmeta_slots[np1].mode = s2.mode;
+                g_vmeta_slots[np1].flags = s2.flags;
+            }
+        }
+        if (has1) {
+            int np2 = vmeta_upsert_locked(h2, k2);
+            if (np2 >= 0) {
+                g_vmeta_slots[np2].uid = s1.uid;
+                g_vmeta_slots[np2].gid = s1.gid;
+                g_vmeta_slots[np2].mode = s1.mode;
+                g_vmeta_slots[np2].flags = s1.flags;
+            }
+        }
     }
-    if (fl & VMETA_HAS_MODE) {
-        vmeta_set_mode(new_gpath, m);
-    }
+    vmeta_unlock();
+    k_async_sig_shield_exit(sm);
 }

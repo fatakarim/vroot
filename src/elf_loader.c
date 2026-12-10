@@ -491,6 +491,8 @@ void kill_sibling_thread_handler(int sig) {
     svc1(__NR_exit, 0);
 }
 
+static volatile int g_exec_stage_lock = 0;
+
 // Userspace equivalent of Linux kernel de_thread(): terminate all sibling threads before unmapping ELF!
 static void terminate_sibling_threads(void) {
     long my_pid = svc1(__NR_getpid, 0);
@@ -504,7 +506,7 @@ static void terminate_sibling_threads(void) {
         char     d_name[];
     };
 
-    for (int round = 0; round < 50; round++) {
+    for (int round = 0; round < 100; round++) {
         int dfd = (int)svc4(__NR_openat, AT_FDCWD, (long)"/proc/self/task", O_RDONLY | O_DIRECTORY, 0);
         if (dfd < 0) return;
         char buf[2048];
@@ -530,6 +532,9 @@ static void terminate_sibling_threads(void) {
         struct timespec ts = { .tv_sec = 0, .tv_nsec = 2000000 }; // 2ms
         svc2(__NR_nanosleep, (long)&ts, 0);
     }
+    // H5.3: Never unmap live code out from under an unkillable sibling thread!
+    k_write_str(2, "vroot: timeout terminating sibling threads during execve\n");
+    svc1(__NR_exit_group, 126);
 }
 
 static void reset_signals_on_exec(void) {
@@ -563,10 +568,17 @@ void __attribute__((noreturn)) in_process_execve_trampoline(void) {
     // Reset OverlayFS directory merge tracking table, vproc, path cache & locks after execve
     g_ovl_lock = 0;
     g_shm_att_lock = 0;
+    g_exec_stage_lock = 0;
     ovl_pcache_reset();
     vproc_dir_reset();
     g_ovl_dir_active = 0;
     for (int i = 0; i < MAX_OVL_DIRS; i++) {
+        if (g_ovl_dirs[i].in_use && g_ovl_dirs[i].seen_ext && g_ovl_dirs[i].seen_cap > 0) {
+            size_t msz = (size_t)k_page_up((uintptr_t)g_ovl_dirs[i].seen_cap * sizeof(uint64_t));
+            svc2(__NR_munmap, (long)g_ovl_dirs[i].seen_ext, (long)msz);
+        }
+        g_ovl_dirs[i].seen_ext = NULL;
+        g_ovl_dirs[i].seen_cap = 0;
         g_ovl_dirs[i].in_use = 0;
         g_ovl_dirs[i].fd = -1;
         g_ovl_dirs[i].lower_fd = -1;
@@ -701,7 +713,12 @@ void __attribute__((noreturn)) in_process_execve_trampoline(void) {
 
     sp -= 16;
     uint8_t *rand_ptr = (uint8_t *)sp;
-    svc3(__NR_getrandom, (long)rand_ptr, 16, 0);
+    for (size_t rg = 0; rg < 16; ) {
+        long gr = svc3(__NR_getrandom, (long)(rand_ptr + rg), (long)(16 - rg), 0);
+        if (gr == -EINTR) continue;
+        if (gr <= 0) break;
+        rg += (size_t)gr;
+    }
 
     size_t exlen = k_strlen(final_guest) + 1;
     sp -= exlen;
@@ -809,9 +826,53 @@ static int validate_exec_format(const char *initial_host) {
             hdr[0] == 0x7f && hdr[1] == 'E' && hdr[2] == 'L' && hdr[3] == 'F') {
             Elf64_Ehdr eh;
             k_memcpy(&eh, hdr, sizeof(eh));
-            if (eh.e_ident[EI_CLASS] != ELFCLASS64 || eh.e_machine != EM_AARCH64) {
+            if (eh.e_ident[EI_CLASS] != ELFCLASS64 || eh.e_machine != EM_AARCH64 ||
+                (eh.e_type != ET_EXEC && eh.e_type != ET_DYN) ||
+                eh.e_phentsize != sizeof(Elf64_Phdr) || eh.e_phnum == 0 || eh.e_phnum > 256 ||
+                eh.e_phoff > (uint64_t)0x7fffffffULL) {
                 return -ENOEXEC;
             }
+            // H2.7: Validate ELF program headers & PT_INTERP existence before committing destructive trampoline!
+            int vfd = (int)svc4(__NR_openat, AT_FDCWD, (long)cur_host, O_RDONLY | O_CLOEXEC, 0);
+            if (vfd < 0) return vfd;
+            Elf64_Phdr phdrs[256];
+            size_t phsz = (size_t)eh.e_phnum * sizeof(Elf64_Phdr);
+            if (pread_all(vfd, phdrs, phsz, (off_t)eh.e_phoff) != (long)phsz) {
+                svc1(__NR_close, vfd);
+                return -ENOEXEC;
+            }
+            uintptr_t min_v = (uintptr_t)-1, max_v = 0;
+            if (elf_validate_plan(&eh, phdrs, g_page_size, &min_v, &max_v, NULL) != 0) {
+                svc1(__NR_close, vfd);
+                return -ENOEXEC;
+            }
+            for (int pi = 0; pi < eh.e_phnum; pi++) {
+                if (phdrs[pi].p_type == PT_INTERP) {
+                    if (phdrs[pi].p_filesz == 0 || phdrs[pi].p_filesz >= 256) {
+                        svc1(__NR_close, vfd);
+                        return -ENOEXEC;
+                    }
+                    char interp[256];
+                    if (pread_all(vfd, interp, (size_t)phdrs[pi].p_filesz, (off_t)phdrs[pi].p_offset) != (long)phdrs[pi].p_filesz) {
+                        svc1(__NR_close, vfd);
+                        return -ENOEXEC;
+                    }
+                    interp[phdrs[pi].p_filesz] = '\0';
+                    char ihost[MAX_PATH];
+                    int irc = resolve_path(AT_FDCWD, interp, ihost, sizeof(ihost), NULL, 0, 1);
+                    if (irc < 0) {
+                        svc1(__NR_close, vfd);
+                        return irc;
+                    }
+                    struct stat ist;
+                    if (svc4(__NR_newfstatat, AT_FDCWD, (long)ihost, (long)&ist, 0) < 0 || !S_ISREG(ist.st_mode)) {
+                        svc1(__NR_close, vfd);
+                        return -ENOENT;
+                    }
+                    break;
+                }
+            }
+            svc1(__NR_close, vfd);
             return 0;
         }
         if (hdr[0] == '#' && hdr[1] == '!') {
@@ -897,6 +958,16 @@ int stage_execve(const char *guest_path, char *const argv[], char *const envp[])
     long mbuf = svc6(__NR_mmap, 0, (long)map_sz, PROT_READ | PROT_WRITE,
                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (mbuf < 0 && mbuf > -4096) return (int)mbuf;
+
+    // H5.3: Serialize concurrent execve() across threads; keep lock held until
+    // exec_on_loader_stack() finishes terminate_sibling_threads(). Waiters unblock
+    // VROOT_KILL_THREAD_SIG so the winning execve thread can cleanly terminate them!
+    while (!k_trylock(&g_exec_stage_lock)) {
+        uint64_t unblk = (1ULL << (VROOT_KILL_THREAD_SIG - 1));
+        svc4(__NR_rt_sigprocmask, SIG_UNBLOCK, (long)&unblk, 0, 8);
+        struct timespec ts = { .tv_sec = 0, .tv_nsec = 1000000 };
+        svc2(__NR_nanosleep, (long)&ts, 0);
+    }
 
     // Free any previous staged buffer (e.g. if an earlier execve never jumped)
     if (g_exec_stage_buf && g_exec_stage_sz > 0) {
