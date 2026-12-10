@@ -502,6 +502,11 @@ int main(int argc, char **argv) {
     vroot_rewriter_init();
     vroot_snapshot_host_vmas();
 
+    // Normalize container default umask to POSIX/OCI standard 0022 BEFORE forking the
+    // --sandbox supervisor (Termux host defaults to 0077, which otherwise causes supervisor
+    // mkdirat/openat(O_CREAT) to produce 0700 dirs and break Debian dpkg-deb -b!).
+    umask(0022);
+
     if (enable_sandbox) {
         if (enable_gpu) {
             fprintf(stderr, "[vroot warning] --gpu exposes /dev/kgsl-3d0 kernel GPU driver IOCTLs to guest code, significantly weakening --sandbox isolation!\n");
@@ -516,10 +521,6 @@ int main(int argc, char **argv) {
             return 1;
         }
     }
-
-    // Normalize container default umask to POSIX/OCI standard 0022 (Termux host defaults to 0077,
-    // which otherwise breaks Debian dpkg-deb -b and world-readable temp files).
-    umask(0022);
 
     if (install_vroot_seccomp() != 0) {
         perror("install_vroot_seccomp");

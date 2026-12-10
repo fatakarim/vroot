@@ -232,6 +232,18 @@ void c_main(long *sp) {
         if (r_chr == 0) sc6(35 /* unlinkat */, -100, (long)"/tmp/bad.chr", 0, 0, 0, 0);
 
         long cur_umask = sc6(166 /* umask */, 0022, 0, 0, 0, 0, 0);
+        /* Verify default umask 0022 applies to actual mkdirat (0777 -> 0755) even in --sandbox under host umask 0077! */
+        sc6(34 /* mkdirat */, -100, (long)"/tmp/deb_dir", 0777, 0, 0, 0);
+        struct kstat st_deb, st_priv;
+        long r_st_deb = sc6(79 /* newfstatat */, -100, (long)"/tmp/deb_dir", (long)&st_deb, 0, 0, 0);
+        sc6(35 /* unlinkat */, -100, (long)"/tmp/deb_dir", 0x200 /* AT_REMOVEDIR */, 0, 0, 0);
+        /* Also verify explicit guest umask(0077) is honored by --sandbox supervisor (0777 -> 0700)! */
+        sc6(166 /* umask */, 0077, 0, 0, 0, 0, 0);
+        sc6(34 /* mkdirat */, -100, (long)"/tmp/priv_dir", 0777, 0, 0, 0);
+        long r_st_priv = sc6(79 /* newfstatat */, -100, (long)"/tmp/priv_dir", (long)&st_priv, 0, 0, 0);
+        sc6(35 /* unlinkat */, -100, (long)"/tmp/priv_dir", 0x200 /* AT_REMOVEDIR */, 0, 0, 0);
+        sc6(166 /* umask */, 0022, 0, 0, 0, 0, 0);
+
         struct kstat st_tmp, st_root;
         long r_st_tmp  = sc6(79 /* newfstatat */, -100, (long)"/tmp", (long)&st_tmp, 0, 0, 0);
         long r_st_root = sc6(79 /* newfstatat */, -100, (long)"/", (long)&st_root, 0, 0, 0);
@@ -247,6 +259,8 @@ void c_main(long *sp) {
         put_str(" fifo_type="); put_i64((r_st_fifo == 0) ? (long)(st_fifo.st_mode & 0170000) : -1);
         put_str(" chr="); put_i64(r_chr);
         put_str(" umask="); put_i64(cur_umask);
+        put_str(" deb_mode="); put_i64((r_st_deb == 0) ? (long)(st_deb.st_mode & 0777) : -1);
+        put_str(" priv_mode="); put_i64((r_st_priv == 0) ? (long)(st_priv.st_mode & 0777) : -1);
         put_str(" tmp_mode="); put_i64((r_st_tmp == 0) ? (long)(st_tmp.st_mode & 07777) : -1);
         put_str(" root_mode="); put_i64((r_st_root == 0) ? (long)(st_root.st_mode & 07777) : -1);
         put_str("\n");
@@ -405,8 +419,10 @@ class Issue1RegressionTests(unittest.TestCase):
                 if name in ("hardened", "sandbox"):
                     self.assertEqual(int(kv["chr"]), -1, f"{name} S_IFCHR must return -EPERM, got {kv}")
 
-                # #6: POSIX umask 0022, /tmp 1777, / 0755 even when host umask was 0077
+                # #6: POSIX umask 0022, mkdir 0755 (and guest umask 0077 -> 0700), /tmp 1777, / 0755 even when host umask was 0077
                 self.assertEqual(int(kv["umask"]), 0o022, f"{name} umask={kv}")
+                self.assertEqual(int(kv["deb_mode"]), 0o755, f"{name} deb_mode={kv}")
+                self.assertEqual(int(kv["priv_mode"]), 0o700, f"{name} priv_mode={kv}")
                 self.assertEqual(int(kv["tmp_mode"]), 0o1777, f"{name} tmp_mode={kv}")
                 self.assertEqual(int(kv["root_mode"]), 0o755, f"{name} root_mode={kv}")
 

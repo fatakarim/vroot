@@ -453,6 +453,29 @@ static int read_guest_str(int nfd, uint64_t id, pid_t pid, uint64_t addr, char *
     return check_notif_valid(nfd, id);
 }
 
+static mode_t lookup_guest_umask(int nfd, uint64_t id, pid_t tid) {
+    // Read actual guest process Umask from /proc/<tid>/status (Linux 4.7+) so --sandbox
+    // applies the guest's exact umask (default 0022, or 0077 if guest called umask(0077))
+    // instead of inheriting the host Termux umask 0077!
+    char sp[64], buf[512];
+    snprintf(sp, sizeof(sp), "/proc/%d/status", (int)tid);
+    int fd = open(sp, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0022;
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0 || check_notif_valid(nfd, id) != 0) return 0022;
+    buf[n] = '\0';
+    char *up = strstr(buf, "\nUmask:");
+    if (!up && strncmp(buf, "Umask:", 6) == 0) up = buf;
+    if (up) {
+        unsigned int um = 0022;
+        if (sscanf(up + (up[0] == '\n' ? 7 : 6), "%o", &um) == 1) {
+            return (mode_t)(um & 0777U);
+        }
+    }
+    return 0022;
+}
+
 static int lookup_tgid(int nfd, uint64_t id, pid_t tid, pid_t *tgid_out) {
     *tgid_out = tid;
     char sp[64], buf[512];
@@ -1306,6 +1329,9 @@ static int supervisor_loop(int nfd, struct sandbox_policy *pol, int *reaped_stat
             }
             // TOCTOU-FREE: openat2(RESOLVE_IN_ROOT) when supported, else confined O_NOFOLLOW walk + atomic ADDFD!
             if (check_notif_valid(nfd, req.id) != 0) { resp.error = -ENOENT; break; }
+            if (flags & (O_CREAT | O_TMPFILE)) {
+                mode = (mode & 07777) & ~lookup_guest_umask(nfd, req.id, rpid);
+            }
             int sfd = sup_openat_confined(pol, canon, flags, mode);
             if (sfd < 0) {
                 resp.error = sfd;
@@ -1367,11 +1393,12 @@ static int supervisor_loop(int nfd, struct sandbox_policy *pol, int *reaped_stat
                 break;
             }
             if (check_notif_valid(nfd, req.id) != 0) { resp.error = -ENOENT; break; }
+            mode_t eff_fifo_mode = (mode & 0777) & ~lookup_guest_umask(nfd, req.id, rpid);
             int pdir = AT_FDCWD, pdir_owned = 0;
             char leaf[MAX_PATH];
             int rsc = safe_resolve_confined(pol, canon, &pdir, &pdir_owned, leaf, sizeof(leaf));
             if (rsc < 0) { resp.error = rsc; break; }
-            if (mknodat(pdir, leaf, S_IFIFO | (mode & 0777), 0) != 0) resp.error = -errno;
+            if (mknodat(pdir, leaf, S_IFIFO | eff_fifo_mode, 0) != 0) resp.error = -errno;
             if (pdir_owned) close(pdir);
             break;
         }
@@ -1389,11 +1416,12 @@ static int supervisor_loop(int nfd, struct sandbox_policy *pol, int *reaped_stat
                 break;
             }
             if (check_notif_valid(nfd, req.id) != 0) { resp.error = -ENOENT; break; }
+            mode_t eff_dir_mode = ((mode_t)a[2] & 07777) & ~lookup_guest_umask(nfd, req.id, rpid);
             int pdir = AT_FDCWD, pdir_owned = 0;
             char leaf[MAX_PATH];
             int rsc = safe_resolve_confined(pol, canon, &pdir, &pdir_owned, leaf, sizeof(leaf));
             if (rsc < 0) { resp.error = rsc; break; }
-            if (mkdirat(pdir, leaf, (mode_t)a[2]) != 0) resp.error = -errno;
+            if (mkdirat(pdir, leaf, eff_dir_mode) != 0) resp.error = -errno;
             if (pdir_owned) close(pdir);
             break;
         }
@@ -2736,6 +2764,8 @@ int enter_sandbox_supervisor(int no_net, int sandbox_mode) {
     }
     // Harden supervisor against same-UID ptrace / /proc/<sup_pid>/mem introspection
     (void)prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+    // Clear supervisor umask so supervisor applies the exact guest process umask from /proc/<pid>/status!
+    umask(0);
     // Pre-open anchor directory FDs for confined O_NOFOLLOW walks (closing upper/ symlink-swap races)
     if (pol.rootfs_len > 0) pol.rootfs_fd = open(pol.rootfs, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (pol.upper_len > 0) pol.upper_fd = open(pol.upper, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
