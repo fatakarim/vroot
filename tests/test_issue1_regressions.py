@@ -229,6 +229,7 @@ void c_main(long *sp) {
         sc6(35 /* unlinkat */, -100, (long)"/tmp/t.fifo", 0, 0, 0, 0);
 
         long r_chr = sc6(33 /* mknodat */, -100, (long)"/tmp/bad.chr", 0020666 /* S_IFCHR|0666 */, 0, 0, 0);
+        if (r_chr == 0) sc6(35 /* unlinkat */, -100, (long)"/tmp/bad.chr", 0, 0, 0, 0);
 
         long cur_umask = sc6(166 /* umask */, 0022, 0, 0, 0, 0, 0);
         struct kstat st_tmp, st_root;
@@ -324,16 +325,18 @@ class Issue1RegressionTests(unittest.TestCase):
             cls.td.cleanup()
 
     def _run_vroot(self, args, extra_flags=None, host_umask=0o077):
-        cmd = [str(VROOT_BIN), "--upper", str(self.upper)]
-        if extra_flags:
-            cmd.extend(extra_flags)
-        cmd.append(str(self.root))
-        cmd.extend(args)
+        with tempfile.TemporaryDirectory(prefix="vroot-i1-up-", dir=self.td.name) as up_dir:
+            os.chmod(up_dir, 0o700)
+            cmd = [str(VROOT_BIN), "--upper", up_dir]
+            if extra_flags:
+                cmd.extend(extra_flags)
+            cmd.append(str(self.root))
+            cmd.extend(args)
 
-        def _preexec():
-            os.umask(host_umask)
+            def _preexec():
+                os.umask(host_umask)
 
-        return subprocess.run(cmd, capture_output=True, text=True, timeout=30, preexec_fn=_preexec)
+            return subprocess.run(cmd, capture_output=True, text=True, timeout=30, preexec_fn=_preexec)
 
     def _modes(self, include_hardened=False):
         modes = [("fast", [])]
