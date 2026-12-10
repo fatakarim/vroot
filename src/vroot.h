@@ -20,6 +20,7 @@
 #include <linux/stat.h>
 #endif
 #include <netinet/in.h>
+#include <poll.h>
 #include <sched.h>
 #include <signal.h>
 #include <stddef.h>
@@ -186,6 +187,7 @@ static inline void k_hex64(uint64_t v, char *buf) {
 #define CKPT_MAX_PATH 1024
 #define MAX_VPROC_CMDS 64
 #define MAX_VUNIX_MAPS 64
+#define MAX_VNET_BOUND_PORTS 64
 #define MAX_GUEST_MAPS 64
 #define MAX_EXEC_ARGS 16384
 #define MAX_EXEC_ENVS 4096
@@ -248,6 +250,13 @@ struct vproc_cmd_entry {
 struct vunix_map {
     char host_path[108];
     char guest_path[108];
+    int  is_bound;
+};
+
+struct vnet_bound_entry {
+    uint16_t port;
+    uint16_t _pad;
+    uint32_t ip; // network byte order
 };
 
 struct vkernel_state {
@@ -280,6 +289,9 @@ struct vkernel_state {
     volatile int unix_lock;
     int unix_map_next;
     struct vunix_map vunix_maps[MAX_VUNIX_MAPS];
+    volatile int vnet_lock;
+    int vnet_bound_next;
+    struct vnet_bound_entry vnet_bound[MAX_VNET_BOUND_PORTS];
 };
 #define VKERNEL_INIT_PID_OFF 68
 

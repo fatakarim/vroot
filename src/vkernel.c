@@ -493,24 +493,138 @@ static __attribute__((noinline)) long vk_open_virtual_devfull(long flags) {
 }
 
 // --- AF_UNIX Path Mapping & Reverse-Mapping (for sendto/sendmsg + getsockname/getpeername/recvfrom/recvmsg) ---
-static void vunix_record_map(const char *host_sock, const char *guest_sock) {
+static void vunix_record_map(const char *host_sock, const char *guest_sock, int is_bound) {
     if (!g_vstate || !host_sock || !guest_sock || !host_sock[0] || !guest_sock[0]) return;
     k_lock(&g_vstate->unix_lock);
     int slot = -1;
+    int empty = -1;
     for (int i = 0; i < MAX_VUNIX_MAPS; i++) {
-        if (g_vstate->vunix_maps[i].host_path[0] &&
-            k_strcmp(g_vstate->vunix_maps[i].host_path, host_sock) == 0) {
-            slot = i;
-            break;
+        if (g_vstate->vunix_maps[i].host_path[0]) {
+            if (k_strcmp(g_vstate->vunix_maps[i].host_path, host_sock) == 0) {
+                slot = i;
+                break;
+            }
+        } else if (empty < 0) {
+            empty = i;
         }
     }
     if (slot < 0) {
-        slot = g_vstate->unix_map_next % MAX_VUNIX_MAPS;
-        g_vstate->unix_map_next++;
+        if (empty >= 0) {
+            slot = empty;
+            g_vstate->unix_map_next++;
+        } else {
+            slot = g_vstate->unix_map_next % MAX_VUNIX_MAPS;
+            g_vstate->unix_map_next++;
+        }
+        g_vstate->vunix_maps[slot].is_bound = 0;
     }
     k_strlcpy(g_vstate->vunix_maps[slot].host_path, host_sock, sizeof(g_vstate->vunix_maps[slot].host_path));
     k_strlcpy(g_vstate->vunix_maps[slot].guest_path, guest_sock, sizeof(g_vstate->vunix_maps[slot].guest_path));
+    if (is_bound) g_vstate->vunix_maps[slot].is_bound = 1;
     k_unlock(&g_vstate->unix_lock);
+}
+
+static void vunix_mark_bound(const char *host_sock) {
+    if (!g_vstate || !host_sock || !host_sock[0]) return;
+    k_lock(&g_vstate->unix_lock);
+    for (int i = 0; i < MAX_VUNIX_MAPS; i++) {
+        if (g_vstate->vunix_maps[i].host_path[0] &&
+            k_strcmp(g_vstate->vunix_maps[i].host_path, host_sock) == 0) {
+            g_vstate->vunix_maps[i].is_bound = 1;
+            break;
+        }
+    }
+    k_unlock(&g_vstate->unix_lock);
+}
+
+static void vunix_remove_map(const char *host_sock) {
+    if (!g_vstate || !host_sock || !host_sock[0] || g_vstate->unix_map_next == 0) return;
+    k_lock(&g_vstate->unix_lock);
+    for (int i = 0; i < MAX_VUNIX_MAPS; i++) {
+        if (g_vstate->vunix_maps[i].host_path[0] &&
+            k_strcmp(g_vstate->vunix_maps[i].host_path, host_sock) == 0) {
+            g_vstate->vunix_maps[i].host_path[0] = '\0';
+            g_vstate->vunix_maps[i].guest_path[0] = '\0';
+            g_vstate->vunix_maps[i].is_bound = 0;
+            break;
+        }
+    }
+    k_unlock(&g_vstate->unix_lock);
+}
+
+static __attribute__((noinline)) int vunix_is_socket_placeholder(const char *gpath) {
+    if (!gpath || !gpath[0]) return 0;
+    // Fast zero-syscall exit for standalone containers that have never bound any Unix socket
+    if (g_sock_dir_ephemeral && (!g_vstate || g_vstate->unix_map_next == 0)) return 0;
+    char usock[108];
+    remap_unix_path(gpath, usock, sizeof(usock));
+    if (g_vstate && g_vstate->unix_map_next > 0) {
+        int hit = 0;
+        k_lock(&g_vstate->unix_lock);
+        for (int i = 0; i < MAX_VUNIX_MAPS; i++) {
+            if (g_vstate->vunix_maps[i].is_bound &&
+                k_strcmp(g_vstate->vunix_maps[i].host_path, usock) == 0) {
+                hit = 1;
+                break;
+            }
+        }
+        k_unlock(&g_vstate->unix_lock);
+        if (hit) return 1;
+    }
+    // Cross-process / >64-socket fallback: probe backing <sock_dir>/vr-<hash>.sock directly
+    struct stat ust;
+    if (svc4(__NR_newfstatat, AT_FDCWD, (long)usock, (long)&ust, AT_SYMLINK_NOFOLLOW) == 0 &&
+        S_ISSOCK(ust.st_mode)) {
+        return 1;
+    }
+    return 0;
+}
+
+static __attribute__((noinline)) void vunix_rename_or_swap(const char *g1, const char *g2, int is_exchange) {
+    if (!g1 || !g1[0] || !g2 || !g2[0]) return;
+    if (g_sock_dir_ephemeral && (!g_vstate || g_vstate->unix_map_next == 0)) return;
+    char u1[108], u2[108];
+    remap_unix_path(g1, u1, sizeof(u1));
+    remap_unix_path(g2, u2, sizeof(u2));
+    if (k_strcmp(u1, u2) == 0) return;
+
+    struct stat st1, st2;
+    int ex1 = (svc4(__NR_newfstatat, AT_FDCWD, (long)u1, (long)&st1, AT_SYMLINK_NOFOLLOW) == 0 && S_ISSOCK(st1.st_mode));
+    int ex2 = (svc4(__NR_newfstatat, AT_FDCWD, (long)u2, (long)&st2, AT_SYMLINK_NOFOLLOW) == 0 && S_ISSOCK(st2.st_mode));
+    if (!ex1 && !ex2) return;
+
+    if (!is_exchange) {
+        if (ex1) {
+            if (svc5(__NR_renameat2, AT_FDCWD, (long)u1, AT_FDCWD, (long)u2, 0) == 0) {
+                vunix_remove_map(u2);
+                vunix_remove_map(u1);
+                vunix_record_map(u2, g2, 1);
+            }
+        } else if (ex2) {
+            // Regular file renamed over an existing Unix socket placeholder -> clean up stale backing socket
+            svc3(__NR_unlinkat, AT_FDCWD, (long)u2, 0);
+            vunix_remove_map(u2);
+        }
+    } else {
+        if (ex1 && ex2) {
+            if (svc5(__NR_renameat2, AT_FDCWD, (long)u1, AT_FDCWD, (long)u2, 2 /* RENAME_EXCHANGE */) == 0) {
+                vunix_remove_map(u1);
+                vunix_remove_map(u2);
+                vunix_record_map(u1, g1, 1);
+                vunix_record_map(u2, g2, 1);
+            }
+        } else if (ex1) {
+            if (svc5(__NR_renameat2, AT_FDCWD, (long)u1, AT_FDCWD, (long)u2, 0) == 0) {
+                vunix_remove_map(u1);
+                vunix_record_map(u2, g2, 1);
+            }
+        } else if (ex2) {
+            if (svc5(__NR_renameat2, AT_FDCWD, (long)u2, AT_FDCWD, (long)u1, 0) == 0) {
+                vunix_remove_map(u2);
+                vunix_record_map(u1, g1, 1);
+            }
+        }
+    }
 }
 
 static __attribute__((noinline)) int vunix_translate_addr(
@@ -532,13 +646,13 @@ static __attribute__((noinline)) int vunix_translate_addr(
         if (svc4(__NR_newfstatat, AT_FDCWD, (long)hsock_out, (long)&hst, 0) == 0 && S_ISSOCK(hst.st_mode)) {
             k_strlcpy(out_su->sun_path, hsock_out, sizeof(out_su->sun_path));
             *out_len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + k_strlen(out_su->sun_path) + 1);
-            vunix_record_map(out_su->sun_path, raw_sun);
+            vunix_record_map(out_su->sun_path, raw_sun, 0);
             return 1; // direct host socket
         }
     }
     remap_unix_path(gsock_out, out_su->sun_path, sizeof(out_su->sun_path));
     *out_len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + k_strlen(out_su->sun_path) + 1);
-    vunix_record_map(out_su->sun_path, raw_sun);
+    vunix_record_map(out_su->sun_path, raw_sun, 0);
     return 0;
 }
 
@@ -586,6 +700,86 @@ static __attribute__((noinline)) void vunix_reverse_sockaddr(struct sockaddr *sa
         k_memcpy(su->sun_path, mapped, cp);
     }
     *alen_ptr = full_len;
+}
+
+static void vnet_record_bound(uint16_t host_port, uint32_t ip_net, int overwrite) {
+    if (!g_vstate || host_port == 0 || ip_net == 0) return;
+    k_lock(&g_vstate->vnet_lock);
+    int slot = -1;
+    for (int i = 0; i < MAX_VNET_BOUND_PORTS; i++) {
+        if (g_vstate->vnet_bound[i].port == host_port) {
+            slot = i;
+            if (!overwrite) {
+                k_unlock(&g_vstate->vnet_lock);
+                return;
+            }
+            break;
+        }
+    }
+    if (slot < 0) {
+        slot = g_vstate->vnet_bound_next % MAX_VNET_BOUND_PORTS;
+        g_vstate->vnet_bound_next++;
+    }
+    g_vstate->vnet_bound[slot].port = host_port;
+    g_vstate->vnet_bound[slot].ip = ip_net;
+    k_unlock(&g_vstate->vnet_lock);
+}
+
+static uint32_t vnet_lookup_bound_ip(uint16_t host_port) {
+    if (!g_vstate || host_port == 0 || g_vstate->vnet_bound_next == 0) return 0;
+    uint32_t ip = 0;
+    k_lock(&g_vstate->vnet_lock);
+    for (int i = 0; i < MAX_VNET_BOUND_PORTS; i++) {
+        if (g_vstate->vnet_bound[i].port == host_port) {
+            ip = g_vstate->vnet_bound[i].ip;
+            break;
+        }
+    }
+    k_unlock(&g_vstate->vnet_lock);
+    return ip;
+}
+
+static __attribute__((noinline)) long vnet_connect_with_fallback(
+    long fd, struct sockaddr_in *sin, uint32_t primary_ip, uint32_t fallback_ip) {
+    sin->sin_addr.s_addr = primary_ip;
+    long ret = svc3(__NR_connect, fd, (long)sin, (long)sizeof(*sin));
+    if (ret == -ECONNREFUSED) {
+        struct sockaddr unspec;
+        k_memset(&unspec, 0, sizeof(unspec));
+        unspec.sa_family = AF_UNSPEC;
+        (void)svc3(__NR_connect, fd, (long)&unspec, (long)sizeof(unspec));
+        sin->sin_addr.s_addr = fallback_ip;
+        return svc3(__NR_connect, fd, (long)sin, (long)sizeof(*sin));
+    }
+    if (ret == -EINPROGRESS) {
+        // Non-blocking connect (Go/Node/libuv/Tokio): loopback RST arrives in <0.1ms.
+        // Wait up to 2ms for POLLOUT and inspect SO_ERROR so we can reset via AF_UNSPEC
+        // (Linux tcp_disconnect — preserves FD, setsockopt & epoll!) and retry fallback_ip.
+        struct pollfd pfd;
+        pfd.fd = (int)fd;
+        pfd.events = POLLOUT;
+        pfd.revents = 0;
+        struct timespec ts;
+        ts.tv_sec = 0;
+        ts.tv_nsec = 2000000; // 2 ms
+        long pr = svc5(__NR_ppoll, (long)&pfd, 1, (long)&ts, 0, 8);
+        if (pr > 0) {
+            int so_err = 0;
+            socklen_t slen = sizeof(so_err);
+            if (svc5(__NR_getsockopt, fd, SOL_SOCKET, SO_ERROR, (long)&so_err, (long)&slen) == 0) {
+                if (so_err == ECONNREFUSED) {
+                    struct sockaddr unspec;
+                    k_memset(&unspec, 0, sizeof(unspec));
+                    unspec.sa_family = AF_UNSPEC;
+                    (void)svc3(__NR_connect, fd, (long)&unspec, (long)sizeof(unspec));
+                    sin->sin_addr.s_addr = fallback_ip;
+                    return svc3(__NR_connect, fd, (long)sin, (long)sizeof(*sin));
+                }
+                return so_err ? -(long)so_err : 0;
+            }
+        }
+    }
+    return ret;
 }
 
 static __attribute__((noinline)) long vk_linkat_copy_fallback(const char *p1, const char *p2, int follow) {
@@ -1227,8 +1421,11 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         gpath[0] = '\0';
         if ((a3 & AT_EMPTY_PATH) && (!a1 || ((const char *)a1)[0] == '\0')) {
             ret = svc4(__NR_newfstatat, a0, a1, a2, a3);
-            if (ret == 0 && vmeta_has_entries()) {
-                (void)get_dirfd_guest_path((int)a0, gpath, sizeof(gpath));
+            if (ret == 0 && a2) {
+                struct stat *st = (struct stat *)a2;
+                if (vmeta_has_entries() || (S_ISREG(st->st_mode) && st->st_size == 0)) {
+                    (void)get_dirfd_guest_path((int)a0, gpath, sizeof(gpath));
+                }
             }
         } else {
             int follow = !((a3 & AT_SYMLINK_NOFOLLOW) != 0);
@@ -1245,17 +1442,27 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
             ret = 0;
         }
         if (ret == 0 && a2) {
-            apply_vmeta_stat(gpath, (struct stat *)a2);
+            struct stat *st = (struct stat *)a2;
+            apply_vmeta_stat(gpath, st);
+            if (S_ISREG(st->st_mode) && st->st_size == 0 && gpath[0] && vunix_is_socket_placeholder(gpath)) {
+                st->st_mode = (st->st_mode & ~S_IFMT) | S_IFSOCK;
+            }
         }
         break;
     }
     case __NR_fstat:
         ret = svc2(__NR_fstat, a0, a1);
         if (ret == 0 && a1) {
+            struct stat *st = (struct stat *)a1;
             char gpath[MAX_PATH];
             gpath[0] = '\0';
-            if (vmeta_has_entries()) (void)get_dirfd_guest_path((int)a0, gpath, sizeof(gpath));
-            apply_vmeta_stat(gpath, (struct stat *)a1);
+            if (vmeta_has_entries() || (S_ISREG(st->st_mode) && st->st_size == 0)) {
+                (void)get_dirfd_guest_path((int)a0, gpath, sizeof(gpath));
+            }
+            apply_vmeta_stat(gpath, st);
+            if (S_ISREG(st->st_mode) && st->st_size == 0 && gpath[0] && vunix_is_socket_placeholder(gpath)) {
+                st->st_mode = (st->st_mode & ~S_IFMT) | S_IFSOCK;
+            }
         }
         break;
     case __NR_statx: {
@@ -1263,8 +1470,11 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         gpath[0] = '\0';
         if ((a2 & AT_EMPTY_PATH) && (!a1 || ((const char *)a1)[0] == '\0')) {
             ret = svc5(__NR_statx, a0, a1, a2, a3, a4);
-            if (ret == 0 && vmeta_has_entries()) {
-                (void)get_dirfd_guest_path((int)a0, gpath, sizeof(gpath));
+            if (ret == 0 && a4) {
+                struct statx *sx = (struct statx *)a4;
+                if (vmeta_has_entries() || (S_ISREG(sx->stx_mode) && sx->stx_size == 0)) {
+                    (void)get_dirfd_guest_path((int)a0, gpath, sizeof(gpath));
+                }
             }
         } else {
             int follow = !((a2 & AT_SYMLINK_NOFOLLOW) != 0);
@@ -1282,7 +1492,11 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
             ret = 0;
         }
         if (ret == 0 && a4) {
-            apply_vmeta_statx(gpath, (struct statx *)a4);
+            struct statx *sx = (struct statx *)a4;
+            apply_vmeta_statx(gpath, sx);
+            if (S_ISREG(sx->stx_mode) && sx->stx_size == 0 && gpath[0] && vunix_is_socket_placeholder(gpath)) {
+                sx->stx_mode = (uint16_t)((sx->stx_mode & ~S_IFMT) | S_IFSOCK);
+            }
         }
         break;
     }
@@ -1354,6 +1568,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         char usock[108];
         remap_unix_path(gpath, usock, sizeof(usock));
         svc3(__NR_unlinkat, AT_FDCWD, (long)usock, 0);
+        vunix_remove_map(usock);
         if (g_upper_len > 0 && is_overlay_path(gpath)) {
             char up[MAX_PATH], lo[MAX_PATH];
             ovl_join(g_upper, g_upper_len, gpath, up, sizeof(up));
@@ -1666,6 +1881,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
                     if (dst_ovl && dst_lo_dir && S_ISDIR(st1.st_mode)) ovl_mark_opaque(g2);
                     vmeta_rename(g1, g2);
                 }
+                vunix_rename_or_swap(g1, g2, is_exchange);
                 ovl_bump_gen();
             }
             break;
@@ -1674,6 +1890,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         if (ret == 0) {
             if (is_exchange) vmeta_swap(g1, g2);
             else vmeta_rename(g1, g2);
+            vunix_rename_or_swap(g1, g2, is_exchange);
             ovl_bump_gen();
         }
         break;
@@ -1822,6 +2039,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
                 uint16_t port = ntohs(sin.sin_port);
                 uint16_t mapped = map_guest_to_host_port(port);
                 int changed = 0;
+                int bound_vnet = 0;
                 // Per-container virtual IP isolation (0.0.0.0 -> 127.10.x.y) for unmapped listening ports (port != 0!),
                 // and safe loopback-by-default binding (127.0.0.1 unless -p 0.0.0.0:HOST:GUEST was explicit) for published ports!
                 if (nr == __NR_bind && port != 0 && g_vstate &&
@@ -1842,6 +2060,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
                     } else if (g_vstate->vnet_ip != 0) {
                         sin.sin_addr.s_addr = g_vstate->vnet_ip;
                         changed = 1;
+                        bound_vnet = 1;
                     }
                 }
                 // Remap port < 1024 on bind, OR on connect to ANY 127.x.x.x loopback/VNET container IP!
@@ -1858,18 +2077,23 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
                     }
                     changed = 1;
                 }
-                if (changed) {
-                    ret = svc3(nr, a0, (long)&sin, (long)sizeof(sin));
-                    break;
-                }
-                // Inside a VNET container, if connect(127.0.0.1:port) gets ECONNREFUSED,
-                // transparently retry the container's own VNET IP (127.10.x.y:port) so `redis-cli ping` & `curl localhost` work!
+                // Inside a VNET container, transparently route/fallback connect(127.0.0.1:port) to the
+                // container's VNET IP (127.10.x.y or dual-stack 127.11.x.y), for BOTH blocking and
+                // O_NONBLOCK sockets (Go/Node/Tokio) and for BOTH <1024 and >=1024 ports!
                 if (nr == __NR_connect && sin.sin_addr.s_addr == htonl(INADDR_LOOPBACK) &&
                     g_vstate && g_vstate->vnet_ip != 0) {
-                    ret = svc3(nr, a0, a1, a2);
-                    if (ret == -ECONNREFUSED) {
-                        sin.sin_addr.s_addr = g_vstate->vnet_ip;
-                        ret = svc3(nr, a0, (long)&sin, (long)sizeof(sin));
+                    uint32_t bound_ip = vnet_lookup_bound_ip(ntohs(sin.sin_port));
+                    if (bound_ip != 0) {
+                        ret = vnet_connect_with_fallback(a0, &sin, bound_ip, htonl(INADDR_LOOPBACK));
+                    } else {
+                        ret = vnet_connect_with_fallback(a0, &sin, htonl(INADDR_LOOPBACK), g_vstate->vnet_ip);
+                    }
+                    break;
+                }
+                if (changed) {
+                    ret = svc3(nr, a0, (long)&sin, (long)sizeof(sin));
+                    if (nr == __NR_bind && ret == 0 && bound_vnet) {
+                        vnet_record_bound(ntohs(sin.sin_port), sin.sin_addr.s_addr, 1);
                     }
                     break;
                 }
@@ -1879,13 +2103,14 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
                 uint16_t port = ntohs(sin6.sin6_port);
                 uint16_t mapped = map_guest_to_host_port(port);
                 int changed = 0;
+                uint32_t bound_vnet6_ip = 0;
                 // Check if sin6_addr is :: (in6addr_any)
                 int is_any6 = 1;
                 for (int k = 0; k < 16; k++) {
                     if (sin6.sin6_addr.s6_addr[k] != 0) { is_any6 = 0; break; }
                 }
                 // Per-container dual-stack IPv6 isolation:
-                // - Unmapped [::]:PORT -> ::ffff:127.11.x.y
+                // - Unmapped [::]:PORT -> respect IPV6_V6ONLY=1 (bind ::1), else dual-stack ::ffff:127.11.x.y
                 // - Published [::]:PORT -> loopback (::1 if IPV6_V6ONLY, else ::ffff:<bind_ip>) unless 0.0.0.0 explicit!
                 if (nr == __NR_bind && port != 0 && is_any6 && g_vstate) {
                     int pub_idx = -1;
@@ -1912,16 +2137,23 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
                             changed = 1;
                         }
                     } else if (g_vstate->vnet_ip != 0) {
-                        int zero = 0;
-                        svc5(__NR_setsockopt, a0, IPPROTO_IPV6, IPV6_V6ONLY, (long)&zero, sizeof(zero));
-                        // Build ::ffff:127.11.x.y (distinct from IPv4 127.10.x.y so dual-socket apps never self-collide!)
-                        uint32_t ip4 = ntohl(g_vstate->vnet_ip);
-                        ip4 = (ip4 & 0xff00ffffU) | 0x000b0000U; // 127.10.x.y -> 127.11.x.y
-                        uint32_t ip4_net = htonl(ip4);
+                        int v6only = 0;
+                        socklen_t v6len = sizeof(v6only);
+                        (void)svc5(__NR_getsockopt, a0, IPPROTO_IPV6, IPV6_V6ONLY, (long)&v6only, (long)&v6len);
                         k_memset(&sin6.sin6_addr, 0, 16);
-                        sin6.sin6_addr.s6_addr[10] = 0xff;
-                        sin6.sin6_addr.s6_addr[11] = 0xff;
-                        k_memcpy(&sin6.sin6_addr.s6_addr[12], &ip4_net, 4);
+                        if (v6only) {
+                            // Preserve explicit IPV6_V6ONLY=1 instead of clobbering it to 0!
+                            sin6.sin6_addr.s6_addr[15] = 1; // ::1
+                        } else {
+                            // Build ::ffff:127.11.x.y (distinct from IPv4 127.10.x.y so dual-socket apps never self-collide!)
+                            uint32_t ip4 = ntohl(g_vstate->vnet_ip);
+                            ip4 = (ip4 & 0xff00ffffU) | 0x000b0000U; // 127.10.x.y -> 127.11.x.y
+                            uint32_t ip4_net = htonl(ip4);
+                            sin6.sin6_addr.s6_addr[10] = 0xff;
+                            sin6.sin6_addr.s6_addr[11] = 0xff;
+                            k_memcpy(&sin6.sin6_addr.s6_addr[12], &ip4_net, 4);
+                            bound_vnet6_ip = ip4_net;
+                        }
                         changed = 1;
                     }
                 }
@@ -1946,6 +2178,9 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
                 }
                 if (changed) {
                     ret = svc3(nr, a0, (long)&sin6, (long)sizeof(sin6));
+                    if (nr == __NR_bind && ret == 0 && bound_vnet6_ip != 0) {
+                        vnet_record_bound(ntohs(sin6.sin6_port), bound_vnet6_ip, 0);
+                    }
                     break;
                 }
             } else if (fam == AF_UNIX && a2 > (long)offsetof(struct sockaddr_un, sun_path)) {
@@ -1970,14 +2205,16 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
                     }
                     ret = svc3(nr, a0, (long)&nsu, nlen);
                     if (nr == __NR_bind && ret == 0) {
-                        // Create placeholder at guest path so chmod/stat/unlink (e.g. PostgreSQL .s.PGSQL.5432) succeed!
+                        // Create 0-byte placeholder at guest path so stat (S_ISSOCK)/chmod/rename/unlink succeed!
                         if (g_upper_len > 0 && is_overlay_path(p2)) {
                             ovl_join(g_upper, g_upper_len, p2, p1, sizeof(p1));
                             ovl_mkdir_parents(p1);
                             ovl_clear_whiteout(p2);
                         }
-                        int pfd = (int)svc4(__NR_openat, AT_FDCWD, (long)p1, O_CREAT | O_WRONLY, 0666);
+                        int pfd = (int)svc4(__NR_openat, AT_FDCWD, (long)p1, O_CREAT | O_WRONLY | O_TRUNC, 0666);
                         if (pfd >= 0) svc1(__NR_close, pfd);
+                        vunix_mark_bound(nsu.sun_path);
+                        ovl_bump_gen();
                     }
                     break;
                 }

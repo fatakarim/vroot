@@ -32,6 +32,17 @@ def _has_cc():
     return shutil.which("clang") or shutil.which("gcc") or shutil.which("cc")
 
 
+def _android_api_level():
+    """Return Android SDK int if running on Android, or None on standard Linux."""
+    if not os.path.exists("/system/bin/app_process64"):
+        return None
+    try:
+        out = subprocess.check_output(["getprop", "ro.build.version.sdk"], text=True, timeout=5).strip()
+        return int(out)
+    except Exception:
+        return 0
+
+
 PROBE_C = r"""
 #include <stdint.h>
 
@@ -67,51 +78,77 @@ static void put_i64(long v) {
     put_str(&buf[i]);
 }
 
-void c_main(void) {
+static int streq(const char *a, const char *b) {
+    while (*a && *b && *a == *b) { a++; b++; }
+    return *a == *b;
+}
+
+void c_main(long *sp) {
+    long argc = sp[0];
+    char **argv = (char **)(sp + 1);
+    const char *mode = (argc >= 2 && argv[1]) ? argv[1] : "strict_full";
+
+    if (streq(mode, "check_high_nrs")) {
+        (void)sc6(449 /* futex_waitv */, 0, 0, 0, 0, 0, 0);
+        (void)sc6(451 /* cachestat */, 0, 0, 0, 0, 0, 0);
+        (void)sc6(462 /* mseal */, 0, 0, 0, 0, 0, 0);
+        (void)sc6(555 /* future syscall */, 0, 0, 0, 0, 0, 0);
+        put_str("ok\n");
+        sc6(94 /* exit_group */, 0, 0, 0, 0, 0, 0);
+    }
+
     // Known dangerous syscalls -> must return -EPERM (-1) from kernel cBPF binary search
     long r_ptrace = sc6(117 /* ptrace */, 0, 0, 0, 0, 0, 0);
     long r_bpf    = sc6(280 /* bpf */, 0, 0, 0, 0, 0, 0);
     long r_pgetfd = sc6(438 /* pidfd_getfd */, 9999, 0, 0, 0, 0, 0);
     long r_pvmr   = sc6(270 /* process_vm_readv */, 1, 0, 0, 0, 0, 0);
-    // Unallowlisted / future / fallback syscalls -> must return -ENOSYS (-38) in --sandbox-strict
-    long r_clone3 = sc6(435 /* clone3 */, 0, 0, 0, 0, 0, 0);
-    long r_pidfd  = sc6(434 /* pidfd_open */, 1, 0, 0, 0, 0, 0);
-    long r_futexv = sc6(449 /* futex_waitv */, 0, 0, 0, 0, 0, 0);
-    long r_cstat  = sc6(451 /* cachestat */, 0, 0, 0, 0, 0, 0);
-    long r_mseal  = sc6(462 /* mseal */, 0, 0, 0, 0, 0, 0);
-    long r_tkill  = sc6(130 /* tkill */, 999999, 0, 0, 0, 0, 0);
-    long r_bogus  = sc6(555 /* future syscall */, 0, 0, 0, 0, 0, 0);
-    // Socket family checks (AF_INET=2, AF_INET6=10, AF_ALG=38, AF_VSOCK=40, AF_UNIX=1; SOCK_STREAM=1)
-    long r_inet4  = sc6(198 /* socket */, 2, 1, 0, 0, 0, 0);
-    if (r_inet4 >= 0) sc6(57 /* close */, r_inet4, 0, 0, 0, 0, 0);
-    long r_inet6  = sc6(198 /* socket */, 10, 1, 0, 0, 0, 0);
-    if (r_inet6 >= 0) sc6(57 /* close */, r_inet6, 0, 0, 0, 0, 0);
-    long r_alg    = sc6(198 /* socket */, 38, 5, 0, 0, 0, 0);
-    if (r_alg >= 0) sc6(57 /* close */, r_alg, 0, 0, 0, 0, 0);
-    long r_vsock  = sc6(198 /* socket */, 40, 1, 0, 0, 0, 0);
-    if (r_vsock >= 0) sc6(57 /* close */, r_vsock, 0, 0, 0, 0, 0);
-    long r_unix   = sc6(198 /* socket */, 1, 1, 0, 0, 0, 0);
-    if (r_unix >= 0) sc6(57 /* close */, r_unix, 0, 0, 0, 0, 0);
-    // Safe allowlisted syscall -> must succeed (0 or positive)
     long r_getpid = sc6(172 /* getpid */, 0, 0, 0, 0, 0, 0);
 
     put_str("ptrace="); put_i64(r_ptrace);
     put_str(" bpf="); put_i64(r_bpf);
     put_str(" pgetfd="); put_i64(r_pgetfd);
     put_str(" pvmr="); put_i64(r_pvmr);
+    put_str(" getpid="); put_i64(r_getpid);
+
+    if (streq(mode, "hardened")) {
+        // Socket family checks (AF_INET=2, AF_INET6=10, AF_ALG=38, AF_VSOCK=40, AF_UNIX=1; SOCK_STREAM=1)
+        long r_inet4  = sc6(198 /* socket */, 2, 1, 0, 0, 0, 0);
+        if (r_inet4 >= 0) sc6(57 /* close */, r_inet4, 0, 0, 0, 0, 0);
+        long r_inet6  = sc6(198 /* socket */, 10, 1, 0, 0, 0, 0);
+        if (r_inet6 >= 0) sc6(57 /* close */, r_inet6, 0, 0, 0, 0, 0);
+        long r_alg    = sc6(198 /* socket */, 38, 5, 0, 0, 0, 0);
+        if (r_alg >= 0) sc6(57 /* close */, r_alg, 0, 0, 0, 0, 0);
+        long r_vsock  = sc6(198 /* socket */, 40, 1, 0, 0, 0, 0);
+        if (r_vsock >= 0) sc6(57 /* close */, r_vsock, 0, 0, 0, 0, 0);
+        long r_unix   = sc6(198 /* socket */, 1, 1, 0, 0, 0, 0);
+        if (r_unix >= 0) sc6(57 /* close */, r_unix, 0, 0, 0, 0, 0);
+        put_str(" inet4="); put_i64(r_inet4);
+        put_str(" inet6="); put_i64(r_inet6);
+        put_str(" alg="); put_i64(r_alg);
+        put_str(" vsock="); put_i64(r_vsock);
+        put_str(" unix="); put_i64(r_unix);
+        put_str("\n");
+        sc6(94 /* exit_group */, 0, 0, 0, 0, 0, 0);
+    }
+
+    // Unallowlisted / fallback syscalls safe on Linux 5.9+ and Android 11-16
+    long r_clone3 = sc6(435 /* clone3 */, 0, 0, 0, 0, 0, 0);
+    long r_pidfd  = sc6(434 /* pidfd_open */, 1, 0, 0, 0, 0, 0);
+    long r_tkill  = sc6(130 /* tkill */, 999999, 0, 0, 0, 0, 0);
     put_str(" clone3="); put_i64(r_clone3);
     put_str(" pidfd="); put_i64(r_pidfd);
-    put_str(" futexv="); put_i64(r_futexv);
-    put_str(" cstat="); put_i64(r_cstat);
-    put_str(" mseal="); put_i64(r_mseal);
     put_str(" tkill="); put_i64(r_tkill);
-    put_str(" bogus="); put_i64(r_bogus);
-    put_str(" inet4="); put_i64(r_inet4);
-    put_str(" inet6="); put_i64(r_inet6);
-    put_str(" alg="); put_i64(r_alg);
-    put_str(" vsock="); put_i64(r_vsock);
-    put_str(" unix="); put_i64(r_unix);
-    put_str(" getpid="); put_i64(r_getpid);
+
+    if (streq(mode, "strict_full")) {
+        long r_futexv = sc6(449 /* futex_waitv */, 0, 0, 0, 0, 0, 0);
+        long r_cstat  = sc6(451 /* cachestat */, 0, 0, 0, 0, 0, 0);
+        long r_mseal  = sc6(462 /* mseal */, 0, 0, 0, 0, 0, 0);
+        long r_bogus  = sc6(555 /* future syscall */, 0, 0, 0, 0, 0, 0);
+        put_str(" futexv="); put_i64(r_futexv);
+        put_str(" cstat="); put_i64(r_cstat);
+        put_str(" mseal="); put_i64(r_mseal);
+        put_str(" bogus="); put_i64(r_bogus);
+    }
     put_str("\n");
     sc6(94 /* exit_group */, 0, 0, 0, 0, 0, 0);
 }
@@ -119,6 +156,7 @@ void c_main(void) {
 __asm__(
     ".global _start\n"
     "_start:\n"
+    "  mov x0, sp\n"
     "  bl c_main\n"
 );
 """
@@ -140,6 +178,14 @@ class SandboxStrictTests(unittest.TestCase):
             "-o", str(cls.probe_bin), str(src),
         ])
         os.chmod(cls.probe_bin, 0o755)
+        # Check whether the host's outer seccomp allows nr >= 449 without SIGSYS
+        # (older Android 12-14 Zygote seccomp filters may SIGSYS-trap or ENOSYS-preempt nr >= 449).
+        chk = subprocess.run([str(cls.probe_bin), "check_high_nrs"], capture_output=True, text=True, timeout=10)
+        cls.host_allows_high_nrs = (chk.returncode == 0 and chk.stdout.strip() == "ok")
+        api = _android_api_level()
+        # On Android < 16 (API < 36), Zygote's outer seccomp returns ERRNO(ENOSYS) for nr=462 (mseal),
+        # which has higher priority than USER_NOTIF so audit mode never receives nr=462.
+        cls.host_audit_sees_mseal = cls.host_allows_high_nrs and (api is None or api >= 36)
 
     @classmethod
     def tearDownClass(cls):
@@ -155,8 +201,9 @@ class SandboxStrictTests(unittest.TestCase):
 
     def test_sandbox_strict_denies_dangerous_eperm_and_unknown_enosys(self):
         # Use --no-rewrite so raw svc #0 instructions hit the kernel cBPF binary-search filter directly!
+        mode = "strict_full" if self.host_allows_high_nrs else "strict_base"
         proc = subprocess.run(
-            [str(VROOT_BIN), "--no-rewrite", "--sandbox-strict", str(self.rootfs), "/bin/probe"],
+            [str(VROOT_BIN), "--no-rewrite", "--sandbox-strict", str(self.rootfs), "/bin/probe", mode],
             capture_output=True, text=True, timeout=20,
         )
         self.assertEqual(proc.returncode, 0, msg=f"stderr={proc.stderr}")
@@ -166,22 +213,24 @@ class SandboxStrictTests(unittest.TestCase):
         self.assertEqual(kv["bpf"], -1)
         self.assertEqual(kv["pgetfd"], -1)
         self.assertEqual(kv["pvmr"], -1)
-        # Fallback + unallowlisted + future syscalls -> -ENOSYS (-38)
+        # Fallback + unallowlisted syscalls -> -ENOSYS (-38)
         self.assertEqual(kv["clone3"], -38)
         self.assertEqual(kv["pidfd"], -38)
-        self.assertEqual(kv["futexv"], -38)
-        self.assertEqual(kv["cstat"], -38)
-        self.assertEqual(kv["mseal"], -38)
         self.assertEqual(kv["tkill"], -38)
-        self.assertEqual(kv["bogus"], -38)
+        if self.host_allows_high_nrs:
+            self.assertEqual(kv["futexv"], -38)
+            self.assertEqual(kv["cstat"], -38)
+            self.assertEqual(kv["mseal"], -38)
+            self.assertEqual(kv["bogus"], -38)
         # Allowlisted syscall works
         self.assertGreater(kv["getpid"], 0)
         # Production --sandbox-strict must NEVER emit audit CONTINUE logs
         self.assertNotIn("[vroot-sandbox-audit]", proc.stderr)
 
     def test_sandbox_audit_logs_unallowlisted_syscalls_with_name(self):
+        mode = "strict_full" if self.host_allows_high_nrs else "strict_base"
         proc = subprocess.run(
-            [str(VROOT_BIN), "--no-rewrite", "--sandbox-audit", str(self.rootfs), "/bin/probe"],
+            [str(VROOT_BIN), "--no-rewrite", "--sandbox-audit", str(self.rootfs), "/bin/probe", mode],
             capture_output=True, text=True, timeout=20,
         )
         self.assertEqual(proc.returncode, 0, msg=f"stderr={proc.stderr}")
@@ -196,7 +245,8 @@ class SandboxStrictTests(unittest.TestCase):
         # Unallowlisted syscalls are logged to stderr with nr + name
         self.assertIn("[vroot-sandbox-audit] nr=434 (pidfd_open)", proc.stderr)
         self.assertIn("[vroot-sandbox-audit] nr=130 (tkill)", proc.stderr)
-        self.assertIn("[vroot-sandbox-audit] nr=462 (mseal)", proc.stderr)
+        if self.host_audit_sees_mseal:
+            self.assertIn("[vroot-sandbox-audit] nr=462 (mseal)", proc.stderr)
 
     def test_sandbox_ro_cache_invalidates_on_write_and_unlink(self):
         # Verify supervisor ro_cache + OverlayFS upper index stay coherent across mutations!
@@ -215,7 +265,7 @@ class SandboxStrictTests(unittest.TestCase):
         # Hardened Fast Mode works without USER_NOTIF (4.14+ compatible) and still enforces
         # the 62-syscall outer denylist + AF_INET/AF_INET6 air-gap while preserving AF_UNIX (vgpud/IPC)!
         proc = subprocess.run(
-            [str(VROOT_BIN), "--no-rewrite", "--hardened", "--no-net", str(self.rootfs), "/bin/probe"],
+            [str(VROOT_BIN), "--no-rewrite", "--hardened", "--no-net", str(self.rootfs), "/bin/probe", "hardened"],
             capture_output=True, text=True, timeout=20,
         )
         self.assertEqual(proc.returncode, 0, msg=f"stderr={proc.stderr}")

@@ -347,6 +347,160 @@ static int run_main(int argc, char **argv) {
         return 0;
     }
 
+    if (streq(mode, "m1_unix_sock")) {
+        struct { uint16_t fam; char path[108]; } sa;
+        for (int i = 0; i < 108; i++) sa.path[i] = 0;
+        sa.fam = 1; /* AF_UNIX */
+        const char *p1 = "/tmp/m1_a.sock";
+        const char *p2 = "/tmp/m1_b.sock";
+        for (int i = 0; p1[i]; i++) sa.path[i] = p1[i];
+        int srv = (int)sc6(198 /* socket */, 1, 1 /* SOCK_STREAM */, 0, 0, 0, 0);
+        long rb = sc6(200 /* bind */, srv, (long)&sa, 2 + slen(p1) + 1, 0, 0, 0);
+        long rl = sc6(201 /* listen */, srv, 5, 0, 0, 0, 0);
+        uint8_t st[128], sx[256];
+        long rs1 = sc6(79 /* newfstatat */, -100, (long)p1, (long)st, 0, 0, 0);
+        uint32_t ft1 = (rs1 == 0) ? (*(uint32_t *)(st + 16) & 0170000U) : 0;
+        long rsx = sc6(291 /* statx */, -100, (long)p1, 0, 0x7ff, (long)sx, 0);
+        /* struct statx: stx_mode is uint16_t at offset 28 */
+        uint32_t ftx = (rsx == 0) ? (*(uint16_t *)(sx + 28) & 0170000U) : 0;
+        long rrn = sc6(276 /* renameat2 */, -100, (long)p1, -100, (long)p2, 0, 0);
+        long rs2 = sc6(79 /* newfstatat */, -100, (long)p2, (long)st, 0, 0, 0);
+        uint32_t ft2 = (rs2 == 0) ? (*(uint32_t *)(st + 16) & 0170000U) : 0;
+        for (int i = 0; i < 108; i++) sa.path[i] = 0;
+        for (int i = 0; p2[i]; i++) sa.path[i] = p2[i];
+        int cli = (int)sc6(198 /* socket */, 1, 1, 0, 0, 0, 0);
+        long rc = sc6(203 /* connect */, cli, (long)&sa, 2 + slen(p2) + 1, 0, 0, 0);
+        int acc = (rc == 0) ? (int)sc6(202 /* accept */, srv, 0, 0, 0, 0, 0) : -1;
+        char buf[4] = {0, 0, 0, 0};
+        if (acc >= 0) {
+            sc6(64 /* write */, cli, (long)"OK", 2, 0, 0, 0);
+            sc6(63 /* read */, acc, (long)buf, 2, 0, 0, 0);
+            sc6(57, acc, 0, 0, 0, 0, 0);
+        }
+        sc6(57, cli, 0, 0, 0, 0, 0);
+        sc6(57, srv, 0, 0, 0, 0, 0);
+        put_str("b="); put_i64(rb);
+        put_str(" l="); put_i64(rl);
+        put_str(" ft1="); put_i64(ft1);
+        put_str(" ftx="); put_i64(ftx);
+        put_str(" rn="); put_i64(rrn);
+        put_str(" ft2="); put_i64(ft2);
+        put_str(" rc="); put_i64(rc);
+        put_str(" msg="); put_str(buf);
+        put_str("\n");
+        return 0;
+    }
+
+    if (streq(mode, "m2_vnet")) {
+        /* 1. Server binds 0.0.0.0:port1 (recorded in vnet_bound -> 127.10.42.9) */
+        /* 2. Server2 binds 127.10.42.9:port2 directly (NOT in vnet_bound -> exercises ppoll+SO_ERROR fallback!) */
+        /* 3. IPv6 server sets IPV6_V6ONLY=1 and binds [::]:port1 -> must preserve IPV6_V6ONLY==1! */
+        uint16_t p1 = 43210;
+        uint16_t p2 = 43211;
+        if (argc >= 3) {
+            long v = 0;
+            for (const char *s = argv[2]; *s >= '0' && *s <= '9'; s++) v = v * 10 + (*s - '0');
+            if (v > 1024 && v < 65000) { p1 = (uint16_t)v; p2 = (uint16_t)(v + 1); }
+        }
+        struct { uint16_t fam; uint16_t port; uint32_t addr; uint8_t z[8]; } sin;
+        for (int i = 0; i < 8; i++) sin.z[i] = 0;
+        int one = 1;
+
+        /* Server 1: 0.0.0.0:p1 */
+        int s1 = (int)sc6(198, 2 /* AF_INET */, 1 /* SOCK_STREAM */, 0, 0, 0, 0);
+        sc6(208 /* setsockopt */, s1, 1 /* SOL_SOCKET */, 2 /* SO_REUSEADDR */, (long)&one, 4, 0);
+        sin.fam = 2;
+        sin.port = (uint16_t)((p1 >> 8) | (p1 << 8));
+        sin.addr = 0; /* 0.0.0.0 */
+        long b1 = sc6(200, s1, (long)&sin, 16, 0, 0, 0);
+        sc6(201, s1, 5, 0, 0, 0, 0);
+
+        /* Non-blocking client 1 -> 127.0.0.1:p1 */
+        int c1 = (int)sc6(198, 2, 1 | 04000 /* SOCK_NONBLOCK */, 0, 0, 0, 0);
+        sin.addr = 0x0100007fU; /* 127.0.0.1 */
+        long rc1 = sc6(203, c1, (long)&sin, 16, 0, 0, 0);
+        if (rc1 == -115 /* EINPROGRESS */) {
+            struct { int fd; short ev; short rev; } pfd = { c1, 4 /* POLLOUT */, 0 };
+            struct { long s; long ns; } ts = { 1, 0 };
+            sc6(73 /* ppoll */, (long)&pfd, 1, (long)&ts, 0, 8, 0);
+            int err = -1; uint32_t el = 4;
+            sc6(209 /* getsockopt */, c1, 1, 4 /* SO_ERROR */, (long)&err, (long)&el, 0);
+            rc1 = err ? -err : 0;
+        }
+        int a1 = (rc1 == 0) ? (int)sc6(202, s1, 0, 0, 0, 0, 0) : -1;
+        char buf1[4] = {0, 0, 0, 0};
+        if (a1 >= 0) {
+            sc6(64, a1, (long)"V1", 2, 0, 0, 0);
+            struct { int fd; short ev; short rev; } pfd = { c1, 1 /* POLLIN */, 0 };
+            struct { long s; long ns; } ts = { 1, 0 };
+            sc6(73, (long)&pfd, 1, (long)&ts, 0, 8, 0);
+            sc6(63, c1, (long)buf1, 2, 0, 0, 0);
+            sc6(57, a1, 0, 0, 0, 0, 0);
+        }
+
+        /* Server 2: explicit 127.10.42.9:p2 (not in vnet_bound -> forces O_NONBLOCK fallback!) */
+        int s2 = (int)sc6(198, 2, 1, 0, 0, 0, 0);
+        sc6(208, s2, 1, 2, (long)&one, 4, 0);
+        sin.port = (uint16_t)((p2 >> 8) | (p2 << 8));
+        sin.addr = 0x092a0a7fU; /* 127.10.42.9 */
+        long b2 = sc6(200, s2, (long)&sin, 16, 0, 0, 0);
+        sc6(201, s2, 5, 0, 0, 0, 0);
+
+        /* Non-blocking client 2 -> 127.0.0.1:p2 */
+        int c2 = (int)sc6(198, 2, 1 | 04000, 0, 0, 0, 0);
+        sin.addr = 0x0100007fU; /* 127.0.0.1 */
+        long rc2 = sc6(203, c2, (long)&sin, 16, 0, 0, 0);
+        if (rc2 == -115) {
+            struct { int fd; short ev; short rev; } pfd = { c2, 4, 0 };
+            struct { long s; long ns; } ts = { 1, 0 };
+            sc6(73, (long)&pfd, 1, (long)&ts, 0, 8, 0);
+            int err = -1; uint32_t el = 4;
+            sc6(209, c2, 1, 4, (long)&err, (long)&el, 0);
+            rc2 = err ? -err : 0;
+        }
+        int a2 = (rc2 == 0) ? (int)sc6(202, s2, 0, 0, 0, 0, 0) : -1;
+        char buf2[4] = {0, 0, 0, 0};
+        if (a2 >= 0) {
+            sc6(64, a2, (long)"V2", 2, 0, 0, 0);
+            struct { int fd; short ev; short rev; } pfd = { c2, 1, 0 };
+            struct { long s; long ns; } ts = { 1, 0 };
+            sc6(73, (long)&pfd, 1, (long)&ts, 0, 8, 0);
+            sc6(63, c2, (long)buf2, 2, 0, 0, 0);
+            sc6(57, a2, 0, 0, 0, 0, 0);
+        }
+
+        /* IPv6 server with explicit IPV6_V6ONLY=1 on [::]:p1 */
+        int s6 = (int)sc6(198, 10 /* AF_INET6 */, 1, 0, 0, 0, 0);
+        sc6(208, s6, 1, 2, (long)&one, 4, 0);
+        sc6(208, s6, 41 /* IPPROTO_IPV6 */, 26 /* IPV6_V6ONLY */, (long)&one, 4, 0);
+        struct { uint16_t fam; uint16_t port; uint32_t flow; uint8_t addr[16]; uint32_t scope; } sin6;
+        for (int i = 0; i < 16; i++) sin6.addr[i] = 0;
+        sin6.fam = 10;
+        sin6.port = (uint16_t)((p1 >> 8) | (p1 << 8));
+        sin6.flow = 0;
+        sin6.scope = 0;
+        long b6 = sc6(200, s6, (long)&sin6, 28, 0, 0, 0);
+        int v6o = -1; uint32_t v6l = 4;
+        sc6(209, s6, 41, 26, (long)&v6o, (long)&v6l, 0);
+
+        sc6(57, c1, 0, 0, 0, 0, 0);
+        sc6(57, s1, 0, 0, 0, 0, 0);
+        sc6(57, c2, 0, 0, 0, 0, 0);
+        sc6(57, s2, 0, 0, 0, 0, 0);
+        sc6(57, s6, 0, 0, 0, 0, 0);
+
+        put_str("b1="); put_i64(b1);
+        put_str(" rc1="); put_i64(rc1);
+        put_str(" m1="); put_str(buf1);
+        put_str(" b2="); put_i64(b2);
+        put_str(" rc2="); put_i64(rc2);
+        put_str(" m2="); put_str(buf2);
+        put_str(" b6="); put_i64(b6);
+        put_str(" v6o="); put_i64(v6o);
+        put_str("\n");
+        return 0;
+    }
+
     return 2;
 }
 
@@ -691,6 +845,34 @@ class TestIssue3HighFixes(unittest.TestCase):
         good_digest = "sha256:" + hashlib.sha256(b"vroot-blob-content").hexdigest()
         vrun.download_blob("library/alpine", good_digest, "", bpath)
         self.assertTrue(bpath.exists())
+
+    def test_m1_unix_socket_stat_is_sock_and_rename_works(self):
+        # Issue #3 M1: AF_UNIX placeholder reports S_IFSOCK (0140000 == 49152) via stat & statx,
+        # and renameat/renameat2 updates the backing socket + mapping so connect() succeeds!
+        for extra in ([], ["--sandbox"] if self.has_sandbox else []):
+            up = self.td / ("up_m1_" + ("sb" if extra else "fast"))
+            up.mkdir(exist_ok=True)
+            r = self._run_probe("m1_unix_sock", extra_args=extra, upper=up)
+            self.assertEqual(r.returncode, 0, f"extra={extra} stderr={r.stderr}")
+            self.assertIn("b=0 l=0 ft1=49152 ftx=49152 rn=0 ft2=49152 rc=0 msg=OK", r.stdout,
+                          f"extra={extra} out={r.stdout!r}")
+
+    def test_m2_vnet_nonblock_connect_and_ipv6_v6only_preserved(self):
+        # Issue #3 M2: O_NONBLOCK connect(127.0.0.1) reaches VNET 127.10.42.9 (both via vnet_bound
+        # fast path and via ppoll+SO_ERROR fallback), and IPV6_V6ONLY=1 is preserved on [::]:PORT!
+        # Pick an ephemeral free port pair so tests never collide with host services.
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            base_port = s.getsockname()[1]
+        if base_port >= 64000:
+            base_port = 43210
+        up = self.td / "up_m2"
+        up.mkdir(exist_ok=True)
+        cmd = [str(VROOT_BIN), "--upper", str(up), "--ip", "127.10.42.9",
+               str(self.rootfs), "/probe", "m2_vnet", str(base_port)]
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("b1=0 rc1=0 m1=V1 b2=0 rc2=0 m2=V2 b6=0 v6o=1", r.stdout, r.stdout)
 
 
 if __name__ == "__main__":
