@@ -118,6 +118,7 @@ struct sandbox_policy {
     pid_t root_child_pid;
     pid_t sup_pid;
     int debug;
+    int log_blocks;
     int gpu;
     int no_net;
     int read_only;
@@ -886,7 +887,10 @@ static int sandbox_path_allowed(const struct sandbox_policy *pol, pid_t req_pid,
         return 1;
     }
     // 5. Safe pseudo-devices (+ /dev/kgsl-3d0 ONLY when --gpu is explicitly enabled!)
-    if (strcmp(canon, "/dev/null") == 0 || strcmp(canon, "/dev/zero") == 0 ||
+    // Read-only metadata on "/dev" itself (stat/access) is permitted so os.path.isdir("/dev")
+    // and ls -la / work cleanly; openat("/dev") is still blocked in sup_open_denied()!
+    if ((!want_write && strcmp(canon, "/dev") == 0) ||
+        strcmp(canon, "/dev/null") == 0 || strcmp(canon, "/dev/zero") == 0 ||
         strcmp(canon, "/dev/full") == 0 ||
         strcmp(canon, "/dev/random") == 0 || strcmp(canon, "/dev/urandom") == 0 ||
         strcmp(canon, "/dev/tty") == 0 || strcmp(canon, "/dev/ptmx") == 0 ||
@@ -936,10 +940,14 @@ static int sandbox_path_allowed(const struct sandbox_policy *pol, pid_t req_pid,
     return 0;
 }
 
-static int sup_proc_open_denied(const char *canon) {
-    // Defense-in-depth: block raw host reads of /proc/mounts and /proc/<pid>/{mounts,mountinfo,mountstats,cgroup}
-    // (normal container reads are served from virtual memfds by vproc.c; raw svc #0 bypasses get -EACCES).
+static int sup_open_denied(const char *canon) {
+    // Defense-in-depth:
+    // 1. Never allow opening host "/dev" directory (prevents enumerating Android hardware devices;
+    //    stat("/dev") metadata checks remain allowed via sandbox_path_allowed).
+    // 2. Block raw host reads of /proc/mounts and /proc/<pid>/{mounts,mountinfo,mountstats,cgroup}
+    //    (normal container reads are served from virtual memfds by vproc.c; raw svc #0 bypasses get -EACCES).
     if (!canon) return 0;
+    if (strcmp(canon, "/dev") == 0) return 1;
     if (strcmp(canon, "/proc/mounts") == 0) return 1;
     if (strncmp(canon, "/proc/", 6) != 0) return 0;
     const char *sl = strchr(canon + 6, '/');
@@ -956,11 +964,9 @@ static int sup_proc_open_denied(const char *canon) {
 }
 
 static void supervisor_log_block(const struct sandbox_policy *pol, pid_t pid, const char *op, const char *arg) {
-    // Keep /proc/<pid>/stat lineage scans quiet unless --debug is set; always log real escape attempts!
-    if (!pol->debug && arg && strncmp(arg, "/proc/", 6) == 0 && arg[6] >= '0' && arg[6] <= '9') {
-        const char *sl = strchr(arg + 6, '/');
-        if (sl && strcmp(sl, "/stat") == 0) return;
-    }
+    // Keep normal stdout/stderr/PTY streams clean for AI agents and structured CLI tools;
+    // log blocked sandbox accesses when --debug or VROOT_SANDBOX_LOG=1 is enabled.
+    if (!pol || (!pol->debug && !pol->log_blocks)) return;
     fprintf(stderr, "[vroot-sandbox BLOCKED] pid=%d %s(\"%s\") -> -EACCES\n", (int)pid, op, arg ? arg : "");
 }
 
@@ -1255,7 +1261,154 @@ static int sup_openat_confined(const struct sandbox_policy *pol, const char *can
     return (sfd >= 0) ? sfd : -saved_err;
 }
 
+// --- Offloaded Blocking openat() Workers (Prevents Single-Threaded FIFO Deadlock!) ---
+// Opening a FIFO with O_RDONLY or O_WRONLY (without O_NONBLOCK) blocks in the kernel until
+// the peer end opens the FIFO. Running that openat() inline on the single-threaded supervisor
+// loop would deadlock the entire container (the peer's openat() sits queued in USER_NOTIF!).
+#define MAX_OPEN_WORKERS 64
+static volatile int g_open_workers = 0;
+static pthread_mutex_t g_open_slots_mtx = PTHREAD_MUTEX_INITIALIZER;
+
+struct open_worker_slot {
+    int in_use;
+    uint64_t id;
+    pthread_t th;
+};
+static struct open_worker_slot g_open_slots[MAX_OPEN_WORKERS];
+
+struct open_task {
+    int nfd;
+    uint64_t id;
+    int pdir;
+    int oflags;
+    int orig_flags;
+    mode_t mode;
+    int slot;
+    char leaf[MAX_PATH];
+};
+
+static void sup_sigusr2_noop(int sig) { (void)sig; }
+
+static void sup_cancel_stale_open_workers(int nfd) {
+    if (__atomic_load_n(&g_open_workers, __ATOMIC_ACQUIRE) <= 0) return;
+    pthread_mutex_lock(&g_open_slots_mtx);
+    for (int i = 0; i < MAX_OPEN_WORKERS; i++) {
+        if (g_open_slots[i].in_use && check_notif_valid(nfd, g_open_slots[i].id) != 0) {
+            (void)pthread_kill(g_open_slots[i].th, SIGUSR2);
+        }
+    }
+    pthread_mutex_unlock(&g_open_slots_mtx);
+}
+
+static void *open_worker_thread(void *arg) {
+    struct open_task *ot = (struct open_task *)arg;
+    int sfd = openat(ot->pdir, ot->leaf, ot->oflags, ot->mode);
+    int saved_err = (sfd < 0) ? errno : 0;
+
+    // Release active slot under mutex BEFORE exiting so sup_cancel_stale_open_workers()
+    // can never signal an exited pthread_t!
+    pthread_mutex_lock(&g_open_slots_mtx);
+    if (ot->slot >= 0 && ot->slot < MAX_OPEN_WORKERS) {
+        g_open_slots[ot->slot].in_use = 0;
+    }
+    pthread_mutex_unlock(&g_open_slots_mtx);
+
+    if (ot->pdir >= 0 && ot->pdir != AT_FDCWD) close(ot->pdir);
+
+    struct seccomp_notif_resp resp;
+    memset(&resp, 0, sizeof(resp));
+    resp.id = ot->id;
+    int already_sent = 0;
+
+    if (sfd >= 0) {
+        if (check_notif_valid(ot->nfd, ot->id) == 0) {
+            inject_open_fd(ot->nfd, ot->id, sfd, ot->orig_flags, &resp, &already_sent);
+            if (!already_sent) {
+                (void)ioctl(ot->nfd, SECCOMP_IOCTL_NOTIF_SEND, &resp);
+            }
+        } else {
+            close(sfd);
+        }
+    } else if (check_notif_valid(ot->nfd, ot->id) == 0) {
+        resp.error = -saved_err;
+        (void)ioctl(ot->nfd, SECCOMP_IOCTL_NOTIF_SEND, &resp);
+    }
+
+    free(ot);
+    __atomic_sub_fetch(&g_open_workers, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+static int sup_spawn_blocking_open(const struct sandbox_policy *pol, int nfd, uint64_t id,
+                                   const char *canon, int flags, mode_t mode) {
+    int pdir = AT_FDCWD, pdir_owned = 0;
+    char leaf[MAX_PATH];
+    int rsc = safe_resolve_confined(pol, canon, &pdir, &pdir_owned, leaf, sizeof(leaf));
+    if (rsc < 0) return rsc;
+
+    int worker_dir = pdir;
+    if (pdir != AT_FDCWD && !pdir_owned) {
+        worker_dir = fcntl(pdir, F_DUPFD_CLOEXEC, 3);
+        if (worker_dir < 0) return -errno;
+    }
+
+    struct open_task *ot = (struct open_task *)calloc(1, sizeof(*ot));
+    if (!ot) {
+        if (worker_dir >= 0 && worker_dir != AT_FDCWD) close(worker_dir);
+        return -ENOMEM;
+    }
+    ot->nfd = nfd;
+    ot->id = id;
+    ot->pdir = worker_dir;
+    ot->oflags = flags | O_CLOEXEC | ((pdir != AT_FDCWD) ? O_NOFOLLOW : 0);
+    ot->orig_flags = flags;
+    ot->mode = mode;
+    snprintf(ot->leaf, sizeof(ot->leaf), "%s", leaf);
+
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&attr, 64 * 1024);
+
+    pthread_mutex_lock(&g_open_slots_mtx);
+    int slot = -1;
+    for (int i = 0; i < MAX_OPEN_WORKERS; i++) {
+        if (!g_open_slots[i].in_use) { slot = i; break; }
+    }
+    if (slot < 0) {
+        pthread_mutex_unlock(&g_open_slots_mtx);
+        pthread_attr_destroy(&attr);
+        if (worker_dir >= 0 && worker_dir != AT_FDCWD) close(worker_dir);
+        free(ot);
+        return -EAGAIN;
+    }
+    ot->slot = slot;
+    g_open_slots[slot].in_use = 1;
+    g_open_slots[slot].id = id;
+    __atomic_add_fetch(&g_open_workers, 1, __ATOMIC_ACQ_REL);
+    int prc = pthread_create(&g_open_slots[slot].th, &attr, open_worker_thread, ot);
+    if (prc != 0) {
+        g_open_slots[slot].in_use = 0;
+        __atomic_sub_fetch(&g_open_workers, 1, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&g_open_slots_mtx);
+    pthread_attr_destroy(&attr);
+
+    if (prc != 0) {
+        if (worker_dir >= 0 && worker_dir != AT_FDCWD) close(worker_dir);
+        free(ot);
+        return -EAGAIN;
+    }
+    return 0;
+}
+
 static int supervisor_loop(int nfd, struct sandbox_policy *pol, int *reaped_status) {
+    struct sigaction sa_u2;
+    memset(&sa_u2, 0, sizeof(sa_u2));
+    sa_u2.sa_handler = sup_sigusr2_noop;
+    sa_u2.sa_flags = 0; // Explicitly NO SA_RESTART so pthread_kill wakes blocked FIFO openat() with EINTR!
+    sigaction(SIGUSR2, &sa_u2, NULL);
+
     struct seccomp_notif req;
     struct seccomp_notif_resp resp;
     struct pollfd pfd;
@@ -1271,6 +1424,7 @@ static int supervisor_loop(int nfd, struct sandbox_policy *pol, int *reaped_stat
             break;
         }
         if (pr == 0) {
+            sup_cancel_stale_open_workers(nfd);
             int wst = 0;
             if (waitpid(pol->root_child_pid, &wst, WNOHANG) == pol->root_child_pid) {
                 if (reaped_status) *reaped_status = wst;
@@ -1338,11 +1492,31 @@ static int supervisor_loop(int nfd, struct sandbox_policy *pol, int *reaped_stat
             int crc = canonicalize_host_path(pol, nfd, req.id, rpid, (int)a[0], raw, follow, canon, sizeof(canon));
             if (crc < 0) { resp.error = crc; break; }
             int al = sandbox_path_allowed(pol, rpid, canon, want_write);
-            if (al == 1 && sup_proc_open_denied(canon)) al = 0;
+            if (al == 1 && sup_open_denied(canon)) al = 0;
             if (al != 1) {
                 if (al == 0 || pol->debug) supervisor_log_block(pol, rpid, "openat", canon);
                 resp.error = (al < 0) ? al : -EACCES;
                 break;
+            }
+            // Blocking FIFO open (O_RDONLY / O_WRONLY without O_NONBLOCK): offload to a worker
+            // thread so the peer's openat() can be serviced without deadlocking the supervisor!
+            int may_block_fifo = !(flags & (O_NONBLOCK | O_PATH | O_DIRECTORY | O_TMPFILE)) &&
+                                 ((flags & O_ACCMODE) != O_RDWR);
+            if (may_block_fifo) {
+                struct stat fst;
+                if (lstat(canon, &fst) == 0 && S_ISFIFO(fst.st_mode)) {
+                    if (check_notif_valid(nfd, req.id) != 0) { resp.error = -ENOENT; break; }
+                    if (flags & O_CREAT) {
+                        mode = (mode & 07777) & ~lookup_guest_umask(nfd, req.id, rpid);
+                    }
+                    int src = sup_spawn_blocking_open(pol, nfd, req.id, canon, flags, mode);
+                    if (src == 0) {
+                        already_sent = 1;
+                    } else {
+                        resp.error = src;
+                    }
+                    break;
+                }
             }
             if (!want_write) {
                 sup_ro_cache_store(pol, raw, follow, canon);
@@ -2709,6 +2883,7 @@ int enter_sandbox_supervisor(int no_net, int sandbox_mode) {
         pol.bind_count = g_vstate->bind_count;
         for (int i = 0; i < pol.bind_count; i++) pol.binds[i] = g_vstate->binds[i];
         pol.debug = g_vstate->debug;
+        pol.log_blocks = (getenv("VROOT_SANDBOX_LOG") != NULL) ? 1 : 0;
         pol.gpu = g_vstate->gpu;
         pol.read_only = g_vstate->read_only;
         pol.pids_limit = g_vstate->pids_limit;

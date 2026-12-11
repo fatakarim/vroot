@@ -562,6 +562,51 @@ static int run_main(int argc, char **argv) {
         return 0;
     }
 
+    if (streq(mode, "sandbox_fifo_and_dev")) {
+        /* 1. Create FIFO and perform blocking O_RDONLY + blocking O_WRONLY across fork() */
+        const char *fp = "/tmp/blk_fifo";
+        sc6(35 /* unlinkat */, -100, (long)fp, 0, 0, 0, 0);
+        long rmk = sc6(33 /* mknodat */, -100, (long)fp, 0010000 | 0600 /* S_IFIFO|0600 */, 0, 0, 0);
+        long pid = sc6(220 /* clone */, 17 /* SIGCHLD */, 0, 0, 0, 0, 0);
+        if (pid == 0) {
+            /* Child: sleep 80ms so parent definitely enters blocking open(O_RDONLY) FIRST,
+               then open(O_WRONLY) blocking and write "FIFOOK" */
+            struct { long s; long ns; } ts = { 0, 80000000 };
+            sc6(101 /* nanosleep */, (long)&ts, 0, 0, 0, 0, 0);
+            int wfd = (int)sc6(56, -100, (long)fp, 1 /* O_WRONLY blocking */, 0, 0, 0);
+            if (wfd >= 0) {
+                sc6(64, wfd, (long)"FIFOOK", 6, 0, 0, 0);
+                sc6(57, wfd, 0, 0, 0, 0, 0);
+            }
+            sc6(94, (wfd >= 0) ? 0 : 1, 0, 0, 0, 0, 0);
+        }
+        int rfd = (int)sc6(56, -100, (long)fp, 0 /* O_RDONLY blocking */, 0, 0, 0);
+        char fbuf[8] = {0};
+        if (rfd >= 0) {
+            sc6(63, rfd, (long)fbuf, 6, 0, 0, 0);
+            sc6(57, rfd, 0, 0, 0, 0, 0);
+        }
+        int wst = 0;
+        if (pid > 0) sc6(260 /* wait4 */, pid, (long)&wst, 0, 0, 0, 0);
+
+        /* 2. stat("/dev") allowed (S_ISDIR), openat("/dev") denied (-EACCES), openat("/dev/kgsl-3d0") denied */
+        uint8_t dst[128];
+        long r_dstat = sc6(79 /* newfstatat */, -100, (long)"/dev", (long)dst, 0, 0, 0);
+        int dev_isdir = (r_dstat == 0) && ((*(uint32_t *)(dst + 16) & 0170000U) == 0040000U);
+        long r_dopen = sc6(56, -100, (long)"/dev", 0x4000 /* O_RDONLY|O_DIRECTORY on aarch64 */, 0, 0, 0);
+        if (r_dopen >= 0) sc6(57, r_dopen, 0, 0, 0, 0, 0);
+        long r_kgsl = sc6(56, -100, (long)"/dev/kgsl-3d0", 0, 0, 0, 0);
+        if (r_kgsl >= 0) sc6(57, r_kgsl, 0, 0, 0, 0, 0);
+
+        put_str("mk="); put_i64(rmk);
+        put_str(" msg="); put_str(fbuf);
+        put_str(" disdir="); put_i64(dev_isdir);
+        put_str(" dopen="); put_i64(r_dopen);
+        put_str(" kgsl="); put_i64(r_kgsl);
+        put_str("\n");
+        return 0;
+    }
+
     return 2;
 }
 
@@ -978,6 +1023,30 @@ class TestIssue3HighFixes(unittest.TestCase):
         finally:
             os.umask(old_um)
             vrun.CONTAINERS_DIR = old_cdir
+
+    def test_sandbox_blocking_fifo_no_deadlock_dev_stat_and_quiet_logs(self):
+        if not self.has_sandbox:
+            self.skipTest("requires --sandbox")
+        up = self.td / "up_fifo_dev"
+        up.mkdir(exist_ok=True)
+        # 1. Normal --sandbox-strict: blocking FIFO O_RDONLY/O_WRONLY across fork completes cleanly,
+        #    stat("/dev") is S_ISDIR, openat("/dev") & openat("/dev/kgsl-3d0") return -EACCES (-13),
+        #    and stderr has ZERO [vroot-sandbox BLOCKED] noise!
+        r = self._run_probe("sandbox_fifo_and_dev", extra_args=["--sandbox-strict"], upper=up)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("mk=0 msg=FIFOOK disdir=1 dopen=-13 kgsl=-13", r.stdout, r.stdout)
+        self.assertNotIn("[vroot-sandbox BLOCKED]", r.stderr)
+
+        # 2. With VROOT_SANDBOX_LOG=1, blocked accesses ARE logged for auditing!
+        env = os.environ.copy()
+        env["VROOT_SANDBOX_LOG"] = "1"
+        r2 = subprocess.run(
+            [str(VROOT_BIN), "--upper", str(up), "--sandbox-strict", str(self.rootfs),
+             "/probe", "sandbox_fifo_and_dev"],
+            capture_output=True, text=True, timeout=15, env=env,
+        )
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertIn("[vroot-sandbox BLOCKED]", r2.stderr)
 
 
 if __name__ == "__main__":

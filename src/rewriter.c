@@ -702,9 +702,18 @@ static __attribute__((noinline)) void rw_rewrite_mprotect_exec(uintptr_t addr, s
     }
 }
 
-static inline int rw_needs_sandbox_sigshield(long nr) {
+static inline int rw_needs_sandbox_sigshield(long nr, long a2) {
     switch (nr) {
     case __NR_openat:
+        // Do NOT mask SIGALRM/SIGINT/SIGTERM across potentially-blocking FIFO opens
+        // (plain O_RDONLY or O_WRONLY without O_CREAT/O_TRUNC/O_EXCL/O_NONBLOCK/O_DIRECTORY/O_PATH),
+        // so signals cleanly interrupt blocking open(fifo) with -EINTR (while overlayfs/vmeta
+        // keep their own internal lock shields and mutating opens stay shielded!).
+        if (!(a2 & (O_CREAT | O_TRUNC | O_EXCL | O_NONBLOCK | O_DIRECTORY | O_PATH)) &&
+            ((a2 & O_ACCMODE) != O_RDWR)) {
+            return 0;
+        }
+        return 1;
     case __NR_unlinkat:
     case __NR_mkdirat:
     case __NR_mknodat:
@@ -777,7 +786,7 @@ long vroot_rewriter_dispatch(long nr, long a0, long a1, long a2, long a3, long a
         return ret;
     }
 
-    int shielded = (g_vstate && g_vstate->sandbox && rw_needs_sandbox_sigshield(nr));
+    int shielded = (g_vstate && g_vstate->sandbox && rw_needs_sandbox_sigshield(nr, a2));
     uint64_t saved_mask = shielded ? k_async_sig_shield_enter() : 0;
     long ret = vroot_dispatch_core(nr, a0, a1, a2, a3, a4, a5, 1, need_fallback, NULL);
     if (shielded) k_async_sig_shield_exit(saved_mask);

@@ -26,6 +26,8 @@ All notable changes to `vroot` / `vrun` are documented in this file.
 
 ### Fixed
 - **In-Container Hardening Audit Fixes (`src/main.c`, `src/vproc.c`, `src/sandbox.c`, `vrun.py`)**:
+  - Fixed a permanent supervisor deadlock on blocking FIFO (`mkfifo`) `open(O_RDONLY)` / `open(O_WRONLY)` calls under `--sandbox` / `--sandbox-strict` by offloading blocking FIFO `openat()` to bounded detached worker threads (`MAX_OPEN_WORKERS=64`) with `SIGUSR2` cancellation when a guest is interrupted (`SIGALRM`/`SIGINT`) or exits.
+  - Allowed read-only metadata `stat("/dev")` (`os.path.isdir("/dev")`, clean `ls -la /`) while keeping `openat("/dev")` (`os.listdir("/dev")`) hard-denied (`-EACCES`), and gated `[vroot-sandbox BLOCKED]` stderr messages behind `--debug` or `VROOT_SANDBOX_LOG=1` so structured CLI/JSON output on PTYs stays clean for AI agents.
   - Closed any stray non-`CLOEXEC` host file descriptors (`fd >= 3`, excluding `--restore`) on startup before forking the `--sandbox` supervisor or entering guest code.
   - Extended `/proc` virtualization to `/proc/{self,thread-self,<pid>}/{mounts,mountinfo,mountstats,cgroup}` (`overlay /`, `0::/`) and blocked raw `svc #0` host reads of those files in `--sandbox` supervisor (`-EACCES`), preventing Android host mount-table and app UID/PID cgroup disclosure.
   - Set POSIX directory/file permissions (`0755` on `upper/etc` & `rw/run`, `1777` on `rw/tmp`, `0644` on `/etc/resolv.conf` & `/etc/hosts`) in `vrun.py` so containers no longer show `0700` `/etc` or `/run` under Termux's host `umask 0077`.
