@@ -750,16 +750,35 @@ static void vroot_vkGetPhysicalDeviceProperties2(struct vroot_vk_phys_dev *pd, v
             struct { uint32_t sType; void *pNext; uint32_t maxPerSet; uint32_t pad; uint64_t maxAlloc; } *o = (void *)n;
             o->maxPerSet = pr->max_per_set_descriptors;
             o->maxAlloc = pr->max_memory_allocation_size;
-        } else if ((n->sType == VGPU_STYPE_PHYS_DEV_DRIVER_PROPERTIES ||
-                    n->sType == VGPU_STYPE_PHYS_DEV_VULKAN_1_2_PROPERTIES) && pr->has_driver_props) {
-            struct { uint32_t sType; void *pNext; uint32_t id; char name[256]; char info[256]; uint8_t conf[4]; } *o = (void *)n;
-            o->id = pr->driver_id;
-            icd_memcpy(o->name, pr->driver_name, 256);
-            icd_memcpy(o->info, pr->driver_info, 256);
-            icd_memcpy(o->conf, pr->conformance_ver, 4);
+        } else if (n->sType == VGPU_STYPE_PHYS_DEV_DRIVER_PROPERTIES) {
+            // Exact Khronos AArch64 size: 536 bytes (520 bytes payload after sType+pNext)
+            icd_memset((uint8_t *)n + 16, 0, 520);
+            if (pr->has_driver_props) {
+                struct { uint32_t sType; void *pNext; uint32_t id; char name[256]; char info[256]; uint8_t conf[4]; } *o = (void *)n;
+                o->id = pr->driver_id;
+                icd_memcpy(o->name, pr->driver_name, 256);
+                icd_memcpy(o->info, pr->driver_info, 256);
+                icd_memcpy(o->conf, pr->conformance_ver, 4);
+            }
+        } else if (n->sType == VGPU_STYPE_PHYS_DEV_VULKAN_1_2_PROPERTIES) {
+            // Exact Khronos AArch64 size: 736 bytes (720 bytes payload after sType+pNext).
+            // Zero ALL trailing fields first so unpopulated fields never expose caller stack/heap garbage!
+            icd_memset((uint8_t *)n + 16, 0, 720);
+            if (pr->has_driver_props) {
+                struct { uint32_t sType; void *pNext; uint32_t id; char name[256]; char info[256]; uint8_t conf[4]; } *o = (void *)n;
+                o->id = pr->driver_id;
+                icd_memcpy(o->name, pr->driver_name, 256);
+                icd_memcpy(o->info, pr->driver_info, 256);
+                icd_memcpy(o->conf, pr->conformance_ver, 4);
+            }
+            // Exact Khronos AArch64 offsets verified against vulkan_core.h:
+            // 720: maxTimelineSemaphoreValueDifference, 728: framebufferIntegerColorSampleCounts
+            *(uint64_t *)((uint8_t *)n + 720) = UINT64_MAX;
+            *(uint32_t *)((uint8_t *)n + 728) = 1U;
         } else if (n->sType == VGPU_STYPE_PHYS_DEV_VULKAN_1_1_PROPERTIES) {
-            // Exact Khronos AArch64 offsets for VkPhysicalDeviceVulkan11Properties:
+            // Exact Khronos AArch64 size: 112 bytes (96 bytes payload after sType+pNext).
             // 64: subgroupSize, 68: stages, 72: ops, 76: quad, 96: maxPerSetDescriptors, 104: maxMemoryAllocationSize
+            icd_memset((uint8_t *)n + 16, 0, 96);
             if (pr->has_subgroup) {
                 uint32_t *u = (uint32_t *)((uint8_t *)n + 64);
                 u[0] = pr->subgroup_size;
@@ -775,9 +794,10 @@ static void vroot_vkGetPhysicalDeviceProperties2(struct vroot_vk_phys_dev *pd, v
             uint64_t max_alloc = pr->max_memory_allocation_size ? pr->max_memory_allocation_size : (1024ULL * 1024ULL * 1024ULL);
             *(uint64_t *)((uint8_t *)n + 16) = max_alloc;
         } else if (n->sType == 54U /* VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES */) {
-            // Exact Khronos AArch64 offsets verified against Mesa Vulkan 1.4:
+            // Exact Khronos AArch64 size: 216 bytes (200 bytes payload after sType+pNext).
             // 16: minSubgroupSize, 20: maxSubgroupSize, 24: maxComputeWorkgroupSubgroups,
             // 28: requiredSubgroupSizeStages, 208: maxBufferSize
+            icd_memset((uint8_t *)n + 16, 0, 200);
             uint32_t sg = pr->subgroup_size ? pr->subgroup_size : 32U;
             *(uint32_t *)((uint8_t *)n + 16) = sg;
             *(uint32_t *)((uint8_t *)n + 20) = sg;
@@ -838,18 +858,18 @@ static void vroot_vkGetPhysicalDeviceFeatures2(struct vroot_vk_phys_dev *pd, voi
             }
         } else if (n->sType == VGPU_STYPE_PHYS_DEV_VULKAN_1_2_FEATURES) {
             uint32_t *f = (uint32_t *)((uint8_t *)n + 16);
-            icd_memset(f, 0, 47 * sizeof(uint32_t));
-            // Khronos VkPhysicalDeviceVulkan12Features field indices (after sType+pNext):
+            icd_memset(f, 0, 48 * sizeof(uint32_t));
+            // Exact Khronos AArch64 VkPhysicalDeviceVulkan12Features indices (after sType+pNext at offset 16):
             // 2: storageBuffer8BitAccess, 3: uniformAndStorageBuffer8BitAccess, 4: storagePushConstant8
-            // 6: shaderFloat16, 7: shaderInt8
+            // 5: shaderBufferInt64Atomics, 6: shaderSharedInt64Atomics, 7: shaderFloat16, 8: shaderInt8
             if (fr->has_8bit_storage) {
                 f[2] = fr->storage_buf_8bit;
                 f[3] = fr->uniform_storage_8bit;
                 f[4] = fr->push_const_8bit;
             }
             if (fr->has_fp16_int8) {
-                f[6] = fr->shader_float16;
-                f[7] = fr->shader_int8;
+                f[7] = fr->shader_float16;
+                f[8] = fr->shader_int8;
             }
         }
         n = n->pNext;
@@ -1060,6 +1080,8 @@ struct vroot_vk_queue {
     uint32_t qidx;
 };
 
+struct vroot_vk_mem_slab;
+
 struct vroot_vk_device {
     uintptr_t loader_magic; // Offset 0: overwritten by Khronos Vulkan Loader!
     struct vroot_vk_phys_dev *pd;
@@ -1067,8 +1089,13 @@ struct vroot_vk_device {
     uint64_t host_id;
     size_t alloc_sz;
     struct vroot_vk_queue queues[4];
+    volatile int sem_lock;
     uint64_t sem_vals[256];
+    uint64_t sem_pending[256];
+    uint8_t  sem_used[256];
     uint32_t next_sem;
+    volatile int mem_slab_lock;
+    struct vroot_vk_mem_slab *mem_slabs;
 };
 
 struct vroot_vk_memory {
@@ -1078,8 +1105,71 @@ struct vroot_vk_memory {
     uint32_t mem_flags;
     int      fd;
     void    *base_ptr;
-    size_t   wrapper_sz;
+    struct vroot_vk_mem_slab *slab;
+    uint32_t slab_idx;
+    uint32_t _pad;
 };
+
+#define VROOT_MEM_SLAB_BYTES 65536UL
+#define VROOT_MEM_SLAB_CAP   960U
+struct vroot_vk_mem_slab {
+    struct vroot_vk_mem_slab *next;
+    uint32_t used_count;
+    uint32_t _pad;
+    uint8_t  used[VROOT_MEM_SLAB_CAP];
+    struct vroot_vk_memory slots[VROOT_MEM_SLAB_CAP];
+};
+
+static struct vroot_vk_memory *icd_alloc_mem_wrapper(struct vroot_vk_device *dev) {
+    icd_lock(&dev->mem_slab_lock);
+    for (struct vroot_vk_mem_slab *s = dev->mem_slabs; s; s = s->next) {
+        if (s->used_count < VROOT_MEM_SLAB_CAP) {
+            for (uint32_t i = 0; i < VROOT_MEM_SLAB_CAP; i++) {
+                if (!s->used[i]) {
+                    s->used[i] = 1;
+                    s->used_count++;
+                    struct vroot_vk_memory *m = &s->slots[i];
+                    icd_memset(m, 0, sizeof(*m));
+                    m->fd = -1;
+                    m->slab = s;
+                    m->slab_idx = i;
+                    icd_unlock(&dev->mem_slab_lock);
+                    return m;
+                }
+            }
+        }
+    }
+    long wm = vk_svc6(SYS_mmap, 0, (long)VROOT_MEM_SLAB_BYTES, PROT_RW_VAL, MAP_PRIV_ANON, -1, 0);
+    if (wm < 0 && wm > -4096) {
+        icd_unlock(&dev->mem_slab_lock);
+        return NULL;
+    }
+    struct vroot_vk_mem_slab *ns = (struct vroot_vk_mem_slab *)(uintptr_t)wm;
+    ns->next = dev->mem_slabs;
+    ns->used_count = 1;
+    ns->used[0] = 1;
+    dev->mem_slabs = ns;
+    struct vroot_vk_memory *m = &ns->slots[0];
+    icd_memset(m, 0, sizeof(*m));
+    m->fd = -1;
+    m->slab = ns;
+    m->slab_idx = 0;
+    icd_unlock(&dev->mem_slab_lock);
+    return m;
+}
+
+static void icd_free_mem_wrapper(struct vroot_vk_device *dev, struct vroot_vk_memory *mem) {
+    if (!dev || !mem || !mem->slab || mem->slab_idx >= VROOT_MEM_SLAB_CAP) return;
+    icd_lock(&dev->mem_slab_lock);
+    struct vroot_vk_mem_slab *s = mem->slab;
+    uint32_t idx = mem->slab_idx;
+    if (s->used[idx]) {
+        s->used[idx] = 0;
+        if (s->used_count > 0) s->used_count--;
+    }
+    icd_memset(mem, 0, sizeof(*mem));
+    icd_unlock(&dev->mem_slab_lock);
+}
 
 struct vk_dev_queue_ci {
     uint32_t sType;
@@ -1216,6 +1306,12 @@ static void vroot_vkDestroyDevice(struct vroot_vk_device *dev, const void *al) {
                            NULL, 0, &rlen, &st);
         icd_unlock(&dev->inst->lock);
     }
+    struct vroot_vk_mem_slab *s = dev->mem_slabs;
+    while (s) {
+        struct vroot_vk_mem_slab *nxt = s->next;
+        vk_svc2(SYS_munmap, (long)(uintptr_t)s, (long)VROOT_MEM_SLAB_BYTES);
+        s = nxt;
+    }
     size_t sz = dev->alloc_sz;
     vk_svc2(SYS_munmap, (long)(uintptr_t)dev, (long)sz);
 }
@@ -1351,9 +1447,8 @@ static int32_t vroot_vkAllocateMemory(struct vroot_vk_device *dev, const struct 
         return (st != VGPU_VK_SUCCESS) ? st : VGPU_VK_ERROR_OUT_OF_DEVICE_MEMORY;
     }
 
-    size_t wsz = 65536UL; // Universal 4K/16K/64K page multiple
-    long wm = vk_svc6(SYS_mmap, 0, (long)wsz, PROT_RW_VAL, MAP_PRIV_ANON, -1, 0);
-    if (wm < 0 && wm > -4096) {
+    struct vroot_vk_memory *mem = icd_alloc_mem_wrapper(dev);
+    if (!mem) {
         if (rx_fd >= 0) vk_svc1(SYS_close, rx_fd);
         struct vgpu_vk_handle_req fq = { .device_id = dev->host_id, .handle_id = r.mem_id };
         icd_lock(&dev->inst->lock);
@@ -1361,15 +1456,12 @@ static int32_t vroot_vkAllocateMemory(struct vroot_vk_device *dev, const struct 
         icd_unlock(&dev->inst->lock);
         return VGPU_VK_ERROR_OUT_OF_HOST_MEMORY;
     }
-    struct vroot_vk_memory *mem = (struct vroot_vk_memory *)(uintptr_t)wm;
-    icd_memset(mem, 0, sizeof(*mem));
     mem->host_id = r.mem_id;
     mem->alloc_size = ai->allocationSize;
     mem->mapped_size = r.mapped_size;
     mem->mem_flags = r.mem_flags;
     mem->fd = rx_fd;
     mem->base_ptr = NULL;
-    mem->wrapper_sz = wsz;
     *pMemory = (uint64_t)(uintptr_t)mem;
     return VGPU_VK_SUCCESS;
 }
@@ -1392,8 +1484,7 @@ static void vroot_vkFreeMemory(struct vroot_vk_device *dev, uint64_t memory, con
     icd_lock(&dev->inst->lock);
     (void)icd_rpc_call(dev->inst->sock_fd, VGPU_VK_OP_FREE_MEMORY, &fq, sizeof(fq), NULL, 0, &rlen, &st);
     icd_unlock(&dev->inst->lock);
-    size_t wsz = mem->wrapper_sz;
-    vk_svc2(SYS_munmap, (long)(uintptr_t)mem, (long)wsz);
+    icd_free_mem_wrapper(dev, mem);
 }
 
 static int32_t vroot_vkBindBufferMemory(struct vroot_vk_device *dev, uint64_t buffer,
@@ -2532,7 +2623,6 @@ static int32_t vroot_vkMergePipelineCaches(struct vroot_vk_device *dev, uint64_t
 static int32_t vroot_vkCreateSemaphore(struct vroot_vk_device *dev, const void *ci, const void *al, uint64_t *pSem) {
     (void)al;
     if (!dev || !pSem) return VGPU_VK_ERROR_INITIALIZATION_FAILED;
-    uint32_t idx = (dev->next_sem++) & 255U;
     uint64_t init_val = 0;
     if (ci) {
         const struct vk_base_out *n = ((const struct vk_base_out *)ci)->pNext;
@@ -2544,18 +2634,59 @@ static int32_t vroot_vkCreateSemaphore(struct vroot_vk_device *dev, const void *
             n = n->pNext;
         }
     }
-    dev->sem_vals[idx] = init_val;
-    *pSem = (uint64_t)(idx + 1U);
+    icd_lock(&dev->sem_lock);
+    int found = -1;
+    for (uint32_t k = 0; k < 256U; k++) {
+        uint32_t idx = (dev->next_sem + k) & 255U;
+        if (!dev->sem_used[idx]) {
+            found = (int)idx;
+            dev->next_sem = (idx + 1U) & 255U;
+            dev->sem_used[idx] = 1;
+            dev->sem_vals[idx] = init_val;
+            dev->sem_pending[idx] = init_val;
+            break;
+        }
+    }
+    icd_unlock(&dev->sem_lock);
+    if (found < 0) return VGPU_VK_ERROR_OUT_OF_HOST_MEMORY;
+    *pSem = (uint64_t)((uint32_t)found + 1U);
     return VGPU_VK_SUCCESS;
 }
 
 static void vroot_vkDestroySemaphore(struct vroot_vk_device *dev, uint64_t sem, const void *al) {
-    (void)dev; (void)sem; (void)al;
+    (void)al;
+    if (!dev || sem == 0 || sem > 256U) return;
+    icd_lock(&dev->sem_lock);
+    uint32_t idx = (uint32_t)(sem - 1U);
+    dev->sem_used[idx] = 0;
+    dev->sem_vals[idx] = 0;
+    dev->sem_pending[idx] = 0;
+    icd_unlock(&dev->sem_lock);
 }
 
 static int32_t vroot_vkGetSemaphoreCounterValue(struct vroot_vk_device *dev, uint64_t sem, uint64_t *pVal) {
     if (!dev || !pVal || sem == 0 || sem > 256U) return VGPU_VK_ERROR_DEVICE_LOST;
-    *pVal = dev->sem_vals[sem - 1U];
+    uint32_t idx = (uint32_t)(sem - 1U);
+    icd_lock(&dev->sem_lock);
+    int used = dev->sem_used[idx];
+    int need_wait = (used && dev->sem_pending[idx] > dev->sem_vals[idx]);
+    uint64_t cur = dev->sem_vals[idx];
+    icd_unlock(&dev->sem_lock);
+    if (!used) return VGPU_VK_ERROR_DEVICE_LOST;
+    if (need_wait) {
+        // Ensure submitted GPU work + VRAM sync complete BEFORE exposing the signaled counter value!
+        int32_t wrc = vroot_vkDeviceWaitIdle(dev);
+        if (wrc != VGPU_VK_SUCCESS) return wrc;
+        icd_lock(&dev->sem_lock);
+        for (uint32_t j = 0; j < 256U; j++) {
+            if (dev->sem_used[j] && dev->sem_pending[j] > dev->sem_vals[j]) {
+                dev->sem_vals[j] = dev->sem_pending[j];
+            }
+        }
+        cur = dev->sem_vals[idx];
+        icd_unlock(&dev->sem_lock);
+    }
+    *pVal = cur;
     return VGPU_VK_SUCCESS;
 }
 
@@ -2564,7 +2695,15 @@ static int32_t vroot_vkSignalSemaphore(struct vroot_vk_device *dev, const void *
     const uint8_t *b = (const uint8_t *)pSignalInfo;
     uint64_t sem = *(const uint64_t *)(b + 16);
     uint64_t val = *(const uint64_t *)(b + 24);
-    if (sem > 0 && sem <= 256U) dev->sem_vals[sem - 1U] = val;
+    if (sem > 0 && sem <= 256U) {
+        icd_lock(&dev->sem_lock);
+        uint32_t idx = (uint32_t)(sem - 1U);
+        if (dev->sem_used[idx]) {
+            dev->sem_vals[idx] = val;
+            if (dev->sem_pending[idx] < val) dev->sem_pending[idx] = val;
+        }
+        icd_unlock(&dev->sem_lock);
+    }
     return VGPU_VK_SUCCESS;
 }
 
@@ -2577,11 +2716,22 @@ static int32_t vroot_vkWaitSemaphores(struct vroot_vk_device *dev, const void *p
     uint32_t cnt = *(const uint32_t *)(b + 20);
     const uint64_t *sems = *(const uint64_t *const *)(b + 24);
     const uint64_t *vals = *(const uint64_t *const *)(b + 32);
-    for (uint32_t i = 0; i < cnt && sems && vals; i++) {
-        if (sems[i] > 0 && sems[i] <= 256U && dev->sem_vals[sems[i] - 1U] < vals[i]) {
-            dev->sem_vals[sems[i] - 1U] = vals[i];
+    icd_lock(&dev->sem_lock);
+    for (uint32_t j = 0; j < 256U; j++) {
+        if (dev->sem_used[j] && dev->sem_pending[j] > dev->sem_vals[j]) {
+            dev->sem_vals[j] = dev->sem_pending[j];
         }
     }
+    for (uint32_t i = 0; i < cnt && sems && vals; i++) {
+        if (sems[i] > 0 && sems[i] <= 256U) {
+            uint32_t idx = (uint32_t)(sems[i] - 1U);
+            if (dev->sem_used[idx] && dev->sem_vals[idx] < vals[i]) {
+                dev->sem_vals[idx] = vals[i];
+                if (dev->sem_pending[idx] < vals[i]) dev->sem_pending[idx] = vals[i];
+            }
+        }
+    }
+    icd_unlock(&dev->sem_lock);
     return rc;
 }
 
@@ -2651,6 +2801,9 @@ static int32_t vroot_vkQueueSubmit2(struct vroot_vk_queue *queue, uint32_t submi
     if (!queue || !queue->dev) return VGPU_VK_ERROR_DEVICE_LOST;
     struct vroot_vk_cmdbuf *cbs[64];
     uint32_t ncb = 0;
+    uint64_t sig_sems[64];
+    uint64_t sig_vals[64];
+    uint32_t nsig = 0;
     // VkSubmitInfo2: sType(4)+pad(4)+pNext(8)+flags(4)+waitSemCnt(4)+pWaitSems(8)+cbInfoCnt(4)+pad(4)+pCbInfos(8)+sigSemCnt(4)+pad(4)+pSigSems(8) = 64 bytes
     const uint8_t *base = (const uint8_t *)pSubmits2;
     for (uint32_t s = 0; s < submitCount && base; s++) {
@@ -2664,10 +2817,10 @@ static int32_t vroot_vkQueueSubmit2(struct vroot_vk_queue *queue, uint32_t submi
         uint32_t ssc = *(const uint32_t *)(e + 48);
         const uint8_t *ssi = *(const uint8_t *const *)(e + 56);
         // VkSemaphoreSubmitInfo: sType(4)+pad(4)+pNext(8)+semaphore(8)+value(8)+stageMask(8)+deviceIndex(4)+pad(4) = 48 bytes
-        for (uint32_t k = 0; k < ssc && ssi; k++) {
-            uint64_t sem = *(const uint64_t *)(ssi + (size_t)k * 48 + 16);
-            uint64_t val = *(const uint64_t *)(ssi + (size_t)k * 48 + 24);
-            if (sem > 0 && sem <= 256U) queue->dev->sem_vals[sem - 1U] = val;
+        for (uint32_t k = 0; k < ssc && ssi && nsig < 64U; k++) {
+            sig_sems[nsig] = *(const uint64_t *)(ssi + (size_t)k * 48 + 16);
+            sig_vals[nsig] = *(const uint64_t *)(ssi + (size_t)k * 48 + 24);
+            nsig++;
         }
     }
     struct vk_submit_info si;
@@ -2675,7 +2828,23 @@ static int32_t vroot_vkQueueSubmit2(struct vroot_vk_queue *queue, uint32_t submi
     si.sType = 4;
     si.commandBufferCount = ncb;
     si.pCommandBuffers = cbs;
-    return vroot_vkQueueSubmit(queue, ncb ? 1U : 0U, ncb ? &si : NULL, fence);
+    int32_t rc = vroot_vkQueueSubmit(queue, ncb ? 1U : 0U, ncb ? &si : NULL, fence);
+    if (rc == VGPU_VK_SUCCESS && nsig > 0) {
+        // Record pending signal targets AFTER submit succeeds (never advance sem_vals early before GPU completes!)
+        icd_lock(&queue->dev->sem_lock);
+        for (uint32_t k = 0; k < nsig; k++) {
+            uint64_t sem = sig_sems[k];
+            uint64_t val = sig_vals[k];
+            if (sem > 0 && sem <= 256U) {
+                uint32_t idx = (uint32_t)(sem - 1U);
+                if (queue->dev->sem_used[idx] && val > queue->dev->sem_pending[idx]) {
+                    queue->dev->sem_pending[idx] = val;
+                }
+            }
+        }
+        icd_unlock(&queue->dev->sem_lock);
+    }
+    return rc;
 }
 
 static void *vroot_lookup_device_proc(const char *pName) {
