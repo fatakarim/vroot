@@ -554,6 +554,53 @@ static int vproc_synth_cmdline(long target_host_pid, long open_flags) {
     return vproc_make_memfd(buf, len, open_flags);
 }
 
+static int vproc_is_pid_or_self_segment(const char *p, size_t seg_len) {
+    if (seg_len == 4 && k_strncmp(p, "self", 4) == 0) return 1;
+    if (seg_len == 11 && k_strncmp(p, "thread-self", 11) == 0) return 1;
+    if (seg_len == 0) return 0;
+    for (size_t i = 0; i < seg_len; i++) {
+        if (p[i] < '0' || p[i] > '9') return 0;
+    }
+    return 1;
+}
+
+static int vproc_synth_mounts(long open_flags) {
+    char mb[512];
+    size_t pos = 0;
+    mb[0] = '\0';
+    int ro = (g_vstate && g_vstate->read_only) ? 1 : 0;
+    buf_append_str(mb, sizeof(mb), &pos,
+                   ro ? "overlay / overlay ro,relatime 0 0\n"
+                      : "overlay / overlay rw,relatime 0 0\n");
+    buf_append_str(mb, sizeof(mb), &pos, "proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0\n");
+    buf_append_str(mb, sizeof(mb), &pos, "tmpfs /dev tmpfs rw,nosuid,mode=755 0 0\n");
+    buf_append_str(mb, sizeof(mb), &pos, "tmpfs /tmp tmpfs rw,nosuid,nodev 0 0\n");
+    return vproc_make_memfd(mb, pos, open_flags);
+}
+
+static int vproc_synth_mountinfo(long open_flags) {
+    char mb[512];
+    size_t pos = 0;
+    mb[0] = '\0';
+    int ro = (g_vstate && g_vstate->read_only) ? 1 : 0;
+    buf_append_str(mb, sizeof(mb), &pos,
+                   ro ? "20 1 0:20 / / ro,relatime - overlay overlay ro\n"
+                      : "20 1 0:20 / / rw,relatime - overlay overlay rw\n");
+    buf_append_str(mb, sizeof(mb), &pos, "21 20 0:21 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw\n");
+    buf_append_str(mb, sizeof(mb), &pos, "22 20 0:22 / /dev rw,nosuid - tmpfs tmpfs rw,mode=755\n");
+    buf_append_str(mb, sizeof(mb), &pos, "23 20 0:23 / /tmp rw,nosuid,nodev - tmpfs tmpfs rw\n");
+    return vproc_make_memfd(mb, pos, open_flags);
+}
+
+static int vproc_synth_mountstats(long open_flags) {
+    static const char ms[] =
+        "device overlay mounted on / with fstype overlay\n"
+        "device proc mounted on /proc with fstype proc\n"
+        "device tmpfs mounted on /dev with fstype tmpfs\n"
+        "device tmpfs mounted on /tmp with fstype tmpfs\n";
+    return vproc_make_memfd(ms, sizeof(ms) - 1, open_flags);
+}
+
 int vproc_try_open_virtual(const char *guest_path, const char *host_path, long open_flags) {
     if (!guest_path) return -1;
     if ((open_flags & (O_WRONLY | O_RDWR)) != 0) return -1;
@@ -562,21 +609,24 @@ int vproc_try_open_virtual(const char *guest_path, const char *host_path, long o
         return vproc_synth_proc_stat(open_flags);
     }
 
-    // H2.6: Virtualize /proc/mounts (and /proc/self/mounts) so host Android mounts never leak!
-    if (k_strcmp(guest_path, "/proc/mounts") == 0 ||
-        k_strcmp(guest_path, "/proc/self/mounts") == 0 ||
-        k_strcmp(guest_path, "/proc/thread-self/mounts") == 0) {
-        char mb[512];
-        size_t pos = 0;
-        mb[0] = '\0';
-        int ro = (g_vstate && g_vstate->read_only) ? 1 : 0;
-        buf_append_str(mb, sizeof(mb), &pos,
-                       ro ? "overlay / overlay ro,relatime 0 0\n"
-                          : "overlay / overlay rw,relatime 0 0\n");
-        buf_append_str(mb, sizeof(mb), &pos, "proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0\n");
-        buf_append_str(mb, sizeof(mb), &pos, "tmpfs /dev tmpfs rw,nosuid,mode=755 0 0\n");
-        buf_append_str(mb, sizeof(mb), &pos, "tmpfs /tmp tmpfs rw,nosuid,nodev 0 0\n");
-        return vproc_make_memfd(mb, pos, open_flags);
+    // Virtualize /proc/mounts and /proc/{self,thread-self,<pid>}/{mounts,mountinfo,mountstats,cgroup}
+    // so Android host partitions, binderfs/adb mounts, and host app UID/PID cgroups never leak!
+    if (k_strcmp(guest_path, "/proc/mounts") == 0) {
+        return vproc_synth_mounts(open_flags);
+    }
+
+    if (k_strncmp(guest_path, "/proc/", 6) == 0) {
+        const char *p = guest_path + 6;
+        const char *slash = NULL;
+        for (size_t i = 0; p[i]; i++) {
+            if (p[i] == '/') { slash = p + i; break; }
+        }
+        if (slash && vproc_is_pid_or_self_segment(p, (size_t)(slash - p))) {
+            if (k_strcmp(slash, "/mounts") == 0) return vproc_synth_mounts(open_flags);
+            if (k_strcmp(slash, "/mountinfo") == 0) return vproc_synth_mountinfo(open_flags);
+            if (k_strcmp(slash, "/mountstats") == 0) return vproc_synth_mountstats(open_flags);
+            if (k_strcmp(slash, "/cgroup") == 0) return vproc_make_memfd("0::/\n", 5, open_flags);
+        }
     }
 
     // Virtualize /proc/self/cmdline & /proc/thread-self/cmdline even when --pid1 is off!

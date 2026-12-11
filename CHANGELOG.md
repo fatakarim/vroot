@@ -25,6 +25,10 @@ All notable changes to `vroot` / `vrun` are documented in this file.
 - **`vwake --health-path <PATH>` (`src/vwake.c`, `vrun.py`)**: Added HTTP `2xx` readiness probing to native C `vwake` and `vrun wake --health-path /health`, holding the waiting client request past transient `503 Loading model` responses (e.g., `llama-server`) until the backend reports healthy.
 
 ### Fixed
+- **In-Container Hardening Audit Fixes (`src/main.c`, `src/vproc.c`, `src/sandbox.c`, `vrun.py`)**:
+  - Closed any stray non-`CLOEXEC` host file descriptors (`fd >= 3`, excluding `--restore`) on startup before forking the `--sandbox` supervisor or entering guest code.
+  - Extended `/proc` virtualization to `/proc/{self,thread-self,<pid>}/{mounts,mountinfo,mountstats,cgroup}` (`overlay /`, `0::/`) and blocked raw `svc #0` host reads of those files in `--sandbox` supervisor (`-EACCES`), preventing Android host mount-table and app UID/PID cgroup disclosure.
+  - Set POSIX directory/file permissions (`0755` on `upper/etc` & `rw/run`, `1777` on `rw/tmp`, `0644` on `/etc/resolv.conf` & `/etc/hosts`) in `vrun.py` so containers no longer show `0700` `/etc` or `/run` under Termux's host `umask 0077`.
 - **Issue #1 Compatibility & Syscall Fixes (reported by `@wahyuzero` on Debian 12 / Android 14 Linux `5.10`, `#1`)**:
   - **`execve` Dynamic Staging & `-E2BIG` (`src/vroot.h`, `src/elf_loader.c`, `src/main.c`)**: Replaced fixed `255` argv/envp and `64 KiB` string buffers (which previously truncated silently) with dynamic `mmap`-backed staging up to `16384` argv / `4096` envp / `2 MiB` strings (freed before jumping to guest, zero loader-stack growth), returning `-E2BIG` cleanly when limits are exceeded.
   - **`execve` Format Validation (`-ENOEXEC`, `src/elf_loader.c`)**: Validated ELF64 AArch64 headers and `#!` shebang chains (up to 4 hops) inside `stage_execve()` *before* committing the trampoline, returning `-ENOEXEC` cleanly on scripts without `#!` or 0-byte files (fixing `/bin/sh` script fallback and eliminating host path leaks on failed loads).

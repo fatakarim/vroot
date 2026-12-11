@@ -6,6 +6,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 #include "vroot.h"
+#include <dirent.h>
 
 _Static_assert(offsetof(struct vkernel_state, init_pid) == VKERNEL_INIT_PID_OFF,
                "Update VKERNEL_INIT_PID_OFF in vroot.h / trampoline.S");
@@ -81,6 +82,31 @@ static char *find_in_path(const char *cmd, char *buf, size_t bufsz) {
     }
     snprintf(buf, bufsz, "%s", cmd);
     return buf;
+}
+
+static void close_inherited_host_fds(int keep_fd) {
+    // Prevent stray non-CLOEXEC host FDs (e.g. parent eventpoll/pipes/sockets) from leaking
+    // into the container or --sandbox supervisor. Keep stdin/stdout/stderr and keep_fd (--restore).
+    DIR *dp = opendir("/proc/self/fd");
+    if (dp) {
+        int dfd = dirfd(dp);
+        int to_close[256];
+        int n = 0;
+        struct dirent *de;
+        while ((de = readdir(dp)) != NULL && n < 256) {
+            if (de->d_name[0] < '0' || de->d_name[0] > '9') continue;
+            int fd = atoi(de->d_name);
+            if (fd >= 3 && fd != dfd && fd != keep_fd) {
+                to_close[n++] = fd;
+            }
+        }
+        closedir(dp);
+        for (int i = 0; i < n; i++) close(to_close[i]);
+        return;
+    }
+    for (int fd = 3; fd < 1024; fd++) {
+        if (fd != keep_fd) close(fd);
+    }
 }
 
 int main(int argc, char **argv) {
@@ -501,6 +527,9 @@ int main(int argc, char **argv) {
 
     vroot_rewriter_init();
     vroot_snapshot_host_vmas();
+
+    // Close any inherited non-CLOEXEC host FDs >= 3 before forking the supervisor or entering guest.
+    close_inherited_host_fds(restore_arg ? g_restore_fd : -1);
 
     // Normalize container default umask to POSIX/OCI standard 0022 BEFORE forking the
     // --sandbox supervisor (Termux host defaults to 0077, which otherwise causes supervisor

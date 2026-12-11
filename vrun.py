@@ -1221,6 +1221,11 @@ def cmd_build(args):
             elif op == "RUN":
                 (cur_rootfs / "etc" / "resolv.conf").write_text("nameserver 8.8.8.8\nnameserver 1.1.1.1\n")
                 (cur_rootfs / "etc" / "hosts").write_text("127.0.0.1 localhost vroot-build\n::1 localhost\n")
+                for _ef in (cur_rootfs / "etc" / "resolv.conf", cur_rootfs / "etc" / "hosts"):
+                    try:
+                        os.chmod(_ef, 0o644)
+                    except OSError:
+                        pass
                 run_cmd = parse_json_or_shell(arg)
                 vcmd = [
                     str(VROOT_BIN),
@@ -1667,6 +1672,10 @@ def prepare_container_overlay(cname: str, image_rootfs: Path, vnet_ip: str, extr
     # 1. Per-container Copy-on-Write upperdir (only stores modified/created files + .wh.* whiteouts!)
     etc_dir = upper / "etc"
     etc_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(etc_dir, 0o755)
+    except OSError:
+        pass
     # If vroot-dns (vrootd) is active, use ONLY 127.0.0.1 (vroot-dns forwards external domains to 8.8.8.8/1.1.1.1!)
     dns_active = unix_sock_alive(BASE_DIR / "vroot.sock")
     if dns_active:
@@ -1678,11 +1687,23 @@ def prepare_container_overlay(cname: str, image_rootfs: Path, vnet_ip: str, extr
         if eh not in hosts_lines:
             hosts_lines.append(eh)
     (etc_dir / "hosts").write_text("\n".join(hosts_lines) + "\n")
+    for _ef in (etc_dir / "resolv.conf", etc_dir / "hosts"):
+        try:
+            os.chmod(_ef, 0o644)
+        except OSError:
+            pass
 
     # 2. Ephemeral per-container /tmp & /run (keeps sockets, PID files, vshm out of upperdir delta!)
-    for sub, gpath in (("tmp", "/tmp"), ("run", "/run")):
+    for sub, gpath, mode in (("tmp", "/tmp", 0o1777), ("run", "/run", 0o755)):
         d = rw / sub
         d.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(d, mode)
+        except OSError:
+            try:
+                os.chmod(d, 0o755)
+            except OSError:
+                pass
         binds.append(f"{d}:{gpath}")
 
     return upper, binds

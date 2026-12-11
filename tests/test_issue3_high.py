@@ -501,6 +501,67 @@ static int run_main(int argc, char **argv) {
         return 0;
     }
 
+    if (streq(mode, "audit_inside_hardening")) {
+        /* 1. Check whether inherited host FD passed in argv[2] was closed by vroot */
+        long leaked_fd = -1;
+        if (argc >= 3) {
+            long v = 0;
+            for (const char *s = argv[2]; *s >= '0' && *s <= '9'; s++) v = v * 10 + (*s - '0');
+            leaked_fd = v;
+        }
+        long fd_open = (leaked_fd >= 3) ? sc6(25 /* fcntl */, leaked_fd, 1 /* F_GETFD */, 0, 0, 0, 0) : -9;
+
+        /* 2. Check /proc/self/mountinfo, /proc/self/mountstats, /proc/self/cgroup */
+        char mbuf[512];
+        int f_mi = (int)sc6(56, -100, (long)"/proc/self/mountinfo", 0, 0, 0, 0);
+        int mi_ok = 0;
+        if (f_mi >= 0) {
+            long n = sc6(63, f_mi, (long)mbuf, sizeof(mbuf) - 1, 0, 0, 0);
+            if (n > 0) { mbuf[n] = 0; mi_ok = strcontains(mbuf, "overlay") && !strcontains(mbuf, "binderfs"); }
+            sc6(57, f_mi, 0, 0, 0, 0, 0);
+        }
+        int f_ms = (int)sc6(56, -100, (long)"/proc/self/mountstats", 0, 0, 0, 0);
+        int ms_ok = 0;
+        if (f_ms >= 0) {
+            long n = sc6(63, f_ms, (long)mbuf, sizeof(mbuf) - 1, 0, 0, 0);
+            if (n > 0) { mbuf[n] = 0; ms_ok = strcontains(mbuf, "fstype overlay"); }
+            sc6(57, f_ms, 0, 0, 0, 0, 0);
+        }
+        int f_cg = (int)sc6(56, -100, (long)"/proc/self/cgroup", 0, 0, 0, 0);
+        int cg_ok = 0;
+        if (f_cg >= 0) {
+            long n = sc6(63, f_cg, (long)mbuf, sizeof(mbuf) - 1, 0, 0, 0);
+            if (n > 0) { mbuf[n] = 0; cg_ok = streq(mbuf, "0::/\n"); }
+            sc6(57, f_cg, 0, 0, 0, 0, 0);
+        }
+        /* 3. Direct /proc/self/task/<tid>/mountinfo & /cgroup bypasses vproc -> hits sandbox supervisor */
+        long tid = sc6(178 /* gettid */, 0, 0, 0, 0, 0, 0);
+        char tmi[96], tcg[96];
+        const char *pfx = "/proc/self/task/";
+        int p = 0;
+        while (pfx[p]) { tmi[p] = pfx[p]; tcg[p] = pfx[p]; p++; }
+        char nb[24]; int ni = 23; nb[ni] = 0;
+        unsigned long u = (unsigned long)tid;
+        do { nb[--ni] = (char)('0' + (u % 10)); u /= 10; } while (u > 0);
+        while (nb[ni]) { tmi[p] = nb[ni]; tcg[p] = nb[ni]; p++; ni++; }
+        const char *s1 = "/mountinfo", *s2 = "/cgroup";
+        int q = p; for (int i = 0; s1[i]; i++) tmi[q++] = s1[i]; tmi[q] = 0;
+        q = p; for (int i = 0; s2[i]; i++) tcg[q++] = s2[i]; tcg[q] = 0;
+        long r_tmi = sc6(56, -100, (long)tmi, 0, 0, 0, 0);
+        if (r_tmi >= 0) sc6(57, r_tmi, 0, 0, 0, 0, 0);
+        long r_tcg = sc6(56, -100, (long)tcg, 0, 0, 0, 0);
+        if (r_tcg >= 0) sc6(57, r_tcg, 0, 0, 0, 0, 0);
+
+        put_str("fd_rc="); put_i64(fd_open);
+        put_str(" mi="); put_i64(f_mi >= 0 ? mi_ok : f_mi);
+        put_str(" ms="); put_i64(f_ms >= 0 ? ms_ok : f_ms);
+        put_str(" cg="); put_i64(f_cg >= 0 ? cg_ok : f_cg);
+        put_str(" tmi="); put_i64(r_tmi);
+        put_str(" tcg="); put_i64(r_tcg);
+        put_str("\n");
+        return 0;
+    }
+
     return 2;
 }
 
@@ -873,6 +934,50 @@ class TestIssue3HighFixes(unittest.TestCase):
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("b1=0 rc1=0 m1=V1 b2=0 rc2=0 m2=V2 b6=0 v6o=1", r.stdout, r.stdout)
+
+    def test_inside_audit_fd_sanitization_proc_virtualization_and_etc_modes(self):
+        # 1. Non-CLOEXEC host FD >= 3 passed across exec must be closed by vroot before guest runs!
+        # 2. /proc/self/{mountinfo,mountstats,cgroup} must be virtualized (not leak host Android mounts/cgroup).
+        # 3. Under --no-rewrite --sandbox-strict (bypassing vproc.c), raw host openat must return -EACCES (-13)!
+        r_pipe, w_pipe = os.pipe()
+        os.set_inheritable(r_pipe, True)
+        try:
+            up = self.td / "up_audit_h"
+            up.mkdir(exist_ok=True)
+            cmd = [str(VROOT_BIN), "--upper", str(up), str(self.rootfs),
+                   "/probe", "audit_inside_hardening", str(r_pipe)]
+            r = subprocess.run(cmd, pass_fds=(r_pipe,), capture_output=True, text=True, timeout=20)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("fd_rc=-9 mi=1 ms=1 cg=1", r.stdout, r.stdout)
+
+            if self.has_sandbox:
+                cmd_sb = [str(VROOT_BIN), "--sandbox-strict", "--upper", str(up),
+                          str(self.rootfs), "/probe", "audit_inside_hardening", str(r_pipe)]
+                r2 = subprocess.run(cmd_sb, pass_fds=(r_pipe,), capture_output=True, text=True, timeout=20)
+                self.assertEqual(r2.returncode, 0, r2.stderr)
+                # Virtualized /proc/self/* returns clean memfd (1), AND direct /proc/self/task/<tid>/{mountinfo,cgroup}
+                # is hard-denied -EACCES (-13) by sandbox supervisor's sup_proc_open_denied()!
+                self.assertIn("fd_rc=-9 mi=1 ms=1 cg=1 tmi=-13 tcg=-13", r2.stdout, r2.stdout)
+        finally:
+            os.close(r_pipe)
+            os.close(w_pipe)
+
+        # 4. vrun.prepare_container_overlay() must set 0755 on upper/etc & rw/run and 0644 on resolv.conf/hosts
+        # even under Termux's host umask(0077)!
+        import vrun
+        old_cdir = vrun.CONTAINERS_DIR
+        old_um = os.umask(0o077)
+        try:
+            vrun.CONTAINERS_DIR = self.td / "vrun_containers_mode_test"
+            vrun.CONTAINERS_DIR.mkdir(exist_ok=True)
+            up_dir, _ = vrun.prepare_container_overlay("mode-check", self.rootfs, "127.10.9.9")
+            self.assertEqual(os.stat(up_dir / "etc").st_mode & 0o777, 0o755)
+            self.assertEqual(os.stat(up_dir / "etc" / "resolv.conf").st_mode & 0o777, 0o644)
+            self.assertEqual(os.stat(up_dir / "etc" / "hosts").st_mode & 0o777, 0o644)
+            self.assertEqual(os.stat(vrun.CONTAINERS_DIR / "mode-check" / "rw" / "run").st_mode & 0o777, 0o755)
+        finally:
+            os.umask(old_um)
+            vrun.CONTAINERS_DIR = old_cdir
 
 
 if __name__ == "__main__":

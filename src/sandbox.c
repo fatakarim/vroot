@@ -936,6 +936,25 @@ static int sandbox_path_allowed(const struct sandbox_policy *pol, pid_t req_pid,
     return 0;
 }
 
+static int sup_proc_open_denied(const char *canon) {
+    // Defense-in-depth: block raw host reads of /proc/mounts and /proc/<pid>/{mounts,mountinfo,mountstats,cgroup}
+    // (normal container reads are served from virtual memfds by vproc.c; raw svc #0 bypasses get -EACCES).
+    if (!canon) return 0;
+    if (strcmp(canon, "/proc/mounts") == 0) return 1;
+    if (strncmp(canon, "/proc/", 6) != 0) return 0;
+    const char *sl = strchr(canon + 6, '/');
+    if (!sl) return 0;
+    const char *sub = sl;
+    if (strncmp(sl, "/task/", 6) == 0) {
+        const char *tsl = strchr(sl + 6, '/');
+        sub = tsl ? tsl : "";
+    }
+    return (strcmp(sub, "/mounts") == 0 ||
+            strcmp(sub, "/mountinfo") == 0 ||
+            strcmp(sub, "/mountstats") == 0 ||
+            strcmp(sub, "/cgroup") == 0);
+}
+
 static void supervisor_log_block(const struct sandbox_policy *pol, pid_t pid, const char *op, const char *arg) {
     // Keep /proc/<pid>/stat lineage scans quiet unless --debug is set; always log real escape attempts!
     if (!pol->debug && arg && strncmp(arg, "/proc/", 6) == 0 && arg[6] >= '0' && arg[6] <= '9') {
@@ -1319,6 +1338,7 @@ static int supervisor_loop(int nfd, struct sandbox_policy *pol, int *reaped_stat
             int crc = canonicalize_host_path(pol, nfd, req.id, rpid, (int)a[0], raw, follow, canon, sizeof(canon));
             if (crc < 0) { resp.error = crc; break; }
             int al = sandbox_path_allowed(pol, rpid, canon, want_write);
+            if (al == 1 && sup_proc_open_denied(canon)) al = 0;
             if (al != 1) {
                 if (al == 0 || pol->debug) supervisor_log_block(pol, rpid, "openat", canon);
                 resp.error = (al < 0) ? al : -EACCES;
