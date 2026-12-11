@@ -964,9 +964,13 @@ static int sup_open_denied(const char *canon) {
 }
 
 static void supervisor_log_block(const struct sandbox_policy *pol, pid_t pid, const char *op, const char *arg) {
-    // Keep normal stdout/stderr/PTY streams clean for AI agents and structured CLI tools;
-    // log blocked sandbox accesses when --debug or VROOT_SANDBOX_LOG=1 is enabled.
-    if (!pol || (!pol->debug && !pol->log_blocks)) return;
+    // Keep normal stdout/stderr/PTY streams clean from noisy filesystem probes (/sys, /dev, /proc)
+    // for AI agents and structured CLI tools; always log explicit network/loopback policy blocks,
+    // and log all blocked accesses when --debug or VROOT_SANDBOX_LOG=1 is enabled.
+    int is_net_block = (op && (strncmp(op, "connect", 7) == 0 ||
+                               strncmp(op, "bind", 4) == 0 ||
+                               strncmp(op, "send", 4) == 0));
+    if (!is_net_block && (!pol || (!pol->debug && !pol->log_blocks))) return;
     fprintf(stderr, "[vroot-sandbox BLOCKED] pid=%d %s(\"%s\") -> -EACCES\n", (int)pid, op, arg ? arg : "");
 }
 
