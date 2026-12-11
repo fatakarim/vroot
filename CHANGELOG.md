@@ -5,6 +5,8 @@ All notable changes to `vroot` / `vrun` are documented in this file.
 ## [Unreleased] (Queued for `v4.1.0`)
 ### Behavior Change
 - **Loopback-by-Default Published Ports (`src/vroot.h`, `src/main.c`, `src/vkernel.c`, `vrun.py`)**: `-p HOST:GUEST` (e.g., `-p 8080:80`) now binds **`127.0.0.1`** (and loopback `::1` / `::ffff:127.0.0.1` for IPv6) by default instead of `0.0.0.0`, preventing accidental container exposure on public Wi-Fi. Users who intentionally want LAN access can pass an explicit bind address: **`-p 0.0.0.0:8080:80`**.
+- **`VROOT_SANDBOX_LOG` Explicit Truthy Gating (`src/sandbox.c`)**: `VROOT_SANDBOX_LOG` now enables verbose filesystem block logging only when set to an explicit truthy value (`1`, `y`, `Y`, `t`, `T`); unset, empty, `"0"`, or `"false"` keep noisy probe logging off.
+- **Sanitized & Rate-Limited Sandbox Network Block Logs (`src/sandbox.c`)**: Explicit network policy blocks (`connect`, `bind`, `send*`) remain always visible on host `stderr` even without `VROOT_SANDBOX_LOG` / `--debug`, with guest-controlled paths/arguments hex-escaped via `log_escape_arg()` and host `stderr` output capped at `50` lines per second.
 
 ### Security
 - **Opt-In `--sandbox-strict` Default-Deny Allowlist & `--sandbox-audit` (`src/sandbox.c`, `src/main.c`, `src/vroot.h`, `vrun.py`)**:
@@ -33,6 +35,7 @@ All notable changes to `vroot` / `vrun` are documented in this file.
   - Replaced per-allocation `64 KiB` `mmap()` wrappers for `VkDeviceMemory` with a `64 KiB` slab pool (960 handles per VMA), and dynamically targeted up to Vulkan 1.3 via `vkEnumerateInstanceVersion` (with `1.1` fallback) in `vgpud.c`.
 - **In-Container Hardening Audit Fixes (`src/main.c`, `src/vproc.c`, `src/sandbox.c`, `vrun.py`)**:
   - Fixed a permanent supervisor deadlock on blocking FIFO (`mkfifo`) `open(O_RDONLY)` / `open(O_WRONLY)` calls under `--sandbox` / `--sandbox-strict` by offloading blocking FIFO `openat()` to bounded detached worker threads (`MAX_OPEN_WORKERS=64`) with `SIGUSR2` cancellation when a guest is interrupted (`SIGALRM`/`SIGINT`) or exits.
+  - Hardened FIFO `openat()` against `lstat()`→`open()` TOCTOU swap races by probing non-FIFO targets with `O_NONBLOCK` via `sup_dispatch_blocking_open()`, offloading to the worker pool on `fstat(S_ISFIFO)` or `-ENXIO` (`O_WRONLY`), clearing `O_NONBLOCK` on normal FDs via `fcntl(F_GETFL/F_SETFL)`, and clamping worker thread stacks to `>= PTHREAD_STACK_MIN` (`tests/test_issue3_high.py`).
   - Allowed read-only metadata `stat("/dev")` (`os.path.isdir("/dev")`, clean `ls -la /`) while keeping `openat("/dev")` (`os.listdir("/dev")`) hard-denied (`-EACCES`), and gated `[vroot-sandbox BLOCKED]` stderr messages behind `--debug` or `VROOT_SANDBOX_LOG=1` so structured CLI/JSON output on PTYs stays clean for AI agents.
   - Closed any stray non-`CLOEXEC` host file descriptors (`fd >= 3`, excluding `--restore`) on startup before forking the `--sandbox` supervisor or entering guest code.
   - Extended `/proc` virtualization to `/proc/{self,thread-self,<pid>}/{mounts,mountinfo,mountstats,cgroup}` (`overlay /`, `0::/`) and blocked raw `svc #0` host reads of those files in `--sandbox` supervisor (`-EACCES`), preventing Android host mount-table and app UID/PID cgroup disclosure.

@@ -6,6 +6,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 #include "vroot.h"
+#include <time.h>
 #include <dirent.h>
 #include <sys/ioctl.h>
 #include <sys/uio.h>
@@ -963,6 +964,32 @@ static int sup_open_denied(const char *canon) {
             strcmp(sub, "/cgroup") == 0);
 }
 
+// Escape guest-controlled bytes before they reach the host terminal/log: control characters
+// (\n, ESC, ...), DEL, non-ASCII bytes and backslash are rendered as \xNN so a container can
+// neither inject terminal escape sequences nor forge "[vroot-sandbox BLOCKED]" lines.
+static void log_escape_arg(char *dst, size_t cap, const char *src) {
+    static const char hex[] = "0123456789abcdef";
+    size_t o = 0;
+    if (cap == 0) return;
+    for (; src && *src && o + 5 < cap; src++) {
+        unsigned char c = (unsigned char)*src;
+        if (c < 0x20 || c == 0x7f || c >= 0x80 || c == '\\') {
+            dst[o++] = '\\'; dst[o++] = 'x';
+            dst[o++] = hex[c >> 4]; dst[o++] = hex[c & 15];
+        } else {
+            dst[o++] = (char)c;
+        }
+    }
+    dst[o] = '\0';
+}
+
+// VROOT_SANDBOX_LOG is on only for an explicit truthy value (1/y/t); unset, empty, "0" and
+// "false" keep block logging off.
+static int env_flag_on(const char *name) {
+    const char *v = getenv(name);
+    return v && (v[0] == '1' || v[0] == 'y' || v[0] == 'Y' || v[0] == 't' || v[0] == 'T');
+}
+
 static void supervisor_log_block(const struct sandbox_policy *pol, pid_t pid, const char *op, const char *arg) {
     // Keep normal stdout/stderr/PTY streams clean from noisy filesystem probes (/sys, /dev, /proc)
     // for AI agents and structured CLI tools; always log explicit network/loopback policy blocks,
@@ -971,7 +998,23 @@ static void supervisor_log_block(const struct sandbox_policy *pol, pid_t pid, co
                                strncmp(op, "bind", 4) == 0 ||
                                strncmp(op, "send", 4) == 0));
     if (!is_net_block && (!pol || (!pol->debug && !pol->log_blocks))) return;
-    fprintf(stderr, "[vroot-sandbox BLOCKED] pid=%d %s(\"%s\") -> -EACCES\n", (int)pid, op, arg ? arg : "");
+
+    // Rate-limit (50 lines/sec) so a guest looping on a blocked call cannot flood host stderr.
+    static time_t win_start;
+    static int win_count, win_dropped;
+    time_t now = time(NULL);
+    if (now != win_start) {
+        if (win_dropped > 0)
+            fprintf(stderr, "[vroot-sandbox] %d further block message(s) suppressed\n", win_dropped);
+        win_start = now; win_count = 0; win_dropped = 0;
+    }
+    if (win_count >= 50) { win_dropped++; return; }
+    win_count++;
+
+    char safe_op[128], safe_arg[MAX_PATH * 4 + 8];
+    log_escape_arg(safe_op, sizeof(safe_op), op ? op : "");
+    log_escape_arg(safe_arg, sizeof(safe_arg), arg ? arg : "");
+    fprintf(stderr, "[vroot-sandbox BLOCKED] pid=%d %s(\"%s\") -> -EACCES\n", (int)pid, safe_op, safe_arg);
 }
 
 static int sup_validate_dest_sockaddr(const struct sandbox_policy *pol, int nfd, uint64_t id,
@@ -1372,7 +1415,13 @@ static int sup_spawn_blocking_open(const struct sandbox_policy *pol, int nfd, ui
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    pthread_attr_setstacksize(&attr, 64 * 1024);
+    {
+        size_t stksz = 65536;
+#ifdef PTHREAD_STACK_MIN
+        if (stksz < (size_t)PTHREAD_STACK_MIN) stksz = (size_t)PTHREAD_STACK_MIN;
+#endif
+        (void)pthread_attr_setstacksize(&attr, stksz);
+    }
 
     pthread_mutex_lock(&g_open_slots_mtx);
     int slot = -1;
@@ -1404,6 +1453,18 @@ static int sup_spawn_blocking_open(const struct sandbox_policy *pol, int nfd, ui
         return -EAGAIN;
     }
     return 0;
+}
+
+// Hand a (possibly) blocking FIFO open to a worker thread. Shared by the lstat() fast pre-check
+// and the post-open race detector below. Returns 0 when the worker owns the response (the caller
+// must set already_sent), otherwise a negative errno for the guest.
+static int sup_dispatch_blocking_open(const struct sandbox_policy *pol, int nfd, uint64_t id,
+                                      pid_t rpid, const char *canon, int flags, mode_t mode) {
+    if (check_notif_valid(nfd, id) != 0) return -ENOENT;
+    if (flags & O_CREAT) {
+        mode = (mode & 07777) & ~lookup_guest_umask(nfd, id, rpid);
+    }
+    return sup_spawn_blocking_open(pol, nfd, id, canon, flags, mode);
 }
 
 static int supervisor_loop(int nfd, struct sandbox_policy *pol, int *reaped_status) {
@@ -1506,14 +1567,14 @@ static int supervisor_loop(int nfd, struct sandbox_policy *pol, int *reaped_stat
             // thread so the peer's openat() can be serviced without deadlocking the supervisor!
             int may_block_fifo = !(flags & (O_NONBLOCK | O_PATH | O_DIRECTORY | O_TMPFILE)) &&
                                  ((flags & O_ACCMODE) != O_RDWR);
+            // probe_nb: the path looked like a non-FIFO at lstat() time, but a guest can swap a FIFO
+            // in before the real open (TOCTOU). Open with O_NONBLOCK so the supervisor can never block,
+            // then fall back to the worker thread if the target turned out to be a FIFO.
+            int probe_nb = 0;
             if (may_block_fifo) {
                 struct stat fst;
                 if (lstat(canon, &fst) == 0 && S_ISFIFO(fst.st_mode)) {
-                    if (check_notif_valid(nfd, req.id) != 0) { resp.error = -ENOENT; break; }
-                    if (flags & O_CREAT) {
-                        mode = (mode & 07777) & ~lookup_guest_umask(nfd, req.id, rpid);
-                    }
-                    int src = sup_spawn_blocking_open(pol, nfd, req.id, canon, flags, mode);
+                    int src = sup_dispatch_blocking_open(pol, nfd, req.id, rpid, canon, flags, mode);
                     if (src == 0) {
                         already_sent = 1;
                     } else {
@@ -1521,6 +1582,7 @@ static int supervisor_loop(int nfd, struct sandbox_policy *pol, int *reaped_stat
                     }
                     break;
                 }
+                probe_nb = 1;
             }
             if (!want_write) {
                 sup_ro_cache_store(pol, raw, follow, canon);
@@ -1530,7 +1592,34 @@ static int supervisor_loop(int nfd, struct sandbox_policy *pol, int *reaped_stat
             if (flags & (O_CREAT | O_TMPFILE)) {
                 mode = (mode & 07777) & ~lookup_guest_umask(nfd, req.id, rpid);
             }
-            int sfd = sup_openat_confined(pol, canon, flags, mode);
+            int sfd = sup_openat_confined(pol, canon, probe_nb ? (flags | O_NONBLOCK) : flags, mode);
+            if (probe_nb) {
+                int to_worker = 0;
+                if (sfd == -ENXIO && (flags & O_ACCMODE) == O_WRONLY) {
+                    // O_WRONLY|O_NONBLOCK on a FIFO without a reader: let the worker block properly
+                    // (if it is not a FIFO, the worker's own open reports the same ENXIO).
+                    to_worker = 1;
+                } else if (sfd >= 0) {
+                    struct stat pst;
+                    if (fstat(sfd, &pst) == 0 && S_ISFIFO(pst.st_mode)) {
+                        close(sfd);
+                        to_worker = 1;
+                    } else {
+                        // Not a FIFO: restore the guest-visible status flags (no leaked O_NONBLOCK).
+                        int fl = fcntl(sfd, F_GETFL);
+                        if (fl >= 0 && (fl & O_NONBLOCK)) (void)fcntl(sfd, F_SETFL, fl & ~O_NONBLOCK);
+                    }
+                }
+                if (to_worker) {
+                    int src = sup_dispatch_blocking_open(pol, nfd, req.id, rpid, canon, flags, mode);
+                    if (src == 0) {
+                        already_sent = 1;
+                    } else {
+                        resp.error = src;
+                    }
+                    break;
+                }
+            }
             if (sfd < 0) {
                 resp.error = sfd;
                 break;
@@ -2887,7 +2976,7 @@ int enter_sandbox_supervisor(int no_net, int sandbox_mode) {
         pol.bind_count = g_vstate->bind_count;
         for (int i = 0; i < pol.bind_count; i++) pol.binds[i] = g_vstate->binds[i];
         pol.debug = g_vstate->debug;
-        pol.log_blocks = (getenv("VROOT_SANDBOX_LOG") != NULL) ? 1 : 0;
+        pol.log_blocks = env_flag_on("VROOT_SANDBOX_LOG");
         pol.gpu = g_vstate->gpu;
         pol.read_only = g_vstate->read_only;
         pol.pids_limit = g_vstate->pids_limit;

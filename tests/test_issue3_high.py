@@ -562,6 +562,76 @@ static int run_main(int argc, char **argv) {
         return 0;
     }
 
+    if (streq(mode, "sandbox_fifo_swap_race")) {
+        /* Stress: one child flips /tmp/rc_t between a regular file and a FIFO while another keeps
+           open(O_RDONLY)ing it. The supervisor must never block inline on the swapped-in FIFO; if it
+           does, the container never exits after the SIGALRM kills the children. */
+        const char *rg = "/tmp/rc_reg", *ff = "/tmp/rc_fifo", *tt = "/tmp/rc_t";
+        long cfd = sc6(56, -100, (long)rg, 0101 /* O_WRONLY|O_CREAT */, 0600, 0, 0);
+        if (cfd >= 0) sc6(57, cfd, 0, 0, 0, 0, 0);
+        sc6(33 /* mknodat */, -100, (long)ff, 0010000 | 0600, 0, 0, 0);
+        struct { long is; long iu; long vs; long vu; } it = { 0, 0, 2, 0 };
+        long p1 = sc6(220 /* clone */, 17, 0, 0, 0, 0, 0);
+        if (p1 == 0) {
+            sc6(103 /* setitimer */, 0 /* ITIMER_REAL */, (long)&it, 0, 0, 0, 0);
+            for (;;) {
+                sc6(276 /* renameat2 */, -100, (long)rg, -100, (long)tt, 0, 0);
+                sc6(276, -100, (long)tt, -100, (long)rg, 0, 0);
+                sc6(276, -100, (long)ff, -100, (long)tt, 0, 0);
+                sc6(276, -100, (long)tt, -100, (long)ff, 0, 0);
+            }
+        }
+        long p2 = sc6(220, 17, 0, 0, 0, 0, 0);
+        if (p2 == 0) {
+            sc6(103, 0, (long)&it, 0, 0, 0, 0);
+            for (;;) {
+                long fd = sc6(56, -100, (long)tt, 0 /* O_RDONLY */, 0, 0, 0);
+                if (fd >= 0) sc6(57, fd, 0, 0, 0, 0, 0);
+            }
+        }
+        int st = 0;
+        sc6(260 /* wait4 */, p1, (long)&st, 0, 0, 0, 0);
+        sc6(260, p2, (long)&st, 0, 0, 0, 0);
+        put_str("race_done\n");
+        return 0;
+    }
+
+    if (streq(mode, "sandbox_net_log_inject")) {
+        /* Unconnected sendmmsg(AF_UNIX) hits outer supervisor_log_block directly (bypassing vkernel
+           AF_UNIX path translation) with guest bytes embedding ESC and a newline. */
+        int us = (int)sc6(198 /* socket */, 1 /* AF_UNIX */, 2 /* SOCK_DGRAM */, 0, 0, 0, 0);
+        struct { uint16_t fam; char path[64]; } sun;
+        for (int i = 0; i < (int)sizeof(sun); i++) ((char *)&sun)[i] = 0;
+        sun.fam = 1;
+        const char *evil = "/sys/\033[31mINJ\nFAKE-LINE";
+        int n = 0;
+        while (evil[n]) { sun.path[n] = evil[n]; n++; }
+        struct { const void *iov_base; unsigned long iov_len; } iov = { "x", 1 };
+        struct {
+            struct {
+                void *msg_name;
+                unsigned int msg_namelen;
+                unsigned int pad0;
+                void *msg_iov;
+                unsigned long msg_iovlen;
+                void *msg_control;
+                unsigned long msg_controllen;
+                int msg_flags;
+                int pad1;
+            } msg_hdr;
+            unsigned int msg_len;
+            unsigned int pad2;
+        } mmsg;
+        for (int i = 0; i < (int)sizeof(mmsg); i++) ((char *)&mmsg)[i] = 0;
+        mmsg.msg_hdr.msg_name = &sun;
+        mmsg.msg_hdr.msg_namelen = (unsigned int)(2 + n + 1);
+        mmsg.msg_hdr.msg_iov = &iov;
+        mmsg.msg_hdr.msg_iovlen = 1;
+        long rc = sc6(269 /* sendmmsg */, us, (long)&mmsg, 1, 0, 0, 0);
+        put_str("conn="); put_i64(rc); put_str("\n");
+        return 0;
+    }
+
     if (streq(mode, "sandbox_fifo_and_dev")) {
         /* 1. Create FIFO and perform blocking O_RDONLY + blocking O_WRONLY across fork() */
         const char *fp = "/tmp/blk_fifo";
@@ -964,6 +1034,8 @@ class TestIssue3HighFixes(unittest.TestCase):
                           f"extra={extra} out={r.stdout!r}")
 
     def test_m2_vnet_nonblock_connect_and_ipv6_v6only_preserved(self):
+        if not VROOT_BIN.exists():
+            self.skipTest("vroot binary not built (run make)")
         # Issue #3 M2: O_NONBLOCK connect(127.0.0.1) reaches VNET 127.10.42.9 (both via vnet_bound
         # fast path and via ppoll+SO_ERROR fallback), and IPV6_V6ONLY=1 is preserved on [::]:PORT!
         # Pick an ephemeral free port pair so tests never collide with host services.
@@ -981,6 +1053,8 @@ class TestIssue3HighFixes(unittest.TestCase):
         self.assertIn("b1=0 rc1=0 m1=V1 b2=0 rc2=0 m2=V2 b6=0 v6o=1", r.stdout, r.stdout)
 
     def test_inside_audit_fd_sanitization_proc_virtualization_and_etc_modes(self):
+        if not VROOT_BIN.exists():
+            self.skipTest("vroot binary not built (run make)")
         # 1. Non-CLOEXEC host FD >= 3 passed across exec must be closed by vroot before guest runs!
         # 2. /proc/self/{mountinfo,mountstats,cgroup} must be virtualized (not leak host Android mounts/cgroup).
         # 3. Under --no-rewrite --sandbox-strict (bypassing vproc.c), raw host openat must return -EACCES (-13)!
@@ -1047,6 +1121,56 @@ class TestIssue3HighFixes(unittest.TestCase):
         )
         self.assertEqual(r2.returncode, 0, r2.stderr)
         self.assertIn("[vroot-sandbox BLOCKED]", r2.stderr)
+
+    def test_sandbox_net_block_log_visible_and_sanitized(self):
+        if not self.has_sandbox:
+            self.skipTest("requires --sandbox")
+        up = self.td / "up_net_log"
+        up.mkdir(exist_ok=True)
+        env = {k: v for k, v in os.environ.items() if k != "VROOT_SANDBOX_LOG"}
+        r = subprocess.run(
+            [str(VROOT_BIN), "--upper", str(up), "--sandbox-strict", str(self.rootfs),
+             "/probe", "sandbox_net_log_inject"],
+            capture_output=True, text=True, timeout=15, env=env,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        # Network policy blocks are logged even without VROOT_SANDBOX_LOG / --debug ...
+        self.assertIn("[vroot-sandbox BLOCKED]", r.stderr)
+        # ... and guest-controlled bytes are escaped (no raw ESC, no forged extra log line).
+        self.assertNotIn("\x1b", r.stderr)
+        self.assertNotIn("\nFAKE-LINE", r.stderr)
+        self.assertIn("\\x1b", r.stderr)
+
+    def test_sandbox_log_env_requires_truthy_value(self):
+        if not self.has_sandbox:
+            self.skipTest("requires --sandbox")
+        up = self.td / "up_log_env0"
+        up.mkdir(exist_ok=True)
+        env = os.environ.copy()
+        env["VROOT_SANDBOX_LOG"] = "0"
+        r = subprocess.run(
+            [str(VROOT_BIN), "--upper", str(up), "--sandbox-strict", str(self.rootfs),
+             "/probe", "sandbox_fifo_and_dev"],
+            capture_output=True, text=True, timeout=15, env=env,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("[vroot-sandbox BLOCKED]", r.stderr)
+
+
+    def test_sandbox_fifo_swap_race_does_not_deadlock_supervisor(self):
+        # TOCTOU stress: a regular file <-> FIFO swap racing blocking open(). Before the O_NONBLOCK
+        # probe fix this could wedge the single-threaded supervisor (container never exits).
+        if not self.has_sandbox:
+            self.skipTest("requires --sandbox")
+        up = self.td / "up_fifo_race"
+        up.mkdir(exist_ok=True)
+        r = subprocess.run(
+            [str(VROOT_BIN), "--upper", str(up), "--sandbox-strict", str(self.rootfs),
+             "/probe", "sandbox_fifo_swap_race"],
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("race_done", r.stdout)
 
 
 if __name__ == "__main__":
