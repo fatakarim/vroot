@@ -177,5 +177,59 @@ class VwakeHealthPathTests(unittest.TestCase):
                 proc.stderr.close()
 
 
+class StopTimeoutTests(unittest.TestCase):
+    def test_stop_timeout_allows_slow_graceful_exit_without_sigkill(self):
+        import signal
+        import tempfile
+        import shutil
+        from unittest import mock
+        td = Path(tempfile.mkdtemp(prefix="vrun_stop_test_"))
+        gpid = None
+        try:
+            cname = "stop-timeout-unit"
+            cdir = td / cname
+            cdir.mkdir()
+            pidf = cdir / "child.pid"
+            donef = cdir / "graceful.ok"
+            # Double-fork into a detached session (matching `vrun run -d` _preexec setsid + PPID=1)
+            # so os.killpg() targets only the container group and exiting does not leave a zombie.
+            spawner = subprocess.Popen([
+                sys.executable, "-c",
+                "import os, signal, time, sys\n"
+                "pid = os.fork()\n"
+                "if pid > 0:\n"
+                "    os._exit(0)\n"
+                "os.setsid()\n"
+                "with open(sys.argv[1], 'w') as f:\n"
+                "    f.write(str(os.getpid()))\n"
+                "def on_term(s, f):\n"
+                "    time.sleep(3.5)\n"
+                "    open(sys.argv[2], 'w').write('OK')\n"
+                "    os._exit(0)\n"
+                "signal.signal(signal.SIGTERM, on_term)\n"
+                "time.sleep(30)\n",
+                str(pidf), str(donef),
+            ])
+            spawner.wait(timeout=5)
+            for _ in range(30):
+                if pidf.exists() and pidf.read_text().strip():
+                    break
+                time.sleep(0.05)
+            gpid = int(pidf.read_text().strip())
+            (cdir / "state.json").write_text(json.dumps({"name": cname, "pid": gpid}))
+            with mock.patch.object(vrun, "CONTAINERS_DIR", td):
+                ok = vrun._stop_one_container(cname, timeout=6)
+            self.assertTrue(ok)
+            self.assertTrue(donef.exists(), "process got SIGKILL instead of waiting past 3.0s for graceful exit")
+            self.assertEqual(donef.read_text(), "OK")
+        finally:
+            if gpid:
+                try:
+                    os.kill(gpid, signal.SIGKILL)
+                except OSError:
+                    pass
+            shutil.rmtree(td, ignore_errors=True)
+
+
 if __name__ == "__main__":
     unittest.main()

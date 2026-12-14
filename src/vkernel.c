@@ -921,6 +921,46 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         ret = svc3(__NR_tgkill, tgid, tid, a2);
         break;
     }
+    case __NR_getpgid: {
+        long target = a0;
+        if (g_vstate && g_vstate->init_pid > 0 && target == 1) target = (long)g_vstate->init_pid;
+        long pg = svc1(__NR_getpgid, target);
+        ret = (pg > 0 && g_vstate && g_vstate->init_pid > 0 && pg == (long)g_vstate->init_pid) ? 1 : pg;
+        break;
+    }
+    case __NR_setpgid: {
+        long pid = a0, pgid = a1;
+        if (g_vstate && g_vstate->init_pid > 0) {
+            if (pid == 1) pid = (long)g_vstate->init_pid;
+            if (pgid == 1) pgid = (long)g_vstate->init_pid;
+        }
+        ret = svc2(__NR_setpgid, pid, pgid);
+        break;
+    }
+    case __NR_getsid: {
+        long target = a0;
+        if (g_vstate && g_vstate->init_pid > 0 && target == 1) target = (long)g_vstate->init_pid;
+        long sid = svc1(__NR_getsid, target);
+        ret = (sid > 0 && g_vstate && g_vstate->init_pid > 0 && sid == (long)g_vstate->init_pid) ? 1 : sid;
+        break;
+    }
+    case __NR_ioctl: {
+        unsigned int req = (unsigned int)a1;
+        if (g_vstate && g_vstate->init_pid > 0 && a2) {
+            if (req == 0x540FU) {
+                ret = svc3(__NR_ioctl, a0, a1, a2);
+                if (ret == 0 && *(pid_t *)a2 == (pid_t)g_vstate->init_pid) *(pid_t *)a2 = 1;
+                break;
+            }
+            if (req == 0x5410U && *(pid_t *)a2 == 1) {
+                pid_t pg = (pid_t)g_vstate->init_pid;
+                ret = svc3(__NR_ioctl, a0, a1, (long)&pg);
+                break;
+            }
+        }
+        ret = svc3(__NR_ioctl, a0, a1, a2);
+        break;
+    }
 
     case __NR_getuid:  ret = (long)g_virt_uid;  break;
     case __NR_geteuid: ret = (long)g_virt_euid; break;
@@ -2717,7 +2757,7 @@ int install_vroot_seccomp(void) {
     uint32_t lo32_end = (uint32_t)(ip_hi_addr & 0xffffffffULL);
 
     static const uint32_t trapped_syscalls[] = {
-        __NR_getpid, __NR_getppid, __NR_kill, __NR_tgkill,
+        __NR_getpid, __NR_getppid, __NR_getpgid, __NR_setpgid, __NR_getsid, __NR_kill, __NR_tgkill,
         __NR_getuid, __NR_geteuid, __NR_getgid, __NR_getegid,
         __NR_getresuid, __NR_getresgid,
         __NR_setuid, __NR_setgid, __NR_setreuid, __NR_setregid,
@@ -2814,6 +2854,14 @@ int install_vroot_seccomp(void) {
         f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[1]));
         f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, F_DUPFD, 1, 0);
         f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, F_DUPFD_CLOEXEC, 0, 1);
+        f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP);
+    }
+    if (g_vstate && g_vstate->init_pid > 0) {
+        f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
+        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_ioctl, 0, 4);
+        f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[1]));
+        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0x540FU, 1, 0);
+        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0x5410U, 0, 1);
         f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP);
     }
 

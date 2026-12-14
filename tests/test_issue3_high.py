@@ -677,6 +677,49 @@ static int run_main(int argc, char **argv) {
         return 0;
     }
 
+    if (streq(mode, "sandbox_udp_pub_reply")) {
+        /* Bind UDP on published port (argv[2]), reply to host ephemeral peer (argv[3]),
+           then verify anti-SSRF guards remain intact:
+           - published socket -> port 9 (< 32768): MUST return -EACCES (-13)
+           - unpublished socket -> ephemeral port: MUST return -EACCES (-13) */
+        uint16_t pub_port = 0, cli_port = 0;
+        for (const char *s = argv[2]; *s >= '0' && *s <= '9'; s++) pub_port = (uint16_t)(pub_port * 10 + (*s - '0'));
+        for (const char *s = argv[3]; *s >= '0' && *s <= '9'; s++) cli_port = (uint16_t)(cli_port * 10 + (*s - '0'));
+        int fd = (int)sc6(198 /* socket */, 2 /* AF_INET */, 2 /* SOCK_DGRAM */, 0, 0, 0, 0);
+        struct { uint16_t fam; uint16_t port; uint32_t addr; uint8_t z[8]; } sa;
+        for (int i = 0; i < 8; i++) sa.z[i] = 0;
+        sa.fam = 2;
+        sa.addr = 0; /* INADDR_ANY -> mapped to 127.0.0.1 via --map-port */
+        sa.port = (uint16_t)((pub_port >> 8) | (pub_port << 8));
+        long r_bind = sc6(200 /* bind */, fd, (long)&sa, 16, 0, 0, 0);
+        put_str("READY\n");
+        char buf[16];
+        struct { uint16_t fam; uint16_t port; uint32_t addr; uint8_t z[8]; } peer;
+        for (int i = 0; i < 16; i++) ((char *)&peer)[i] = 0;
+        int plen = 16;
+        long r_recv = sc6(207 /* recvfrom */, fd, (long)buf, sizeof(buf), 0, (long)&peer, (long)&plen);
+        long r_reply = sc6(206 /* sendto */, fd, (long)"PONG", 4, 0, (long)&peer, plen);
+
+        /* C2 anti-SSRF check 1: published socket targeting privileged/service port 9 -> -EACCES */
+        peer.fam = 2;
+        peer.addr = 0x0100007fU;
+        peer.port = (uint16_t)((9 >> 8) | (9 << 8));
+        long r_priv = sc6(206, fd, (long)"X", 1, 0, (long)&peer, 16);
+
+        /* C2 anti-SSRF check 2: unpublished socket targeting ephemeral cli_port -> -EACCES */
+        int ufd2 = (int)sc6(198, 2, 2, 0, 0, 0, 0);
+        peer.port = (uint16_t)((cli_port >> 8) | (cli_port << 8));
+        long r_unpub = sc6(206, ufd2, (long)"X", 1, 0, (long)&peer, 16);
+
+        put_str("bind="); put_i64(r_bind);
+        put_str(" recv="); put_i64(r_recv);
+        put_str(" reply="); put_i64(r_reply);
+        put_str(" priv="); put_i64(r_priv);
+        put_str(" unpub="); put_i64(r_unpub);
+        put_str("\n");
+        return 0;
+    }
+
     return 2;
 }
 
@@ -1171,6 +1214,71 @@ class TestIssue3HighFixes(unittest.TestCase):
         )
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("race_done", r.stdout)
+
+    def test_sandbox_published_udp_reply_allowed_and_arbitrary_loopback_still_blocked(self):
+        if not self.has_sandbox:
+            self.skipTest("requires --sandbox")
+        import socket, select
+        up = self.td / "up_udp_reply"
+        up.mkdir(exist_ok=True)
+        # Pick a free host UDP port < 32768 to verify published port below ephemeral range still replies!
+        srv_probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        srv_probe.bind(("127.0.0.1", 0))
+        pub_port = srv_probe.getsockname()[1]
+        srv_probe.close()
+        # Host client bound to an explicit ephemeral port >= 32768
+        cli = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        cli.settimeout(5.0)
+        for cand in range(42100, 42200):
+            try:
+                cli.bind(("127.0.0.1", cand))
+                break
+            except OSError:
+                continue
+        cli_port = cli.getsockname()[1]
+        self.assertGreaterEqual(cli_port, 32768)
+
+        proc = subprocess.Popen(
+            [str(VROOT_BIN), "--upper", str(up), "--sandbox-strict",
+             "--map-port", f"{pub_port}:{pub_port}:127.0.0.1",
+             str(self.rootfs), "/probe", "sandbox_udp_pub_reply", str(pub_port), str(cli_port)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            ready = False
+            out_lines = []
+            t0 = time.monotonic()
+            while time.monotonic() - t0 < 10:
+                rlist, _, _ = select.select([proc.stdout], [], [], 0.5)
+                if rlist:
+                    line = proc.stdout.readline()
+                    if not line:
+                        break
+                    out_lines.append(line.strip())
+                    if "READY" in line:
+                        ready = True
+                        break
+            self.assertTrue(ready, f"server did not emit READY: {out_lines}")
+            cli.sendto(b"PING", ("127.0.0.1", pub_port))
+            pong, _ = cli.recvfrom(64)
+            self.assertEqual(pong, b"PONG")
+            rest_out, rest_err = proc.communicate(timeout=10)
+            self.assertEqual(proc.returncode, 0, rest_err)
+            kv = dict(tok.split("=", 1) for tok in (out_lines[-1] + " " + rest_out).split() if "=" in tok)
+            self.assertEqual(kv["bind"], "0", kv)
+            self.assertEqual(kv["recv"], "4", kv)
+            self.assertEqual(kv["reply"], "4", kv)
+            self.assertEqual(kv["priv"], "-13", f"port 9 must stay -EACCES: {kv}")
+            self.assertEqual(kv["unpub"], "-13", f"unpublished socket must stay -EACCES: {kv}")
+        finally:
+            cli.close()
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
 
 
 if __name__ == "__main__":

@@ -73,7 +73,10 @@ static volatile pid_t g_sup_child_pgid = 0;
 
 static void sup_forward_term(int sig) {
     pid_t pg = g_sup_child_pgid;
-    if (pg > 0) (void)kill(-pg, sig);
+    if (pg > 0) {
+        (void)kill(-pg, sig);
+        if (sig == SIGTERM || sig == SIGINT || sig == SIGHUP) (void)kill(-pg, SIGCONT);
+    }
 }
 
 // Fixed Linux AArch64 kernel ABI struct sizes (raw syscalls bypass libc struct padding!)
@@ -134,6 +137,8 @@ struct sandbox_policy {
     int allow_port_count;
     uint16_t bound_ports[MAX_LOOPBACK_PORTS];
     int bound_port_count;
+    uint16_t published_ports[MAX_LOOPBACK_PORTS];
+    int published_port_count;
 };
 
 static void sup_add_port_unique(uint16_t *arr, int *cnt, uint16_t port) {
@@ -226,6 +231,35 @@ static int sup_loopback_connect_allowed(const struct sandbox_policy *pol,
                      (unsigned)((v4_h >> 24) & 0xff), (unsigned)((v4_h >> 16) & 0xff),
                      (unsigned)((v4_h >> 8) & 0xff), (unsigned)(v4_h & 0xff), (unsigned)port);
         }
+    }
+    return 0;
+}
+
+static int sup_is_published_udp_reply(const struct sandbox_policy *pol, int sfd,
+                                      const struct sockaddr_storage *dst_ss, size_t dst_len) {
+    if (!pol || pol->published_port_count <= 0 || sfd < 0) return 0;
+    uint16_t dport = 0;
+    uint32_t dv4 = 0;
+    int dis_v6 = 0;
+    if (!sup_is_loopback_sockaddr(dst_ss, dst_len, &dport, &dv4, &dis_v6)) return 0;
+    // Only permit replying to client ephemeral ports (never host service ports < 32768).
+    if (dport < 32768U) return 0;
+    int stype = 0;
+    socklen_t stl = sizeof(stype);
+    if (getsockopt(sfd, SOL_SOCKET, SO_TYPE, &stype, &stl) != 0 || stype != SOCK_DGRAM) return 0;
+    struct sockaddr_storage lss;
+    socklen_t llen = sizeof(lss);
+    memset(&lss, 0, sizeof(lss));
+    if (getsockname(sfd, (struct sockaddr *)&lss, &llen) != 0) return 0;
+    uint16_t lport = 0;
+    if (lss.ss_family == AF_INET && llen >= sizeof(struct sockaddr_in)) {
+        lport = ntohs(((const struct sockaddr_in *)&lss)->sin_port);
+    } else if (lss.ss_family == AF_INET6 && llen >= sizeof(struct sockaddr_in6)) {
+        lport = ntohs(((const struct sockaddr_in6 *)&lss)->sin6_port);
+    }
+    if (lport == 0) return 0;
+    for (int i = 0; i < pol->published_port_count; i++) {
+        if (pol->published_ports[i] == lport) return 1;
     }
     return 0;
 }
@@ -1018,7 +1052,7 @@ static void supervisor_log_block(const struct sandbox_policy *pol, pid_t pid, co
 }
 
 static int sup_validate_dest_sockaddr(const struct sandbox_policy *pol, int nfd, uint64_t id,
-                                      pid_t rpid, int dom, uint64_t uaddr, size_t alen,
+                                      pid_t rpid, int sfd, int dom, uint64_t uaddr, size_t alen,
                                       struct sockaddr_storage *out_ss, socklen_t *out_len,
                                       const char *op_name) {
     if (!uaddr || alen < sizeof(sa_family_t) || alen > sizeof(struct sockaddr_storage)) {
@@ -1033,7 +1067,8 @@ static int sup_validate_dest_sockaddr(const struct sandbox_policy *pol, int nfd,
     }
     if (dom == AF_INET || dom == AF_INET6) {
         char lb_desc[64];
-        if (!sup_loopback_connect_allowed(pol, out_ss, alen, lb_desc, sizeof(lb_desc))) {
+        if (!sup_loopback_connect_allowed(pol, out_ss, alen, lb_desc, sizeof(lb_desc)) &&
+            !sup_is_published_udp_reply(pol, sfd, out_ss, alen)) {
             supervisor_log_block(pol, rpid, op_name, lb_desc);
             return -EACCES;
         }
@@ -2344,7 +2379,7 @@ static int supervisor_loop(int nfd, struct sandbox_policy *pol, int *reaped_stat
             socklen_t dst_len = 0;
             struct sockaddr *dst_ptr = NULL;
             if (a[4] && a[5] > 0) {
-                int vrc = sup_validate_dest_sockaddr(pol, nfd, req.id, rpid, dom,
+                int vrc = sup_validate_dest_sockaddr(pol, nfd, req.id, rpid, sfd, dom,
                                                      a[4], (size_t)a[5], &dst_ss, &dst_len, "sendto");
                 if (vrc < 0) { close(sfd); resp.error = vrc; break; }
                 dst_ptr = (struct sockaddr *)&dst_ss;
@@ -2387,7 +2422,7 @@ static int supervisor_loop(int nfd, struct sandbox_policy *pol, int *reaped_stat
             socklen_t dst_len = 0;
             struct sockaddr *dst_ptr = NULL;
             if (gmsg.msg_name && gmsg.msg_namelen > 0) {
-                int vrc = sup_validate_dest_sockaddr(pol, nfd, req.id, rpid, dom,
+                int vrc = sup_validate_dest_sockaddr(pol, nfd, req.id, rpid, sfd, dom,
                                                      (uint64_t)(uintptr_t)gmsg.msg_name, gmsg.msg_namelen,
                                                      &dst_ss, &dst_len, "sendmsg");
                 if (vrc < 0) { close(sfd); resp.error = vrc; break; }
@@ -2433,7 +2468,7 @@ static int supervisor_loop(int nfd, struct sandbox_policy *pol, int *reaped_stat
                 socklen_t dst_len = 0;
                 struct sockaddr *dst_ptr = NULL;
                 if (gm->msg_name && gm->msg_namelen > 0) {
-                    int vrc = sup_validate_dest_sockaddr(pol, nfd, req.id, rpid, dom,
+                    int vrc = sup_validate_dest_sockaddr(pol, nfd, req.id, rpid, sfd, dom,
                                                          (uint64_t)(uintptr_t)gm->msg_name, gm->msg_namelen,
                                                          &dst_ss, &dst_len, "sendmmsg");
                     if (vrc < 0) { first_err = vrc; break; }
@@ -2986,6 +3021,7 @@ int enter_sandbox_supervisor(int no_net, int sandbox_mode) {
         for (int i = 0; i < g_vstate->port_map_count; i++) {
             sup_add_port_unique(pol.allow_ports, &pol.allow_port_count, g_vstate->port_maps[i].host_port);
             sup_add_port_unique(pol.allow_ports, &pol.allow_port_count, g_vstate->port_maps[i].guest_port);
+            sup_add_port_unique(pol.published_ports, &pol.published_port_count, g_vstate->port_maps[i].host_port);
         }
     }
 
@@ -2997,17 +3033,29 @@ int enter_sandbox_supervisor(int no_net, int sandbox_mode) {
 
     pid_t sup_pid = getpid();
     pol.sup_pid = sup_pid;
+    int sup_tty_fd = -1, sup_had_fg_tty = 0;
+    pid_t sup_orig_pgid = -1;
+    if (isatty(0)) {
+        int tfd = open("/dev/tty", O_RDWR | O_NOCTTY | O_CLOEXEC);
+        if (tfd >= 0) {
+            pid_t my_pg = getpgrp(), fg_pg = tcgetpgrp(tfd);
+            if (fg_pg > 0 && fg_pg == my_pg) { sup_tty_fd = tfd; sup_orig_pgid = my_pg; sup_had_fg_tty = 1; }
+            else close(tfd);
+        }
+    }
     // H1: Make supervisor a child subreaper so setsid()/setpgid() orphans reparent here and get killed on exit!
     (void)prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
     pid_t cpid = fork();
     if (cpid < 0) {
         perror("sandbox fork");
+        if (sup_tty_fd >= 0) close(sup_tty_fd);
         close(sp[0]); close(sp[1]);
         return -1;
     }
     if (cpid == 0) {
         // Child: guarantee kernel kills sandbox root if supervisor ever dies, isolate process group
         // from host Termux/supervisor, update init_pid if --pid1, install outer USER_NOTIF filter!
+        if (sup_tty_fd >= 0) close(sup_tty_fd);
         close(sp[0]);
         (void)prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0);
         if (getppid() != sup_pid) _exit(125);
@@ -3041,6 +3089,7 @@ int enter_sandbox_supervisor(int no_net, int sandbox_mode) {
 
     // Parent = Out-of-Process Security Supervisor!
     close(sp[1]);
+    (void)setpgid(cpid, cpid);
     g_sup_child_pgid = cpid;
     {
         struct sigaction fsa;
@@ -3049,6 +3098,15 @@ int enter_sandbox_supervisor(int no_net, int sandbox_mode) {
         sigemptyset(&fsa.sa_mask);
         sigaction(SIGTERM, &fsa, NULL);
         sigaction(SIGINT, &fsa, NULL);
+    }
+    if (sup_had_fg_tty && sup_tty_fd >= 0) {
+        struct sigaction ign;
+        memset(&ign, 0, sizeof(ign));
+        ign.sa_handler = SIG_IGN;
+        sigemptyset(&ign.sa_mask);
+        sigaction(SIGTTOU, &ign, NULL);
+        sigaction(SIGTTIN, &ign, NULL);
+        (void)tcsetpgrp(sup_tty_fd, cpid);
     }
     // Harden supervisor against same-UID ptrace / /proc/<sup_pid>/mem introspection
     (void)prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
@@ -3075,6 +3133,7 @@ int enter_sandbox_supervisor(int no_net, int sandbox_mode) {
         close(sp[0]);
         int st = 0;
         waitpid(cpid, &st, 0);
+        if (sup_had_fg_tty && sup_tty_fd >= 0) { (void)tcsetpgrp(sup_tty_fd, sup_orig_pgid); close(sup_tty_fd); }
         _exit(WIFEXITED(st) ? WEXITSTATUS(st) : 125);
     }
     char ready = 'R';
@@ -3097,6 +3156,7 @@ int enter_sandbox_supervisor(int no_net, int sandbox_mode) {
     }
     sup_kill_all_descendants(&pol);
     sup_cleanup_ephemeral_sock_dir(&pol);
+    if (sup_had_fg_tty && sup_tty_fd >= 0) { (void)tcsetpgrp(sup_tty_fd, sup_orig_pgid); close(sup_tty_fd); }
     if (WIFEXITED(status)) _exit(WEXITSTATUS(status));
     if (WIFSIGNALED(status)) _exit(128 + WTERMSIG(status));
     _exit(0);

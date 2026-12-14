@@ -123,7 +123,7 @@ void vroot_rewriter_init(void) {
     // rt_sigprocmask, getdents64, shmget/shmat/shmdt/shmctl as RW_CLASS_FALLBACK (0)
     // so they run via kernel-masked SIGSYS with 100% untouched sp/ucontext.
     static const uint32_t fast_syscalls[] = {
-        __NR_getppid, __NR_kill, __NR_tgkill,
+        __NR_getppid, __NR_getpgid, __NR_setpgid, __NR_getsid, __NR_kill, __NR_tgkill,
         __NR_getresuid, __NR_getresgid,
         __NR_setuid, __NR_setgid, __NR_setreuid, __NR_setregid,
         __NR_setresuid, __NR_setresgid, __NR_setfsuid, __NR_setfsgid,

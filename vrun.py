@@ -789,7 +789,7 @@ def _cleanup_container_vgpu(st: dict):
         shutil.rmtree(vgpu_dir, ignore_errors=True)
 
 
-def _stop_one_container(cname: str) -> bool:
+def _stop_one_container(cname: str, timeout: int = 10) -> bool:
     validate_safe_name(cname, "container name")
     cdir = CONTAINERS_DIR / cname
     sf = cdir / "state.json"
@@ -818,7 +818,8 @@ def _stop_one_container(cname: str) -> bool:
                 os.kill(tp, signal.SIGTERM)
             except OSError:
                 pass
-        for _ in range(30):
+        wait_ticks = max(1, int(timeout)) * 10
+        for _ in range(wait_ticks):
             if not any(pid_alive(tp) for tp in tree):
                 break
             time.sleep(0.1)
@@ -846,9 +847,10 @@ def _stop_one_container(cname: str) -> bool:
 
 def cmd_stop(args):
     names = list(getattr(args, "names", None) or [args.name])
+    timeout = getattr(args, "timeout", 10)
     failed = False
     for cname in names:
-        if not _stop_one_container(cname):
+        if not _stop_one_container(cname, timeout=timeout):
             failed = True
     if failed:
         sys.exit(1)
@@ -4295,6 +4297,8 @@ def main():
     sp_logs.add_argument("name")
 
     sp_stop = sub.add_parser("stop", help="Stop one or more running containers")
+    sp_stop.add_argument("-t", "--timeout", type=int, default=10,
+                         help="Seconds to wait after SIGTERM before SIGKILL (default: 10)")
     sp_stop.add_argument("names", nargs="+", help="Container name(s)")
 
     sp_start = sub.add_parser("start", help="Start a stopped container")
