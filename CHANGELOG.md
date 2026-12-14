@@ -28,6 +28,17 @@ All notable changes to `vroot` / `vrun` are documented in this file.
 - **`vwake --health-path <PATH>` (`src/vwake.c`, `vrun.py`)**: Added HTTP `2xx` readiness probing to native C `vwake` and `vrun wake --health-path /health`, holding the waiting client request past transient `503 Loading model` responses (e.g., `llama-server`) until the backend reports healthy.
 
 ### Fixed
+- **Issue #4 Security, Concurrency, Seccomp & GPU Audit Fixes (`#4`)**:
+  - **Critical (`C1`–`C5`)**:
+    - Converted `ovl_copy_up_tree()` (`src/overlayfs.c`) from recursion to an iterative `mmap`-backed work-stack with a `PROT_NONE` guard page (`C1`).
+    - Fixed multi-component path resolution in `USER_NOTIF` handlers (`mkdirat`, `openat`, etc.) in `src/sandbox.c` so paths are neither truncated nor silently populated with missing parents (`C2`).
+    - Hardened `read_guest_str()` (`src/sandbox.c`) to return `-EFAULT` on unterminated guest strings crossing unmapped/`PROT_NONE` page boundaries without leaking uninitialized stack bytes (`C3`).
+    - Wrapped spinlocks with signal-shielded helpers (`k_lock_shield`/`k_unlock_shield`) across `src/vroot.h`, `src/vkernel.c`, `src/vproc.c`, `src/overlayfs.c`, and `src/elf_loader.c`, and reset checkpoint/lock state on `execve()` via `vroot_ckpt_reset_on_exec()` (`C4`).
+    - Aligned `BPF_DIV`/`BPF_MOD` (`X == 0`) with Linux kernel cBPF semantics (`SECCOMP_RET_KILL_THREAD` / exit `159`), rejected `MODE_FILTER -> MODE_STRICT` transitions (`-EINVAL`), hardened VMA re-scanning on guest seccomp install, and added a `SECCOMP_RET_TRAP` safety net for `--no-rewrite` (`src/vseccomp.c`, `src/rewriter.c`, `src/vkernel.c`, `C5`).
+  - **High (`H1`–`H6`)**:
+    - Serialized trampoline island publication and `overlaps_protected()` checks under `g_rw_lock` (`src/rewriter.c`, `H1`); made `/dev/full` virtual FD transitions atomic (`src/vkernel.c`, `H2`); hardened multithreaded checkpoint races and duplicate signal handling (`src/checkpoint.c`, `H3`); added TOCTOU boundary validation during `argv`/`envp` staging (`src/elf_loader.c`, `H4`); closed DMA-BUF FDs on all RPC error/drain paths (`src/libvulkan_vroot.c`, `H5`); and rolled back Vulkan resources on host init failure (`src/vgpud.c`, `H6`).
+  - **Medium & Low (`M1`–`M3`, `L1`–`L2`)**:
+    - Switched virtual UID/GID accessors to atomics (`M1`); made the CRC-32 lookup table `static const` (`src/checkpoint.c`, `M2`); replaced the fixed 64 KiB `/proc/self/maps` buffer with streaming reads (`src/checkpoint.c`, `M3`); ensured `<g_rootfs>/...`-prefixed paths honor OverlayFS `upper/` and whiteouts when `--upper` is active (`src/overlayfs.c`, `L1`); and fixed `LONG_MIN` negation UB in `k_itoa()` (`src/vkernel.c`) plus clamped `send_502()` write length (`src/vwake.c`, `L2`).
 - **Interactive TTY Job Control (`src/vkernel.c`, `src/rewriter.c`, `src/sandbox.c`, `tests/test_tty_jobctl.py`)**: Virtualized `getpgid`, `setpgid`, `getsid`, and `ioctl` (`TIOCGPGRP`/`TIOCSPGRP`) for `--pid1` Fast Mode, handed over and restored foreground TTY ownership via `tcsetpgrp()` in `--sandbox` / `--sandbox-strict`, and added `SIGCONT` wake-up in `sup_forward_term()` so stopped guests handle `SIGINT`/`SIGTERM` cleanly (covered by PTY regression tests).
 - **GPU Stack Vulkan 1.2/1.3 ABI, Path 3 Async Staged Memfd & Timeline Sync Fixes (`src/libvulkan_vroot.c`, `src/vgpud.c`)**:
   - Fixed off-by-one field indices in `VkPhysicalDeviceVulkan12Features` (`f[7] = shaderFloat16`, `f[8] = shaderInt8` instead of overwriting `f[6] = shaderSharedInt64Atomics`).
@@ -80,7 +91,7 @@ All notable changes to `vroot` / `vrun` are documented in this file.
     - Raised `vshm_entry.backing_path` to `MAX_PATH` and incremented `nattch` on `fork()` (`M3`); raised ancestor lineage hop limits to `64` (`M4`); validated `e_entry`/`PT_PHDR` and batched `close_cloexec_fds()` past 512 FDs (`M6`); guarded `size_t` truncation in `libvulkan_vroot.c` (`M7`); re-verified cached blob SHA-256, rejected cleartext `http://` `WWW-Authenticate` realms, added atomic `state.json` writes, refused overwriting running containers in `cmd_run()` (`M9`), warned on CLI `vrun login -p` (`L3`), and made `tests/test_sandbox_strict.py` automatically adapt `nr >= 449` probes for Android 12–14 Zygote seccomp filters.
 
 ### Testing
-- Expanded `make test-security` from `39` to **`87` regression tests** (`tests/test_checkpoint_state.py`, `tests/test_sandbox_strict.py`, `tests/test_v410_hardening.py`, `tests/test_issue1_regressions.py`, `tests/test_issue2_regressions.py`, `tests/test_issue3_criticals.py`, `tests/test_issue3_high.py`).
+- Expanded `make test-security` from `39` to **`107` regression tests** (`tests/test_checkpoint_state.py`, `tests/test_sandbox_strict.py`, `tests/test_v410_hardening.py`, `tests/test_tty_jobctl.py`, `tests/test_gpu_abi_async.py`, `tests/test_issue1_regressions.py`, `tests/test_issue2_regressions.py`, `tests/test_issue3_criticals.py`, `tests/test_issue3_high.py`, `tests/test_issue4_hardening.py`).
 
 ## [4.0.2] - 2026-12-09 (Host Python Extraction Security Hardening & v4.0.1 Regression Fixes)
 ### Security
