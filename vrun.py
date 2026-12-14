@@ -2316,14 +2316,27 @@ def cmd_doctor():
                 psz_kb = int(kp.get("page_size", 4096)) // 1024
                 chk("ok" if core_ok else "fail", "Kernel Core/Fast Mode",
                     f"page={psz_kb}K seccomp={kp.get('trap',0)} memfd={kp.get('memfd',0)} statx={kp.get('statx',0)} faccessat2={kp.get('faccessat2',0)}")
-                sbx_ok = bool(kp.get("user_notif") and kp.get("pidfd_open") and kp.get("pidfd_getfd") and kp.get("addfd"))
-                sbx_detail = (
-                    f"USER_NOTIF+ADDFD(send={kp.get('addfd_send',0)})+pidfd_getfd ready"
-                    if sbx_ok else
-                    f"NONE — Fast Mode & Hardened Fast Mode (--hardened / --no-net) only "
-                    f"(no filesystem sandbox on kernel <5.9: unotif={kp.get('user_notif',0)} "
-                    f"pidfd_getfd={kp.get('pidfd_getfd',0)} addfd={kp.get('addfd',0)})"
-                )
+                unotif_ok = bool(kp.get("user_notif") and kp.get("pidfd_open") and kp.get("pidfd_getfd") and kp.get("addfd"))
+                ptrace_ok = bool(kp.get("ptrace_seccomp"))
+                if unotif_ok:
+                    sbx_ok = True
+                    sbx_detail = (
+                        f"USER_NOTIF+ADDFD(send={kp.get('addfd_send',0)})+pidfd_getfd ready "
+                        f"(SECCOMP_RET_TRACE fallback={kp.get('ptrace_seccomp',0)})"
+                    )
+                elif ptrace_ok:
+                    sbx_ok = True
+                    sbx_detail = (
+                        f"SECCOMP_RET_TRACE+PTRACE_SEIZE fallback ready (kernel <5.9; "
+                        f"unotif={kp.get('user_notif',0)} pidfd_getfd={kp.get('pidfd_getfd',0)} addfd={kp.get('addfd',0)})"
+                    )
+                else:
+                    sbx_ok = False
+                    sbx_detail = (
+                        f"NONE — Fast Mode & Hardened Fast Mode (--hardened / --no-net) only "
+                        f"(unotif={kp.get('user_notif',0)} pidfd_getfd={kp.get('pidfd_getfd',0)} "
+                        f"addfd={kp.get('addfd',0)} ptrace_seccomp=0)"
+                    )
                 chk("ok" if sbx_ok else "warn", "Kernel --sandbox", sbx_detail)
         except Exception as e:
             chk("warn", "Kernel capability probe", str(e))

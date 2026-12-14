@@ -3310,9 +3310,17 @@ struct pt_task_entry {
     int scratch_slot;    /* 0..PT_SCRATCH_SLOTS-1, or -1 */
     int holds_barrier;   /* 1 if this in-flight non-blocking openat holds the TOCTOU barrier */
     int is_bind_track;   /* 1 if bind() exit should record bind_port on x0 == 0 */
+    int bind_fd;
     uint16_t bind_port;
     long saved_nr;
     uint64_t saved_x[6]; /* original x0..x5 saved before scratch rewrite; x1..x5 restored on syscall-exit */
+};
+
+#define PT_MAX_PUB_SOCKS 32
+struct pt_pub_sock {
+    pid_t tgid;
+    int fd;
+    uint16_t port;
 };
 
 struct pt_task_table {
@@ -3320,6 +3328,8 @@ struct pt_task_table {
     int live_count;
     uint32_t slot_busy_mask;
     int in_flight_barrier;
+    struct pt_pub_sock pub_socks[PT_MAX_PUB_SOCKS];
+    int pub_sock_count;
     pid_t slot_wait_q[PT_MAX_TASKS];
     int slot_wait_head;
     int slot_wait_tail;
@@ -3441,14 +3451,51 @@ static int pt_is_barrier_mutating_nr(long nr) {
             nr == __NR_unlinkat);
 }
 
+static void pt_record_pub_sock(const struct sandbox_policy *pol, struct pt_task_table *tbl,
+                               pid_t tgid, int fd, uint16_t port) {
+    if (fd < 0 || port == 0) return;
+    int is_pub = 0;
+    for (int i = 0; i < pol->published_port_count; i++) {
+        if (pol->published_ports[i] == port) { is_pub = 1; break; }
+    }
+    if (!is_pub) return;
+    for (int i = 0; i < tbl->pub_sock_count; i++) {
+        if (tbl->pub_socks[i].tgid == tgid && tbl->pub_socks[i].fd == fd) {
+            tbl->pub_socks[i].port = port;
+            return;
+        }
+    }
+    if (tbl->pub_sock_count < PT_MAX_PUB_SOCKS) {
+        tbl->pub_socks[tbl->pub_sock_count].tgid = tgid;
+        tbl->pub_socks[tbl->pub_sock_count].fd = fd;
+        tbl->pub_socks[tbl->pub_sock_count].port = port;
+        tbl->pub_sock_count++;
+    }
+}
+
+static int pt_is_published_udp_reply(const struct sandbox_policy *pol, const struct pt_task_table *tbl,
+                                     pid_t tgid, int fd, const struct sockaddr_storage *ss, size_t alen) {
+    if (pol->no_net || pol->published_port_count == 0 || fd < 0) return 0;
+    uint16_t dst_port = 0;
+    uint32_t dv4 = 0;
+    int dis_v6 = 0;
+    if (!sup_is_loopback_sockaddr(ss, alen, &dst_port, &dv4, &dis_v6)) return 0;
+    if (dst_port < 32768) return 0;
+    for (int i = 0; i < tbl->pub_sock_count; i++) {
+        if (tbl->pub_socks[i].tgid == tgid && tbl->pub_socks[i].fd == fd) return 1;
+    }
+    return 0;
+}
+
 static void pt_enter_rewritten_syscall(struct pt_task_table *tbl, struct pt_task_entry *e,
                                        pid_t tid, const struct vroot_pt_regs *new_regs,
                                        int slot, int holds_barrier,
-                                       int is_bind_track, uint16_t bind_port) {
+                                       int is_bind_track, int bind_fd, uint16_t bind_port) {
     e->state = PT_STATE_IN_SYSCALL;
     e->scratch_slot = slot;
     e->holds_barrier = holds_barrier;
     e->is_bind_track = is_bind_track;
+    e->bind_fd = bind_fd;
     e->bind_port = bind_port;
     e->saved_nr = (long)new_regs->regs[8];
     if (holds_barrier) tbl->in_flight_barrier++;
@@ -3520,6 +3567,7 @@ static void pt_handle_syscall_exit(struct sandbox_policy *pol, struct pt_task_ta
         int64_t ret_x0 = (int64_t)exit_regs.regs[0];
         if (e->is_bind_track && ret_x0 == 0 && e->bind_port > 0) {
             sup_add_port_unique(pol->bound_ports, &pol->bound_port_count, e->bind_port);
+            pt_record_pub_sock(pol, tbl, e->tgid, e->bind_fd, e->bind_port);
         }
         // Preserve AArch64 ABI: keep kernel return value in x0, restore original x1..x5 verbatim!
         for (int r = 1; r <= 5; r++) exit_regs.regs[r] = e->saved_x[r];
@@ -3657,7 +3705,7 @@ static void pt_handle_seccomp_stop(struct sandbox_policy *pol, struct pt_task_ta
         memcpy(e->saved_x, a, sizeof(e->saved_x));
         regs.regs[0] = (uint64_t)(long)AT_FDCWD;
         regs.regs[1] = slot_addr;
-        pt_enter_rewritten_syscall(tbl, e, tid, &regs, slot, holds_barrier, 0, 0);
+        pt_enter_rewritten_syscall(tbl, e, tid, &regs, slot, holds_barrier, 0, -1, 0);
         return;
     }
     case __NR_inotify_add_watch: {
@@ -3687,7 +3735,7 @@ static void pt_handle_seccomp_stop(struct sandbox_policy *pol, struct pt_task_ta
         }
         memcpy(e->saved_x, a, sizeof(e->saved_x));
         regs.regs[1] = slot_addr;
-        pt_enter_rewritten_syscall(tbl, e, tid, &regs, slot, 0, 0, 0);
+        pt_enter_rewritten_syscall(tbl, e, tid, &regs, slot, 0, 0, -1, 0);
         return;
     }
     case __NR_connect:
@@ -3725,7 +3773,9 @@ static void pt_handle_seccomp_stop(struct sandbox_policy *pol, struct pt_task_ta
                 }
             } else {
                 char lb_desc[64];
-                if (!sup_loopback_connect_allowed(pol, &ss, alen, lb_desc, sizeof(lb_desc))) {
+                pid_t cur_tgid = e ? e->tgid : tid;
+                if (!sup_loopback_connect_allowed(pol, &ss, alen, lb_desc, sizeof(lb_desc)) &&
+                    !(nr == __NR_sendto && pt_is_published_udp_reply(pol, tbl, cur_tgid, (int)a[0], &ss, alen))) {
                     supervisor_log_block(pol, tid, op, lb_desc);
                     (void)pt_skip_syscall(tid, &regs, -EACCES);
                     break;
@@ -3783,13 +3833,71 @@ static void pt_handle_seccomp_stop(struct sandbox_policy *pol, struct pt_task_ta
             regs.regs[1] = slot_addr;
             regs.regs[2] = (uint64_t)out_len;
         }
-        pt_enter_rewritten_syscall(tbl, e, tid, &regs, slot, 0, is_bind_track, bind_port);
+        pt_enter_rewritten_syscall(tbl, e, tid, &regs, slot, 0, is_bind_track, (int)a[0], bind_port);
         return;
     }
     case __NR_sendmsg:
     case __NR_sendmmsg: {
         if (nr == __NR_sendmmsg) {
-            (void)pt_skip_syscall(tid, &regs, -ENOSYS);
+            // Validate & log any disallowed msg_name destinations before returning -ENOSYS fallback!
+            unsigned int vlen = (unsigned int)a[2];
+            if (vlen > 16) vlen = 16;
+            int blocked_err = 0;
+            for (unsigned int i = 0; i < vlen; i++) {
+                struct mmsghdr mm;
+                memset(&mm, 0, sizeof(mm));
+                if (read_guest_mem(-1, 0, tid, a[1] + (uint64_t)i * sizeof(mm), &mm, sizeof(mm)) < 0) {
+                    blocked_err = -EFAULT;
+                    break;
+                }
+                if (!mm.msg_hdr.msg_name || mm.msg_hdr.msg_namelen == 0) continue;
+                if (mm.msg_hdr.msg_namelen < sizeof(sa_family_t) ||
+                    mm.msg_hdr.msg_namelen > sizeof(struct sockaddr_storage)) {
+                    blocked_err = -EINVAL;
+                    break;
+                }
+                struct sockaddr_storage ss;
+                memset(&ss, 0, sizeof(ss));
+                if (read_guest_mem(-1, 0, tid, (uint64_t)(uintptr_t)mm.msg_hdr.msg_name,
+                                   &ss, mm.msg_hdr.msg_namelen) < 0) {
+                    blocked_err = -EFAULT;
+                    break;
+                }
+                if (pol->no_net && (ss.ss_family == AF_INET || ss.ss_family == AF_INET6)) {
+                    supervisor_log_block(pol, tid, "sendmmsg", "AF_INET/6 (--no-net)");
+                    blocked_err = -EACCES;
+                    break;
+                }
+                if (ss.ss_family == AF_INET || ss.ss_family == AF_INET6) {
+                    char lb_desc[64];
+                    pid_t cur_tgid = e ? e->tgid : tid;
+                    if (!sup_loopback_connect_allowed(pol, &ss, mm.msg_hdr.msg_namelen, lb_desc, sizeof(lb_desc)) &&
+                        !pt_is_published_udp_reply(pol, tbl, cur_tgid, (int)a[0], &ss, mm.msg_hdr.msg_namelen)) {
+                        supervisor_log_block(pol, tid, "sendmmsg", lb_desc);
+                        blocked_err = -EACCES;
+                        break;
+                    }
+                } else if (ss.ss_family == AF_UNIX) {
+                    struct sockaddr_un *su = (struct sockaddr_un *)&ss;
+                    if (mm.msg_hdr.msg_namelen > sizeof(struct sockaddr_un) ||
+                        mm.msg_hdr.msg_namelen <= offsetof(struct sockaddr_un, sun_path) || su->sun_path[0] == '\0') {
+                        supervisor_log_block(pol, tid, "sendmmsg", "@abstract");
+                        blocked_err = -EACCES;
+                        break;
+                    }
+                    size_t plen = mm.msg_hdr.msg_namelen - offsetof(struct sockaddr_un, sun_path);
+                    char raw_u[sizeof(su->sun_path) + 1], canon[MAX_PATH];
+                    memcpy(raw_u, su->sun_path, plen);
+                    raw_u[plen] = '\0';
+                    int crc = canonicalize_host_path(pol, -1, 0, tid, AT_FDCWD, raw_u, 0, canon, sizeof(canon));
+                    if (crc < 0 || sandbox_path_allowed(pol, tid, canon, 1) != 1) {
+                        supervisor_log_block(pol, tid, "sendmmsg", crc == 0 ? canon : raw_u);
+                        blocked_err = -EACCES;
+                        break;
+                    }
+                }
+            }
+            (void)pt_skip_syscall(tid, &regs, blocked_err ? blocked_err : -ENOSYS);
             break;
         }
         struct msghdr mh;
@@ -3815,7 +3923,9 @@ static void pt_handle_seccomp_stop(struct sandbox_policy *pol, struct pt_task_ta
             }
             if (ss.ss_family == AF_INET || ss.ss_family == AF_INET6) {
                 char lb_desc[64];
-                if (!sup_loopback_connect_allowed(pol, &ss, mh.msg_namelen, lb_desc, sizeof(lb_desc))) {
+                pid_t cur_tgid = e ? e->tgid : tid;
+                if (!sup_loopback_connect_allowed(pol, &ss, mh.msg_namelen, lb_desc, sizeof(lb_desc)) &&
+                    !pt_is_published_udp_reply(pol, tbl, cur_tgid, (int)a[0], &ss, mh.msg_namelen)) {
                     supervisor_log_block(pol, tid, "sendmsg", lb_desc);
                     (void)pt_skip_syscall(tid, &regs, -EACCES);
                     break;
@@ -3868,7 +3978,7 @@ static void pt_handle_seccomp_stop(struct sandbox_policy *pol, struct pt_task_ta
             }
             memcpy(e->saved_x, a, sizeof(e->saved_x));
             regs.regs[1] = slot_addr;
-            pt_enter_rewritten_syscall(tbl, e, tid, &regs, slot, 0, 0, 0);
+            pt_enter_rewritten_syscall(tbl, e, tid, &regs, slot, 0, 0, -1, 0);
             return;
         }
         break;
@@ -4016,6 +4126,19 @@ static void sup_close_anchor_fds(struct sandbox_policy *pol) {
     }
 }
 
+static int sandbox_unotif_supported(void) {
+    struct utsname u;
+    int maj = 0, min = 0;
+    if (uname(&u) == 0 && sscanf(u.release, "%d.%d", &maj, &min) == 2 &&
+        (maj > 5 || (maj == 5 && min >= 9))) {
+        return 1;
+    }
+    int has_unotif = 0, has_addfd = 0, has_addfd_send = 0;
+    probe_user_notif_all(&has_unotif, &has_addfd, &has_addfd_send);
+    int has_pgetfd = probe_isolated(probe_pidfd_getfd_fn);
+    return (has_unotif && has_addfd && has_pgetfd) ? 1 : 0;
+}
+
 static enum sup_backend_kind select_sandbox_backend(void) {
     const char *env = getenv("VROOT_SANDBOX_BACKEND");
     if (env && strcmp(env, "ptrace") == 0) {
@@ -4028,7 +4151,7 @@ static enum sup_backend_kind select_sandbox_backend(void) {
         return SUP_BACKEND_PTRACE;
     }
     if (env && strcmp(env, "unotif") == 0) {
-        if (!sandbox_kernel_supported()) {
+        if (!sandbox_unotif_supported()) {
             fprintf(stderr,
                     "[vroot --sandbox] VROOT_SANDBOX_BACKEND=unotif requested, but host kernel lacks "
                     "USER_NOTIF+ADDFD+pidfd_getfd.\n");
@@ -4036,42 +4159,44 @@ static enum sup_backend_kind select_sandbox_backend(void) {
         }
         return SUP_BACKEND_UNOTIF;
     }
-    // Default ("auto"): prefer USER_NOTIF+ADDFD+pidfd_getfd on Linux 5.9+.
-    // Note: automatic fallback to SUP_BACKEND_PTRACE on < 5.9 will be enabled after Phase 2+3
-    // (64 KiB PROT_READ scratch region + TOCTOU barrier) complete.
+    // Default ("auto"): prefer USER_NOTIF+ADDFD+pidfd_getfd on Linux 5.9+,
+    // automatically falling back to SECCOMP_RET_TRACE+PTRACE_SEIZE on Linux 4.14–5.8!
+    if (sandbox_unotif_supported()) {
+        return SUP_BACKEND_UNOTIF;
+    }
+    if (probe_isolated(probe_ptrace_seccomp_fn)) {
+        if ((g_vstate && g_vstate->debug) || env_flag_on("VROOT_SANDBOX_LOG")) {
+            struct utsname u;
+            const char *rel = (uname(&u) == 0) ? u.release : "unknown";
+            fprintf(stderr,
+                    "[vroot --sandbox] Host kernel %s lacks USER_NOTIF+ADDFD; "
+                    "activating SECCOMP_RET_TRACE + PTRACE_SEIZE fallback supervisor.\n",
+                    rel);
+        }
+        return SUP_BACKEND_PTRACE;
+    }
     {
         struct utsname u;
-        int maj = 0, min = 0;
-        if (uname(&u) == 0 && sscanf(u.release, "%d.%d", &maj, &min) == 2 &&
-            (maj < 5 || (maj == 5 && min < 9))) {
-            int has_unotif = 0, has_addfd = 0, has_addfd_send = 0;
-            probe_user_notif_all(&has_unotif, &has_addfd, &has_addfd_send);
-            int has_pgetfd = probe_isolated(probe_pidfd_getfd_fn);
-            if (!has_unotif || !has_addfd || !has_pgetfd) {
-                fprintf(stderr,
-                        "[vroot --sandbox] Host kernel %s lacks required --sandbox features "
-                        "(user_notif=%d addfd=%d pidfd_getfd=%d).\n"
-                        "[vroot --sandbox] --sandbox requires Linux 5.9+ (USER_NOTIF+ADDFD+pidfd_getfd); "
-                        "run 'vrun doctor' or omit --sandbox for Fast Mode.\n",
-                        u.release, has_unotif, has_addfd, has_pgetfd);
-                _exit(125);
-            }
-        }
+        const char *rel = (uname(&u) == 0) ? u.release : "unknown";
+        int has_unotif = 0, has_addfd = 0, has_addfd_send = 0;
+        probe_user_notif_all(&has_unotif, &has_addfd, &has_addfd_send);
+        int has_pgetfd = probe_isolated(probe_pidfd_getfd_fn);
+        fprintf(stderr,
+                "[vroot --sandbox] Host kernel %s lacks required --sandbox features "
+                "(user_notif=%d addfd=%d pidfd_getfd=%d ptrace_seccomp=0).\n"
+                "[vroot --sandbox] --sandbox requires Linux 5.9+ (USER_NOTIF+ADDFD+pidfd_getfd) "
+                "or Linux 4.14+ with SECCOMP_RET_TRACE+PTRACE_SEIZE; run 'vrun doctor' or use --hardened / Fast Mode.\n",
+                rel, has_unotif, has_addfd, has_pgetfd);
+        _exit(125);
     }
-    return SUP_BACKEND_UNOTIF;
 }
 
 int sandbox_kernel_supported(void) {
-    struct utsname u;
-    int maj = 0, min = 0;
-    if (uname(&u) == 0 && sscanf(u.release, "%d.%d", &maj, &min) == 2 &&
-        (maj > 5 || (maj == 5 && min >= 9))) {
-        return 1;
-    }
-    int has_unotif = 0, has_addfd = 0, has_addfd_send = 0;
-    probe_user_notif_all(&has_unotif, &has_addfd, &has_addfd_send);
-    int has_pgetfd = probe_isolated(probe_pidfd_getfd_fn);
-    return (has_unotif && has_addfd && has_pgetfd) ? 1 : 0;
+    const char *env = getenv("VROOT_SANDBOX_BACKEND");
+    if (env && strcmp(env, "unotif") == 0) return sandbox_unotif_supported();
+    if (env && strcmp(env, "ptrace") == 0) return probe_isolated(probe_ptrace_seccomp_fn);
+    if (sandbox_unotif_supported()) return 1;
+    return probe_isolated(probe_ptrace_seccomp_fn);
 }
 
 // Called in main() right before install_vroot_seccomp() when --sandbox is enabled!
@@ -4143,9 +4268,13 @@ int enter_sandbox_supervisor(int no_net, int sandbox_mode) {
             g_pt_scratch_hi = g_pt_scratch_lo + PT_SCRATCH_TOTAL;
             uint64_t saddr = (uint64_t)g_pt_scratch_lo;
             // Send scratch base address to supervisor and wait for PTRACE_SEIZE attach BEFORE arming RET_TRACE!
-            if (write(sp[1], &saddr, sizeof(saddr)) != (ssize_t)sizeof(saddr)) { close(sp[1]); _exit(125); }
+            ssize_t wn;
+            do { wn = write(sp[1], &saddr, sizeof(saddr)); } while (wn < 0 && errno == EINTR);
+            if (wn != (ssize_t)sizeof(saddr)) { close(sp[1]); _exit(125); }
             char ack = 0;
-            if (read(sp[1], &ack, 1) != 1 || ack != 'R') { close(sp[1]); _exit(125); }
+            ssize_t rn;
+            do { rn = read(sp[1], &ack, 1); } while (rn < 0 && errno == EINTR);
+            if (rn != 1 || ack != 'R') { close(sp[1]); _exit(125); }
             close(sp[1]);
             if (install_sandbox_trace_filter(no_net, pol.pids_limit, sandbox_mode,
                                              g_pt_scratch_lo, g_pt_scratch_hi) != 0) {
@@ -4211,7 +4340,9 @@ int enter_sandbox_supervisor(int no_net, int sandbox_mode) {
     if (backend == SUP_BACKEND_PTRACE) {
         uint64_t saddr = 0;
         int attached = 0;
-        if (read(sp[0], &saddr, sizeof(saddr)) == (ssize_t)sizeof(saddr) && saddr != 0) {
+        ssize_t rn;
+        do { rn = read(sp[0], &saddr, sizeof(saddr)); } while (rn < 0 && errno == EINTR);
+        if (rn == (ssize_t)sizeof(saddr) && saddr != 0) {
             pol.pt_scratch_lo = saddr;
             pol.pt_scratch_hi = saddr + PT_SCRATCH_TOTAL;
             unsigned long popts = PTRACE_O_TRACESYSGOOD | PTRACE_O_TRACESECCOMP |
@@ -4220,6 +4351,8 @@ int enter_sandbox_supervisor(int no_net, int sandbox_mode) {
                                   PTRACE_O_EXITKILL;
             if (ptrace(PTRACE_SEIZE, cpid, 0, (void *)(uintptr_t)popts) == 0) {
                 attached = 1;
+            } else {
+                fprintf(stderr, "[vroot --sandbox] PTRACE_SEIZE(%d) failed: %s\n", (int)cpid, strerror(errno));
             }
         }
         if (!attached) {

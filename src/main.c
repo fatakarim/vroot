@@ -407,9 +407,9 @@ int main(int argc, char **argv) {
     vproc_dir_reset();
     // Decide --no-net execution mode:
     // - If user asked for --hardened (without explicit --sandbox), stay in Hardened Fast Mode.
-    // - If user passed --no-net alone: use full --sandbox on kernels >= 5.9, or gracefully fall back
-    //   to Hardened Fast Mode on kernels < 5.9 with an explicit one-line warning (never silently
-    //   downgrade when --sandbox / --sandbox-strict was explicitly requested!).
+    // - If user passed --no-net alone: use full --sandbox (USER_NOTIF on 5.9+ or SECCOMP_RET_TRACE
+    //   fallback on 4.14–5.8), or fall back to Hardened Fast Mode with an explicit one-line warning
+    //   when neither supervisor backend is available (never silently downgrade explicit --sandbox!).
     if (no_net && !explicit_sandbox && !hardened_fast) {
         if (sandbox_kernel_supported()) {
             enable_sandbox = 1;
@@ -417,7 +417,7 @@ int main(int argc, char **argv) {
             struct utsname u;
             const char *rel = (uname(&u) == 0) ? u.release : "unknown";
             fprintf(stderr,
-                    "[vroot --no-net] Host kernel %s lacks full --sandbox (requires 5.9+); "
+                    "[vroot --no-net] Host kernel %s lacks full --sandbox (requires 5.9+ USER_NOTIF or 4.14+ SECCOMP_RET_TRACE/ptrace); "
                     "activating Hardened Fast Mode (AF_INET/AF_INET6 + 62 syscalls blocked in kernel, NO filesystem isolation).\n",
                     rel);
             hardened_fast = 1;
