@@ -431,8 +431,55 @@ static void devfull_fd_clear(int fd) {
     k_unlock_shield(&g_devfull_lock, sm);
 }
 
+static volatile int g_vseccomp_trap_installed = 0;
+static volatile int g_vseccomp_trap_lock = 0;
+
+void vkernel_install_vseccomp_trap(void) {
+    if (__atomic_load_n(&g_vseccomp_trap_installed, __ATOMIC_ACQUIRE)) return;
+    uint64_t sm;
+    k_lock_shield(&g_vseccomp_trap_lock, &sm);
+    if (!__atomic_load_n(&g_vseccomp_trap_installed, __ATOMIC_ACQUIRE)) {
+        uint64_t ip_lo_addr = (uint64_t)(uintptr_t)real_svc_start;
+        uint64_t ip_hi_addr = (uint64_t)(uintptr_t)real_svc_end;
+        uint32_t hi32 = (uint32_t)(ip_lo_addr >> 32);
+        uint32_t lo32_start = (uint32_t)(ip_lo_addr & 0xffffffffULL);
+        uint32_t lo32_end = (uint32_t)(ip_hi_addr & 0xffffffffULL);
+
+        struct sock_filter f[24];
+        size_t idx = 0;
+        f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
+        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_rt_sigreturn, 0, 1);
+        f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+
+        f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, instruction_pointer) + 4);
+        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, hi32, 0, 4);
+        f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, instruction_pointer));
+        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, lo32_start, 0, 2);
+        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JGT | BPF_K, lo32_end, 1, 0);
+        f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+
+        f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
+        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_clone, 0, 3);
+        f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0]));
+        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, CLONE_THREAD, 0, 1);
+        f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+        f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP);
+
+        struct sock_fprog prog = { .len = (unsigned short)idx, .filter = f };
+        (void)svc5(__NR_prctl, PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+        if (svc3(277 /* __NR_seccomp */, 1 /* SECCOMP_SET_MODE_FILTER */,
+                 1 /* SECCOMP_FILTER_FLAG_TSYNC */, (long)&prog) == 0) {
+            __atomic_store_n(&g_vseccomp_trap_installed, 1, __ATOMIC_RELEASE);
+        } else {
+            (void)svc5(__NR_prctl, PR_SET_SECCOMP, SECCOMP_MODE_FILTER, (long)&prog, 0, 0);
+        }
+    }
+    k_unlock_shield(&g_vseccomp_trap_lock, sm);
+}
+
 void vkernel_on_exec_devfull(void) {
     g_devfull_lock = 0;
+    g_vseccomp_trap_lock = 0;
     if (__atomic_load_n(&g_devfull_active, __ATOMIC_ACQUIRE) <= 0) return;
     for (int fd = 0; fd < 1024; fd++) {
         if (devfull_fd_is_set(fd)) {
@@ -2717,6 +2764,10 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         break;
 
     default:
+        if (vseccomp_active()) {
+            ret = svc6(nr, a0, a1, a2, a3, a4, a5);
+            break;
+        }
         if (g_vstate && g_vstate->debug) {
             char nb[32];
             k_utoa((unsigned long)nr, nb);

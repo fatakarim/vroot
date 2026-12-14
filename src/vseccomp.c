@@ -254,8 +254,8 @@ static uint32_t run_cbpf(const struct guest_bpf_prog *prog, const uint8_t *sd) {
         case BPF_ALU | BPF_ADD | BPF_X: A += X; break;
         case BPF_ALU | BPF_SUB | BPF_X: A -= X; break;
         case BPF_ALU | BPF_MUL | BPF_X: A *= X; break;
-        case BPF_ALU | BPF_DIV | BPF_X: A = X ? (A / X) : 0; break;
-        case BPF_ALU | BPF_MOD | BPF_X: A = X ? (A % X) : 0; break;
+        case BPF_ALU | BPF_DIV | BPF_X: if (X == 0) return SECCOMP_RET_KILL_THREAD; A /= X; break;
+        case BPF_ALU | BPF_MOD | BPF_X: if (X == 0) return SECCOMP_RET_KILL_THREAD; A %= X; break;
         case BPF_ALU | BPF_AND | BPF_X: A &= X; break;
         case BPF_ALU | BPF_OR  | BPF_X: A |= X; break;
         case BPF_ALU | BPF_XOR | BPF_X: A ^= X; break;
@@ -317,6 +317,7 @@ long vseccomp_syscall(unsigned int op, unsigned int flags, void *uargs) {
 
     if (op == SECCOMP_SET_MODE_STRICT) {
         if (flags != 0 || uargs != NULL) return -EINVAL;
+        if (__atomic_load_n(&g_guest_sc_mode, __ATOMIC_ACQUIRE) != 0) return -EINVAL;
         __atomic_store_n(&g_guest_sc_mode, 1, __ATOMIC_RELEASE);
         vroot_rewriter_on_guest_seccomp();
         return 0;

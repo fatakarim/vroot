@@ -313,11 +313,8 @@ static int run_main(int argc, char **argv) {
         struct fp bad_fp = { 2, {0,0,0}, bad_insns };
         long r_bad = sc6(277 /* seccomp */, 1, 0, (long)&bad_fp, 0, 0, 0);
 
-        /* 2. Valid filter: DIV by X==0 -> A=0; gettid -> SECCOMP_RET_TRACE (-ENOSYS); getppid -> ERRNO|9999 (clamped 4095) */
-        struct sf ok_insns[9] = {
-            { 0x0000, 0, 0, 5 },              /* LD IMM 5 */
-            { 0x0001, 0, 0, 0 },              /* LDX IMM 0 */
-            { 0x003c, 0, 0, 0 },              /* ALU DIV X (X==0 -> A=0, must NOT kill!) */
+        /* 2. Valid filter: gettid -> SECCOMP_RET_TRACE (-ENOSYS); getppid -> ERRNO|9999 (clamped 4095) */
+        struct sf ok_insns[6] = {
             { 0x0020, 0, 0, 0 },              /* LD W ABS nr */
             { 0x0015, 0, 1, 178 },            /* JEQ __NR_gettid */
             { 0x0006, 0, 0, 0x7ff00000U },    /* RET TRACE -> -ENOSYS */
@@ -325,15 +322,33 @@ static int run_main(int argc, char **argv) {
             { 0x0006, 0, 0, 0x00050000U | 9999U }, /* RET ERRNO 9999 -> clamped -4095 */
             { 0x0006, 0, 0, 0x7fff0000U },    /* RET ALLOW */
         };
-        struct fp ok_fp = { 9, {0,0,0}, ok_insns };
+        struct fp ok_fp = { 6, {0,0,0}, ok_insns };
         long r_ok = sc6(277 /* seccomp */, 1, 0, (long)&ok_fp, 0, 0, 0);
+        /* MODE_FILTER -> MODE_STRICT must fail with -EINVAL (-22) */
+        long r_strict = sc6(277 /* seccomp */, 0, 0, 0, 0, 0, 0);
         long r_tr = sc6(178 /* gettid */, 0, 0, 0, 0, 0, 0);
         long r_cl = sc6(173 /* getppid */, 0, 0, 0, 0, 0, 0);
         put_str("bad="); put_i64(r_bad);
         put_str(" ok="); put_i64(r_ok);
+        put_str(" st="); put_i64(r_strict);
         put_str(" tr="); put_i64(r_tr);
         put_str(" cl="); put_i64(r_cl);
         put_str("\n");
+        return 0;
+    }
+
+    if (streq(mode, "h5_vseccomp_div0")) {
+        sc6(167 /* prctl */, 38 /* PR_SET_NO_NEW_PRIVS */, 1, 0, 0, 0, 0);
+        /* Linux cBPF semantics: ALU DIV/MOD with X==0 aborts filter returning 0 (SECCOMP_RET_KILL_THREAD) */
+        struct sf div0_insns[4] = {
+            { 0x0000, 0, 0, 5 },              /* LD IMM 5 */
+            { 0x0001, 0, 0, 0 },              /* LDX IMM 0 */
+            { 0x003c, 0, 0, 0 },              /* ALU DIV X (X==0 -> KILL_THREAD) */
+            { 0x0006, 0, 0, 0x7fff0000U },    /* RET ALLOW */
+        };
+        struct fp div0_fp = { 4, {0,0,0}, div0_insns };
+        sc6(277 /* seccomp */, 1, 0, (long)&div0_fp, 0, 0, 0);
+        sc6(178 /* gettid */, 0, 0, 0, 0, 0, 0);
         return 0;
     }
 
@@ -992,8 +1007,11 @@ class TestIssue3HighFixes(unittest.TestCase):
         up.mkdir()
         r = self._run_probe("h5_vseccomp", upper=up)
         self.assertEqual(r.returncode, 0, r.stderr)
-        # bad=-EINVAL(-22), ok=0, trace=-ENOSYS(-38), clamped=-4095
-        self.assertIn("bad=-22 ok=0 tr=-38 cl=-4095", r.stdout)
+        # bad=-EINVAL(-22), ok=0, strict=-EINVAL(-22), trace=-ENOSYS(-38), clamped=-4095
+        self.assertIn("bad=-22 ok=0 st=-22 tr=-38 cl=-4095", r.stdout)
+
+        r_div0 = self._run_probe("h5_vseccomp_div0", upper=up)
+        self.assertEqual(r_div0.returncode, 159, f"expected KILL_THREAD (159), got {r_div0.returncode}: {r_div0.stderr}")
 
     def test_h6_bind_ro_enforced_fast_and_sandbox(self):
         mnt_ro = self.td / "mnt_ro"

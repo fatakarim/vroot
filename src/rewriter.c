@@ -164,10 +164,15 @@ void vroot_rewriter_init(void) {
     g_syscall_class[__NR_mprotect] = RW_CLASS_EXEC_HOOK;
 }
 
+static size_t vroot_rewrite_region_prot_ex(uintptr_t start, size_t len, int restore_prot, int blocking);
+
 void vroot_rewriter_on_guest_seccomp(void) {
-    if (g_vstate && g_vstate->no_rewrite) return;
+    if (g_vstate && g_vstate->no_rewrite) {
+        vkernel_install_vseccomp_trap();
+        return;
+    }
     for (int nr = 0; nr < 512; nr++) {
-        if (nr == __NR_rt_sigreturn || nr == __NR_clone || nr == __NR_clone3 ||
+        if (nr == __NR_rt_sigreturn ||
             nr == __NR_execve || nr == __NR_execveat ||
             nr == __NR_rt_sigaction || nr == __NR_rt_sigprocmask ||
             nr == __NR_getdents64 || nr == __NR_shmget || nr == __NR_shmat ||
@@ -217,16 +222,15 @@ void vroot_rewriter_on_guest_seccomp(void) {
                 while (*p == ' ') p++;
                 int r = (p[0] == 'r'), w = (p[1] == 'w'), x = (p[2] == 'x');
                 if (!x || !r) continue;
-                // Skip kernel special mappings ([vdso], [vvar]) and vroot's own text/islands
+                // Skip kernel special mappings ([vdso], [vvar]) only when the pathname column starts with '['
                 const char *sp = p;
-                int skip = 0;
-                while (*sp) {
-                    if (*sp == '[') { skip = 1; break; }
-                    sp++;
+                for (int col = 0; col < 4 && *sp; col++) {
+                    while (*sp && *sp != ' ' && *sp != '\t') sp++;
+                    while (*sp == ' ' || *sp == '\t') sp++;
                 }
-                if (skip) continue;
+                if (*sp == '[') continue;
                 int prot = PROT_READ | PROT_EXEC | (w ? PROT_WRITE : 0);
-                vroot_rewrite_region_prot(lo, (size_t)(hi - lo), prot);
+                vroot_rewrite_region_prot_ex(lo, (size_t)(hi - lo), prot, 1);
             }
         }
         svc1(__NR_close, mfd);
@@ -329,7 +333,7 @@ static int overlaps_protected(uintptr_t start, uintptr_t end) {
     return 0;
 }
 
-size_t vroot_rewrite_region_prot(uintptr_t start, size_t len, int restore_prot) {
+static size_t vroot_rewrite_region_prot_chunk(uintptr_t start, size_t len, int restore_prot, int blocking) {
     if (!g_vk_stack_arena || (g_vstate && g_vstate->no_rewrite) || len < 4) return 0;
     if (!(restore_prot & PROT_EXEC)) restore_prot |= PROT_READ | PROT_EXEC;
     int keep_writable = (restore_prot & PROT_WRITE) != 0;
@@ -338,15 +342,17 @@ size_t vroot_rewrite_region_prot(uintptr_t start, size_t len, int restore_prot) 
     uintptr_t scan_hi = (start + len) & ~(uintptr_t)3;
     if (scan_hi <= scan_lo) return 0;
 
-    // Limit scan size to sane 64 MB per single region
-    if (scan_hi - scan_lo > (64UL * 1024 * 1024)) return 0;
-
-    // Acquire lock before overlaps_protected() so concurrent island allocations are serialized
-    if (!k_trylock(&g_rw_lock)) return 0;
+    // Acquire signal-shielded lock before overlaps_protected() so concurrent island allocations are serialized
+    uint64_t rw_sm = 0;
+    if (blocking) {
+        k_lock_shield(&g_rw_lock, &rw_sm);
+    } else {
+        if (!k_trylock_shield(&g_rw_lock, &rw_sm)) return 0;
+    }
 
     // Never patch vroot's own text or trampoline islands!
     if (overlaps_protected(scan_lo, scan_hi)) {
-        k_unlock(&g_rw_lock);
+        k_unlock_shield(&g_rw_lock, rw_sm);
         return 0;
     }
 
@@ -469,8 +475,25 @@ size_t vroot_rewrite_region_prot(uintptr_t start, size_t len, int restore_prot) 
     if (patched > 0) {
         __atomic_add_fetch(&g_rw_patched_sites, patched, __ATOMIC_RELAXED);
     }
-    k_unlock(&g_rw_lock);
+    k_unlock_shield(&g_rw_lock, rw_sm);
     return patched;
+}
+
+static size_t vroot_rewrite_region_prot_ex(uintptr_t start, size_t len, int restore_prot, int blocking) {
+    const size_t chunk = 64UL * 1024 * 1024;
+    size_t total = 0;
+    size_t off = 0;
+    while (off < len) {
+        size_t part = len - off;
+        if (part > chunk) part = chunk;
+        total += vroot_rewrite_region_prot_chunk(start + off, part, restore_prot, blocking);
+        off += part;
+    }
+    return total;
+}
+
+size_t vroot_rewrite_region_prot(uintptr_t start, size_t len, int restore_prot) {
+    return vroot_rewrite_region_prot_ex(start, len, restore_prot, 0);
 }
 
 size_t vroot_rewrite_region(uintptr_t start, size_t len) {

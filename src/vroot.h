@@ -123,7 +123,7 @@ static inline void k_utoa(unsigned long v, char *buf) {
 static inline void k_itoa(long v, char *buf) {
     if (v < 0) {
         buf[0] = '-';
-        k_utoa((unsigned long)(-v), buf + 1);
+        k_utoa(0UL - (unsigned long)v, buf + 1);
     } else {
         k_utoa((unsigned long)v, buf);
     }
@@ -460,6 +460,7 @@ void vroot_sigsys_handler(int sig, siginfo_t *info, void *uctx);
 void vroot_sigsys_handler_c(int sig, siginfo_t *info, void *uctx);
 int install_vroot_seccomp(void);
 void vkernel_on_exec_devfull(void);
+void vkernel_install_vseccomp_trap(void);
 void vroot_ckpt_reset_on_exec(void);
 
 // --- src/vmeta.c (Dynamic Auto-Growing Persistent Virtual Ownership & Mode Sidecar) ---

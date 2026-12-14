@@ -948,64 +948,68 @@ static __attribute__((noinline)) void perform_live_checkpoint_coord(ucontext_t *
         out_path[--cn] = '\0';
     }
 
-    // 3. Collect all guest VMAs from /proc/self/maps (read in full into static buffer)
-    static char maps_buf[65536];
+    // 3. Collect all guest VMAs from /proc/self/maps via streaming (no 64 KiB cap)
     int mfd = (int)svc4(__NR_openat, AT_FDCWD, (long)"/proc/self/maps", O_RDONLY | O_CLOEXEC, 0);
     if (mfd < 0) {
         mt_release_and_reset(MT_RELEASE);
         write_ctl_status("ERR_MAPS\n");
         return;
     }
-    size_t mlen = 0;
-    while (mlen + 1 < sizeof(maps_buf)) {
-        long r = svc3(__NR_read, mfd, (long)(maps_buf + mlen), (long)(sizeof(maps_buf) - 1 - mlen));
-        if (r <= 0) break;
-        mlen += (size_t)r;
-    }
-    svc1(__NR_close, mfd);
-    maps_buf[mlen] = '\0';
 
     static struct ckpt_vma_desc vmas[MAX_CKPT_VMAS];
+    static char maps_rbuf[4096];
+    static char maps_line[1024];
     uint32_t vma_cnt = 0;
     uint32_t isl_cnt = 0;
     int n_isl = vroot_rw_island_count();
     uint32_t isz = vroot_rw_island_size();
 
-    char *cur = maps_buf;
-    while (*cur && vma_cnt < MAX_CKPT_VMAS) {
-        char *nl = cur;
-        while (*nl && *nl != '\n') nl++;
-        char saved_c = *nl;
-        *nl = '\0';
+    size_t lpos = 0;
+    int eof = 0;
+    while (!eof && vma_cnt < MAX_CKPT_VMAS) {
+        long r = svc3(__NR_read, mfd, (long)maps_rbuf, (long)sizeof(maps_rbuf));
+        if (r <= 0) {
+            eof = 1;
+            r = 0;
+        }
+        for (long i = 0; i <= r && vma_cnt < MAX_CKPT_VMAS; i++) {
+            int flush = (i == r) ? (eof && lpos > 0) : (maps_rbuf[i] == '\n');
+            if (!flush) {
+                if (i < r && lpos + 1 < sizeof(maps_line)) {
+                    maps_line[lpos++] = maps_rbuf[i];
+                }
+                continue;
+            }
+            maps_line[lpos] = '\0';
+            lpos = 0;
 
-        uint64_t lo = 0, hi = 0;
-        uint32_t pr = 0;
-        const char *mpath = NULL;
-        if (parse_maps_line(cur, &lo, &hi, &pr, &mpath) && hi > lo) {
-            int is_isl = 0;
-            for (int k = 0; k < n_isl; k++) {
-                uintptr_t ib = vroot_rw_island_base(k);
-                if (ib && lo == (uint64_t)ib && hi == (uint64_t)(ib + isz)) {
-                    is_isl = 1;
-                    break;
+            uint64_t lo = 0, hi = 0;
+            uint32_t pr = 0;
+            const char *mpath = NULL;
+            if (parse_maps_line(maps_line, &lo, &hi, &pr, &mpath) && hi > lo) {
+                int is_isl = 0;
+                for (int k = 0; k < n_isl; k++) {
+                    uintptr_t ib = vroot_rw_island_base(k);
+                    if (ib && lo == (uint64_t)ib && hi == (uint64_t)(ib + isz)) {
+                        is_isl = 1;
+                        break;
+                    }
+                }
+                if (is_isl) {
+                    vmas[vma_cnt].start = lo;
+                    vmas[vma_cnt].end = hi;
+                    vmas[vma_cnt].prot = pr;
+                    vmas[vma_cnt].is_island = 1;
+                    vmas[vma_cnt].data_bytes = (pr & PROT_READ) ? (hi - lo) : 0;
+                    isl_cnt++;
+                    vma_cnt++;
+                } else {
+                    emit_guest_vma_subtracted(lo, hi, pr, mpath, vmas, &vma_cnt);
                 }
             }
-            if (is_isl) {
-                vmas[vma_cnt].start = lo;
-                vmas[vma_cnt].end = hi;
-                vmas[vma_cnt].prot = pr;
-                vmas[vma_cnt].is_island = 1;
-                vmas[vma_cnt].data_bytes = (pr & PROT_READ) ? (hi - lo) : 0;
-                isl_cnt++;
-                vma_cnt++;
-            } else {
-                emit_guest_vma_subtracted(lo, hi, pr, mpath, vmas, &vma_cnt);
-            }
         }
-
-        if (!saved_c) break;
-        cur = nl + 1;
     }
+    svc1(__NR_close, mfd);
 
     // 4. Open checkpoint image output file BEFORE enumerating FDs so we skip out_fd itself
     //    O_RDWR | O_NOFOLLOW allows CRC-32 hashing directly on the same FD (zero path TOCTOU!)
@@ -1336,10 +1340,11 @@ void vroot_ckpt_signal_handler(int sig, siginfo_t *info, void *uctx) {
     int is_self_tkill = (info && info->si_code == SI_TKILL && (int32_t)info->si_pid == my_pid);
 
     int32_t expected = MT_IDLE;
-    if (!is_self_tkill &&
-        __atomic_compare_exchange_n(&g_mt_ckpt.phase, &expected, MT_PREPARE,
-                                    0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-        perform_live_checkpoint_coord(uc);
+    if (!is_self_tkill) {
+        if (__atomic_compare_exchange_n(&g_mt_ckpt.phase, &expected, MT_PREPARE,
+                                        0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            perform_live_checkpoint_coord(uc);
+        }
         return;
     }
 

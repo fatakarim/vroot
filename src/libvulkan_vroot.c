@@ -316,8 +316,12 @@ static int icd_rpc_call_fd(int fd, uint32_t op, const void *req, uint32_t req_le
     if (icd_write_exact(fd, &hdr, sizeof(hdr)) != 0) return -1;
     if (req_len > 0 && req && icd_write_exact(fd, req, req_len) != 0) return -1;
 
+    if (out_fd) *out_fd = -1;
     struct vgpu_vk_hdr rh;
-    if (icd_read_exact_fd(fd, &rh, sizeof(rh), out_fd) != 0) return -1;
+    if (icd_read_exact_fd(fd, &rh, sizeof(rh), out_fd) != 0) {
+        if (out_fd && *out_fd >= 0) { vk_svc1(SYS_close, *out_fd); *out_fd = -1; }
+        return -1;
+    }
     if (rh.magic != VGPU_VK_MAGIC || rh.opcode != op) {
         if (out_fd && *out_fd >= 0) { vk_svc1(SYS_close, *out_fd); *out_fd = -1; }
         return -1;
@@ -326,15 +330,23 @@ static int icd_rpc_call_fd(int fd, uint32_t op, const void *req, uint32_t req_le
     if (resp_len_out) *resp_len_out = rh.payload_len;
 
     if (rh.payload_len > 0) {
-        uint32_t to_read = (rh.payload_len <= resp_cap) ? rh.payload_len : resp_cap;
-        if (to_read > 0 && resp) {
-            if (icd_read_exact(fd, resp, to_read) != 0) return -1;
+        uint32_t to_read = (resp && resp_cap > 0)
+                           ? ((rh.payload_len <= resp_cap) ? rh.payload_len : resp_cap)
+                           : 0;
+        if (to_read > 0) {
+            if (icd_read_exact(fd, resp, to_read) != 0) {
+                if (out_fd && *out_fd >= 0) { vk_svc1(SYS_close, *out_fd); *out_fd = -1; }
+                return -1;
+            }
         }
         uint32_t drain = rh.payload_len - to_read;
         uint8_t sink[256];
         while (drain > 0) {
             uint32_t chunk = (drain < sizeof(sink)) ? drain : (uint32_t)sizeof(sink);
-            if (icd_read_exact(fd, sink, chunk) != 0) return -1;
+            if (icd_read_exact(fd, sink, chunk) != 0) {
+                if (out_fd && *out_fd >= 0) { vk_svc1(SYS_close, *out_fd); *out_fd = -1; }
+                return -1;
+            }
             drain -= chunk;
         }
     }

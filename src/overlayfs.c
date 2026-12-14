@@ -1173,7 +1173,7 @@ int resolve_path(int dirfd, const char *in_path, char *host_out, size_t host_sz,
             if (p[0] == '.' && p[1] == '.' && (p == in_path + g_rootfs_len || p[-1] == '/') &&
                 (p[2] == '\0' || p[2] == '/')) { has_dd = 1; break; }
         }
-        if (!has_dd) {
+        if (!has_dd && g_upper_len == 0) {
             if (in_len >= host_sz) return -ENAMETOOLONG;
             k_memcpy(host_out, in_path, in_len + 1);
             if (guest_out) host_to_guest(in_path, guest_out, guest_sz);

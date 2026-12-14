@@ -293,7 +293,10 @@ static void send_502(int cli_fd, const char *msg) {
                      "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\n"
                      "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
                      strlen(msg), msg);
-    if (n > 0) (void)send(cli_fd, resp, (size_t)n, MSG_NOSIGNAL);
+    if (n > 0) {
+        size_t send_len = ((size_t)n >= sizeof(resp)) ? (sizeof(resp) - 1) : (size_t)n;
+        (void)send(cli_fd, resp, send_len, MSG_NOSIGNAL);
+    }
 }
 
 static void conn_update_epoll(int epfd, int idx) {

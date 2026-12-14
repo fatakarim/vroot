@@ -1021,6 +1021,7 @@ static int init_vulkan_adreno(void) {
         "libvulkan.so.1",
         "libvulkan.so",
     };
+    static void *g_vk_lib = NULL;
     void *lib = NULL;
     const char *used_loader = NULL;
     // Pass 1: Require real hardware GPU (skips Termux llvmpipe on Mali/Xclipse -> loads /system/lib64/libvulkan.so!)
@@ -1101,7 +1102,7 @@ static int init_vulkan_adreno(void) {
         .enabledExtensionCount = dev_ext_cnt,
         .ppEnabledExtensionNames = dev_ext_cnt ? dev_exts : NULL,
     };
-    if (vk.CreateDevice(g_phys, &dci, NULL, &g_dev) != 0) return -1;
+    if (vk.CreateDevice(g_phys, &dci, NULL, &g_dev) != 0) goto fail;
     vk.GetDeviceQueue(g_dev, g_qfam, 0, &g_queue);
     if (dev_ext_cnt == 3U) {
         *(void **)(&vk.GetMemoryFdPropertiesKHR) = vk.GetDeviceProcAddr(g_dev, "vkGetMemoryFdPropertiesKHR");
@@ -1111,7 +1112,7 @@ static int init_vulkan_adreno(void) {
     if (probe_dmabuf >= 0) { g_has_dma_heap = 1; close(probe_dmabuf); }
 
     VkCommandPoolCreateInfo cpci = { .sType = 39, .flags = 0x2 /* RESET */, .queueFamilyIndex = g_qfam };
-    if (vk.CreateCommandPool(g_dev, &cpci, NULL, &g_cmdpool) != 0) return -1;
+    if (vk.CreateCommandPool(g_dev, &cpci, NULL, &g_cmdpool) != 0) goto fail;
 
     // Also query KGSL GMEM size if /dev/kgsl-3d0 is accessible
     int kfd = open("/dev/kgsl-3d0", O_RDWR);
@@ -1121,7 +1122,25 @@ static int init_vulkan_adreno(void) {
         if (ioctl(kfd, _IOWR(0x09, 0x02, gp), &gp) == 0) g_gmem_kb = (uint32_t)(ki.gmem_sz / 1024);
         close(kfd);
     }
+    if (g_vk_lib && g_vk_lib != lib) dlclose(g_vk_lib);
+    g_vk_lib = lib;
     return 0;
+
+fail:
+    if (g_cmdpool && g_dev && vk.DestroyCommandPool) {
+        vk.DestroyCommandPool(g_dev, g_cmdpool, NULL);
+        g_cmdpool = 0;
+    }
+    if (g_dev && vk.DestroyDevice) {
+        vk.DestroyDevice(g_dev, NULL);
+        g_dev = 0;
+    }
+    if (g_inst && vk.DestroyInstance) {
+        vk.DestroyInstance(g_inst, NULL);
+        g_inst = 0;
+    }
+    if (lib) dlclose(lib);
+    return -1;
 }
 
 static int read_exact(int fd, void *buf, size_t n) {
