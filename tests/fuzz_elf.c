@@ -30,6 +30,8 @@ void vproc_record_cmdline(char *const argv[], int argc) { (void)argv; (void)argc
 void vkernel_on_exec_devfull(void) {}
 uint8_t *g_loader_stack_mem = NULL;
 uint8_t *g_altstack_mem = NULL;
+uintptr_t g_pt_scratch_lo = 0;
+uintptr_t g_pt_scratch_hi = 0;
 char g_exec_host_path[MAX_PATH] = "";
 char g_exec_guest_path[MAX_PATH] = "";
 void *g_exec_stage_buf = NULL;

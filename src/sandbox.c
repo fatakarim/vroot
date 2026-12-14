@@ -47,6 +47,9 @@
 #ifndef PTRACE_SETREGSET
 #define PTRACE_SETREGSET 0x4205
 #endif
+#ifndef PTRACE_O_TRACESYSGOOD
+#define PTRACE_O_TRACESYSGOOD 0x00000001
+#endif
 #ifndef PTRACE_O_TRACEFORK
 #define PTRACE_O_TRACEFORK 0x00000002
 #endif
@@ -89,6 +92,20 @@
 #ifndef NT_ARM_SYSTEM_CALL
 #define NT_ARM_SYSTEM_CALL 0x404
 #endif
+#ifndef MREMAP_FIXED
+#define MREMAP_FIXED 2
+#endif
+#ifndef MAP_FIXED
+#define MAP_FIXED 0x10
+#endif
+
+// Pre-faulted 64 KiB (16 x 4 KiB) PROT_READ multi-slot scratch region for SECCOMP_RET_TRACE
+#define PT_SCRATCH_SLOTS   16
+#define PT_SCRATCH_SLOT_SZ 4096U
+#define PT_SCRATCH_TOTAL   (PT_SCRATCH_SLOTS * PT_SCRATCH_SLOT_SZ)
+
+uintptr_t g_pt_scratch_lo = 0;
+uintptr_t g_pt_scratch_hi = 0;
 
 // Portable Linux AArch64 user_pt_regs layout (matches kernel struct user_pt_regs across Bionic/musl/glibc)
 struct vroot_pt_regs {
@@ -234,6 +251,8 @@ struct sandbox_policy {
     int pids_limit;
     int sandbox_mode;
     int backend; /* enum sup_backend_kind */
+    uint64_t pt_scratch_lo;
+    uint64_t pt_scratch_hi;
     int has_openat2;
     uint64_t audit_seen[10];
     // Supervisor-private cache generation (never shared with guest memory / g_ovl_shm!)
@@ -3045,8 +3064,9 @@ int install_hardened_fast_filter(int no_net) {
 // Shared cBPF outer sandbox filter builder used by BOTH USER_NOTIF (5.9+) and SECCOMP_RET_TRACE (<5.9).
 static int build_sandbox_bpf_filter(struct sock_filter *f, size_t f_cap,
                                     int no_net, int pids_limit, int sandbox_mode,
-                                    uint32_t notify_action, size_t *out_len,
-                                    size_t *out_arch_kill_idx) {
+                                    uint32_t notify_action,
+                                    uint64_t scratch_lo, uint64_t scratch_hi,
+                                    size_t *out_len, size_t *out_arch_kill_idx) {
     // Enforce out-of-process supervisor execution (ZERO IP-range bypass!)
     static const uint32_t notif_syscalls[] = {
         __NR_openat, __NR_unlinkat, __NR_mkdirat, __NR_mknodat, __NR_symlinkat, __NR_linkat,
@@ -3164,6 +3184,20 @@ static int build_sandbox_bpf_filter(struct sock_filter *f, size_t f_cap,
     f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0x541CU /* TIOCLINUX */, 0, 1);
     f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM);
     f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
+    // Phase 2 RET_TRACE memory-protection guards for 64 KiB PROT_READ scratch region:
+    // - Fast-path all non-MAP_FIXED mmap() calls (0 ptrace stops); trap MAP_FIXED (0x10) for exact 64-bit overlap check.
+    // - Trap mprotect/munmap/mremap for exact 64-bit overlap check against [scratch_lo, scratch_hi).
+    if (scratch_lo != 0 && scratch_hi > scratch_lo) {
+        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_mmap, 0, 4);
+        f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[3]));
+        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, MAP_FIXED, 0, 1);
+        f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, notify_action);
+        f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
+        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_mprotect, 2, 0);
+        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_munmap, 1, 0);
+        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_mremap, 0, 1);
+        f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, notify_action);
+    }
     if (bpf_emit_bsearch_table(f, &idx, f_cap, g_sandbox_deny_syscalls,
                                sizeof(g_sandbox_deny_syscalls) / sizeof(g_sandbox_deny_syscalls[0]),
                                SECCOMP_RET_ERRNO | EPERM) != 0) {
@@ -3204,7 +3238,7 @@ static int install_sandbox_unotif_filter(int no_net, int pids_limit, int sandbox
     struct sock_filter f[768];
     size_t flen = 0;
     if (build_sandbox_bpf_filter(f, sizeof(f) / sizeof(f[0]), no_net, pids_limit, sandbox_mode,
-                                 SECCOMP_RET_USER_NOTIF, &flen, NULL) != 0) {
+                                 SECCOMP_RET_USER_NOTIF, 0, 0, &flen, NULL) != 0) {
         return -1;
     }
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) return -1;
@@ -3212,11 +3246,13 @@ static int install_sandbox_unotif_filter(int no_net, int pids_limit, int sandbox
     return (int)syscall(__NR_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_NEW_LISTENER, &prog);
 }
 
-static int install_sandbox_trace_filter(int no_net, int pids_limit, int sandbox_mode) {
+static int install_sandbox_trace_filter(int no_net, int pids_limit, int sandbox_mode,
+                                        uint64_t scratch_lo, uint64_t scratch_hi) {
     struct sock_filter f[768];
     size_t flen = 0, arch_kill_idx = 0;
     if (build_sandbox_bpf_filter(f, sizeof(f) / sizeof(f[0]), no_net, pids_limit, sandbox_mode,
-                                 SECCOMP_RET_TRACE | VROOT_TRACE_EVENT_SYSCALL, &flen, &arch_kill_idx) != 0) {
+                                 SECCOMP_RET_TRACE | VROOT_TRACE_EVENT_SYSCALL,
+                                 scratch_lo, scratch_hi, &flen, &arch_kill_idx) != 0) {
         return -1;
     }
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) return -1;
@@ -3258,15 +3294,40 @@ static int pt_skip_syscall(pid_t tid, struct vroot_pt_regs *regs, int64_t ret_va
 }
 
 #define PT_MAX_TASKS 1024
+
+enum pt_task_state {
+    PT_STATE_RUNNING      = 0,
+    PT_STATE_IN_SYSCALL   = 1,
+    PT_STATE_WAIT_SLOT    = 2,
+    PT_STATE_WAIT_BARRIER = 3,
+};
+
 struct pt_task_entry {
     int in_use;
     pid_t tid;
     pid_t tgid;
+    enum pt_task_state state;
+    int scratch_slot;    /* 0..PT_SCRATCH_SLOTS-1, or -1 */
+    int holds_barrier;   /* 1 if this in-flight non-blocking openat holds the TOCTOU barrier */
+    int is_bind_track;   /* 1 if bind() exit should record bind_port on x0 == 0 */
+    uint16_t bind_port;
+    long saved_nr;
+    uint64_t saved_x[6]; /* original x0..x5 saved before scratch rewrite; x1..x5 restored on syscall-exit */
 };
 
 struct pt_task_table {
     struct pt_task_entry entries[PT_MAX_TASKS];
     int live_count;
+    uint32_t slot_busy_mask;
+    int in_flight_barrier;
+    pid_t slot_wait_q[PT_MAX_TASKS];
+    int slot_wait_head;
+    int slot_wait_tail;
+    int slot_wait_cnt;
+    pid_t barrier_wait_q[PT_MAX_TASKS];
+    int barrier_wait_head;
+    int barrier_wait_tail;
+    int barrier_wait_cnt;
 };
 
 static struct pt_task_entry *pt_task_find(struct pt_task_table *tbl, pid_t tid) {
@@ -3276,37 +3337,218 @@ static struct pt_task_entry *pt_task_find(struct pt_task_table *tbl, pid_t tid) 
     return NULL;
 }
 
-static void pt_task_add(struct pt_task_table *tbl, pid_t tid, pid_t tgid) {
+static struct pt_task_entry *pt_task_add(struct pt_task_table *tbl, pid_t tid, pid_t tgid) {
     struct pt_task_entry *e = pt_task_find(tbl, tid);
     if (e) {
         if (tgid > 0) e->tgid = tgid;
-        return;
+        return e;
     }
     for (int i = 0; i < PT_MAX_TASKS; i++) {
         if (!tbl->entries[i].in_use) {
+            memset(&tbl->entries[i], 0, sizeof(tbl->entries[i]));
             tbl->entries[i].in_use = 1;
             tbl->entries[i].tid = tid;
             tbl->entries[i].tgid = (tgid > 0) ? tgid : tid;
+            tbl->entries[i].state = PT_STATE_RUNNING;
+            tbl->entries[i].scratch_slot = -1;
             tbl->live_count++;
-            return;
+            return &tbl->entries[i];
         }
     }
+    return NULL;
 }
 
-static void pt_task_remove(struct pt_task_table *tbl, pid_t tid) {
-    struct pt_task_entry *e = pt_task_find(tbl, tid);
-    if (e) {
-        e->in_use = 0;
-        e->tid = 0;
-        e->tgid = 0;
-        if (tbl->live_count > 0) tbl->live_count--;
+static int pt_alloc_slot(struct pt_task_table *tbl) {
+    for (int s = 0; s < PT_SCRATCH_SLOTS; s++) {
+        if (!(tbl->slot_busy_mask & (1U << s))) {
+            tbl->slot_busy_mask |= (1U << s);
+            return s;
+        }
+    }
+    return -1;
+}
+
+static void pt_free_slot(struct pt_task_table *tbl, int slot) {
+    if (slot >= 0 && slot < PT_SCRATCH_SLOTS) {
+        tbl->slot_busy_mask &= ~(1U << slot);
     }
 }
 
-// Phase 1 ptrace handler for Category C/D syscalls (openat, inotify_add_watch, network).
-// Enforces path/network confinement via shared policy core; Phase 2 replaces openat & sockaddr
-// CONTINUE with the pre-faulted 64 KiB PROT_READ multi-slot scratch region + TOCTOU barrier.
+static void pt_enqueue_slot_waiter(struct pt_task_table *tbl, struct pt_task_entry *e) {
+    if (tbl->slot_wait_cnt >= PT_MAX_TASKS) return;
+    e->state = PT_STATE_WAIT_SLOT;
+    tbl->slot_wait_q[tbl->slot_wait_tail] = e->tid;
+    tbl->slot_wait_tail = (tbl->slot_wait_tail + 1) % PT_MAX_TASKS;
+    tbl->slot_wait_cnt++;
+}
+
+static pid_t pt_dequeue_slot_waiter(struct pt_task_table *tbl) {
+    if (tbl->slot_wait_cnt <= 0) return -1;
+    pid_t tid = tbl->slot_wait_q[tbl->slot_wait_head];
+    tbl->slot_wait_head = (tbl->slot_wait_head + 1) % PT_MAX_TASKS;
+    tbl->slot_wait_cnt--;
+    return tid;
+}
+
+static void pt_enqueue_barrier_waiter(struct pt_task_table *tbl, struct pt_task_entry *e) {
+    if (tbl->barrier_wait_cnt >= PT_MAX_TASKS) return;
+    e->state = PT_STATE_WAIT_BARRIER;
+    tbl->barrier_wait_q[tbl->barrier_wait_tail] = e->tid;
+    tbl->barrier_wait_tail = (tbl->barrier_wait_tail + 1) % PT_MAX_TASKS;
+    tbl->barrier_wait_cnt++;
+}
+
+static pid_t pt_dequeue_barrier_waiter(struct pt_task_table *tbl) {
+    if (tbl->barrier_wait_cnt <= 0) return -1;
+    pid_t tid = tbl->barrier_wait_q[tbl->barrier_wait_head];
+    tbl->barrier_wait_head = (tbl->barrier_wait_head + 1) % PT_MAX_TASKS;
+    tbl->barrier_wait_cnt--;
+    return tid;
+}
+
+static void pt_queue_purge_tid(pid_t *q, int *head, int *tail, int *cnt, pid_t tid) {
+    int n = *cnt;
+    if (n <= 0) return;
+    int kept = 0;
+    int h = *head;
+    for (int i = 0; i < n; i++) {
+        pid_t cur = q[(h + i) % PT_MAX_TASKS];
+        if (cur != tid) {
+            q[(h + kept) % PT_MAX_TASKS] = cur;
+            kept++;
+        }
+    }
+    *tail = (h + kept) % PT_MAX_TASKS;
+    *cnt = kept;
+}
+
+static int pt_range_overlaps_scratch(uint64_t addr, uint64_t len, uint64_t slo, uint64_t shi) {
+    if (!slo || shi <= slo) return 0;
+    if (len == 0) return (addr >= slo && addr < shi);
+    uint64_t pmask = (uint64_t)(g_page_size - 1);
+    uint64_t a_lo = addr & ~pmask;
+    uint64_t a_end = 0;
+    if (__builtin_add_overflow(addr, len, &a_end)) return 1;
+    uint64_t a_hi = 0;
+    if (__builtin_add_overflow(a_end, pmask, &a_hi)) a_hi = UINT64_MAX;
+    else a_hi &= ~pmask;
+    return (a_lo < shi && a_hi > slo);
+}
+
+static int pt_is_barrier_mutating_nr(long nr) {
+    return (nr == __NR_linkat || nr == __NR_symlinkat ||
+            nr == __NR_renameat || nr == __NR_renameat2 ||
+            nr == __NR_unlinkat);
+}
+
+static void pt_enter_rewritten_syscall(struct pt_task_table *tbl, struct pt_task_entry *e,
+                                       pid_t tid, const struct vroot_pt_regs *new_regs,
+                                       int slot, int holds_barrier,
+                                       int is_bind_track, uint16_t bind_port) {
+    e->state = PT_STATE_IN_SYSCALL;
+    e->scratch_slot = slot;
+    e->holds_barrier = holds_barrier;
+    e->is_bind_track = is_bind_track;
+    e->bind_port = bind_port;
+    e->saved_nr = (long)new_regs->regs[8];
+    if (holds_barrier) tbl->in_flight_barrier++;
+    if (pt_set_regs(tid, new_regs) != 0) {
+        // Task died concurrently; clean up immediately
+        pt_free_slot(tbl, slot);
+        if (holds_barrier && tbl->in_flight_barrier > 0) tbl->in_flight_barrier--;
+        e->state = PT_STATE_RUNNING;
+        e->scratch_slot = -1;
+        e->holds_barrier = 0;
+        e->is_bind_track = 0;
+        return;
+    }
+    (void)ptrace(PTRACE_SYSCALL, tid, 0, 0);
+}
+
+static void pt_handle_seccomp_stop(struct sandbox_policy *pol, struct pt_task_table *tbl, pid_t tid);
+
+static void pt_drain_waiters(struct sandbox_policy *pol, struct pt_task_table *tbl) {
+    // 1) Drain barrier waiters first whenever in_flight_barrier == 0 so mutating dir ops never starve
+    while (tbl->in_flight_barrier == 0 && tbl->barrier_wait_cnt > 0) {
+        pid_t wtid = pt_dequeue_barrier_waiter(tbl);
+        struct pt_task_entry *we = pt_task_find(tbl, wtid);
+        if (!we || we->state != PT_STATE_WAIT_BARRIER) continue;
+        we->state = PT_STATE_RUNNING;
+        pt_handle_seccomp_stop(pol, tbl, wtid);
+    }
+    // 2) Drain slot waiters in FIFO order while any of the 16 scratch slots is free
+    while (tbl->slot_wait_cnt > 0 && tbl->slot_busy_mask != ((1U << PT_SCRATCH_SLOTS) - 1U)) {
+        pid_t wtid = pt_dequeue_slot_waiter(tbl);
+        struct pt_task_entry *we = pt_task_find(tbl, wtid);
+        if (!we || we->state != PT_STATE_WAIT_SLOT) continue;
+        we->state = PT_STATE_RUNNING;
+        pt_handle_seccomp_stop(pol, tbl, wtid);
+    }
+}
+
+static void pt_task_remove(struct sandbox_policy *pol, struct pt_task_table *tbl, pid_t tid) {
+    struct pt_task_entry *e = pt_task_find(tbl, tid);
+    if (!e) return;
+    int freed_any = 0;
+    if (e->state == PT_STATE_WAIT_SLOT) {
+        pt_queue_purge_tid(tbl->slot_wait_q, &tbl->slot_wait_head, &tbl->slot_wait_tail, &tbl->slot_wait_cnt, tid);
+    } else if (e->state == PT_STATE_WAIT_BARRIER) {
+        pt_queue_purge_tid(tbl->barrier_wait_q, &tbl->barrier_wait_head, &tbl->barrier_wait_tail, &tbl->barrier_wait_cnt, tid);
+    }
+    if (e->scratch_slot >= 0) {
+        pt_free_slot(tbl, e->scratch_slot);
+        e->scratch_slot = -1;
+        freed_any = 1;
+    }
+    if (e->holds_barrier) {
+        if (tbl->in_flight_barrier > 0) tbl->in_flight_barrier--;
+        e->holds_barrier = 0;
+        freed_any = 1;
+    }
+    e->in_use = 0;
+    e->tid = 0;
+    e->tgid = 0;
+    e->state = PT_STATE_RUNNING;
+    if (tbl->live_count > 0) tbl->live_count--;
+    if (freed_any) pt_drain_waiters(pol, tbl);
+}
+
+static void pt_handle_syscall_exit(struct sandbox_policy *pol, struct pt_task_table *tbl,
+                                   struct pt_task_entry *e, pid_t tid) {
+    struct vroot_pt_regs exit_regs;
+    if (pt_get_regs(tid, &exit_regs) == 0) {
+        int64_t ret_x0 = (int64_t)exit_regs.regs[0];
+        if (e->is_bind_track && ret_x0 == 0 && e->bind_port > 0) {
+            sup_add_port_unique(pol->bound_ports, &pol->bound_port_count, e->bind_port);
+        }
+        // Preserve AArch64 ABI: keep kernel return value in x0, restore original x1..x5 verbatim!
+        for (int r = 1; r <= 5; r++) exit_regs.regs[r] = e->saved_x[r];
+        (void)pt_set_regs(tid, &exit_regs);
+    }
+    if (e->scratch_slot >= 0) {
+        pt_free_slot(tbl, e->scratch_slot);
+        e->scratch_slot = -1;
+    }
+    if (e->holds_barrier) {
+        if (tbl->in_flight_barrier > 0) tbl->in_flight_barrier--;
+        e->holds_barrier = 0;
+    }
+    e->is_bind_track = 0;
+    e->bind_port = 0;
+    e->state = PT_STATE_RUNNING;
+    (void)ptrace(PTRACE_CONT, tid, 0, 0);
+    pt_drain_waiters(pol, tbl);
+}
+
+// Phase 2 SECCOMP_RET_TRACE handler:
+// - Protects 64 KiB PROT_READ scratch region against mprotect/munmap/mremap/mmap(MAP_FIXED)
+// - Serializes linkat/symlinkat/renameat*/unlinkat behind in-flight non-blocking openat barrier
+// - Rewrites openat/inotify_add_watch/connect/bind/sendto into pre-faulted 16x4KiB PROT_READ slots
+//   with PTRACE_SYSCALL exit cleanup restoring original x1..x5 registers verbatim!
 static void pt_handle_seccomp_stop(struct sandbox_policy *pol, struct pt_task_table *tbl, pid_t tid) {
+    struct pt_task_entry *e = pt_task_find(tbl, tid);
+    if (!e) e = pt_task_add(tbl, tid, tid);
+
     struct vroot_pt_regs regs;
     if (pt_get_regs(tid, &regs) != 0) {
         (void)ptrace(PTRACE_CONT, tid, 0, 0);
@@ -3314,6 +3556,35 @@ static void pt_handle_seccomp_stop(struct sandbox_policy *pol, struct pt_task_ta
     }
     long nr = (long)regs.regs[8];
     uint64_t a[6] = { regs.regs[0], regs.regs[1], regs.regs[2], regs.regs[3], regs.regs[4], regs.regs[5] };
+
+    // 0) Exact 64-bit overlap protection for the 64 KiB PROT_READ scratch region
+    if (nr == __NR_mprotect || nr == __NR_munmap || nr == __NR_mremap || nr == __NR_mmap) {
+        int deny = 0;
+        if (nr == __NR_mmap) {
+            if ((a[3] & MAP_FIXED) &&
+                pt_range_overlaps_scratch(a[0], a[1], pol->pt_scratch_lo, pol->pt_scratch_hi)) {
+                deny = 1;
+            }
+        } else if (nr == __NR_mprotect || nr == __NR_munmap) {
+            if (pt_range_overlaps_scratch(a[0], a[1], pol->pt_scratch_lo, pol->pt_scratch_hi)) {
+                deny = 1;
+            }
+        } else if (nr == __NR_mremap) {
+            if (pt_range_overlaps_scratch(a[0], a[1], pol->pt_scratch_lo, pol->pt_scratch_hi)) {
+                deny = 1;
+            }
+            if ((a[3] & MREMAP_FIXED) &&
+                pt_range_overlaps_scratch(a[4], a[2], pol->pt_scratch_lo, pol->pt_scratch_hi)) {
+                deny = 1;
+            }
+        }
+        if (deny) {
+            supervisor_log_block(pol, tid, sandbox_syscall_name(nr), "pt_scratch_region");
+            (void)pt_skip_syscall(tid, &regs, -EPERM);
+        }
+        (void)ptrace(PTRACE_CONT, tid, 0, 0);
+        return;
+    }
 
     // Fast --pids-limit check using live supervisor task table for clone()
     if (nr == __NR_clone && pol->pids_limit > 0 && tbl->live_count >= pol->pids_limit) {
@@ -3323,6 +3594,12 @@ static void pt_handle_seccomp_stop(struct sandbox_policy *pol, struct pt_task_ta
         (void)pt_skip_syscall(tid, &regs, -EAGAIN);
         (void)ptrace(PTRACE_CONT, tid, 0, 0);
         return;
+    }
+
+    // Serialization barrier: defer linkat/symlinkat/renameat*/unlinkat while non-blocking openat is in-flight!
+    if (pt_is_barrier_mutating_nr(nr) && tbl->in_flight_barrier > 0 && e) {
+        pt_enqueue_barrier_waiter(tbl, e);
+        return; /* task remains stopped until in_flight_barrier drops to 0 */
     }
 
     // 1) Shared Category A (supervisor-emulated FS/metadata) & Category B (clone/kill/tgkill)
@@ -3335,7 +3612,7 @@ static void pt_handle_seccomp_stop(struct sandbox_policy *pol, struct pt_task_ta
         return;
     }
 
-    // 2) Phase 1 Category C/D validation (upgraded in Phase 2 to PROT_READ 64 KiB scratch + barrier)
+    // 2) Category C/D: rewrite validated path/sockaddr into pre-faulted 64 KiB PROT_READ scratch slot
     switch (nr) {
     case __NR_openat: {
         char raw[MAX_PATH], canon[MAX_PATH];
@@ -3354,8 +3631,34 @@ static void pt_handle_seccomp_stop(struct sandbox_policy *pol, struct pt_task_ta
             (void)pt_skip_syscall(tid, &regs, (al < 0) ? al : -EACCES);
             break;
         }
-        /* Phase 2: rewrite x1 to pre-faulted 64 KiB PROT_READ scratch slot + in-flight barrier */
-        break;
+        size_t clen = strlen(canon);
+        if (clen + 1 > PT_SCRATCH_SLOT_SZ) {
+            (void)pt_skip_syscall(tid, &regs, -ENAMETOOLONG);
+            break;
+        }
+        if (!e) { (void)pt_skip_syscall(tid, &regs, -EAGAIN); break; }
+        int slot = pt_alloc_slot(tbl);
+        if (slot < 0) {
+            // >16 concurrent threads: queue tracee stopped until a scratch slot is freed!
+            pt_enqueue_slot_waiter(tbl, e);
+            return;
+        }
+        uint64_t slot_addr = pol->pt_scratch_lo + ((uint64_t)slot * PT_SCRATCH_SLOT_SZ);
+        if (pt_poke_mem(tid, slot_addr, canon, clen + 1) != 0) {
+            pt_free_slot(tbl, slot);
+            (void)pt_skip_syscall(tid, &regs, -EFAULT);
+            break;
+        }
+        // Potentially blocking nodes (FIFO / char / block devices) NEVER acquire/hold the TOCTOU barrier!
+        struct stat fst;
+        int is_blocking = (lstat(canon, &fst) == 0 &&
+                           (S_ISFIFO(fst.st_mode) || S_ISCHR(fst.st_mode) || S_ISBLK(fst.st_mode)));
+        int holds_barrier = !is_blocking;
+        memcpy(e->saved_x, a, sizeof(e->saved_x));
+        regs.regs[0] = (uint64_t)(long)AT_FDCWD;
+        regs.regs[1] = slot_addr;
+        pt_enter_rewritten_syscall(tbl, e, tid, &regs, slot, holds_barrier, 0, 0);
+        return;
     }
     case __NR_inotify_add_watch: {
         char raw[MAX_PATH], canon[MAX_PATH];
@@ -3368,8 +3671,24 @@ static void pt_handle_seccomp_stop(struct sandbox_policy *pol, struct pt_task_ta
             (void)pt_skip_syscall(tid, &regs, -EACCES);
             break;
         }
-        /* Phase 2: rewrite x1 to PROT_READ scratch slot */
-        break;
+        size_t clen = strlen(canon);
+        if (clen + 1 > PT_SCRATCH_SLOT_SZ) { (void)pt_skip_syscall(tid, &regs, -ENAMETOOLONG); break; }
+        if (!e) { (void)pt_skip_syscall(tid, &regs, -EAGAIN); break; }
+        int slot = pt_alloc_slot(tbl);
+        if (slot < 0) {
+            pt_enqueue_slot_waiter(tbl, e);
+            return;
+        }
+        uint64_t slot_addr = pol->pt_scratch_lo + ((uint64_t)slot * PT_SCRATCH_SLOT_SZ);
+        if (pt_poke_mem(tid, slot_addr, canon, clen + 1) != 0) {
+            pt_free_slot(tbl, slot);
+            (void)pt_skip_syscall(tid, &regs, -EFAULT);
+            break;
+        }
+        memcpy(e->saved_x, a, sizeof(e->saved_x));
+        regs.regs[1] = slot_addr;
+        pt_enter_rewritten_syscall(tbl, e, tid, &regs, slot, 0, 0, 0);
+        return;
     }
     case __NR_connect:
     case __NR_bind:
@@ -3387,13 +3706,24 @@ static void pt_handle_seccomp_stop(struct sandbox_policy *pol, struct pt_task_ta
         if (mrc < 0) { (void)pt_skip_syscall(tid, &regs, mrc); break; }
         int dom = ss.ss_family;
         const char *op = (nr == __NR_bind) ? "bind" : (nr == __NR_sendto ? "sendto" : "connect");
+        size_t out_len = alen;
+        int is_bind_track = 0;
+        uint16_t bind_port = 0;
+
         if (pol->no_net && (dom == AF_INET || dom == AF_INET6)) {
             supervisor_log_block(pol, tid, op, "AF_INET/6 (--no-net)");
             (void)pt_skip_syscall(tid, &regs, -EACCES);
             break;
         }
         if (dom == AF_INET || dom == AF_INET6) {
-            if (nr != __NR_bind) {
+            if (nr == __NR_bind) {
+                is_bind_track = 1;
+                if (dom == AF_INET && alen >= sizeof(struct sockaddr_in)) {
+                    bind_port = ntohs(((const struct sockaddr_in *)&ss)->sin_port);
+                } else if (dom == AF_INET6 && alen >= sizeof(struct sockaddr_in6)) {
+                    bind_port = ntohs(((const struct sockaddr_in6 *)&ss)->sin6_port);
+                }
+            } else {
                 char lb_desc[64];
                 if (!sup_loopback_connect_allowed(pol, &ss, alen, lb_desc, sizeof(lb_desc))) {
                     supervisor_log_block(pol, tid, op, lb_desc);
@@ -3418,17 +3748,46 @@ static void pt_handle_seccomp_stop(struct sandbox_policy *pol, struct pt_task_ta
                 (void)pt_skip_syscall(tid, &regs, -EACCES);
                 break;
             }
+            size_t cl = strlen(canon);
+            if (cl >= sizeof(su->sun_path)) {
+                (void)pt_skip_syscall(tid, &regs, -ENAMETOOLONG);
+                break;
+            }
+            memset(su, 0, sizeof(*su));
+            su->sun_family = AF_UNIX;
+            memcpy(su->sun_path, canon, cl + 1);
+            out_len = offsetof(struct sockaddr_un, sun_path) + cl + 1;
         } else if (dom != AF_UNSPEC && dom != AF_NETLINK) {
             supervisor_log_block(pol, tid, op, "disallowed_family");
             (void)pt_skip_syscall(tid, &regs, -EACCES);
             break;
         }
-        /* Phase 2/3: copy validated sockaddr into PROT_READ scratch slot + track bind ports on exit */
-        break;
+
+        if (!e) { (void)pt_skip_syscall(tid, &regs, -EAGAIN); break; }
+        int slot = pt_alloc_slot(tbl);
+        if (slot < 0) {
+            pt_enqueue_slot_waiter(tbl, e);
+            return;
+        }
+        uint64_t slot_addr = pol->pt_scratch_lo + ((uint64_t)slot * PT_SCRATCH_SLOT_SZ);
+        if (pt_poke_mem(tid, slot_addr, &ss, out_len) != 0) {
+            pt_free_slot(tbl, slot);
+            (void)pt_skip_syscall(tid, &regs, -EFAULT);
+            break;
+        }
+        memcpy(e->saved_x, a, sizeof(e->saved_x));
+        if (nr == __NR_sendto) {
+            regs.regs[4] = slot_addr;
+            regs.regs[5] = (uint64_t)out_len;
+        } else {
+            regs.regs[1] = slot_addr;
+            regs.regs[2] = (uint64_t)out_len;
+        }
+        pt_enter_rewritten_syscall(tbl, e, tid, &regs, slot, 0, is_bind_track, bind_port);
+        return;
     }
     case __NR_sendmsg:
     case __NR_sendmmsg: {
-        /* Phase 3: validate msghdr.msg_name via PROT_READ scratch; return -ENOSYS for sendmmsg fallback */
         if (nr == __NR_sendmmsg) {
             (void)pt_skip_syscall(tid, &regs, -ENOSYS);
             break;
@@ -3448,6 +3807,7 @@ static void pt_handle_seccomp_stop(struct sandbox_policy *pol, struct pt_task_ta
                 (void)pt_skip_syscall(tid, &regs, -EFAULT);
                 break;
             }
+            size_t out_len = mh.msg_namelen;
             if (pol->no_net && (ss.ss_family == AF_INET || ss.ss_family == AF_INET6)) {
                 supervisor_log_block(pol, tid, "sendmsg", "AF_INET/6 (--no-net)");
                 (void)pt_skip_syscall(tid, &regs, -EACCES);
@@ -3478,7 +3838,38 @@ static void pt_handle_seccomp_stop(struct sandbox_policy *pol, struct pt_task_ta
                     (void)pt_skip_syscall(tid, &regs, -EACCES);
                     break;
                 }
+                size_t cl = strlen(canon);
+                if (cl >= sizeof(su->sun_path)) { (void)pt_skip_syscall(tid, &regs, -ENAMETOOLONG); break; }
+                memset(su, 0, sizeof(*su));
+                su->sun_family = AF_UNIX;
+                memcpy(su->sun_path, canon, cl + 1);
+                out_len = offsetof(struct sockaddr_un, sun_path) + cl + 1;
+            } else if (ss.ss_family != AF_UNSPEC && ss.ss_family != AF_NETLINK) {
+                supervisor_log_block(pol, tid, "sendmsg", "disallowed_family");
+                (void)pt_skip_syscall(tid, &regs, -EACCES);
+                break;
             }
+            // Rewrite both msghdr + validated sockaddr into the PROT_READ scratch slot (zero TOCTOU!)
+            if (!e) { (void)pt_skip_syscall(tid, &regs, -EAGAIN); break; }
+            int slot = pt_alloc_slot(tbl);
+            if (slot < 0) {
+                pt_enqueue_slot_waiter(tbl, e);
+                return;
+            }
+            uint64_t slot_addr = pol->pt_scratch_lo + ((uint64_t)slot * PT_SCRATCH_SLOT_SZ);
+            uint64_t ss_addr = slot_addr + 256;
+            mh.msg_name = (void *)(uintptr_t)ss_addr;
+            mh.msg_namelen = (socklen_t)out_len;
+            if (pt_poke_mem(tid, slot_addr, &mh, sizeof(mh)) != 0 ||
+                pt_poke_mem(tid, ss_addr, &ss, out_len) != 0) {
+                pt_free_slot(tbl, slot);
+                (void)pt_skip_syscall(tid, &regs, -EFAULT);
+                break;
+            }
+            memcpy(e->saved_x, a, sizeof(e->saved_x));
+            regs.regs[1] = slot_addr;
+            pt_enter_rewritten_syscall(tbl, e, tid, &regs, slot, 0, 0, 0);
+            return;
         }
         break;
     }
@@ -3509,7 +3900,7 @@ static int ptrace_supervisor_loop(struct sandbox_policy *pol, int *reaped_status
             break;
         }
         if (WIFEXITED(st) || WIFSIGNALED(st)) {
-            pt_task_remove(&tbl, tid);
+            pt_task_remove(pol, &tbl, tid);
             if (tid == pol->root_child_pid) {
                 if (reaped_status) *reaped_status = st;
                 root_reaped = 1;
@@ -3522,22 +3913,33 @@ static int ptrace_supervisor_loop(struct sandbox_policy *pol, int *reaped_status
         int sig = WSTOPSIG(st);
         int ev = (st >> 16) & 0xffff;
 
-        if (!pt_task_find(&tbl, tid)) {
+        struct pt_task_entry *e = pt_task_find(&tbl, tid);
+        if (!e) {
             // Out-of-order stop for newly cloned/forked child before parent's PTRACE_EVENT_CLONE
-            pt_task_add(&tbl, tid, tid);
+            e = pt_task_add(&tbl, tid, tid);
         }
 
         if (ev == PTRACE_EVENT_SECCOMP) {
             pt_handle_seccomp_stop(pol, &tbl, tid);
+        } else if (ev == 0 && sig == (SIGTRAP | 0x80)) {
+            // Unambiguous syscall-exit-stop (PTRACE_O_TRACESYSGOOD) for rewritten syscalls!
+            if (e && e->state == PT_STATE_IN_SYSCALL) {
+                pt_handle_syscall_exit(pol, &tbl, e, tid);
+            } else {
+                (void)ptrace(PTRACE_CONT, tid, 0, 0);
+            }
         } else if (ev == PTRACE_EVENT_CLONE || ev == PTRACE_EVENT_FORK || ev == PTRACE_EVENT_VFORK) {
             unsigned long child_tid = 0;
             if (ptrace(PTRACE_GETEVENTMSG, tid, 0, &child_tid) == 0 && child_tid > 0) {
-                struct pt_task_entry *pe = pt_task_find(&tbl, tid);
-                pid_t child_tgid = (ev == PTRACE_EVENT_CLONE && pe) ? pe->tgid : (pid_t)child_tid;
+                pid_t child_tgid = (ev == PTRACE_EVENT_CLONE && e) ? e->tgid : (pid_t)child_tid;
                 pt_task_add(&tbl, (pid_t)child_tid, child_tgid);
             }
             (void)ptrace(PTRACE_CONT, tid, 0, 0);
         } else if (ev == PTRACE_EVENT_EXEC) {
+            // Guest execve/execveat is strictly in-process via elf_loader.c (raw execve is EPERM in BPF).
+            // If an unexpected host execve ever occurs, the scratch VMA is gone -> fail closed!
+            supervisor_log_block(pol, tid, "execve(unexpected)", "pt_scratch_invalidated");
+            (void)kill(tid, SIGKILL);
             (void)ptrace(PTRACE_CONT, tid, 0, 0);
         } else if (ev == PTRACE_EVENT_STOP) {
             if (sig == SIGSTOP || sig == SIGTSTP || sig == SIGTTIN || sig == SIGTTOU) {
@@ -3547,7 +3949,13 @@ static int ptrace_supervisor_loop(struct sandbox_policy *pol, int *reaped_status
             }
         } else {
             // Signal-delivery-stop: forward faithfully (preserves SIGSYS for --no-rewrite, SIGALRM, SIGUSR1, etc.)
-            (void)ptrace(PTRACE_CONT, tid, 0, (void *)(uintptr_t)sig);
+            // If stopped inside a rewritten syscall (e.g. SIGALRM interrupting a blocking FIFO open),
+            // keep PTRACE_SYSCALL active so we still catch the syscall-exit stop and restore x1..x5 + free slot!
+            if (e && e->state == PT_STATE_IN_SYSCALL) {
+                (void)ptrace(PTRACE_SYSCALL, tid, 0, (void *)(uintptr_t)sig);
+            } else {
+                (void)ptrace(PTRACE_CONT, tid, 0, (void *)(uintptr_t)sig);
+            }
         }
     }
     return root_reaped;
@@ -3719,13 +4127,28 @@ int enter_sandbox_supervisor(int no_net, int sandbox_mode) {
             }
         }
         if (backend == SUP_BACKEND_PTRACE) {
-            // Wait for parent PTRACE_SEIZE + PTRACE_O_TRACESECCOMP attach BEFORE installing RET_TRACE!
-            char req_attach = 'A';
-            if (write(sp[1], &req_attach, 1) != 1) { close(sp[1]); _exit(125); }
+            // Pre-fault 64 KiB (16 x 4 KiB) MAP_PRIVATE|MAP_ANONYMOUS scratch region while RW,
+            // then lock to PROT_READ so PTRACE_POKEDATA (FOLL_FORCE) avoids Linux 4.19 zero-page COW quirks!
+            void *sm = mmap(NULL, PT_SCRATCH_TOTAL, PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (sm == MAP_FAILED) { close(sp[1]); _exit(125); }
+            volatile uint8_t *vp = (volatile uint8_t *)sm;
+            for (size_t off = 0; off < PT_SCRATCH_TOTAL; off += 4096) vp[off] = 0;
+            if (mprotect(sm, PT_SCRATCH_TOTAL, PROT_READ) != 0) {
+                munmap(sm, PT_SCRATCH_TOTAL);
+                close(sp[1]);
+                _exit(125);
+            }
+            g_pt_scratch_lo = (uintptr_t)sm;
+            g_pt_scratch_hi = g_pt_scratch_lo + PT_SCRATCH_TOTAL;
+            uint64_t saddr = (uint64_t)g_pt_scratch_lo;
+            // Send scratch base address to supervisor and wait for PTRACE_SEIZE attach BEFORE arming RET_TRACE!
+            if (write(sp[1], &saddr, sizeof(saddr)) != (ssize_t)sizeof(saddr)) { close(sp[1]); _exit(125); }
             char ack = 0;
             if (read(sp[1], &ack, 1) != 1 || ack != 'R') { close(sp[1]); _exit(125); }
             close(sp[1]);
-            if (install_sandbox_trace_filter(no_net, pol.pids_limit, sandbox_mode) != 0) {
+            if (install_sandbox_trace_filter(no_net, pol.pids_limit, sandbox_mode,
+                                             g_pt_scratch_lo, g_pt_scratch_hi) != 0) {
                 perror("install_sandbox_trace_filter");
                 _exit(125);
             }
@@ -3786,12 +4209,15 @@ int enter_sandbox_supervisor(int no_net, int sandbox_mode) {
     int already_reaped = 0;
 
     if (backend == SUP_BACKEND_PTRACE) {
-        char req_attach = 0;
+        uint64_t saddr = 0;
         int attached = 0;
-        if (read(sp[0], &req_attach, 1) == 1 && req_attach == 'A') {
-            unsigned long popts = PTRACE_O_TRACESECCOMP | PTRACE_O_TRACECLONE |
-                                  PTRACE_O_TRACEFORK | PTRACE_O_TRACEVFORK |
-                                  PTRACE_O_TRACEEXEC | PTRACE_O_EXITKILL;
+        if (read(sp[0], &saddr, sizeof(saddr)) == (ssize_t)sizeof(saddr) && saddr != 0) {
+            pol.pt_scratch_lo = saddr;
+            pol.pt_scratch_hi = saddr + PT_SCRATCH_TOTAL;
+            unsigned long popts = PTRACE_O_TRACESYSGOOD | PTRACE_O_TRACESECCOMP |
+                                  PTRACE_O_TRACECLONE | PTRACE_O_TRACEFORK |
+                                  PTRACE_O_TRACEVFORK | PTRACE_O_TRACEEXEC |
+                                  PTRACE_O_EXITKILL;
             if (ptrace(PTRACE_SEIZE, cpid, 0, (void *)(uintptr_t)popts) == 0) {
                 attached = 1;
             }

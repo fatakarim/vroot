@@ -179,6 +179,10 @@ static int load_elf_file(const char *host_path, struct loaded_elf *out) {
     int map_flags = MAP_PRIVATE | MAP_ANONYMOUS;
     void *hint = NULL;
     if (eh.e_type == ET_EXEC) {
+        if (g_pt_scratch_lo && g_pt_scratch_hi && min_v < g_pt_scratch_hi && max_v > g_pt_scratch_lo) {
+            svc1(__NR_close, fd);
+            return -EACCES;
+        }
         hint = (void *)min_v;
         map_flags |= MAP_FIXED;
     }

@@ -383,6 +383,7 @@ static int is_host_or_internal_vma(uintptr_t start, uintptr_t end, const char *p
         if (start < lo + LOADER_STACK_SZ && end > lo) return 1;
     }
     if (g_self_lo && g_self_hi && start < g_self_hi && end > g_self_lo) return 1;
+    if (g_pt_scratch_lo && g_pt_scratch_hi && start < g_pt_scratch_hi && end > g_pt_scratch_lo) return 1;
     if (g_vk_stack_arena) {
         // Include both PROT_NONE guard pages surrounding g_vk_stack_arena!
         uintptr_t lo = (g_vk_stack_arena >= g_page_size) ? (g_vk_stack_arena - g_page_size) : 0;

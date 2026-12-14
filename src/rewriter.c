@@ -325,6 +325,7 @@ static int find_or_alloc_island(uintptr_t near_addr) {
 
 static int overlaps_protected(uintptr_t start, uintptr_t end) {
     if (g_self_lo && start < g_self_hi && end > g_self_lo) return 1;
+    if (g_pt_scratch_lo && g_pt_scratch_hi && start < g_pt_scratch_hi && end > g_pt_scratch_lo) return 1;
     int cnt = __atomic_load_n(&g_rw_island_count, __ATOMIC_ACQUIRE);
     for (int i = 0; i < cnt; i++) {
         uintptr_t ilo = __atomic_load_n(&g_rw_islands[i].base, __ATOMIC_ACQUIRE);

@@ -558,6 +558,8 @@ extern uint8_t g_vk_stack_used[64];
 extern uintptr_t g_vk_stack_arena;
 extern uintptr_t g_self_lo;
 extern uintptr_t g_self_hi;
+extern uintptr_t g_pt_scratch_lo;
+extern uintptr_t g_pt_scratch_hi;
 extern volatile uint64_t g_rw_patched_sites;
 extern volatile uint64_t g_rw_fast_hits;
 
