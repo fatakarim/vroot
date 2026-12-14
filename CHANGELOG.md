@@ -28,6 +28,7 @@ All notable changes to `vroot` / `vrun` are documented in this file.
 - **`vwake --health-path <PATH>` (`src/vwake.c`, `vrun.py`)**: Added HTTP `2xx` readiness probing to native C `vwake` and `vrun wake --health-path /health`, holding the waiting client request past transient `503 Loading model` responses (e.g., `llama-server`) until the backend reports healthy.
 
 ### Fixed
+- **Interactive TTY Job Control (`src/vkernel.c`, `src/rewriter.c`, `src/sandbox.c`, `tests/test_tty_jobctl.py`)**: Virtualized `getpgid`, `setpgid`, `getsid`, and `ioctl` (`TIOCGPGRP`/`TIOCSPGRP`) for `--pid1` Fast Mode, handed over and restored foreground TTY ownership via `tcsetpgrp()` in `--sandbox` / `--sandbox-strict`, and added `SIGCONT` wake-up in `sup_forward_term()` so stopped guests handle `SIGINT`/`SIGTERM` cleanly (covered by PTY regression tests).
 - **GPU Stack Vulkan 1.2/1.3 ABI, Path 3 Async Staged Memfd & Timeline Sync Fixes (`src/libvulkan_vroot.c`, `src/vgpud.c`)**:
   - Fixed off-by-one field indices in `VkPhysicalDeviceVulkan12Features` (`f[7] = shaderFloat16`, `f[8] = shaderInt8` instead of overwriting `f[6] = shaderSharedInt64Atomics`).
   - Zero-initialized trailing payloads across `VkPhysicalDeviceDriverProperties`, `VkPhysicalDeviceVulkan11Properties`, `VkPhysicalDeviceVulkan12Properties` (including `maxTimelineSemaphoreValueDifference = UINT64_MAX`, `framebufferIntegerColorSampleCounts = 1`), and `VkPhysicalDeviceVulkan13Properties` so unpopulated fields never expose caller garbage.
