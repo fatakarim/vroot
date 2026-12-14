@@ -3,7 +3,7 @@
 [![CI](https://github.com/fatakarim/vroot/actions/workflows/ci.yml/badge.svg)](https://github.com/fatakarim/vroot/actions/workflows/ci.yml)
 ![Arch](https://img.shields.io/badge/arch-ARM64%20(aarch64)-blue)
 ![License](https://img.shields.io/badge/license-MPL--2.0-green)
-![Release](https://img.shields.io/badge/release-v4.0.2-blue)
+![Release](https://img.shields.io/badge/release-v4.1.0-blue)
 
 > **Run ARM64 Linux OCI containers (`debian`, `ubuntu`, `postgres`, `redis`, `nginx`, `node`, `traefik`) without root, Linux user/mount namespaces, PRoot (`ptrace`), QEMU, or external Python `pip` dependencies.**
 
@@ -30,16 +30,16 @@
 > - **Full / Strict Sandbox (`--sandbox` / `--sandbox-strict`)**: **Best-effort defense-in-depth confinement** using an out-of-process `SECCOMP_RET_USER_NOTIF` supervisor (requires **Linux kernel `>= 5.9`**; explicit `--sandbox`/`--sandbox-strict` fails fast with `rc=125` on `< 5.9`). **Not formally audited, not guaranteed immune to escape** (see [SECURITY.md](SECURITY.md)).
 > - **GPU Isolation (`--sandbox --gpu`)**: **`vrun run --sandbox --gpu`** keeps `/dev/kgsl-3d0` and `/dev/mali0` **blocked (`-EACCES`)** (reduced-surface default) and routes Vulkan Compute over an isolated per-container `/run/vgpu.sock` + `/run/vgpu.token` RPC v2 bridge (`libvulkan_vroot.so`) with per-session VRAM quotas (`VGPU_MAX_VRAM_MB`, default `min(2048 MiB, 25% host RAM)`) and fence timeout caps (`VGPU_MAX_FENCE_MS`, default `10000 ms`; raise e.g. `VGPU_MAX_FENCE_MS=60000` for long LLM prefills). Raw `/dev/kgsl-3d0` is **only** opened when `--gui` is also passed (for 3D Turnip+Zink graphics) or when invoking low-level `vroot --gpu --sandbox` directly — do not pass `--gui --gpu` to untrusted workloads.
 
-### Isolation Levels at a Glance (`main` / upcoming `v4.1.0`)
+### Isolation Levels at a Glance (`v4.1.0`)
 
 | Mode | Kernel Requirement | Filesystem Isolation | Syscall / Network Filter | Performance Profile |
 |---|---|---|---|---|
 | **Fast Mode** *(default)* | Linux `4.14+` | None (in-process virtualizer) | `AUDIT_ARCH_AARCH64` only | Fastest (`~1.08–1.12×` native `stat`, `~1.0×` CPU) |
-| **Hardened Fast Mode** (`--hardened` / `--no-net` on `<5.9`) | Linux `4.14+` *(physical `4.19` test pending before `v4.1.0`)* | **None** (explicitly warned) | 62 kernel hard-denies (`EPERM`, no IP bypass); `--no-net` allows `AF_UNIX`+`AF_NETLINK` only (`EACCES` on `AF_INET`/`AF_INET6`/raw) | Fast Mode speed (`~1.1×` native) |
+| **Hardened Fast Mode** (`--hardened` / `--no-net` on `<5.9`) | Linux `4.14+` *(physically verified on Android 13 Linux `4.19.191`)* | **None** (explicitly warned) | 62 kernel hard-denies (`EPERM`, no IP bypass); `--no-net` allows `AF_UNIX`+`AF_NETLINK` only (`EACCES` on `AF_INET`/`AF_INET6`/raw) | Fast Mode speed (`~1.1×` native) |
 | **Full Sandbox** (`--sandbox`) | Linux `5.9+` (`USER_NOTIF`+`ADDFD`+`pidfd_getfd`) | Out-of-process `O_NOFOLLOW` + `ADDFD` (`openat2(RESOLVE_IN_ROOT)` on native Linux) + `--read-only` | 62 hard-denies (`EPERM`), host loopback isolation, `--pids-limit`, `--no-net` socket allowlist | `~18.3×` native `stat` (supervisor IPC); native CPU/GPU |
 | **Strict Sandbox** (`--sandbox-strict`, opt-in) | Linux `5.9+` | Same as Full Sandbox | **Default-deny cBPF binary-search allowlist** (unknown/future syscalls → `ENOSYS` fallback, 62 dangerous → `EPERM`; `--sandbox-audit` logs misses to stderr) | Nearly identical to `--sandbox` (`~18.9×` native `stat`) |
 
-> **Notes on Networking & Web UI Defaults (`main` / upcoming `v4.1.0`):**
+> **Notes on Networking & Web UI Defaults (`v4.1.0`):**
 > - **Published ports (`-p`) now default to `127.0.0.1`:** `-p 8080:80` binds **`127.0.0.1:8080`** (loopback only, safe on public Wi-Fi). To expose a port on LAN interfaces, pass the bind address explicitly: **`-p 0.0.0.0:8080:80`**.
 > - **`--no-net` allowlist note:** Permits `AF_UNIX` (local IPC & `vgpud`) and `AF_NETLINK` (so glibc/Go/Node interface probes do not crash; this allows reading host interface metadata but blocks all external network packets).
 > - **Web UI (`vrun ui`):** Defaults to `127.0.0.1:9000` and **fails closed** (refuses to start) if bound to any non-loopback `--host` without `--token <secret>` or `VRUN_UI_TOKEN`.
@@ -55,7 +55,7 @@
 
 ## At a Glance: `vroot` vs PRoot vs Docker
 
-| Capability | **`vroot` (v4.0.2)** | **PRoot / `proot-distro`** | **Docker / `runc`** |
+| Capability | **`vroot` (v4.1.0)** | **PRoot / `proot-distro`** | **Docker / `runc`** |
 |---|---|---|---|
 | **Works on non-root Android (Termux)** | **Yes** (no root, no namespaces) | **Yes** | No (requires root & kernel namespaces) |
 | **Syscall interception** | In-process `SECCOMP_RET_TRAP` + ARM64 `svc #0` binary rewriting | Out-of-process `ptrace` (2 context switches/syscall) | Native kernel namespaces |
@@ -67,11 +67,11 @@
 
 ## Quickstart (ARM64 Android Termux or Linux)
 
-### Option A: Prebuilt Release (`v4.0.2`, Verified with `SHA256SUMS` & SLSA Attestation)
+### Option A: Prebuilt Release (`v4.1.0`, Verified with `SHA256SUMS` & SLSA Attestation)
 
 **Android / Termux ARM64 (`.deb`, Bionic NDK API 26, 16 KiB ELF aligned; Fast Mode targets Android 8.0+, `--sandbox` requires kernel `>= 5.9`):**
 ```bash
-TAG="v4.0.2"
+TAG="v4.1.0"
 BASE="https://github.com/fatakarim/vroot/releases/download/${TAG}"
 curl -fsSLO "${BASE}/vroot-${TAG}-termux-aarch64.deb"
 curl -fsSLO "${BASE}/SHA256SUMS"
@@ -89,7 +89,7 @@ vrun run -d --name web -p 8080:80 nginx:alpine && curl -sI http://127.0.0.1:8080
 
 **Linux ARM64 (`.tar.gz`, `-static-pie` musl `vroot` & `vwake` + zero-libc `libvulkan_vroot.so`, 64 KiB ELF aligned — zero glibc dependency; `vgpud` remains dynamic for `dlopen("libvulkan.so")`):**
 ```bash
-TAG="v4.0.2"
+TAG="v4.1.0"
 BASE="https://github.com/fatakarim/vroot/releases/download/${TAG}"
 curl -fsSLO "${BASE}/vroot-${TAG}-linux-aarch64.tar.gz"
 curl -fsSLO "${BASE}/SHA256SUMS"
@@ -111,7 +111,7 @@ vrun exec web ps -o pid,ppid,comm                                      # Virtual
 vrun bench --markdown                                                  # Reproduce Native vs vroot benchmark locally
 ```
 
-### Advanced Workflows (`v4.0.2`)
+### Advanced Workflows (`v4.1.0`)
 
 ```bash
 # Zero-SIGSYS binary rewriting + strict default-deny allowlist (--sandbox-strict) & hardened controls
