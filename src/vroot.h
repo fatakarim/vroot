@@ -182,7 +182,7 @@ static inline void k_hex64(uint64_t v, char *buf) {
 #endif
 
 // --- Virtual Kernel Constants & State ---
-#define VROOT_VERSION "4.0.2"
+#define VROOT_VERSION "4.1.0-rc1"
 #define MAX_PATH 4096
 #define CKPT_MAX_PATH 1024
 #define MAX_VPROC_CMDS 64
