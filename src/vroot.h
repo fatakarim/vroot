@@ -194,6 +194,15 @@ static inline void k_hex64(uint64_t v, char *buf) {
     buf[18] = '\0';
 }
 
+#ifndef __NR_renameat2
+#define __NR_renameat2 276
+#endif
+#ifndef __NR_statx
+#define __NR_statx 291
+#endif
+#ifndef __NR_faccessat2
+#define __NR_faccessat2 439
+#endif
 #ifndef __NR_fchmodat2
 #define __NR_fchmodat2 452
 #endif
@@ -351,6 +360,50 @@ struct guest_map {
 
 // --- Shared Globals (defined in src/main.c) ---
 extern struct vkernel_state *g_vstate;
+
+// Supervisor-only (-sandbox / RET_TRACE) -EINTR retry allowlist for POSIX syscalls that
+// never return EINTR natively but can be interrupted in kernel wait_for_completion_interruptible()
+// during SECCOMP_RET_USER_NOTIF when a non-SA_RESTART signal arrives.
+// Strictly excludes interruptible syscalls: openat, connect, send*, recv*, ioctl, flock, fcntl.
+static inline int vk_eintr_retry_allowed(long nr) {
+    switch (nr) {
+    case __NR_kill:
+    case __NR_tgkill:
+    case __NR_newfstatat:
+    case __NR_statx:
+    case __NR_faccessat:
+    case __NR_faccessat2:
+    case __NR_readlinkat:
+    case __NR_statfs:
+    case __NR_mkdirat:
+    case __NR_unlinkat:
+    case __NR_renameat:
+    case __NR_renameat2:
+    case __NR_symlinkat:
+    case __NR_linkat:
+    case __NR_fchmodat:
+    case __NR_fchmodat2:
+    case __NR_fchownat:
+    case __NR_utimensat:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static inline long svc_no_eintr6(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
+    long r = real_svc6(nr, a0, a1, a2, a3, a4, a5);
+    if (__builtin_expect(r == -EINTR, 0) && g_vstate && g_vstate->sandbox && vk_eintr_retry_allowed(nr)) {
+        do {
+            r = real_svc6(nr, a0, a1, a2, a3, a4, a5);
+        } while (r == -EINTR);
+    }
+    return r;
+}
+static inline long svc_no_eintr2(long nr, long a0, long a1) { return svc_no_eintr6(nr, a0, a1, 0, 0, 0, 0); }
+static inline long svc_no_eintr3(long nr, long a0, long a1, long a2) { return svc_no_eintr6(nr, a0, a1, a2, 0, 0, 0); }
+static inline long svc_no_eintr4(long nr, long a0, long a1, long a2, long a3) { return svc_no_eintr6(nr, a0, a1, a2, a3, 0, 0); }
+static inline long svc_no_eintr5(long nr, long a0, long a1, long a2, long a3, long a4) { return svc_no_eintr6(nr, a0, a1, a2, a3, a4, 0); }
 extern struct ovl_shm_state *g_ovl_shm;
 extern struct vshm_attach g_shm_attaches[MAX_VSHM_ATTACH];
 extern volatile int g_shm_att_lock;

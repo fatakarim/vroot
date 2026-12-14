@@ -60,7 +60,7 @@ static __attribute__((noinline)) int vk_pids_prune_locked(void) {
     for (int i = 0; i < g_vstate->tracked_pid_count; i++) {
         pid_t p = g_vstate->tracked_pids[i];
         if (p <= 1) continue;
-        long kr = svc2(__NR_kill, (long)p, 0);
+        long kr = svc_no_eintr2(__NR_kill, (long)p, 0);
         if (kr == -ESRCH) continue;
         g_vstate->tracked_pids[dst++] = p;
     }
@@ -627,7 +627,7 @@ static __attribute__((noinline)) int vunix_is_socket_placeholder(const char *gpa
     }
     // Cross-process / >64-socket fallback: probe backing <sock_dir>/vr-<hash>.sock directly
     struct stat ust;
-    if (svc4(__NR_newfstatat, AT_FDCWD, (long)usock, (long)&ust, AT_SYMLINK_NOFOLLOW) == 0 &&
+    if (svc_no_eintr4(__NR_newfstatat, AT_FDCWD, (long)usock, (long)&ust, AT_SYMLINK_NOFOLLOW) == 0 &&
         S_ISSOCK(ust.st_mode)) {
         return 1;
     }
@@ -643,37 +643,37 @@ static __attribute__((noinline)) void vunix_rename_or_swap(const char *g1, const
     if (k_strcmp(u1, u2) == 0) return;
 
     struct stat st1, st2;
-    int ex1 = (svc4(__NR_newfstatat, AT_FDCWD, (long)u1, (long)&st1, AT_SYMLINK_NOFOLLOW) == 0 && S_ISSOCK(st1.st_mode));
-    int ex2 = (svc4(__NR_newfstatat, AT_FDCWD, (long)u2, (long)&st2, AT_SYMLINK_NOFOLLOW) == 0 && S_ISSOCK(st2.st_mode));
+    int ex1 = (svc_no_eintr4(__NR_newfstatat, AT_FDCWD, (long)u1, (long)&st1, AT_SYMLINK_NOFOLLOW) == 0 && S_ISSOCK(st1.st_mode));
+    int ex2 = (svc_no_eintr4(__NR_newfstatat, AT_FDCWD, (long)u2, (long)&st2, AT_SYMLINK_NOFOLLOW) == 0 && S_ISSOCK(st2.st_mode));
     if (!ex1 && !ex2) return;
 
     if (!is_exchange) {
         if (ex1) {
-            if (svc5(__NR_renameat2, AT_FDCWD, (long)u1, AT_FDCWD, (long)u2, 0) == 0) {
+            if (svc_no_eintr5(__NR_renameat2, AT_FDCWD, (long)u1, AT_FDCWD, (long)u2, 0) == 0) {
                 vunix_remove_map(u2);
                 vunix_remove_map(u1);
                 vunix_record_map(u2, g2, 1);
             }
         } else if (ex2) {
             // Regular file renamed over an existing Unix socket placeholder -> clean up stale backing socket
-            svc3(__NR_unlinkat, AT_FDCWD, (long)u2, 0);
+            svc_no_eintr3(__NR_unlinkat, AT_FDCWD, (long)u2, 0);
             vunix_remove_map(u2);
         }
     } else {
         if (ex1 && ex2) {
-            if (svc5(__NR_renameat2, AT_FDCWD, (long)u1, AT_FDCWD, (long)u2, 2 /* RENAME_EXCHANGE */) == 0) {
+            if (svc_no_eintr5(__NR_renameat2, AT_FDCWD, (long)u1, AT_FDCWD, (long)u2, 2 /* RENAME_EXCHANGE */) == 0) {
                 vunix_remove_map(u1);
                 vunix_remove_map(u2);
                 vunix_record_map(u1, g1, 1);
                 vunix_record_map(u2, g2, 1);
             }
         } else if (ex1) {
-            if (svc5(__NR_renameat2, AT_FDCWD, (long)u1, AT_FDCWD, (long)u2, 0) == 0) {
+            if (svc_no_eintr5(__NR_renameat2, AT_FDCWD, (long)u1, AT_FDCWD, (long)u2, 0) == 0) {
                 vunix_remove_map(u1);
                 vunix_record_map(u2, g2, 1);
             }
         } else if (ex2) {
-            if (svc5(__NR_renameat2, AT_FDCWD, (long)u2, AT_FDCWD, (long)u1, 0) == 0) {
+            if (svc_no_eintr5(__NR_renameat2, AT_FDCWD, (long)u2, AT_FDCWD, (long)u1, 0) == 0) {
                 vunix_remove_map(u2);
                 vunix_record_map(u1, g1, 1);
             }
@@ -697,7 +697,7 @@ static __attribute__((noinline)) int vunix_translate_addr(
     out_su->sun_family = AF_UNIX;
     if (!is_bind && k_strlen(hsock_out) < sizeof(out_su->sun_path)) {
         struct stat hst;
-        if (svc4(__NR_newfstatat, AT_FDCWD, (long)hsock_out, (long)&hst, 0) == 0 && S_ISSOCK(hst.st_mode)) {
+        if (svc_no_eintr4(__NR_newfstatat, AT_FDCWD, (long)hsock_out, (long)&hst, 0) == 0 && S_ISSOCK(hst.st_mode)) {
             k_strlcpy(out_su->sun_path, hsock_out, sizeof(out_su->sun_path));
             *out_len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + k_strlen(out_su->sun_path) + 1);
             vunix_record_map(out_su->sun_path, raw_sun, 0);
@@ -839,15 +839,15 @@ static __attribute__((noinline)) long vnet_connect_with_fallback(
 static __attribute__((noinline)) long vk_linkat_copy_fallback(const char *p1, const char *p2, int follow) {
     struct stat st;
     int st_flags = follow ? 0 : AT_SYMLINK_NOFOLLOW;
-    long sr = svc4(__NR_newfstatat, AT_FDCWD, (long)p1, (long)&st, st_flags);
+    long sr = svc_no_eintr4(__NR_newfstatat, AT_FDCWD, (long)p1, (long)&st, st_flags);
     if (sr < 0) return sr;
     // POSIX link(symlink, dst) without AT_SYMLINK_FOLLOW links the symlink itself!
     if (!follow && S_ISLNK(st.st_mode)) {
         char lbuf[MAX_PATH];
-        long ln = svc4(__NR_readlinkat, AT_FDCWD, (long)p1, (long)lbuf, sizeof(lbuf) - 1);
+        long ln = svc_no_eintr4(__NR_readlinkat, AT_FDCWD, (long)p1, (long)lbuf, sizeof(lbuf) - 1);
         if (ln < 0) return ln;
         lbuf[ln] = '\0';
-        return svc3(__NR_symlinkat, (long)lbuf, AT_FDCWD, (long)p2);
+        return svc_no_eintr3(__NR_symlinkat, (long)lbuf, AT_FDCWD, (long)p2);
     }
     if (S_ISDIR(st.st_mode)) return -EPERM;
     if (!S_ISREG(st.st_mode)) return -EACCES;
@@ -963,7 +963,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
     case __NR_kill: {
         long target = a0;
         if (g_vstate && g_vstate->init_pid > 0 && target == 1) target = (long)g_vstate->init_pid;
-        ret = svc2(__NR_kill, target, a1);
+        ret = svc_no_eintr2(__NR_kill, target, a1);
         break;
     }
     case __NR_tgkill: {
@@ -972,7 +972,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
             if (tgid == 1) tgid = (long)g_vstate->init_pid;
             if (tid == 1) tid = (long)g_vstate->init_pid;
         }
-        ret = svc3(__NR_tgkill, tgid, tid, a2);
+        ret = svc_no_eintr3(__NR_tgkill, tgid, tid, a2);
         break;
     }
     case __NR_getpgid: {
@@ -1504,7 +1504,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         char gpath[MAX_PATH];
         int rc = resolve_path((int)a0, (const char *)a1, p1, sizeof(p1), gpath, sizeof(gpath), follow);
         if (rc == 0) rc = vproc_check_guest_path(gpath);
-        ret = (rc < 0) ? rc : svc3(__NR_faccessat, AT_FDCWD, (long)p1, a2);
+        ret = (rc < 0) ? rc : svc_no_eintr3(__NR_faccessat, AT_FDCWD, (long)p1, a2);
         if (ret == -EACCES && k_strcmp(gpath, "/proc/stat") == 0 && (a2 & (W_OK | X_OK)) == 0) {
             ret = 0;
         }
@@ -1514,7 +1514,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         char gpath[MAX_PATH];
         gpath[0] = '\0';
         if ((a3 & AT_EMPTY_PATH) && (!a1 || ((const char *)a1)[0] == '\0')) {
-            ret = svc4(__NR_newfstatat, a0, a1, a2, a3);
+            ret = svc_no_eintr4(__NR_newfstatat, a0, a1, a2, a3);
             if (ret == 0 && a2) {
                 struct stat *st = (struct stat *)a2;
                 if (vmeta_has_entries() || (S_ISREG(st->st_mode) && st->st_size == 0)) {
@@ -1525,7 +1525,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
             int follow = !((a3 & AT_SYMLINK_NOFOLLOW) != 0);
             int rc = resolve_path((int)a0, (const char *)a1, p1, sizeof(p1), gpath, sizeof(gpath), follow);
             if (rc == 0) rc = vproc_check_guest_path(gpath);
-            ret = (rc < 0) ? rc : svc4(__NR_newfstatat, AT_FDCWD, (long)p1, a2, a3);
+            ret = (rc < 0) ? rc : svc_no_eintr4(__NR_newfstatat, AT_FDCWD, (long)p1, a2, a3);
         }
         if (ret == -EACCES && a2 && k_strcmp(gpath, "/proc/stat") == 0) {
             struct stat *st = (struct stat *)a2;
@@ -1563,7 +1563,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         char gpath[MAX_PATH];
         gpath[0] = '\0';
         if ((a2 & AT_EMPTY_PATH) && (!a1 || ((const char *)a1)[0] == '\0')) {
-            ret = svc5(__NR_statx, a0, a1, a2, a3, a4);
+            ret = svc_no_eintr5(__NR_statx, a0, a1, a2, a3, a4);
             if (ret == 0 && a4) {
                 struct statx *sx = (struct statx *)a4;
                 if (vmeta_has_entries() || (S_ISREG(sx->stx_mode) && sx->stx_size == 0)) {
@@ -1574,7 +1574,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
             int follow = !((a2 & AT_SYMLINK_NOFOLLOW) != 0);
             int rc = resolve_path((int)a0, (const char *)a1, p1, sizeof(p1), gpath, sizeof(gpath), follow);
             if (rc == 0) rc = vproc_check_guest_path(gpath);
-            ret = (rc < 0) ? rc : svc5(__NR_statx, AT_FDCWD, (long)p1, a2, a3, a4);
+            ret = (rc < 0) ? rc : svc_no_eintr5(__NR_statx, AT_FDCWD, (long)p1, a2, a3, a4);
         }
         if (ret == -EACCES && a4 && k_strcmp(gpath, "/proc/stat") == 0) {
             struct statx *sx = (struct statx *)a4;
@@ -1614,7 +1614,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         if (rc == 0) rc = vproc_check_guest_path(gpath);
         if (rc < 0) { ret = rc; break; }
         char tmp[MAX_PATH];
-        long n = svc4(__NR_readlinkat, AT_FDCWD, (long)p1, (long)tmp, sizeof(tmp) - 1);
+        long n = svc_no_eintr4(__NR_readlinkat, AT_FDCWD, (long)p1, (long)tmp, sizeof(tmp) - 1);
         if (n < 0) { ret = n; break; }
         tmp[n] = '\0';
         char out[MAX_PATH];
@@ -1642,14 +1642,14 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
             if (!ovl_parent_exists(gpath)) { ret = -ENOENT; break; }
             ovl_mkdir_parents(up);
             ovl_clear_whiteout(gpath);
-            ret = svc3(__NR_mkdirat, AT_FDCWD, (long)up, a2 | 0700);
+            ret = svc_no_eintr3(__NR_mkdirat, AT_FDCWD, (long)up, a2 | 0700);
             if (ret == 0) {
                 if (lo_ex && S_ISDIR(lst.st_mode)) ovl_mark_opaque(gpath);
                 else ovl_bump_gen();
             }
             break;
         }
-        ret = svc3(__NR_mkdirat, AT_FDCWD, (long)p1, a2 | 0700);
+        ret = svc_no_eintr3(__NR_mkdirat, AT_FDCWD, (long)p1, a2 | 0700);
         if (ret == 0) ovl_bump_gen();
         break;
     }
@@ -1661,7 +1661,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         // Also clean up any remapped AF_UNIX backing socket if present
         char usock[108];
         remap_unix_path(gpath, usock, sizeof(usock));
-        svc3(__NR_unlinkat, AT_FDCWD, (long)usock, 0);
+        svc_no_eintr3(__NR_unlinkat, AT_FDCWD, (long)usock, 0);
         vunix_remove_map(usock);
         if (g_upper_len > 0 && is_overlay_path(gpath)) {
             char up[MAX_PATH], lo[MAX_PATH];
@@ -1678,7 +1678,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
                 if (!ovl_dir_is_empty(gpath)) { ret = -ENOTEMPTY; break; }
                 if (up_ex) {
                     ovl_rm_whiteouts_in_dir(up);
-                    long r2 = svc3(__NR_unlinkat, AT_FDCWD, (long)up, AT_REMOVEDIR);
+                    long r2 = svc_no_eintr3(__NR_unlinkat, AT_FDCWD, (long)up, AT_REMOVEDIR);
                     if (r2 < 0) { ret = r2; break; }
                 }
                 if (lo_ex || ovl_lstat_exists(lo, NULL)) ovl_create_whiteout(gpath);
@@ -1689,7 +1689,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
                 int is_dir = up_ex ? S_ISDIR(ust.st_mode) : S_ISDIR(lst.st_mode);
                 if (is_dir) { ret = -EISDIR; break; }
                 if (up_ex) {
-                    long r2 = svc3(__NR_unlinkat, AT_FDCWD, (long)up, 0);
+                    long r2 = svc_no_eintr3(__NR_unlinkat, AT_FDCWD, (long)up, 0);
                     if (r2 < 0) { ret = r2; break; }
                 }
                 if (lo_ex || ovl_lstat_exists(lo, NULL)) ovl_create_whiteout(gpath);
@@ -1699,7 +1699,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
             }
             break;
         }
-        ret = svc3(__NR_unlinkat, AT_FDCWD, (long)p1, a2);
+        ret = svc_no_eintr3(__NR_unlinkat, AT_FDCWD, (long)p1, a2);
         if (ret == 0) {
             vmeta_delete(gpath);
             ovl_bump_gen();
@@ -1854,11 +1854,11 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
             if (!ovl_parent_exists(gpath)) { ret = -ENOENT; break; }
             ovl_mkdir_parents(up);
             ovl_clear_whiteout(gpath);
-            ret = svc3(__NR_symlinkat, a0, AT_FDCWD, (long)up);
+            ret = svc_no_eintr3(__NR_symlinkat, a0, AT_FDCWD, (long)up);
             if (ret == 0) ovl_bump_gen();
             break;
         }
-        ret = svc3(__NR_symlinkat, a0, AT_FDCWD, (long)p1);
+        ret = svc_no_eintr3(__NR_symlinkat, a0, AT_FDCWD, (long)p1);
         if (ret == 0) ovl_bump_gen();
         break;
     }
@@ -1885,7 +1885,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
             k_strlcpy(p2, up2, sizeof(p2));
         }
         // Strip AT_SYMLINK_FOLLOW since resolve_path() already dereferenced container symlinks!
-        ret = svc5(__NR_linkat, AT_FDCWD, (long)p1, AT_FDCWD, (long)p2, a4 & ~AT_SYMLINK_FOLLOW);
+        ret = svc_no_eintr5(__NR_linkat, AT_FDCWD, (long)p1, AT_FDCWD, (long)p2, a4 & ~AT_SYMLINK_FOLLOW);
         // Android SELinux blocks hardlinks (EACCES/EPERM) -> fallback to copy (or symlink clone)!
         if (ret == -EACCES || ret == -EPERM) {
             ret = vk_linkat_copy_fallback(p1, p2, follow);
@@ -1966,7 +1966,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
                 }
                 k_strlcpy(p2, up2, sizeof(p2));
             }
-            ret = svc5(nr, AT_FDCWD, (long)p1, AT_FDCWD, (long)p2, a4);
+            ret = svc_no_eintr5(nr, AT_FDCWD, (long)p1, AT_FDCWD, (long)p2, a4);
             if (ret == 0) {
                 if (is_exchange) {
                     vmeta_swap(g1, g2);
@@ -1980,7 +1980,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
             }
             break;
         }
-        ret = svc5(nr, AT_FDCWD, (long)p1, AT_FDCWD, (long)p2, a4);
+        ret = svc_no_eintr5(nr, AT_FDCWD, (long)p1, AT_FDCWD, (long)p2, a4);
         if (ret == 0) {
             if (is_exchange) vmeta_swap(g1, g2);
             else vmeta_rename(g1, g2);
@@ -2005,7 +2005,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         if (rc < 0) { ret = rc; break; }
         if (nofollow) {
             struct stat cst;
-            long sr = svc4(__NR_newfstatat, AT_FDCWD, (long)p1, (long)&cst, AT_SYMLINK_NOFOLLOW);
+            long sr = svc_no_eintr4(__NR_newfstatat, AT_FDCWD, (long)p1, (long)&cst, AT_SYMLINK_NOFOLLOW);
             if (sr < 0) { ret = sr; break; }
             if (S_ISLNK(cst.st_mode)) { ret = -EOPNOTSUPP; break; }
         }
@@ -2016,7 +2016,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
             ovl_join(g_upper, g_upper_len, gpath, p1, sizeof(p1));
         }
         long mode = (a2 & 0777) | 0600;
-        ret = svc4(__NR_fchmodat, AT_FDCWD, (long)p1, mode, 0);
+        ret = svc_no_eintr4(__NR_fchmodat, AT_FDCWD, (long)p1, mode, 0);
         if (ret == -EPERM) ret = 0;
         if (ret == 0) vmeta_set_mode(gpath, (uint32_t)(a2 & 07777));
         break;
@@ -2047,7 +2047,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         if (rc < 0) { ret = rc; break; }
         if (vk_is_ro_guest(gpath)) { ret = -EROFS; break; }
         struct stat cst;
-        if (svc4(__NR_newfstatat, AT_FDCWD, (long)p1, (long)&cst, follow ? 0 : AT_SYMLINK_NOFOLLOW) != 0) {
+        if (svc_no_eintr4(__NR_newfstatat, AT_FDCWD, (long)p1, (long)&cst, follow ? 0 : AT_SYMLINK_NOFOLLOW) != 0) {
             ret = -ENOENT;
             break;
         }
@@ -2071,7 +2071,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
                 ret = -EROFS;
                 break;
             }
-            ret = svc4(__NR_utimensat, a0, 0, a2, a3);
+            ret = svc_no_eintr4(__NR_utimensat, a0, 0, a2, a3);
         } else {
             int follow = !((a3 & AT_SYMLINK_NOFOLLOW) != 0);
             char gpath[MAX_PATH];
@@ -2083,7 +2083,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
                 if (cu < 0) { ret = cu; break; }
                 ovl_join(g_upper, g_upper_len, gpath, p1, sizeof(p1));
             }
-            ret = svc4(__NR_utimensat, AT_FDCWD, (long)p1, a2, a3);
+            ret = svc_no_eintr4(__NR_utimensat, AT_FDCWD, (long)p1, a2, a3);
         }
         break;
     }
@@ -2102,7 +2102,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
     }
     case __NR_statfs: {
         int rc = resolve_path(AT_FDCWD, (const char *)a0, p1, sizeof(p1), NULL, 0, 1);
-        ret = (rc < 0) ? rc : svc2(__NR_statfs, (long)p1, a1);
+        ret = (rc < 0) ? rc : svc_no_eintr2(__NR_statfs, (long)p1, a1);
         break;
     }
     case __NR_chdir: {
