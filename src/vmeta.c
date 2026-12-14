@@ -99,15 +99,18 @@ int vmeta_internal_fd(void) {
 }
 
 int vmeta_is_internal_vma(uintptr_t start, uintptr_t end) {
+    vmeta_lock();
+    int hit = 0;
     if (g_vmeta_hdr && g_vmeta_hdr_len > 0) {
         uintptr_t lo = (uintptr_t)g_vmeta_hdr;
-        if (start < lo + g_vmeta_hdr_len && end > lo) return 1;
+        if (start < lo + g_vmeta_hdr_len && end > lo) hit = 1;
     }
-    if (g_vmeta_slots && g_vmeta_local_len > 0) {
+    if (!hit && g_vmeta_slots && g_vmeta_local_len > 0) {
         uintptr_t lo = (uintptr_t)g_vmeta_slots;
-        if (start < lo + g_vmeta_local_len && end > lo) return 1;
+        if (start < lo + g_vmeta_local_len && end > lo) hit = 1;
     }
-    return 0;
+    vmeta_unlock();
+    return hit;
 }
 
 int vmeta_has_entries(void) {

@@ -167,6 +167,26 @@ static inline void k_async_sig_shield_exit(uint64_t old) {
     svc4(__NR_rt_sigprocmask, SIG_SETMASK, (long)&old, 0, 8);
 }
 
+static inline void k_lock_shield(volatile int *lk, uint64_t *old_mask) {
+    *old_mask = k_async_sig_shield_enter();
+    k_lock(lk);
+}
+
+static inline int k_trylock_shield(volatile int *lk, uint64_t *old_mask) {
+    uint64_t sm = k_async_sig_shield_enter();
+    if (k_trylock(lk)) {
+        *old_mask = sm;
+        return 1;
+    }
+    k_async_sig_shield_exit(sm);
+    return 0;
+}
+
+static inline void k_unlock_shield(volatile int *lk, uint64_t old_mask) {
+    k_unlock(lk);
+    k_async_sig_shield_exit(old_mask);
+}
+
 static inline void k_hex64(uint64_t v, char *buf) {
     static const char hex[] = "0123456789abcdef";
     buf[0] = '0'; buf[1] = 'x';
@@ -269,7 +289,7 @@ struct vkernel_state {
     int bind_count;
     struct bind_mount binds[MAX_BIND_MOUNTS];
     uint32_t vnet_ip;
-    volatile int shm_lock;
+    volatile int shm_lock __attribute__((aligned(64)));
     int next_shmid;
     struct vshm_entry shms[MAX_VSHM];
     struct ovl_shm_state direct_ovl_shm;
@@ -281,15 +301,15 @@ struct vkernel_state {
     int sandbox_mode;
     int read_only;
     int pids_limit;
-    volatile int pids_lock;
+    volatile int pids_lock __attribute__((aligned(64)));
     int tracked_pid_count;
     pid_t tracked_pids[MAX_TRACKED_PIDS];
-    volatile int cmd_lock;
+    volatile int cmd_lock __attribute__((aligned(64)));
     struct vproc_cmd_entry vproc_cmds[MAX_VPROC_CMDS];
-    volatile int unix_lock;
+    volatile int unix_lock __attribute__((aligned(64)));
     int unix_map_next;
     struct vunix_map vunix_maps[MAX_VUNIX_MAPS];
-    volatile int vnet_lock;
+    volatile int vnet_lock __attribute__((aligned(64)));
     int vnet_bound_next;
     struct vnet_bound_entry vnet_bound[MAX_VNET_BOUND_PORTS];
 };
@@ -440,6 +460,7 @@ void vroot_sigsys_handler(int sig, siginfo_t *info, void *uctx);
 void vroot_sigsys_handler_c(int sig, siginfo_t *info, void *uctx);
 int install_vroot_seccomp(void);
 void vkernel_on_exec_devfull(void);
+void vroot_ckpt_reset_on_exec(void);
 
 // --- src/vmeta.c (Dynamic Auto-Growing Persistent Virtual Ownership & Mode Sidecar) ---
 #define VMETA_HAS_UID  1U

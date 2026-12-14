@@ -474,7 +474,7 @@ static int read_guest_str(int nfd, uint64_t id, pid_t pid, uint64_t addr, char *
         struct iovec rem = { (void *)(uintptr_t)(addr + done), want };
         ssize_t n = process_vm_readv(pid, &loc, 1, &rem, 1, 0);
         if (n <= 0) {
-            if (done > 0) break;
+            out[done] = '\0';
             return -EFAULT;
         }
         for (ssize_t i = 0; i < n; i++) {
@@ -485,8 +485,8 @@ static int read_guest_str(int nfd, uint64_t id, pid_t pid, uint64_t addr, char *
         }
         done += (size_t)n;
     }
-    out[maxsz - 1] = '\0';
-    return check_notif_valid(nfd, id);
+    out[done] = '\0';
+    return -ENAMETOOLONG;
 }
 
 static mode_t lookup_guest_umask(int nfd, uint64_t id, pid_t tid) {
@@ -848,12 +848,15 @@ realpath_resolve:
         }
     }
 
-    // Walk upwards until we find the deepest existing ancestor, realpath() it, then re-attach tail!
-    char work[MAX_PATH * 2];
-    snprintf(work, sizeof(work), "%s", abs_p);
+    // Walk upwards until we find the deepest existing ancestor, realpath() it, then re-attach full tail!
+    char orig[MAX_PATH * 2];
+    snprintf(orig, sizeof(orig), "%s", abs_p);
     // Strip trailing slashes (except "/")
-    size_t wl = strlen(work);
-    while (wl > 1 && work[wl - 1] == '/') work[--wl] = '\0';
+    size_t wl = strlen(orig);
+    while (wl > 1 && orig[wl - 1] == '/') orig[--wl] = '\0';
+
+    char work[MAX_PATH * 2];
+    memcpy(work, orig, wl + 1);
 
     char *slash = strrchr(work, '/');
     while (slash) {
@@ -868,7 +871,7 @@ realpath_resolve:
         }
         char rp[MAX_PATH];
         if (realpath(par, rp)) {
-            const char *tail = slash + 1;
+            const char *tail = orig + (size_t)(slash - work) + 1;
             // Reject any path component equal to ".." in remaining non-existent tail (allows "foo..bar.txt"!)
             for (const char *tp = tail; *tp; ) {
                 while (*tp == '/') tp++;

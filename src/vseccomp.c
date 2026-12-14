@@ -326,7 +326,7 @@ long vseccomp_syscall(unsigned int op, unsigned int flags, void *uargs) {
         if (!uargs) return -EFAULT;
         // Allow standard filter flags (TSYNC=1, LOG=2, SPEC_ALLOW=4, WAIT_KILLABLE=16); reject NEW_LISTENER (8)
         if (flags & ~0x17U) return -EINVAL;
-        if (!__atomic_load_n(&g_guest_nnp, __ATOMIC_ACQUIRE) && g_virt_euid != 0) {
+        if (!__atomic_load_n(&g_guest_nnp, __ATOMIC_ACQUIRE) && __atomic_load_n(&g_virt_euid, __ATOMIC_RELAXED) != 0) {
             return -EACCES;
         }
         struct sock_fprog prog;

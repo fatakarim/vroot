@@ -212,8 +212,8 @@ static void vtrace_emit(long nr, const char *hint, long ret) {
 }
 
 static void apply_vmeta_stat(const char *gpath, struct stat *st) {
-    st->st_uid = g_virt_euid;
-    st->st_gid = g_virt_egid;
+    st->st_uid = __atomic_load_n(&g_virt_euid, __ATOMIC_RELAXED);
+    st->st_gid = __atomic_load_n(&g_virt_egid, __ATOMIC_RELAXED);
     uint32_t u = 0, g = 0, m = 0, fl = 0;
     if (gpath && gpath[0] && vmeta_lookup(gpath, &u, &g, &m, &fl)) {
         if (fl & VMETA_HAS_UID)  st->st_uid  = (uid_t)u;
@@ -223,8 +223,8 @@ static void apply_vmeta_stat(const char *gpath, struct stat *st) {
 }
 
 static void apply_vmeta_statx(const char *gpath, struct statx *sx) {
-    sx->stx_uid = g_virt_euid;
-    sx->stx_gid = g_virt_egid;
+    sx->stx_uid = __atomic_load_n(&g_virt_euid, __ATOMIC_RELAXED);
+    sx->stx_gid = __atomic_load_n(&g_virt_egid, __ATOMIC_RELAXED);
     uint32_t u = 0, g = 0, m = 0, fl = 0;
     if (gpath && gpath[0] && vmeta_lookup(gpath, &u, &g, &m, &fl)) {
         if (fl & VMETA_HAS_UID)  sx->stx_uid  = u;
@@ -240,7 +240,7 @@ static __attribute__((noinline)) long vk_handle_getdents64(long a0, long a1, lon
     if (__atomic_load_n(&g_ovl_dir_active, __ATOMIC_ACQUIRE) <= 0) {
         return svc3(__NR_getdents64, a0, a1, a2);
     }
-    k_lock(&g_ovl_lock);
+    uint64_t _sm_243; k_lock_shield(&g_ovl_lock, &_sm_243);
     struct ovl_dir_slot *slot = NULL;
     for (int i = 0; i < MAX_OVL_DIRS; i++) {
         if (g_ovl_dirs[i].in_use && g_ovl_dirs[i].fd == (int)a0) {
@@ -249,11 +249,11 @@ static __attribute__((noinline)) long vk_handle_getdents64(long a0, long a1, lon
         }
     }
     if (!slot) {
-        k_unlock(&g_ovl_lock);
+        k_unlock_shield(&g_ovl_lock, _sm_243);
         return svc3(__NR_getdents64, a0, a1, a2);
     }
     if (slot->phase >= 3 || a2 <= 0) {
-        k_unlock(&g_ovl_lock);
+        k_unlock_shield(&g_ovl_lock, _sm_243);
         return 0;
     }
     char tmp[4096];
@@ -392,7 +392,7 @@ static __attribute__((noinline)) long vk_handle_getdents64(long a0, long a1, lon
             break;
         }
     }
-    k_unlock(&g_ovl_lock);
+    k_unlock_shield(&g_ovl_lock, _sm_243);
     return (err < 0) ? err : (long)out_pos;
 }
 
@@ -404,32 +404,35 @@ static volatile int g_devfull_lock = 0;
 
 static inline int devfull_fd_is_set(int fd) {
     if (fd < 0 || fd >= 1024) return 0;
-    return (int)((g_devfull_fds[fd >> 6] >> (fd & 63)) & 1ULL);
+    return (int)((__atomic_load_n(&g_devfull_fds[fd >> 6], __ATOMIC_ACQUIRE) >> (fd & 63)) & 1ULL);
 }
 
 static void devfull_fd_set(int fd) {
     if (fd < 0 || fd >= 1024) return;
-    k_lock(&g_devfull_lock);
+    uint64_t sm;
+    k_lock_shield(&g_devfull_lock, &sm);
     uint64_t mask = 1ULL << (fd & 63);
-    if (!(g_devfull_fds[fd >> 6] & mask)) {
-        g_devfull_fds[fd >> 6] |= mask;
+    uint64_t prev = __atomic_fetch_or(&g_devfull_fds[fd >> 6], mask, __ATOMIC_ACQ_REL);
+    if (!(prev & mask)) {
         __atomic_add_fetch(&g_devfull_active, 1, __ATOMIC_RELEASE);
     }
-    k_unlock(&g_devfull_lock);
+    k_unlock_shield(&g_devfull_lock, sm);
 }
 
 static void devfull_fd_clear(int fd) {
     if (fd < 0 || fd >= 1024) return;
-    k_lock(&g_devfull_lock);
+    uint64_t sm;
+    k_lock_shield(&g_devfull_lock, &sm);
     uint64_t mask = 1ULL << (fd & 63);
-    if (g_devfull_fds[fd >> 6] & mask) {
-        g_devfull_fds[fd >> 6] &= ~mask;
+    uint64_t prev = __atomic_fetch_and(&g_devfull_fds[fd >> 6], ~mask, __ATOMIC_ACQ_REL);
+    if (prev & mask) {
         __atomic_sub_fetch(&g_devfull_active, 1, __ATOMIC_RELEASE);
     }
-    k_unlock(&g_devfull_lock);
+    k_unlock_shield(&g_devfull_lock, sm);
 }
 
 void vkernel_on_exec_devfull(void) {
+    g_devfull_lock = 0;
     if (__atomic_load_n(&g_devfull_active, __ATOMIC_ACQUIRE) <= 0) return;
     for (int fd = 0; fd < 1024; fd++) {
         if (devfull_fd_is_set(fd)) {
@@ -443,8 +446,9 @@ void vkernel_on_exec_devfull(void) {
 
 static __attribute__((noinline)) void vk_devfull_install_filter(void) {
     if (__atomic_load_n(&g_devfull_filter_installed, __ATOMIC_ACQUIRE)) return;
-    k_lock(&g_devfull_lock);
-    if (!g_devfull_filter_installed) {
+    uint64_t sm;
+    k_lock_shield(&g_devfull_lock, &sm);
+    if (!__atomic_load_n(&g_devfull_filter_installed, __ATOMIC_ACQUIRE)) {
         uint64_t ip_lo_addr = (uint64_t)(uintptr_t)real_svc_start;
         uint64_t ip_hi_addr = (uint64_t)(uintptr_t)real_svc_end;
         uint32_t hi32 = (uint32_t)(ip_lo_addr >> 32);
@@ -474,11 +478,14 @@ static __attribute__((noinline)) void vk_devfull_install_filter(void) {
 
         struct sock_fprog prog = { .len = (unsigned short)idx, .filter = f };
         (void)svc5(__NR_prctl, PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
-        if (svc5(__NR_prctl, PR_SET_SECCOMP, SECCOMP_MODE_FILTER, (long)&prog, 0, 0) == 0) {
+        if (svc3(277 /* __NR_seccomp */, 1 /* SECCOMP_SET_MODE_FILTER */,
+                 1 /* SECCOMP_FILTER_FLAG_TSYNC */, (long)&prog) == 0) {
             __atomic_store_n(&g_devfull_filter_installed, 1, __ATOMIC_RELEASE);
+        } else {
+            (void)svc5(__NR_prctl, PR_SET_SECCOMP, SECCOMP_MODE_FILTER, (long)&prog, 0, 0);
         }
     }
-    k_unlock(&g_devfull_lock);
+    k_unlock_shield(&g_devfull_lock, sm);
 }
 
 static __attribute__((noinline)) long vk_open_virtual_devfull(long flags) {
@@ -495,7 +502,7 @@ static __attribute__((noinline)) long vk_open_virtual_devfull(long flags) {
 // --- AF_UNIX Path Mapping & Reverse-Mapping (for sendto/sendmsg + getsockname/getpeername/recvfrom/recvmsg) ---
 static void vunix_record_map(const char *host_sock, const char *guest_sock, int is_bound) {
     if (!g_vstate || !host_sock || !guest_sock || !host_sock[0] || !guest_sock[0]) return;
-    k_lock(&g_vstate->unix_lock);
+    uint64_t _sm_505; k_lock_shield(&g_vstate->unix_lock, &_sm_505);
     int slot = -1;
     int empty = -1;
     for (int i = 0; i < MAX_VUNIX_MAPS; i++) {
@@ -521,12 +528,12 @@ static void vunix_record_map(const char *host_sock, const char *guest_sock, int 
     k_strlcpy(g_vstate->vunix_maps[slot].host_path, host_sock, sizeof(g_vstate->vunix_maps[slot].host_path));
     k_strlcpy(g_vstate->vunix_maps[slot].guest_path, guest_sock, sizeof(g_vstate->vunix_maps[slot].guest_path));
     if (is_bound) g_vstate->vunix_maps[slot].is_bound = 1;
-    k_unlock(&g_vstate->unix_lock);
+    k_unlock_shield(&g_vstate->unix_lock, _sm_505);
 }
 
 static void vunix_mark_bound(const char *host_sock) {
     if (!g_vstate || !host_sock || !host_sock[0]) return;
-    k_lock(&g_vstate->unix_lock);
+    uint64_t _sm_536; k_lock_shield(&g_vstate->unix_lock, &_sm_536);
     for (int i = 0; i < MAX_VUNIX_MAPS; i++) {
         if (g_vstate->vunix_maps[i].host_path[0] &&
             k_strcmp(g_vstate->vunix_maps[i].host_path, host_sock) == 0) {
@@ -534,12 +541,12 @@ static void vunix_mark_bound(const char *host_sock) {
             break;
         }
     }
-    k_unlock(&g_vstate->unix_lock);
+    k_unlock_shield(&g_vstate->unix_lock, _sm_536);
 }
 
 static void vunix_remove_map(const char *host_sock) {
     if (!g_vstate || !host_sock || !host_sock[0] || g_vstate->unix_map_next == 0) return;
-    k_lock(&g_vstate->unix_lock);
+    uint64_t _sm_549; k_lock_shield(&g_vstate->unix_lock, &_sm_549);
     for (int i = 0; i < MAX_VUNIX_MAPS; i++) {
         if (g_vstate->vunix_maps[i].host_path[0] &&
             k_strcmp(g_vstate->vunix_maps[i].host_path, host_sock) == 0) {
@@ -549,7 +556,7 @@ static void vunix_remove_map(const char *host_sock) {
             break;
         }
     }
-    k_unlock(&g_vstate->unix_lock);
+    k_unlock_shield(&g_vstate->unix_lock, _sm_549);
 }
 
 static __attribute__((noinline)) int vunix_is_socket_placeholder(const char *gpath) {
@@ -560,7 +567,7 @@ static __attribute__((noinline)) int vunix_is_socket_placeholder(const char *gpa
     remap_unix_path(gpath, usock, sizeof(usock));
     if (g_vstate && g_vstate->unix_map_next > 0) {
         int hit = 0;
-        k_lock(&g_vstate->unix_lock);
+        uint64_t _sm_570; k_lock_shield(&g_vstate->unix_lock, &_sm_570);
         for (int i = 0; i < MAX_VUNIX_MAPS; i++) {
             if (g_vstate->vunix_maps[i].is_bound &&
                 k_strcmp(g_vstate->vunix_maps[i].host_path, usock) == 0) {
@@ -568,7 +575,7 @@ static __attribute__((noinline)) int vunix_is_socket_placeholder(const char *gpa
                 break;
             }
         }
-        k_unlock(&g_vstate->unix_lock);
+        k_unlock_shield(&g_vstate->unix_lock, _sm_570);
         if (hit) return 1;
     }
     // Cross-process / >64-socket fallback: probe backing <sock_dir>/vr-<hash>.sock directly
@@ -672,7 +679,7 @@ static __attribute__((noinline)) void vunix_reverse_sockaddr(struct sockaddr *sa
     char mapped[108];
     int found = 0;
     if (g_vstate) {
-        k_lock(&g_vstate->unix_lock);
+        uint64_t _sm_682; k_lock_shield(&g_vstate->unix_lock, &_sm_682);
         for (int i = 0; i < MAX_VUNIX_MAPS; i++) {
             if (g_vstate->vunix_maps[i].host_path[0] &&
                 k_strcmp(g_vstate->vunix_maps[i].host_path, cur_hp) == 0) {
@@ -681,7 +688,7 @@ static __attribute__((noinline)) void vunix_reverse_sockaddr(struct sockaddr *sa
                 break;
             }
         }
-        k_unlock(&g_vstate->unix_lock);
+        k_unlock_shield(&g_vstate->unix_lock, _sm_682);
     }
     if (!found) {
         char gtmp[MAX_PATH];
@@ -704,13 +711,13 @@ static __attribute__((noinline)) void vunix_reverse_sockaddr(struct sockaddr *sa
 
 static void vnet_record_bound(uint16_t host_port, uint32_t ip_net, int overwrite) {
     if (!g_vstate || host_port == 0 || ip_net == 0) return;
-    k_lock(&g_vstate->vnet_lock);
+    uint64_t _sm_714; k_lock_shield(&g_vstate->vnet_lock, &_sm_714);
     int slot = -1;
     for (int i = 0; i < MAX_VNET_BOUND_PORTS; i++) {
         if (g_vstate->vnet_bound[i].port == host_port) {
             slot = i;
             if (!overwrite) {
-                k_unlock(&g_vstate->vnet_lock);
+                k_unlock_shield(&g_vstate->vnet_lock, _sm_714);
                 return;
             }
             break;
@@ -722,20 +729,20 @@ static void vnet_record_bound(uint16_t host_port, uint32_t ip_net, int overwrite
     }
     g_vstate->vnet_bound[slot].port = host_port;
     g_vstate->vnet_bound[slot].ip = ip_net;
-    k_unlock(&g_vstate->vnet_lock);
+    k_unlock_shield(&g_vstate->vnet_lock, _sm_714);
 }
 
 static uint32_t vnet_lookup_bound_ip(uint16_t host_port) {
     if (!g_vstate || host_port == 0 || g_vstate->vnet_bound_next == 0) return 0;
     uint32_t ip = 0;
-    k_lock(&g_vstate->vnet_lock);
+    uint64_t _sm_738; k_lock_shield(&g_vstate->vnet_lock, &_sm_738);
     for (int i = 0; i < MAX_VNET_BOUND_PORTS; i++) {
         if (g_vstate->vnet_bound[i].port == host_port) {
             ip = g_vstate->vnet_bound[i].ip;
             break;
         }
     }
-    k_unlock(&g_vstate->vnet_lock);
+    k_unlock_shield(&g_vstate->vnet_lock, _sm_738);
     return ip;
 }
 
@@ -962,63 +969,63 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         break;
     }
 
-    case __NR_getuid:  ret = (long)g_virt_uid;  break;
-    case __NR_geteuid: ret = (long)g_virt_euid; break;
-    case __NR_getgid:  ret = (long)g_virt_gid;  break;
-    case __NR_getegid: ret = (long)g_virt_egid; break;
+    case __NR_getuid:  ret = (long)__atomic_load_n(&g_virt_uid, __ATOMIC_RELAXED);  break;
+    case __NR_geteuid: ret = (long)__atomic_load_n(&g_virt_euid, __ATOMIC_RELAXED); break;
+    case __NR_getgid:  ret = (long)__atomic_load_n(&g_virt_gid, __ATOMIC_RELAXED);  break;
+    case __NR_getegid: ret = (long)__atomic_load_n(&g_virt_egid, __ATOMIC_RELAXED); break;
     case __NR_getresuid:
-        if (a0) *(uid_t *)a0 = g_virt_uid;
-        if (a1) *(uid_t *)a1 = g_virt_euid;
-        if (a2) *(uid_t *)a2 = g_virt_suid;
+        if (a0) *(uid_t *)a0 = __atomic_load_n(&g_virt_uid, __ATOMIC_RELAXED);
+        if (a1) *(uid_t *)a1 = __atomic_load_n(&g_virt_euid, __ATOMIC_RELAXED);
+        if (a2) *(uid_t *)a2 = __atomic_load_n(&g_virt_suid, __ATOMIC_RELAXED);
         ret = 0;
         break;
     case __NR_getresgid:
-        if (a0) *(gid_t *)a0 = g_virt_gid;
-        if (a1) *(gid_t *)a1 = g_virt_egid;
-        if (a2) *(gid_t *)a2 = g_virt_sgid;
+        if (a0) *(gid_t *)a0 = __atomic_load_n(&g_virt_gid, __ATOMIC_RELAXED);
+        if (a1) *(gid_t *)a1 = __atomic_load_n(&g_virt_egid, __ATOMIC_RELAXED);
+        if (a2) *(gid_t *)a2 = __atomic_load_n(&g_virt_sgid, __ATOMIC_RELAXED);
         ret = 0;
         break;
     case __NR_setuid:
-        g_virt_uid = g_virt_euid = g_virt_suid = (uid_t)a0;
+        __atomic_store_n(&g_virt_uid, (uid_t)a0, __ATOMIC_RELAXED); __atomic_store_n(&g_virt_euid, (uid_t)a0, __ATOMIC_RELAXED); __atomic_store_n(&g_virt_suid, (uid_t)a0, __ATOMIC_RELAXED);
         ret = 0;
         break;
     case __NR_setgid:
-        g_virt_gid = g_virt_egid = g_virt_sgid = (gid_t)a0;
+        __atomic_store_n(&g_virt_gid, (gid_t)a0, __ATOMIC_RELAXED); __atomic_store_n(&g_virt_egid, (gid_t)a0, __ATOMIC_RELAXED); __atomic_store_n(&g_virt_sgid, (gid_t)a0, __ATOMIC_RELAXED);
         ret = 0;
         break;
     case __NR_setreuid:
-        if ((int)a0 != -1) g_virt_uid = (uid_t)a0;
-        if ((int)a1 != -1) g_virt_euid = g_virt_suid = (uid_t)a1;
+        if ((int)a0 != -1) __atomic_store_n(&g_virt_uid, (uid_t)a0, __ATOMIC_RELAXED);
+        if ((int)a1 != -1) { __atomic_store_n(&g_virt_euid, (uid_t)a1, __ATOMIC_RELAXED); __atomic_store_n(&g_virt_suid, (uid_t)a1, __ATOMIC_RELAXED); }
         ret = 0;
         break;
     case __NR_setregid:
-        if ((int)a0 != -1) g_virt_gid = (gid_t)a0;
-        if ((int)a1 != -1) g_virt_egid = g_virt_sgid = (gid_t)a1;
+        if ((int)a0 != -1) __atomic_store_n(&g_virt_gid, (gid_t)a0, __ATOMIC_RELAXED);
+        if ((int)a1 != -1) { __atomic_store_n(&g_virt_egid, (gid_t)a1, __ATOMIC_RELAXED); __atomic_store_n(&g_virt_sgid, (gid_t)a1, __ATOMIC_RELAXED); }
         ret = 0;
         break;
     case __NR_setresuid:
-        if ((int)a0 != -1) g_virt_uid = (uid_t)a0;
-        if ((int)a1 != -1) g_virt_euid = (uid_t)a1;
-        if ((int)a2 != -1) g_virt_suid = (uid_t)a2;
+        if ((int)a0 != -1) __atomic_store_n(&g_virt_uid, (uid_t)a0, __ATOMIC_RELAXED);
+        if ((int)a1 != -1) __atomic_store_n(&g_virt_euid, (uid_t)a1, __ATOMIC_RELAXED);
+        if ((int)a2 != -1) __atomic_store_n(&g_virt_suid, (uid_t)a2, __ATOMIC_RELAXED);
         ret = 0;
         break;
     case __NR_setresgid:
-        if ((int)a0 != -1) g_virt_gid = (gid_t)a0;
-        if ((int)a1 != -1) g_virt_egid = (gid_t)a1;
-        if ((int)a2 != -1) g_virt_sgid = (gid_t)a2;
+        if ((int)a0 != -1) __atomic_store_n(&g_virt_gid, (gid_t)a0, __ATOMIC_RELAXED);
+        if ((int)a1 != -1) __atomic_store_n(&g_virt_egid, (gid_t)a1, __ATOMIC_RELAXED);
+        if ((int)a2 != -1) __atomic_store_n(&g_virt_sgid, (gid_t)a2, __ATOMIC_RELAXED);
         ret = 0;
         break;
     case __NR_setfsuid:
-        ret = (long)g_virt_euid;
+        ret = (long)__atomic_load_n(&g_virt_euid, __ATOMIC_RELAXED);
         break;
     case __NR_setfsgid:
-        ret = (long)g_virt_egid;
+        ret = (long)__atomic_load_n(&g_virt_egid, __ATOMIC_RELAXED);
         break;
     case __NR_setgroups:
         ret = 0;
         break;
     case __NR_getgroups:
-        if (a0 > 0 && a1) { ((gid_t *)a1)[0] = g_virt_gid; ret = 1; }
+        if (a0 > 0 && a1) { ((gid_t *)a1)[0] = __atomic_load_n(&g_virt_gid, __ATOMIC_RELAXED); ret = 1; }
         else ret = 1;
         break;
     case __NR_capget: {
@@ -1159,7 +1166,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
             // M3: Increment vshm nattch for every inherited SysV SHM attachment across fork()
             // so shmdt() in child never unlinks a segment still attached by parent!
             if (g_vstate) {
-                k_lock(&g_vstate->shm_lock);
+                uint64_t _sm_1169; k_lock_shield(&g_vstate->shm_lock, &_sm_1169);
                 for (int k = 0; k < MAX_VSHM_ATTACH; k++) {
                     if (g_shm_attaches[k].addr != NULL) {
                         int sid = g_shm_attaches[k].shmid;
@@ -1171,7 +1178,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
                         }
                     }
                 }
-                k_unlock(&g_vstate->shm_lock);
+                k_unlock_shield(&g_vstate->shm_lock, _sm_1169);
             }
         }
         if (ret == 0 && orig_stack != 0) {
@@ -1364,7 +1371,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
     case __NR_lseek: {
         if (a1 == 0 && a2 == SEEK_SET && __atomic_load_n(&g_ovl_dir_active, __ATOMIC_ACQUIRE) > 0) {
             if (is_fast_path) { if (need_fallback) *need_fallback = 1; return 0; }
-            k_lock(&g_ovl_lock);
+            uint64_t _sm_1374; k_lock_shield(&g_ovl_lock, &_sm_1374);
             for (int i = 0; i < MAX_OVL_DIRS; i++) {
                 if (g_ovl_dirs[i].in_use && g_ovl_dirs[i].fd == (int)a0) {
                     if (g_ovl_dirs[i].lower_fd >= 0) {
@@ -1377,7 +1384,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
                     break;
                 }
             }
-            k_unlock(&g_ovl_lock);
+            k_unlock_shield(&g_ovl_lock, _sm_1374);
         }
         ret = svc3(__NR_lseek, a0, a1, a2);
         break;
@@ -1842,9 +1849,9 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
                 if ((vfl & (VMETA_HAS_UID | VMETA_HAS_GID)) == (VMETA_HAS_UID | VMETA_HAS_GID)) {
                     vmeta_set_owner(g2, (uid_t)vu, (gid_t)vg);
                 } else if (vfl & VMETA_HAS_UID) {
-                    vmeta_set_owner(g2, (uid_t)vu, g_virt_egid);
+                    vmeta_set_owner(g2, (uid_t)vu, __atomic_load_n(&g_virt_egid, __ATOMIC_RELAXED));
                 } else if (vfl & VMETA_HAS_GID) {
-                    vmeta_set_owner(g2, g_virt_euid, (gid_t)vg);
+                    vmeta_set_owner(g2, __atomic_load_n(&g_virt_euid, __ATOMIC_RELAXED), (gid_t)vg);
                 }
                 if (vfl & VMETA_HAS_MODE) vmeta_set_mode(g2, vm);
             }
@@ -2460,7 +2467,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         size_t size = (size_t)a1;
         int shmflg = (int)a2;
         if (!g_vstate) { ret = -ENOSYS; break; }
-        k_lock(&g_vstate->shm_lock);
+        uint64_t _sm_2470; k_lock_shield(&g_vstate->shm_lock, &_sm_2470);
         // Auto-GC orphaned IPC_RMID segments whose creator & last-attacher processes were SIGKILL'd!
         for (int k = 0; k < MAX_VSHM; k++) {
             struct vshm_entry *gc = &g_vstate->shms[k];
@@ -2484,16 +2491,16 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         }
         if (found >= 0) {
             if ((shmflg & 01000) && (shmflg & 02000)) { // IPC_CREAT | IPC_EXCL
-                k_unlock(&g_vstate->shm_lock);
+                k_unlock_shield(&g_vstate->shm_lock, _sm_2470);
                 ret = -EEXIST;
                 break;
             }
             ret = g_vstate->shms[found].id;
-            k_unlock(&g_vstate->shm_lock);
+            k_unlock_shield(&g_vstate->shm_lock, _sm_2470);
             break;
         }
         if (key != 0 && !(shmflg & 01000)) { // !IPC_CREAT
-            k_unlock(&g_vstate->shm_lock);
+            k_unlock_shield(&g_vstate->shm_lock, _sm_2470);
             ret = -ENOENT;
             break;
         }
@@ -2501,7 +2508,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         for (int k = 0; k < MAX_VSHM; k++) {
             if (!g_vstate->shms[k].in_use) { slot = k; break; }
         }
-        if (slot < 0) { k_unlock(&g_vstate->shm_lock); ret = -ENOSPC; break; }
+        if (slot < 0) { k_unlock_shield(&g_vstate->shm_lock, _sm_2470); ret = -ENOSPC; break; }
 
         size_t aligned_sz = (size_t)k_page_up(size);
         if (aligned_sz == 0) aligned_sz = g_page_size;
@@ -2526,7 +2533,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         int fd = (int)svc4(__NR_openat, AT_FDCWD, (long)bpath, O_RDWR | O_CREAT | O_TRUNC, 0600);
         if (fd < 0) {
             e->in_use = 0;
-            k_unlock(&g_vstate->shm_lock);
+            k_unlock_shield(&g_vstate->shm_lock, _sm_2470);
             ret = fd;
             break;
         }
@@ -2535,11 +2542,11 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         if (tr < 0) {
             svc3(__NR_unlinkat, AT_FDCWD, (long)bpath, 0);
             e->in_use = 0;
-            k_unlock(&g_vstate->shm_lock);
+            k_unlock_shield(&g_vstate->shm_lock, _sm_2470);
             ret = tr;
             break;
         }
-        k_unlock(&g_vstate->shm_lock);
+        k_unlock_shield(&g_vstate->shm_lock, _sm_2470);
         ret = shmid;
         break;
     }
@@ -2549,7 +2556,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         void *shmaddr = (void *)a1;
         int shmflg = (int)a2;
         if (!g_vstate) { ret = -ENOSYS; break; }
-        k_lock(&g_vstate->shm_lock);
+        uint64_t _sm_2559; k_lock_shield(&g_vstate->shm_lock, &_sm_2559);
         struct vshm_entry *e = NULL;
         for (int k = 0; k < MAX_VSHM; k++) {
             if (g_vstate->shms[k].in_use && g_vstate->shms[k].id == shmid) {
@@ -2557,20 +2564,20 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
                 break;
             }
         }
-        if (!e) { k_unlock(&g_vstate->shm_lock); ret = -EINVAL; break; }
+        if (!e) { k_unlock_shield(&g_vstate->shm_lock, _sm_2559); ret = -EINVAL; break; }
         int rdonly = (shmflg & 010000) != 0; // SHM_RDONLY
         int fd = (int)svc4(__NR_openat, AT_FDCWD, (long)e->backing_path, rdonly ? O_RDONLY : O_RDWR, 0);
-        if (fd < 0) { k_unlock(&g_vstate->shm_lock); ret = fd; break; }
+        if (fd < 0) { k_unlock_shield(&g_vstate->shm_lock, _sm_2559); ret = fd; break; }
         int prot = rdonly ? PROT_READ : (PROT_READ | PROT_WRITE);
         int flags = MAP_SHARED | (shmaddr ? MAP_FIXED : 0);
         size_t seg_sz = e->size;
         long addr = svc6(__NR_mmap, (long)shmaddr, (long)seg_sz, prot, flags, fd, 0);
         svc1(__NR_close, fd);
-        if (addr < 0 && addr > -4096) { k_unlock(&g_vstate->shm_lock); ret = addr; break; }
+        if (addr < 0 && addr > -4096) { k_unlock_shield(&g_vstate->shm_lock, _sm_2559); ret = addr; break; }
         e->nattch++;
         e->lpid = (pid_t)svc1(__NR_getpid, 0);
-        k_unlock(&g_vstate->shm_lock);
-        k_lock(&g_shm_att_lock);
+        k_unlock_shield(&g_vstate->shm_lock, _sm_2559);
+        uint64_t _sm_2580; k_lock_shield(&g_shm_att_lock, &_sm_2580);
         for (int k = 0; k < MAX_VSHM_ATTACH; k++) {
             if (g_shm_attaches[k].addr == NULL) {
                 g_shm_attaches[k].addr = (void *)addr;
@@ -2579,26 +2586,26 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
                 break;
             }
         }
-        k_unlock(&g_shm_att_lock);
+        k_unlock_shield(&g_shm_att_lock, _sm_2580);
         ret = addr;
         break;
     }
     case __NR_shmdt: {
         // shmdt(shmaddr)
         void *shmaddr = (void *)a0;
-        k_lock(&g_shm_att_lock);
+        uint64_t _sm_2596; k_lock_shield(&g_shm_att_lock, &_sm_2596);
         int idx = -1;
         for (int k = 0; k < MAX_VSHM_ATTACH; k++) {
             if (g_shm_attaches[k].addr == shmaddr) { idx = k; break; }
         }
-        if (idx < 0) { k_unlock(&g_shm_att_lock); ret = -EINVAL; break; }
+        if (idx < 0) { k_unlock_shield(&g_shm_att_lock, _sm_2596); ret = -EINVAL; break; }
         size_t sz = g_shm_attaches[idx].size;
         int shmid = g_shm_attaches[idx].shmid;
         g_shm_attaches[idx].addr = NULL;
-        k_unlock(&g_shm_att_lock);
+        k_unlock_shield(&g_shm_att_lock, _sm_2596);
         svc2(__NR_munmap, (long)shmaddr, (long)sz);
         if (g_vstate) {
-            k_lock(&g_vstate->shm_lock);
+            uint64_t _sm_2608; k_lock_shield(&g_vstate->shm_lock, &_sm_2608);
             for (int k = 0; k < MAX_VSHM; k++) {
                 if (g_vstate->shms[k].in_use && g_vstate->shms[k].id == shmid) {
                     if (g_vstate->shms[k].nattch > 0) g_vstate->shms[k].nattch--;
@@ -2609,7 +2616,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
                     break;
                 }
             }
-            k_unlock(&g_vstate->shm_lock);
+            k_unlock_shield(&g_vstate->shm_lock, _sm_2608);
         }
         ret = 0;
         break;
@@ -2620,7 +2627,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         int cmd = (int)a1 & ~0x100; // mask IPC_64
         void *buf = (void *)a2;
         if (!g_vstate) { ret = -ENOSYS; break; }
-        k_lock(&g_vstate->shm_lock);
+        uint64_t _sm_2630; k_lock_shield(&g_vstate->shm_lock, &_sm_2630);
         struct vshm_entry *e = NULL;
         for (int k = 0; k < MAX_VSHM; k++) {
             if (g_vstate->shms[k].in_use && g_vstate->shms[k].id == shmid) {
@@ -2628,7 +2635,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
                 break;
             }
         }
-        if (!e) { k_unlock(&g_vstate->shm_lock); ret = -EINVAL; break; }
+        if (!e) { k_unlock_shield(&g_vstate->shm_lock, _sm_2630); ret = -EINVAL; break; }
         if (cmd == 0) { // IPC_RMID
             e->rmid = 1;
             if (e->nattch == 0) {
@@ -2664,7 +2671,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         } else {
             ret = 0;
         }
-        k_unlock(&g_vstate->shm_lock);
+        k_unlock_shield(&g_vstate->shm_lock, _sm_2630);
         break;
     }
 

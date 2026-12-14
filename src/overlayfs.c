@@ -244,7 +244,7 @@ static int ovl_upper_may_contain(const char *guest) {
     uint64_t h_top = k_fnv1a(top);
     uint64_t h_wh = k_fnv1a(wh_top);
 
-    while (__atomic_test_and_set(&g_upper_top_lock, __ATOMIC_ACQUIRE)) {}
+    uint64_t _sm_utop; k_lock_shield(&g_upper_top_lock, &_sm_utop);
     if (g_upper_top.gen != cur_gen) {
         ovl_upper_top_refresh_locked(cur_gen);
     }
@@ -259,7 +259,7 @@ static int ovl_upper_may_contain(const char *guest) {
             }
         }
     }
-    __atomic_clear(&g_upper_top_lock, __ATOMIC_RELEASE);
+    k_unlock_shield(&g_upper_top_lock, _sm_utop);
     return res;
 }
 
@@ -788,40 +788,80 @@ void ovl_rm_whiteouts_in_dir(const char *up_dir) {
     svc1(__NR_close, fd);
 }
 
+struct ovl_walk_item {
+    int  depth;
+    char path[MAX_PATH];
+};
+
 void ovl_copy_up_tree(const char *guest, int depth) {
-    if (depth > 16 || !is_overlay_path(guest)) return;
-    ovl_copy_up(guest, 0);
-    if (ovl_is_opaque_dir(guest)) return;
-    char lo[MAX_PATH];
-    ovl_join(g_rootfs, g_rootfs_len, guest, lo, sizeof(lo));
-    int lfd = (int)svc4(__NR_openat, AT_FDCWD, (long)lo, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
-    if (lfd < 0) return;
+    if (depth > 16 || !guest || !is_overlay_path(guest)) return;
+    const size_t cap = 256;
+    const size_t map_sz = cap * sizeof(struct ovl_walk_item);
+    long raw = svc6(__NR_mmap, 0, (long)map_sz, PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (raw < 0 && raw >= -4095) {
+        ovl_copy_up(guest, 0);
+        return;
+    }
+    struct ovl_walk_item *stk = (struct ovl_walk_item *)(uintptr_t)raw;
+    size_t top = 0;
+    stk[top].depth = depth;
+    k_strlcpy(stk[top].path, guest, MAX_PATH);
+    top++;
+
+    char lo[MAX_PATH], child_g[MAX_PATH], child_lo[MAX_PATH];
     char buf[2048];
-    for (;;) {
-        long n = svc3(__NR_getdents64, lfd, (long)buf, sizeof(buf));
-        if (n <= 0) break;
-        long pos = 0;
-        while (pos < n) {
-            struct v_dirent64 *d = (struct v_dirent64 *)(buf + pos);
-            if (k_strcmp(d->d_name, ".") != 0 && k_strcmp(d->d_name, "..") != 0) {
-                char child_g[MAX_PATH], child_lo[MAX_PATH];
-                k_strlcpy(child_g, guest, sizeof(child_g));
-                size_t cl = k_strlen(child_g);
-                if (cl > 1 && cl + 1 < sizeof(child_g)) { child_g[cl++] = '/'; child_g[cl] = '\0'; }
-                k_strlcpy(child_g + cl, d->d_name, sizeof(child_g) - cl);
-                if (!ovl_is_hidden_lower(child_g)) {
-                    struct stat cst;
-                    ovl_join(g_rootfs, g_rootfs_len, child_g, child_lo, sizeof(child_lo));
-                    if (ovl_lstat_exists(child_lo, &cst)) {
-                        if (S_ISDIR(cst.st_mode)) ovl_copy_up_tree(child_g, depth + 1);
-                        else ovl_copy_up(child_g, 0);
+    while (top > 0) {
+        top--;
+        int cur_depth = stk[top].depth;
+        k_strlcpy(lo, stk[top].path, sizeof(lo));
+        // Reuse child_g temporarily to hold current guest directory path
+        k_strlcpy(child_g, lo, sizeof(child_g));
+        ovl_copy_up(child_g, 0);
+        if (cur_depth >= 16 || ovl_is_opaque_dir(child_g)) continue;
+
+        ovl_join(g_rootfs, g_rootfs_len, child_g, lo, sizeof(lo));
+        int lfd = (int)svc4(__NR_openat, AT_FDCWD, (long)lo, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+        if (lfd < 0) continue;
+
+        // Save current dir in lo while iterating entries into child_g
+        k_strlcpy(lo, child_g, sizeof(lo));
+        size_t base_len = k_strlen(lo);
+        for (;;) {
+            long n = svc3(__NR_getdents64, lfd, (long)buf, sizeof(buf));
+            if (n <= 0) break;
+            long pos = 0;
+            while (pos < n) {
+                struct v_dirent64 *d = (struct v_dirent64 *)(buf + pos);
+                if (k_strcmp(d->d_name, ".") != 0 && k_strcmp(d->d_name, "..") != 0) {
+                    k_strlcpy(child_g, lo, sizeof(child_g));
+                    size_t cl = base_len;
+                    if (cl > 1 && cl + 1 < sizeof(child_g)) { child_g[cl++] = '/'; child_g[cl] = '\0'; }
+                    k_strlcpy(child_g + cl, d->d_name, sizeof(child_g) - cl);
+                    if (!ovl_is_hidden_lower(child_g)) {
+                        struct stat cst;
+                        ovl_join(g_rootfs, g_rootfs_len, child_g, child_lo, sizeof(child_lo));
+                        if (ovl_lstat_exists(child_lo, &cst)) {
+                            if (S_ISDIR(cst.st_mode)) {
+                                if (top < cap) {
+                                    stk[top].depth = cur_depth + 1;
+                                    k_strlcpy(stk[top].path, child_g, MAX_PATH);
+                                    top++;
+                                } else {
+                                    ovl_copy_up(child_g, 0);
+                                }
+                            } else {
+                                ovl_copy_up(child_g, 0);
+                            }
+                        }
                     }
                 }
+                pos += d->d_reclen;
             }
-            pos += d->d_reclen;
         }
+        svc1(__NR_close, lfd);
     }
-    svc1(__NR_close, lfd);
+    svc2(__NR_munmap, (long)(uintptr_t)stk, (long)map_sz);
 }
 
 static int guest_to_host_checked(const char *guest, char *host, size_t hsz) {

@@ -101,6 +101,9 @@ void vroot_rewriter_init(void) {
         if (m != MAP_FAILED) {
             mprotect(m, guard, PROT_NONE);
             mprotect(m + guard + arena_sz, guard, PROT_NONE);
+            for (size_t s = 0; s < (size_t)RW_VK_STACK_SLOTS; s++) {
+                mprotect(m + guard + s * (size_t)RW_VK_STACK_SZ, guard, PROT_NONE);
+            }
             g_vk_stack_arena = (uintptr_t)(m + guard);
         }
     }
@@ -244,16 +247,18 @@ void vroot_rewriter_reset_on_exec(void) {
     k_memset(g_vk_stack_used, 0, sizeof(g_vk_stack_used));
 }
 
-int vroot_rw_island_count(void) { return g_rw_island_count; }
+int vroot_rw_island_count(void) { return __atomic_load_n(&g_rw_island_count, __ATOMIC_ACQUIRE); }
 uintptr_t vroot_rw_island_base(int idx) {
-    return (idx >= 0 && idx < g_rw_island_count) ? g_rw_islands[idx].base : 0;
+    int cnt = __atomic_load_n(&g_rw_island_count, __ATOMIC_ACQUIRE);
+    return (idx >= 0 && idx < cnt) ? __atomic_load_n(&g_rw_islands[idx].base, __ATOMIC_ACQUIRE) : 0;
 }
 uint32_t vroot_rw_island_size(void) { return RW_ISLAND_SZ; }
 void vroot_rw_register_restored_island(uintptr_t base) {
-    if (g_rw_island_count < RW_MAX_ISLANDS && base) {
-        g_rw_islands[g_rw_island_count].base = base;
-        g_rw_islands[g_rw_island_count].used_stubs = RW_MAX_STUBS_PER_ISL;
-        g_rw_island_count++;
+    int cnt = __atomic_load_n(&g_rw_island_count, __ATOMIC_ACQUIRE);
+    if (cnt < RW_MAX_ISLANDS && base) {
+        __atomic_store_n(&g_rw_islands[cnt].base, base, __ATOMIC_RELEASE);
+        g_rw_islands[cnt].used_stubs = RW_MAX_STUBS_PER_ISL;
+        __atomic_store_n(&g_rw_island_count, cnt + 1, __ATOMIC_RELEASE);
     }
 }
 
@@ -307,16 +312,18 @@ static int find_or_alloc_island(uintptr_t near_addr) {
     __builtin___clear_cache((char *)chosen, (char *)(chosen + RW_ISLAND_HDR_SZ));
     svc3(__NR_mprotect, (long)chosen, (long)RW_ISLAND_SZ, PROT_READ | PROT_EXEC);
 
-    int idx = g_rw_island_count++;
-    g_rw_islands[idx].base = chosen;
+    int idx = g_rw_island_count;
     g_rw_islands[idx].used_stubs = 0;
+    __atomic_store_n(&g_rw_islands[idx].base, chosen, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_rw_island_count, idx + 1, __ATOMIC_RELEASE);
     return idx;
 }
 
 static int overlaps_protected(uintptr_t start, uintptr_t end) {
     if (g_self_lo && start < g_self_hi && end > g_self_lo) return 1;
-    for (int i = 0; i < g_rw_island_count; i++) {
-        uintptr_t ilo = g_rw_islands[i].base;
+    int cnt = __atomic_load_n(&g_rw_island_count, __ATOMIC_ACQUIRE);
+    for (int i = 0; i < cnt; i++) {
+        uintptr_t ilo = __atomic_load_n(&g_rw_islands[i].base, __ATOMIC_ACQUIRE);
         if (ilo && start < ilo + RW_ISLAND_SZ && end > ilo) return 1;
     }
     return 0;
@@ -334,12 +341,14 @@ size_t vroot_rewrite_region_prot(uintptr_t start, size_t len, int restore_prot) 
     // Limit scan size to sane 64 MB per single region
     if (scan_hi - scan_lo > (64UL * 1024 * 1024)) return 0;
 
-    // Never patch vroot's own text or trampoline islands!
-    if (overlaps_protected(scan_lo, scan_hi)) return 0;
-
-    // First quick read-only scan: collect all `svc #0` offsets without dirtying clean pages!
-    // Most .text pages have ZERO `svc #0` instructions -> zero CoW page faults!
+    // Acquire lock before overlaps_protected() so concurrent island allocations are serialized
     if (!k_trylock(&g_rw_lock)) return 0;
+
+    // Never patch vroot's own text or trampoline islands!
+    if (overlaps_protected(scan_lo, scan_hi)) {
+        k_unlock(&g_rw_lock);
+        return 0;
+    }
 
     size_t patched = 0;
     uintptr_t cur_page = 0;
@@ -369,7 +378,7 @@ size_t vroot_rewrite_region_prot(uintptr_t start, size_t len, int restore_prot) 
             uint32_t prev = *(const uint32_t *)(pc - 4);
             if ((prev & 0xFFE0001FU) == 0xD2800008U) {
                 uint32_t imm_nr = (prev >> 5) & 0xFFFFU;
-                if (imm_nr < 512 && g_syscall_class[imm_nr] == RW_CLASS_FALLBACK) {
+                if (imm_nr < 512 && __atomic_load_n(&g_syscall_class[imm_nr], __ATOMIC_ACQUIRE) == RW_CLASS_FALLBACK) {
                     continue;
                 }
             }

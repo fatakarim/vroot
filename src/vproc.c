@@ -25,9 +25,9 @@ void vproc_dir_reset(void) {
 
 void vproc_dir_track(int fd) {
     if (fd < 0) return;
-    k_lock(&g_vproc_lock);
+    uint64_t _sm_28; k_lock_shield(&g_vproc_lock, &_sm_28);
     for (int i = 0; i < MAX_VPROC_FDS; i++) {
-        if (g_vproc_fds[i] == fd) { k_unlock(&g_vproc_lock); return; }
+        if (g_vproc_fds[i] == fd) { k_unlock_shield(&g_vproc_lock, _sm_28); return; }
     }
     for (int i = 0; i < MAX_VPROC_FDS; i++) {
         if (g_vproc_fds[i] < 0) {
@@ -36,12 +36,12 @@ void vproc_dir_track(int fd) {
             break;
         }
     }
-    k_unlock(&g_vproc_lock);
+    k_unlock_shield(&g_vproc_lock, _sm_28);
 }
 
 void vproc_dir_close(int fd) {
     if (__atomic_load_n(&g_vproc_active, __ATOMIC_ACQUIRE) <= 0) return;
-    k_lock(&g_vproc_lock);
+    uint64_t _sm_44; k_lock_shield(&g_vproc_lock, &_sm_44);
     for (int i = 0; i < MAX_VPROC_FDS; i++) {
         if (g_vproc_fds[i] == fd) {
             g_vproc_fds[i] = -1;
@@ -49,17 +49,17 @@ void vproc_dir_close(int fd) {
             break;
         }
     }
-    k_unlock(&g_vproc_lock);
+    k_unlock_shield(&g_vproc_lock, _sm_44);
 }
 
 int vproc_dir_is_tracked(int fd) {
     if (__atomic_load_n(&g_vproc_active, __ATOMIC_ACQUIRE) <= 0) return 0;
     int found = 0;
-    k_lock(&g_vproc_lock);
+    uint64_t _sm_58; k_lock_shield(&g_vproc_lock, &_sm_58);
     for (int i = 0; i < MAX_VPROC_FDS; i++) {
         if (g_vproc_fds[i] == fd) { found = 1; break; }
     }
-    k_unlock(&g_vproc_lock);
+    k_unlock_shield(&g_vproc_lock, _sm_58);
     return found;
 }
 
@@ -493,7 +493,7 @@ static void vproc_publish_cmdline_slot(void) {
     if (my_pid <= 0) return;
     size_t clen = g_current_cmdline_len;
     if (clen > sizeof(g_vstate->vproc_cmds[0].data)) clen = sizeof(g_vstate->vproc_cmds[0].data);
-    k_lock(&g_vstate->cmd_lock);
+    uint64_t _sm_496; k_lock_shield(&g_vstate->cmd_lock, &_sm_496);
     int slot = -1;
     int free_slot = -1;
     int dead_slot = -1;
@@ -508,7 +508,7 @@ static void vproc_publish_cmdline_slot(void) {
     g_vstate->vproc_cmds[slot].len = (uint16_t)clen;
     k_memcpy(g_vstate->vproc_cmds[slot].data, g_current_cmdline, clen);
     if (clen > 0) g_vstate->vproc_cmds[slot].data[clen - 1] = '\0';
-    k_unlock(&g_vstate->cmd_lock);
+    k_unlock_shield(&g_vstate->cmd_lock, _sm_496);
 }
 
 void vproc_record_cmdline(char *const argv[], int argc) {
@@ -538,7 +538,7 @@ static int vproc_synth_cmdline(long target_host_pid, long open_flags) {
     char buf[512];
     size_t len = 0;
     int found = 0;
-    k_lock(&g_vstate->cmd_lock);
+    uint64_t _sm_541; k_lock_shield(&g_vstate->cmd_lock, &_sm_541);
     for (int i = 0; i < MAX_VPROC_CMDS; i++) {
         if ((long)g_vstate->vproc_cmds[i].host_pid == target_host_pid &&
             g_vstate->vproc_cmds[i].len > 0) {
@@ -549,7 +549,7 @@ static int vproc_synth_cmdline(long target_host_pid, long open_flags) {
             break;
         }
     }
-    k_unlock(&g_vstate->cmd_lock);
+    k_unlock_shield(&g_vstate->cmd_lock, _sm_541);
     if (!found) return -1;
     return vproc_make_memfd(buf, len, open_flags);
 }

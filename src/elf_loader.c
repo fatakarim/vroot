@@ -588,6 +588,7 @@ void __attribute__((noreturn)) in_process_execve_trampoline(void) {
     g_exec_stage_lock = 0;
     ovl_pcache_reset();
     vproc_dir_reset();
+    vroot_ckpt_reset_on_exec();
     g_ovl_dir_active = 0;
     for (int i = 0; i < MAX_OVL_DIRS; i++) {
         if (g_ovl_dirs[i].in_use && g_ovl_dirs[i].seen_ext && g_ovl_dirs[i].seen_cap > 0) {
@@ -769,10 +770,10 @@ void __attribute__((noreturn)) in_process_execve_trampoline(void) {
         AT_BASE,   interp_base,
         AT_FLAGS,  0,
         AT_ENTRY,  main_elf.entry,
-        AT_UID,    g_virt_uid,
-        AT_EUID,   g_virt_euid,
-        AT_GID,    g_virt_gid,
-        AT_EGID,   g_virt_egid,
+        AT_UID,    __atomic_load_n(&g_virt_uid, __ATOMIC_RELAXED),
+        AT_EUID,   __atomic_load_n(&g_virt_euid, __ATOMIC_RELAXED),
+        AT_GID,    __atomic_load_n(&g_virt_gid, __ATOMIC_RELAXED),
+        AT_EGID,   __atomic_load_n(&g_virt_egid, __ATOMIC_RELAXED),
         AT_SECURE, 0,
         AT_RANDOM, (uint64_t)rand_ptr,
         AT_EXECFN, (uint64_t)execfn_ptr,
@@ -1006,13 +1007,17 @@ int stage_execve(const char *guest_path, char *const argv[], char *const envp[])
     g_exec_argc = 0;
     if (synth_argv0) {
         size_t l = k_strlen(guest_path) + 1;
+        if (l > str_bytes - off) goto stage_toctou_fail;
         k_memcpy(strbuf + off, guest_path, l);
         g_exec_argv[g_exec_argc++] = strbuf + off;
         off += l;
     } else {
         for (int i = 0; i < argc; i++) {
-            size_t l = k_strlen(argv[i]) + 1;
-            k_memcpy(strbuf + off, argv[i], l);
+            const char *s = argv[i];
+            if (!s) goto stage_toctou_fail;
+            size_t l = k_strlen(s) + 1;
+            if (l > str_bytes - off) goto stage_toctou_fail;
+            k_memcpy(strbuf + off, s, l);
             g_exec_argv[g_exec_argc++] = strbuf + off;
             off += l;
         }
@@ -1021,8 +1026,11 @@ int stage_execve(const char *guest_path, char *const argv[], char *const envp[])
 
     g_exec_envc = 0;
     for (int i = 0; i < envc; i++) {
-        size_t l = k_strlen(envp[i]) + 1;
-        k_memcpy(strbuf + off, envp[i], l);
+        const char *s = envp[i];
+        if (!s) goto stage_toctou_fail;
+        size_t l = k_strlen(s) + 1;
+        if (l > str_bytes - off) goto stage_toctou_fail;
+        k_memcpy(strbuf + off, s, l);
         g_exec_envp[g_exec_envc++] = strbuf + off;
         off += l;
     }
@@ -1031,5 +1039,14 @@ int stage_execve(const char *guest_path, char *const argv[], char *const envp[])
     k_strlcpy(g_exec_host_path, host_p, sizeof(g_exec_host_path));
     k_strlcpy(g_exec_guest_path, canon_g, sizeof(g_exec_guest_path));
     return 0;
+
+stage_toctou_fail:
+    if (g_exec_stage_buf && g_exec_stage_sz > 0) {
+        svc2(__NR_munmap, (long)g_exec_stage_buf, (long)g_exec_stage_sz);
+        g_exec_stage_buf = NULL;
+        g_exec_stage_sz = 0;
+    }
+    k_unlock(&g_exec_stage_lock);
+    return -EFAULT;
 }
 
