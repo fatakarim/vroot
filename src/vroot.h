@@ -499,6 +499,17 @@ extern char g_rootfs[MAX_PATH];
 extern size_t g_rootfs_len;
 extern char g_upper[MAX_PATH];
 extern size_t g_upper_len;
+extern char g_meta_dir[MAX_PATH];
+extern size_t g_meta_dir_len;
+
+static inline const char *vroot_meta_base(size_t *len_out) {
+    if (g_meta_dir_len > 0) {
+        if (len_out) *len_out = g_meta_dir_len;
+        return g_meta_dir;
+    }
+    if (len_out) *len_out = g_upper_len;
+    return g_upper;
+}
 extern char g_sock_dir[128];
 extern int g_sock_dir_ephemeral;
 extern struct ovl_dir_slot g_ovl_dirs[MAX_OVL_DIRS];

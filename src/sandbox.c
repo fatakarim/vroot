@@ -247,6 +247,8 @@ struct sandbox_policy {
     char upper[MAX_PATH];
     size_t upper_len;
     int upper_fd;
+    char meta_dir[MAX_PATH];
+    size_t meta_dir_len;
     char sock_dir[128];
     size_t sock_dir_len;
     int sock_dir_fd;
@@ -322,6 +324,16 @@ static int sup_is_upper_sidecar(const struct sandbox_policy *pol, const char *ca
     if (strncmp(canon, pol->upper, pol->upper_len) != 0) return 0;
     const char *tail = canon + pol->upper_len;
     return (strcmp(tail, "/.vroot_meta") == 0 || strcmp(tail, "/.wh..wh..shm") == 0);
+}
+
+static int sup_is_vmeta_grow_open(const struct sandbox_policy *pol, const char *canon, int flags) {
+    // Allow ONLY in-process vmeta_open_backing_svc(O_RDWR) on <meta_dir>/.vroot_meta for >2048 auto-grow
+    // (never O_CREAT, never O_TRUNC, never O_EXCL, always O_NOFOLLOW, never when --read-only, never .wh..wh..shm!)
+    if (!pol || pol->read_only || pol->meta_dir_len == 0 || !canon) return 0;
+    if ((flags & (O_CREAT | O_TRUNC | O_EXCL)) != 0) return 0;
+    if ((flags & O_NOFOLLOW) == 0) return 0;
+    if (strncmp(canon, pol->meta_dir, pol->meta_dir_len) != 0) return 0;
+    return strcmp(canon + pol->meta_dir_len, "/.vroot_meta") == 0;
 }
 
 static void sup_add_bound_endpoint(struct sandbox_policy *pol, const struct sup_bound_endpoint *ep) {
@@ -2711,6 +2723,7 @@ static int supervisor_loop(int nfd, struct sandbox_policy *pol, int *reaped_stat
             int crc = canonicalize_host_path(pol, nfd, req.id, rpid, (int)a[0], raw, follow, canon, sizeof(canon));
             if (crc < 0) { resp.error = crc; break; }
             int al = sandbox_path_allowed(pol, rpid, canon, want_write);
+            if (al == 0 && sup_is_vmeta_grow_open(pol, canon, flags)) al = 1;
             if (al == 1 && sup_open_denied(canon)) al = 0;
             if (al != 1) {
                 if (al == 0 || pol->debug) supervisor_log_block(pol, rpid, "openat", canon);
@@ -4196,6 +4209,7 @@ static void pt_handle_seccomp_stop(struct sandbox_policy *pol, struct pt_task_ta
         int crc = canonicalize_host_path(pol, -1, 0, tid, (int)a[0], raw, follow, canon, sizeof(canon));
         if (crc < 0) { (void)pt_skip_syscall(tid, &regs, crc); break; }
         int al = sandbox_path_allowed(pol, tid, canon, want_write);
+        if (al == 0 && sup_is_vmeta_grow_open(pol, canon, flags)) al = 1;
         if (al == 1 && sup_open_denied(canon)) al = 0;
         if (al != 1) {
             if (al == 0 || pol->debug) supervisor_log_block(pol, tid, "openat", canon);
@@ -4642,6 +4656,8 @@ static void sup_init_policy(struct sandbox_policy *pol, int no_net, int sandbox_
     pol->rootfs_len = g_rootfs_len;
     snprintf(pol->upper, sizeof(pol->upper), "%s", g_upper);
     pol->upper_len = g_upper_len;
+    snprintf(pol->meta_dir, sizeof(pol->meta_dir), "%s", g_meta_dir);
+    pol->meta_dir_len = g_meta_dir_len;
     snprintf(pol->sock_dir, sizeof(pol->sock_dir), "%s", g_sock_dir);
     pol->sock_dir_len = strlen(pol->sock_dir);
     if (g_vstate) {
