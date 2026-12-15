@@ -21,19 +21,28 @@ libvulkan_vroot.so: src/libvulkan_vroot.c src/vgpu_proto.h
 
 FUZZ_CFLAGS ?= -O2 -Wall -Wextra
 
-fuzz: tests/fuzz_vroot.c tests/fuzz_elf.c tests/fuzz_sandbox.c src/vseccomp.c src/elf_loader.c src/sandbox.c $(HDRS)
+fuzz: tests/fuzz_vroot.c tests/fuzz_elf.c tests/fuzz_sandbox.c tests/fuzz_checkpoint.c tests/fuzz_vproc.c tests/fuzz_vgpud.c src/vseccomp.c src/elf_loader.c src/sandbox.c src/checkpoint.c src/vproc.c src/vgpud.c $(HDRS)
 	$(CC) $(FUZZ_CFLAGS) -Isrc tests/fuzz_vroot.c -o build_fuzz_vroot
 	./build_fuzz_vroot
 	$(CC) $(FUZZ_CFLAGS) -Isrc tests/fuzz_elf.c -o build_fuzz_elf
 	./build_fuzz_elf
 	$(CC) $(FUZZ_CFLAGS) -Isrc tests/fuzz_sandbox.c -o build_fuzz_sandbox -pthread
 	./build_fuzz_sandbox
-	rm -f build_fuzz_vroot build_fuzz_elf build_fuzz_sandbox
+	$(CC) $(FUZZ_CFLAGS) -Isrc tests/fuzz_checkpoint.c -o build_fuzz_checkpoint
+	./build_fuzz_checkpoint
+	$(CC) $(FUZZ_CFLAGS) -Isrc tests/fuzz_vproc.c -o build_fuzz_vproc
+	./build_fuzz_vproc
+	$(CC) $(FUZZ_CFLAGS) -Isrc tests/fuzz_vgpud.c -o build_fuzz_vgpud -ldl -pthread
+	./build_fuzz_vgpud
+	rm -f build_fuzz_vroot build_fuzz_elf build_fuzz_sandbox build_fuzz_checkpoint build_fuzz_vproc build_fuzz_vgpud
+
+gate: all
+	python3 scripts/ci_fortress_gate.py
 
 test-security:
 	python3 -m unittest discover -s tests -p 'test_*.py' -v
 
 clean:
-	rm -f vroot vgpud vwake libvulkan_vroot.so build_fuzz_vroot build_fuzz_elf build_fuzz_sandbox
+	rm -f vroot vgpud vwake libvulkan_vroot.so build_fuzz_vroot build_fuzz_elf build_fuzz_sandbox build_fuzz_checkpoint build_fuzz_vproc build_fuzz_vgpud
 
-.PHONY: all fuzz test-security clean
+.PHONY: all fuzz gate test-security clean

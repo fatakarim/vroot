@@ -231,7 +231,7 @@ long vproc_getdents64(int fd, void *user_buf, size_t user_sz) {
 
 static unsigned int g_vproc_tmp_seq = 0;
 
-static int vproc_make_memfd(const char *data, size_t len, long open_flags) {
+static int vproc_create_backing_fd(long open_flags) {
     unsigned int mflags = (open_flags & O_CLOEXEC) ? 1U /* MFD_CLOEXEC */ : 0U;
     int mfd = (int)svc2(__NR_memfd_create, (long)"vproc", (long)mflags);
     if (mfd < 0) {
@@ -260,6 +260,12 @@ static int vproc_make_memfd(const char *data, size_t len, long open_flags) {
         if (mfd < 0) return -1;
         svc3(__NR_unlinkat, AT_FDCWD, (long)tpath, 0);
     }
+    return mfd;
+}
+
+static int vproc_make_memfd(const char *data, size_t len, long open_flags) {
+    int mfd = vproc_create_backing_fd(open_flags);
+    if (mfd < 0) return -1;
     size_t off = 0;
     while (off < len) {
         long w = svc3(__NR_write, mfd, (long)(data + off), (long)(len - off));
@@ -637,6 +643,160 @@ static int vproc_synth_mountstats(long open_flags) {
     return vproc_make_memfd(ms, sizeof(ms) - 1, open_flags);
 }
 
+static int vproc_parse_hex_u64(const char **pp, uint64_t *out) {
+    const char *p = *pp;
+    uint64_t v = 0;
+    int any = 0;
+    while (*p) {
+        char c = *p;
+        uint64_t d;
+        if (c >= '0' && c <= '9') d = (uint64_t)(c - '0');
+        else if (c >= 'a' && c <= 'f') d = (uint64_t)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') d = (uint64_t)(c - 'A' + 10);
+        else break;
+        v = (v << 4) | d;
+        any = 1;
+        p++;
+    }
+    if (!any) return 0;
+    *pp = p;
+    *out = v;
+    return 1;
+}
+
+static int vproc_maps_path_is_host_internal(const char *mpath) {
+    if (!mpath || !mpath[0]) return 0;
+    if (k_strncmp(mpath, "/system/", 8) == 0 ||
+        k_strncmp(mpath, "/apex/", 6) == 0 ||
+        k_strncmp(mpath, "/vendor/", 8) == 0 ||
+        k_strncmp(mpath, "/odm/", 5) == 0 ||
+        k_strncmp(mpath, "/product/", 9) == 0 ||
+        k_strncmp(mpath, "/dev/__properties__", 19) == 0 ||
+        k_strncmp(mpath, "[anon:bionic_", 13) == 0 ||
+        k_strncmp(mpath, "[anon:linker_alloc", 18) == 0 ||
+        k_strncmp(mpath, "[anon:System property", 21) == 0 ||
+        k_strncmp(mpath, "[anon:stack_and_tls", 19) == 0) {
+        return 1;
+    }
+    // Check sidecar names anywhere in path
+    for (const char *q = mpath; *q; q++) {
+        if (*q == '/') {
+            if (k_strncmp(q, "/.vroot_meta", 12) == 0 ||
+                k_strncmp(q, "/.wh..wh..shm", 13) == 0) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+// Anti-recon sanitizer for /proc/{self,thread-self,<pid>}/maps under --sandbox:
+// drops host/vroot internal VMAs and rewrites container file paths to clean guest paths.
+// Returns formatted line length (>0) or 0 if line should be omitted.
+static size_t vproc_sanitize_maps_line(const char *line, char *out, size_t out_sz) {
+    if (!line || !out || out_sz < 16) return 0;
+    const char *p = line;
+    uint64_t lo = 0, hi = 0;
+    if (!vproc_parse_hex_u64(&p, &lo) || *p != '-') return 0;
+    p++;
+    if (!vproc_parse_hex_u64(&p, &hi) || *p != ' ' || hi <= lo) return 0;
+    if (vroot_vma_overlaps_protected((uintptr_t)lo, (uintptr_t)hi)) return 0;
+
+    // Locate end of 5th column (inode) so we can inspect/rewrite the optional pathname cleanly.
+    const char *col = p;
+    for (int f = 0; f < 4; f++) {
+        while (*col == ' ' || *col == '\t') col++;
+        if (!*col) return 0;
+        while (*col && *col != ' ' && *col != '\t') col++;
+    }
+    const char *prefix_end = col;
+    while (*col == ' ' || *col == '\t') col++;
+    const char *mpath = col;
+
+    if (vproc_maps_path_is_host_internal(mpath)) return 0;
+
+    size_t pos = 0;
+    size_t plen = (size_t)(prefix_end - line);
+    if (plen + 4 >= out_sz) return 0;
+    k_memcpy(out, line, plen);
+    pos = plen;
+
+    if (*mpath == '/') {
+        char gpath[512];
+        gpath[0] = '\0';
+        int mapped = host_to_guest(mpath, gpath, sizeof(gpath));
+        if (mapped && gpath[0] == '/') {
+            // Mapped inside container rootfs/upper/bind: emit clean guest path!
+            out[pos++] = ' ';
+            buf_append_str(out, out_sz - 1, &pos, gpath);
+        } else if (k_strncmp(mpath, "/memfd:", 7) == 0 ||
+                   k_strncmp(mpath, "/dev/zero", 9) == 0 ||
+                   k_strncmp(mpath, "/dev/null", 9) == 0) {
+            out[pos++] = ' ';
+            buf_append_str(out, out_sz - 1, &pos, mpath);
+        }
+        // Otherwise: unmapped host path -> omit pathname (looks like clean anonymous mapping; zero host path leak!)
+    } else if (*mpath == '[') {
+        if (k_strcmp(mpath, "[vdso]") == 0 ||
+            k_strcmp(mpath, "[vvar]") == 0 ||
+            k_strcmp(mpath, "[stack]") == 0 ||
+            k_strcmp(mpath, "[heap]") == 0) {
+            out[pos++] = ' ';
+            buf_append_str(out, out_sz - 1, &pos, mpath);
+        }
+    }
+    if (pos + 1 < out_sz) out[pos++] = '\n';
+    out[pos] = '\0';
+    return pos;
+}
+
+static __attribute__((noinline)) int vproc_synth_maps(const char *host_path, long open_flags) {
+    int ifd = (int)svc4(__NR_openat, AT_FDCWD, (long)host_path, O_RDONLY | O_CLOEXEC, 0);
+    if (ifd < 0) return -1;
+    int ofd = vproc_create_backing_fd(open_flags);
+    if (ofd < 0) {
+        svc1(__NR_close, ifd);
+        return -1;
+    }
+    char rbuf[1024];
+    char line[1024];
+    char out[1024];
+    size_t lpos = 0;
+    int eof = 0;
+    while (!eof) {
+        long nr = svc3(__NR_read, ifd, (long)rbuf, (long)sizeof(rbuf));
+        if (nr <= 0) {
+            eof = 1;
+            nr = 0;
+        }
+        for (long i = 0; i <= nr; i++) {
+            int flush = (i == nr) ? (eof && lpos > 0) : (rbuf[i] == '\n');
+            if (!flush) {
+                if (i < nr && lpos + 1 < sizeof(line)) line[lpos++] = rbuf[i];
+                continue;
+            }
+            line[lpos] = '\0';
+            lpos = 0;
+            size_t olen = vproc_sanitize_maps_line(line, out, sizeof(out));
+            if (olen > 0) {
+                size_t woff = 0;
+                while (woff < olen) {
+                    long nw = svc3(__NR_write, ofd, (long)(out + woff), (long)(olen - woff));
+                    if (nw <= 0) {
+                        svc1(__NR_close, ifd);
+                        svc1(__NR_close, ofd);
+                        return -1;
+                    }
+                    woff += (size_t)nw;
+                }
+            }
+        }
+    }
+    svc1(__NR_close, ifd);
+    svc3(__NR_lseek, ofd, 0, SEEK_SET);
+    return ofd;
+}
+
 int vproc_try_open_virtual(const char *guest_path, const char *host_path, long open_flags) {
     if (!guest_path) return -1;
     if ((open_flags & (O_WRONLY | O_RDWR)) != 0) return -1;
@@ -662,6 +822,20 @@ int vproc_try_open_virtual(const char *guest_path, const char *host_path, long o
             if (k_strcmp(slash, "/mountinfo") == 0) return vproc_synth_mountinfo(open_flags);
             if (k_strcmp(slash, "/mountstats") == 0) return vproc_synth_mountstats(open_flags);
             if (k_strcmp(slash, "/cgroup") == 0) return vproc_make_memfd("0::/\n", 5, open_flags);
+            if (g_vstate && g_vstate->sandbox && host_path) {
+                const char *sub = slash;
+                if (k_strncmp(slash, "/task/", 6) == 0) {
+                    const char *tp = slash + 6;
+                    const char *tsl = NULL;
+                    for (size_t i = 0; tp[i]; i++) {
+                        if (tp[i] == '/') { tsl = tp + i; break; }
+                    }
+                    if (tsl && tsl > tp && vproc_is_pid_or_self_segment(tp, (size_t)(tsl - tp))) {
+                        sub = tsl;
+                    }
+                }
+                if (k_strcmp(sub, "/maps") == 0) return vproc_synth_maps(host_path, open_flags);
+            }
         }
     }
 

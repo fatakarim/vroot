@@ -1,0 +1,206 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MPL-2.0
+"""
+scripts/ci_fortress_gate.py - Automated Static, ABI, Stack, Lock & ELF Invariant Gate for vroot.
+
+Runs 5 fail-closed engineering gates before code can merge:
+  1. ABI & Struct Layout Gate (offsetof init_pid==68, 64B lock separation, 256 KiB vkernel stack)
+  2. Stack-Frame Budget Gate (-Wframe-larger-than per module)
+  3. Async-Signal & Lock Hygiene Gate (0 fopen/malloc in checkpoint.c, PID-owned g_vstate locks, lock-free vmeta VMA check)
+  4. Syscall & cBPF Security Coverage Gate (AUDIT_ARCH_AARCH64, PTRACE_O_EXITKILL, critical deny/trap syscalls)
+  5. ELF, Zero-Libc Vulkan ICD & Android API-26 Gate
+"""
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+CC = os.environ.get("CC", "clang")
+
+BASE_VK_FLAGS = [
+    "-O2", "-fno-stack-protector", "-ffixed-x28",
+    "-mgeneral-regs-only", "-fno-builtin", "-I" + str(ROOT / "src"),
+]
+
+POST_API26_SYMS = {
+    "getrandom", "memfd_create", "pidfd_open", "pidfd_getfd",
+    "statx", "close_range", "copy_file_range", "faccessat2", "fchmodat2",
+}
+
+
+def fail(msg: str) -> None:
+    print(f"[FORTRESS GATE FAIL] {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def gate_1_abi_layout() -> None:
+    td = Path(tempfile.mkdtemp(prefix="vroot_gate_abi_"))
+    try:
+        probe = td / "abi_check.c"
+        probe.write_text(r'''
+#include <stddef.h>
+#include "vroot.h"
+
+_Static_assert(offsetof(struct vkernel_state, init_pid) == 68,
+               "vkernel_state.init_pid ABI offset drifted from 68!");
+_Static_assert(RW_VK_STACK_USABLE >= 262144U,
+               "RW_VK_STACK_USABLE dropped below 256 KiB safety floor!");
+
+#define LOCK_DIST(a, b) \
+    ((offsetof(struct vkernel_state, a) > offsetof(struct vkernel_state, b)) \
+        ? (offsetof(struct vkernel_state, a) - offsetof(struct vkernel_state, b)) \
+        : (offsetof(struct vkernel_state, b) - offsetof(struct vkernel_state, a)))
+
+_Static_assert(LOCK_DIST(unix_lock, vnet_lock) >= 64, "unix_lock/vnet_lock false sharing!");
+_Static_assert(LOCK_DIST(vnet_lock, shm_lock)  >= 64, "vnet_lock/shm_lock false sharing!");
+_Static_assert(LOCK_DIST(shm_lock,  cmd_lock)  >= 64, "shm_lock/cmd_lock false sharing!");
+_Static_assert(LOCK_DIST(cmd_lock,  pids_lock) >= 64, "cmd_lock/pids_lock false sharing!");
+
+int main(void) { return 0; }
+''')
+        r = subprocess.run(
+            [CC, "-O2", "-fsyntax-only", "-I" + str(ROOT / "src"), str(probe)],
+            capture_output=True, text=True,
+        )
+        if r.returncode != 0:
+            fail(f"Gate 1 (ABI/Layout) failed:\n{r.stderr}")
+        print("[GATE 1 PASS] ABI & Struct Layout (init_pid==68, 64B lock padding, stack>=256KiB)")
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+
+
+def gate_2_stack_frames() -> None:
+    budgets = {
+        "src/vmeta.c": 8192,
+        "src/vseccomp.c": 8192,
+        "src/rewriter.c": 8192,
+        "src/checkpoint.c": 8192,
+        "src/vproc.c": 12288,
+        "src/overlayfs.c": 24576,
+        "src/vkernel.c": 28672,
+        "src/elf_loader.c": 36864,
+    }
+    worst = {}
+    for rel, cap in budgets.items():
+        fpath = ROOT / rel
+        r = subprocess.run(
+            [CC, *BASE_VK_FLAGS, "-Wframe-larger-than=1", "-c", str(fpath), "-o", os.devnull],
+            capture_output=True, text=True,
+        )
+        if r.returncode != 0:
+            fail(f"Gate 2 (Stack Frame) failed to compile {rel}:\n{r.stderr}")
+        offenders = []
+        max_sz = 0
+        for m in re.finditer(r"stack frame size \((\d+)\) exceeds limit.*?in '([^']+)'", r.stderr, flags=re.S):
+            sz = int(m.group(1))
+            fn = m.group(2)
+            if sz > max_sz:
+                max_sz = sz
+            if sz > cap:
+                offenders.append(f"{fn}={sz}B>{cap}B")
+        if offenders:
+            fail(f"Gate 2 (Stack Frame) {rel} exceeded {cap}B ceiling: {', '.join(offenders)}")
+        worst[rel] = max_sz
+    summary = ", ".join(f"{Path(k).name}={v}B" for k, v in worst.items())
+    print(f"[GATE 2 PASS] Stack-Frame Budgets OK ({summary})")
+
+
+def _strip_c_comments(src: str) -> str:
+    src = re.sub(r"/\*.*?\*/", "", src, flags=re.S)
+    src = re.sub(r"//[^\n]*", "", src)
+    return src
+
+
+def gate_3_signal_and_lock_hygiene() -> None:
+    # 3a. checkpoint.c must NEVER call fopen/malloc/calloc/realloc/free (async-signal & VMA snapshot safety)
+    ckpt = _strip_c_comments((ROOT / "src/checkpoint.c").read_text())
+    bad_ckpt = re.findall(r"\b(fopen|malloc|calloc|realloc|free|opendir|readdir)\s*\(", ckpt)
+    if bad_ckpt:
+        fail(f"Gate 3a: forbidden heap/stdio call(s) in src/checkpoint.c: {sorted(set(bad_ckpt))}")
+
+    # 3b. Every MAP_SHARED g_vstate lock must use k_lock_shared* (never raw k_lock / k_lock_shield)
+    for rel in ("src/vkernel.c", "src/vproc.c", "src/overlayfs.c", "src/elf_loader.c", "src/checkpoint.c"):
+        txt = _strip_c_comments((ROOT / rel).read_text())
+        m = re.findall(r"\bk_lock(?:_shield)?\s*\(\s*&g_vstate->\w+lock\b", txt)
+        if m:
+            fail(f"Gate 3b: non-resilient raw spinlock on MAP_SHARED g_vstate in {rel}: {m}")
+
+    # 3c. vmeta_is_internal_vma() must stay 100% lock-free (never call vmeta_lock)
+    vmeta = _strip_c_comments((ROOT / "src/vmeta.c").read_text())
+    m = re.search(r"int\s+vmeta_is_internal_vma\s*\([^)]*\)\s*\{(.*?)\n\}", vmeta, flags=re.S)
+    if not m:
+        fail("Gate 3c: could not locate vmeta_is_internal_vma() in src/vmeta.c")
+    if "vmeta_lock" in m.group(1):
+        fail("Gate 3c: vmeta_is_internal_vma() calls vmeta_lock() (async-signal deadlock risk!)")
+
+    print("[GATE 3 PASS] Async-Signal & Lock Hygiene (0 heap/stdio in checkpoint.c, resilient g_vstate locks, lock-free vmeta VMA check)")
+
+
+def gate_4_syscall_cbpf_coverage() -> None:
+    sbx = (ROOT / "src/sandbox.c").read_text()
+    vk = (ROOT / "src/vkernel.c").read_text()
+    for name, txt in (("src/sandbox.c", sbx), ("src/vkernel.c", vk)):
+        if "AUDIT_ARCH_AARCH64" not in txt:
+            fail(f"Gate 4: missing AUDIT_ARCH_AARCH64 guard in {name}")
+    if "PTRACE_O_EXITKILL" not in sbx:
+        fail("Gate 4: missing PTRACE_O_EXITKILL in src/sandbox.c")
+    required_syscalls = [
+        "__NR_io_uring_setup", "__NR_openat2", "__NR_bpf", "__NR_ptrace",
+        "__NR_userfaultfd", "__NR_pidfd_open", "__NR_tkill", "__NR_mount",
+        "__NR_statmount", "__NR_listmount", "__NR_rseq", "__NR_close_range",
+    ]
+    missing = [s for s in required_syscalls if s not in sbx]
+    if missing:
+        fail(f"Gate 4: critical syscall(s) missing from src/sandbox.c: {missing}")
+    print(f"[GATE 4 PASS] Syscall & cBPF Coverage (AUDIT_ARCH_AARCH64, PTRACE_O_EXITKILL, {len(required_syscalls)}/{len(required_syscalls)} critical syscalls)")
+
+
+def gate_5_elf_and_api26() -> None:
+    targets = ["vroot", "vgpud", "vwake", "libvulkan_vroot.so"]
+    for t in targets:
+        p = ROOT / t
+        if not p.exists():
+            fail(f"Gate 5: missing compiled binary {t} (run make first)")
+        ph = subprocess.check_output(["readelf", "-lW", str(p)], text=True)
+        loads = [int(m.group(1), 16) for m in re.finditer(r"^\s*LOAD\s+.*?0x([0-9a-f]+)\s*$", ph, re.M)]
+        if not loads or any(a < 0x4000 for a in loads):
+            fail(f"Gate 5: {t} PT_LOAD alignment < 16K: {[hex(a) for a in loads]}")
+        dyn = subprocess.check_output(["readelf", "-Ws", "--dyn-syms", str(p)], text=True)
+        dyn_sec = subprocess.check_output(["readelf", "-d", str(p)], text=True)
+        if t == "libvulkan_vroot.so":
+            if "(NEEDED)" in dyn_sec:
+                fail(f"Gate 5: libvulkan_vroot.so has DT_NEEDED:\n{dyn_sec}")
+            unds = [l for l in dyn.splitlines() if len(l.split()) >= 8 and l.split()[6] == "UND"]
+            if unds:
+                fail("Gate 5: libvulkan_vroot.so has UND dyn-syms:\n" + "\n".join(unds))
+        else:
+            # Check Android/Bionic post-API-26 strong imports (when linked against Bionic libc.so)
+            is_bionic = bool(re.search(r"\(NEEDED\).*\[libc\.so\]", dyn_sec))
+            if is_bionic:
+                bad = []
+                for line in dyn.splitlines():
+                    parts = line.split()
+                    if len(parts) >= 8 and parts[6] == "UND" and parts[4] != "WEAK":
+                        sym = parts[7].split("@")[0]
+                        if sym in POST_API26_SYMS:
+                            bad.append(sym)
+                if bad:
+                    fail(f"Gate 5: {t} has strong post-API-26 Bionic imports: {bad}")
+    print("[GATE 5 PASS] ELF Hard-Gates (4/4 16K aligned, libvulkan_vroot.so 0 DT_NEEDED & 0 UND, 0 post-API-26 strong Bionic imports)")
+
+
+def main() -> None:
+    gate_1_abi_layout()
+    gate_2_stack_frames()
+    gate_3_signal_and_lock_hygiene()
+    gate_4_syscall_cbpf_coverage()
+    gate_5_elf_and_api26()
+    print("ALL 5 VROOT FORTRESS GATES PASSED!")
+
+
+if __name__ == "__main__":
+    main()

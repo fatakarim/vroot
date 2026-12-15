@@ -49,14 +49,17 @@ jobs:
             exit 1
           fi
 
-      - name: Run fuzz harnesses (50k cBPF + 30k ELF + 30k sandbox under ASan+UBSan)
+      - name: Run Fortress Static Gates (ABI, Stack Budget, Lock Hygiene, cBPF, ELF)
+        run: python3 scripts/ci_fortress_gate.py
+
+      - name: Run fuzz harnesses (152k iters across 6 subsystems under ASan+UBSan)
         run: make fuzz FUZZ_CFLAGS="-O2 -g -Wall -Wextra -fsanitize=address,undefined -fno-omit-frame-pointer"
 
       - name: Lint Python (hard gate)
         run: |
           python3 -m pip install --quiet --break-system-packages pyflakes
-          python3 -m pyflakes *.py
-          python3 -m py_compile *.py
+          python3 -m pyflakes *.py scripts/*.py
+          python3 -m py_compile *.py scripts/*.py
 
       - name: Security regression tests (untrusted layers, bundles & build paths)
         run: python3 -m unittest discover -s tests -p 'test_*.py' -v
