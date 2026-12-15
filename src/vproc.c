@@ -550,7 +550,7 @@ static void vproc_publish_cmdline_slot(void) {
     g_vstate->vproc_cmds[slot].len = (uint16_t)clen;
     k_memcpy(g_vstate->vproc_cmds[slot].data, g_current_cmdline, clen);
     if (clen > 0) g_vstate->vproc_cmds[slot].data[clen - 1] = '\0';
-    k_unlock_shield(&g_vstate->cmd_lock, _sm_496);
+    k_unlock_shared_shield(&g_vstate->cmd_lock, _sm_496);
 }
 
 void vproc_record_cmdline(char *const argv[], int argc) {
@@ -591,7 +591,7 @@ static int vproc_synth_cmdline(long target_host_pid, long open_flags) {
             break;
         }
     }
-    k_unlock_shield(&g_vstate->cmd_lock, _sm_541);
+    k_unlock_shared_shield(&g_vstate->cmd_lock, _sm_541);
     if (!found) return -1;
     return vproc_make_memfd(buf, len, open_flags);
 }

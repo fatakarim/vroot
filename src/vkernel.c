@@ -143,7 +143,7 @@ static __attribute__((noinline)) int vk_pids_allow_clone(void) {
         vk_pids_prune_locked();
     }
     int ok = (g_vstate->tracked_pid_count < g_vstate->pids_limit);
-    k_unlock(&g_vstate->pids_lock);
+    k_unlock_shared(&g_vstate->pids_lock);
     k_async_sig_shield_exit(sm);
     return ok;
 }
@@ -153,7 +153,7 @@ static __attribute__((noinline)) void vk_pids_record_child(pid_t child) {
     uint64_t sm = k_async_sig_shield_enter();
     k_lock_shared(&g_vstate->pids_lock);
     vk_pids_add_locked(child);
-    k_unlock(&g_vstate->pids_lock);
+    k_unlock_shared(&g_vstate->pids_lock);
     k_async_sig_shield_exit(sm);
 }
 
@@ -631,7 +631,7 @@ static void vunix_record_map(const char *host_sock, const char *guest_sock, int 
     k_strlcpy(g_vstate->vunix_maps[slot].host_path, host_sock, sizeof(g_vstate->vunix_maps[slot].host_path));
     k_strlcpy(g_vstate->vunix_maps[slot].guest_path, guest_sock, sizeof(g_vstate->vunix_maps[slot].guest_path));
     if (is_bound) g_vstate->vunix_maps[slot].is_bound = 1;
-    k_unlock_shield(&g_vstate->unix_lock, _sm_505);
+    k_unlock_shared_shield(&g_vstate->unix_lock, _sm_505);
 }
 
 static void vunix_mark_bound(const char *host_sock) {
@@ -644,7 +644,7 @@ static void vunix_mark_bound(const char *host_sock) {
             break;
         }
     }
-    k_unlock_shield(&g_vstate->unix_lock, _sm_536);
+    k_unlock_shared_shield(&g_vstate->unix_lock, _sm_536);
 }
 
 static void vunix_remove_map(const char *host_sock) {
@@ -659,7 +659,7 @@ static void vunix_remove_map(const char *host_sock) {
             break;
         }
     }
-    k_unlock_shield(&g_vstate->unix_lock, _sm_549);
+    k_unlock_shared_shield(&g_vstate->unix_lock, _sm_549);
 }
 
 static __attribute__((noinline)) int vunix_is_socket_placeholder(const char *gpath) {
@@ -678,7 +678,7 @@ static __attribute__((noinline)) int vunix_is_socket_placeholder(const char *gpa
                 break;
             }
         }
-        k_unlock_shield(&g_vstate->unix_lock, _sm_570);
+        k_unlock_shared_shield(&g_vstate->unix_lock, _sm_570);
         if (hit) return 1;
     }
     // Cross-process / >64-socket fallback: probe backing <sock_dir>/vr-<hash>.sock directly
@@ -791,7 +791,7 @@ static __attribute__((noinline)) void vunix_reverse_sockaddr(struct sockaddr *sa
                 break;
             }
         }
-        k_unlock_shield(&g_vstate->unix_lock, _sm_682);
+        k_unlock_shared_shield(&g_vstate->unix_lock, _sm_682);
     }
     if (!found) {
         char gtmp[MAX_PATH];
@@ -820,7 +820,7 @@ static void vnet_record_bound(uint16_t host_port, uint32_t ip_net, int overwrite
         if (g_vstate->vnet_bound[i].port == host_port) {
             slot = i;
             if (!overwrite) {
-                k_unlock_shield(&g_vstate->vnet_lock, _sm_714);
+                k_unlock_shared_shield(&g_vstate->vnet_lock, _sm_714);
                 return;
             }
             break;
@@ -832,7 +832,7 @@ static void vnet_record_bound(uint16_t host_port, uint32_t ip_net, int overwrite
     }
     g_vstate->vnet_bound[slot].port = host_port;
     g_vstate->vnet_bound[slot].ip = ip_net;
-    k_unlock_shield(&g_vstate->vnet_lock, _sm_714);
+    k_unlock_shared_shield(&g_vstate->vnet_lock, _sm_714);
 }
 
 static uint32_t vnet_lookup_bound_ip(uint16_t host_port) {
@@ -845,7 +845,7 @@ static uint32_t vnet_lookup_bound_ip(uint16_t host_port) {
             break;
         }
     }
-    k_unlock_shield(&g_vstate->vnet_lock, _sm_738);
+    k_unlock_shared_shield(&g_vstate->vnet_lock, _sm_738);
     return ip;
 }
 
@@ -1303,7 +1303,7 @@ static __attribute__((noinline)) int vk_ops_proc_sig(
                             }
                         }
                     }
-                    k_unlock_shield(&g_vstate->shm_lock, _sm_1169);
+                    k_unlock_shared_shield(&g_vstate->shm_lock, _sm_1169);
                 }
             }
         }
@@ -2809,16 +2809,16 @@ static __attribute__((noinline)) int vk_ops_ipc_shm(
         }
         if (found >= 0) {
             if ((shmflg & 01000) && (shmflg & 02000)) { // IPC_CREAT | IPC_EXCL
-                k_unlock_shield(&g_vstate->shm_lock, _sm_2470);
+                k_unlock_shared_shield(&g_vstate->shm_lock, _sm_2470);
                 ret = -EEXIST;
                 break;
             }
             ret = g_vstate->shms[found].id;
-            k_unlock_shield(&g_vstate->shm_lock, _sm_2470);
+            k_unlock_shared_shield(&g_vstate->shm_lock, _sm_2470);
             break;
         }
         if (key != 0 && !(shmflg & 01000)) { // !IPC_CREAT
-            k_unlock_shield(&g_vstate->shm_lock, _sm_2470);
+            k_unlock_shared_shield(&g_vstate->shm_lock, _sm_2470);
             ret = -ENOENT;
             break;
         }
@@ -2826,7 +2826,7 @@ static __attribute__((noinline)) int vk_ops_ipc_shm(
         for (int k = 0; k < MAX_VSHM; k++) {
             if (!g_vstate->shms[k].in_use) { slot = k; break; }
         }
-        if (slot < 0) { k_unlock_shield(&g_vstate->shm_lock, _sm_2470); ret = -ENOSPC; break; }
+        if (slot < 0) { k_unlock_shared_shield(&g_vstate->shm_lock, _sm_2470); ret = -ENOSPC; break; }
 
         size_t aligned_sz = (size_t)k_page_up(size);
         if (aligned_sz == 0) aligned_sz = g_page_size;
@@ -2852,7 +2852,7 @@ static __attribute__((noinline)) int vk_ops_ipc_shm(
         int fd = (int)svc4(__NR_openat, AT_FDCWD, (long)bpath, O_RDWR | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
         if (fd < 0) {
             e->in_use = 0;
-            k_unlock_shield(&g_vstate->shm_lock, _sm_2470);
+            k_unlock_shared_shield(&g_vstate->shm_lock, _sm_2470);
             ret = fd;
             break;
         }
@@ -2861,11 +2861,11 @@ static __attribute__((noinline)) int vk_ops_ipc_shm(
         if (tr < 0) {
             svc3(__NR_unlinkat, AT_FDCWD, (long)bpath, 0);
             e->in_use = 0;
-            k_unlock_shield(&g_vstate->shm_lock, _sm_2470);
+            k_unlock_shared_shield(&g_vstate->shm_lock, _sm_2470);
             ret = tr;
             break;
         }
-        k_unlock_shield(&g_vstate->shm_lock, _sm_2470);
+        k_unlock_shared_shield(&g_vstate->shm_lock, _sm_2470);
         ret = shmid;
         break;
     }
@@ -2883,10 +2883,10 @@ static __attribute__((noinline)) int vk_ops_ipc_shm(
                 break;
             }
         }
-        if (!e) { k_unlock_shield(&g_vstate->shm_lock, _sm_2559); ret = -EINVAL; break; }
+        if (!e) { k_unlock_shared_shield(&g_vstate->shm_lock, _sm_2559); ret = -EINVAL; break; }
         int rdonly = (shmflg & 010000) != 0; // SHM_RDONLY
         int fd = (int)svc4(__NR_openat, AT_FDCWD, (long)e->backing_path, rdonly ? O_RDONLY : O_RDWR, 0);
-        if (fd < 0) { k_unlock_shield(&g_vstate->shm_lock, _sm_2559); ret = fd; break; }
+        if (fd < 0) { k_unlock_shared_shield(&g_vstate->shm_lock, _sm_2559); ret = fd; break; }
         int prot = rdonly ? PROT_READ : (PROT_READ | PROT_WRITE);
         int flags = MAP_SHARED | (shmaddr ? MAP_FIXED : 0);
         size_t seg_sz = e->size;
@@ -2895,18 +2895,18 @@ static __attribute__((noinline)) int vk_ops_ipc_shm(
             uintptr_t s_lo = (uintptr_t)shmaddr;
             if (s_lo + seg_sz < s_lo || vroot_vma_overlaps_protected(s_lo, s_lo + seg_sz)) {
                 svc1(__NR_close, fd);
-                k_unlock_shield(&g_vstate->shm_lock, _sm_2559);
+                k_unlock_shared_shield(&g_vstate->shm_lock, _sm_2559);
                 ret = -EINVAL;
                 break;
             }
         }
         long addr = svc6(__NR_mmap, (long)shmaddr, (long)seg_sz, prot, flags, fd, 0);
         svc1(__NR_close, fd);
-        if (addr < 0 && addr > -4096) { k_unlock_shield(&g_vstate->shm_lock, _sm_2559); ret = addr; break; }
+        if (addr < 0 && addr > -4096) { k_unlock_shared_shield(&g_vstate->shm_lock, _sm_2559); ret = addr; break; }
         pid_t att_pid = (pid_t)svc1(__NR_getpid, 0);
         vk_vshm_add_attacher(e, att_pid);
         e->lpid = att_pid;
-        k_unlock_shield(&g_vstate->shm_lock, _sm_2559);
+        k_unlock_shared_shield(&g_vstate->shm_lock, _sm_2559);
         uint64_t _sm_2580; k_lock_shield(&g_shm_att_lock, &_sm_2580);
         for (int k = 0; k < MAX_VSHM_ATTACH; k++) {
             if (g_shm_attaches[k].addr == NULL) {
@@ -2947,7 +2947,7 @@ static __attribute__((noinline)) int vk_ops_ipc_shm(
                     break;
                 }
             }
-            k_unlock_shield(&g_vstate->shm_lock, _sm_2608);
+            k_unlock_shared_shield(&g_vstate->shm_lock, _sm_2608);
         }
         ret = 0;
         break;
@@ -2966,7 +2966,7 @@ static __attribute__((noinline)) int vk_ops_ipc_shm(
                 break;
             }
         }
-        if (!e) { k_unlock_shield(&g_vstate->shm_lock, _sm_2630); ret = -EINVAL; break; }
+        if (!e) { k_unlock_shared_shield(&g_vstate->shm_lock, _sm_2630); ret = -EINVAL; break; }
         if (cmd == 0) { // IPC_RMID
             vk_vshm_prune_dead(e);
             e->rmid = 1;
@@ -3000,14 +3000,14 @@ static __attribute__((noinline)) int vk_ops_ipc_shm(
             ds.shm_lpid = e->lpid;
             ds.shm_nattch = (unsigned long)e->nattch;
             // C-14: Release cross-process shm_lock BEFORE dereferencing guest buf (which may SIGSEGV)!
-            k_unlock_shield(&g_vstate->shm_lock, _sm_2630);
+            k_unlock_shared_shield(&g_vstate->shm_lock, _sm_2630);
             k_memcpy(buf, &ds, sizeof(ds));
             ret = 0;
             break;
         } else {
             ret = 0;
         }
-        k_unlock_shield(&g_vstate->shm_lock, _sm_2630);
+        k_unlock_shared_shield(&g_vstate->shm_lock, _sm_2630);
         break;
     }
 
@@ -3101,7 +3101,7 @@ void vkernel_detach_shm_on_exec(void) {
                 }
             }
         }
-        k_unlock_shield(&g_vstate->shm_lock, _sm_shm);
+        k_unlock_shared_shield(&g_vstate->shm_lock, _sm_shm);
     }
 }
 
