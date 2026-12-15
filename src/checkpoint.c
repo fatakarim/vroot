@@ -264,19 +264,19 @@ struct ckpt_v6_ext {
 };
 
 struct ckpt_k_sigaction {
-    uint64_t sa_handler;
-    uint64_t sa_flags;
-    uint64_t sa_restorer;
-    uint64_t sa_mask;
+    uint64_t handler;
+    uint64_t flags;
+    uint64_t restorer;
+    uint64_t mask;
 };
 
 struct ckpt_sigaction_desc {
     int32_t  signum;
     uint32_t _pad;
-    uint64_t sa_handler;
-    uint64_t sa_flags;
-    uint64_t sa_restorer;
-    uint64_t sa_mask;
+    uint64_t handler;
+    uint64_t flags;
+    uint64_t restorer;
+    uint64_t mask;
 };
 
 struct ckpt_timerfd_desc {
@@ -1280,14 +1280,14 @@ static __attribute__((noinline)) void perform_live_checkpoint_coord(ucontext_t *
         if (ckpt_sig_is_internal(sig)) continue;
         struct ckpt_k_sigaction ka;
         k_memset(&ka, 0, sizeof(ka));
-        if (svc4(__NR_rt_sigaction, sig, 0, (long)&ka, 8) == 0 && ka.sa_handler != 0) {
+        if (svc4(__NR_rt_sigaction, sig, 0, (long)&ka, 8) == 0 && ka.handler != 0) {
             struct ckpt_sigaction_desc *sd = &sigacts[sigact_cnt++];
             k_memset(sd, 0, sizeof(*sd));
             sd->signum = sig;
-            sd->sa_handler = ka.sa_handler;
-            sd->sa_flags = ka.sa_flags;
-            sd->sa_restorer = ka.sa_restorer;
-            sd->sa_mask = ka.sa_mask;
+            sd->handler = ka.handler;
+            sd->flags = ka.flags;
+            sd->restorer = ka.restorer;
+            sd->mask = ka.mask;
         }
     }
 
@@ -2154,10 +2154,10 @@ static void __attribute__((noreturn)) restore_on_loader_stack(void) {
         int sig = sigacts[i].signum;
         if (sig < 1 || sig > 64 || ckpt_sig_is_internal(sig)) continue;
         struct ckpt_k_sigaction ka;
-        ka.sa_handler = sigacts[i].sa_handler;
-        ka.sa_flags = sigacts[i].sa_flags;
-        ka.sa_restorer = sigacts[i].sa_restorer;
-        ka.sa_mask = sigacts[i].sa_mask &
+        ka.handler = sigacts[i].handler;
+        ka.flags = sigacts[i].flags;
+        ka.restorer = sigacts[i].restorer;
+        ka.mask = sigacts[i].mask &
             ~((1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)) |
               (1ULL << (SIGSYS - 1))  | (1ULL << (VROOT_CKPT_SIG - 1)) |
               (1ULL << (VROOT_KILL_THREAD_SIG - 1)));
