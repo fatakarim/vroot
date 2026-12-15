@@ -980,24 +980,21 @@ static __attribute__((noinline)) long vk_handle_sendmmsg(long a0, long a1, long 
 }
 
 // --- Virtual Kernel Syscall Core (shared by Zero-SIGSYS Rewriter & SIGSYS Fallback) ---
-long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, long a5,
-                         int is_fast_path, int *need_fallback, ucontext_t *uc) {
-    if (!is_fast_path && __builtin_expect(vseccomp_active(), 0)) {
-        long sc_ret = 0;
-        if (vseccomp_check(nr, a0, a1, a2, a3, a4, a5, uc ? uc->uc_mcontext.pc : 0, uc, &sc_ret)) {
-            if (need_fallback) *need_fallback = 0;
-            return sc_ret;
-        }
-    }
+// --- Modular Virtual Kernel Subsystem Handlers (Stage 2B-2) ---
+static __attribute__((noinline)) void vk_trace_emit_host(long nr, const char *p1, long ret) {
+    char g_hint[MAX_PATH];
+    g_hint[0] = '\0';
+    if (p1 && p1[0]) host_to_guest(p1, g_hint, sizeof(g_hint));
+    vtrace_emit(nr, g_hint, ret);
+}
 
+static __attribute__((noinline)) int vk_ops_proc_sig(
+    long nr, long a0, long a1, long a2, long a3, long a4, long a5,
+    int is_fast_path, int *need_fallback, ucontext_t *uc, long *ret_out
+) {
+    (void)a5;
     long ret = -ENOSYS;
-
-    char p1[MAX_PATH], p2[MAX_PATH];
-    p1[0] = '\0';
-    p2[0] = '\0';
-
     switch (nr) {
-    // --- Virtual PID 1 Namespace Emulation ---
     case __NR_getpid: {
         long p = svc1(__NR_getpid, 0);
         if (g_vstate && g_vstate->init_pid > 0 && p == (long)g_vstate->init_pid) ret = 1;
@@ -1214,7 +1211,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         }
         break;
     case __NR_rt_sigprocmask: {
-        if (is_fast_path || !uc) { if (need_fallback) *need_fallback = 1; return 0; }
+        if (is_fast_path || !uc) { if (need_fallback) *need_fallback = 1; { *ret_out = 0; return 1; } }
         if ((size_t)a3 != 8) { ret = -EINVAL; break; }
         // Kernel saves the guest thread's real mask in uc->uc_sigmask across SIGSYS and
         // restores it on rt_sigreturn; syscall edits inside the handler would be lost.
@@ -1245,11 +1242,11 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
     }
 
     case __NR_clone3:
-        if (is_fast_path) { if (need_fallback) *need_fallback = 1; return 0; }
+        if (is_fast_path) { if (need_fallback) *need_fallback = 1; { *ret_out = 0; return 1; } }
         ret = -ENOSYS;
         break;
     case __NR_clone: {
-        if (is_fast_path || !uc) { if (need_fallback) *need_fallback = 1; return 0; }
+        if (is_fast_path || !uc) { if (need_fallback) *need_fallback = 1; { *ret_out = 0; return 1; } }
         unsigned long flags = (unsigned long)a0;
         long orig_stack = a1;
         if (g_vstate && g_vstate->pids_limit > 0 && !g_vstate->sandbox && !vk_pids_allow_clone()) {
@@ -1325,7 +1322,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         break;
     }
     case __NR_execve: {
-        if (is_fast_path || !uc) { if (need_fallback) *need_fallback = 1; return 0; }
+        if (is_fast_path || !uc) { if (need_fallback) *need_fallback = 1; { *ret_out = 0; return 1; } }
         if (g_vstate && g_vstate->trace) vtrace_emit(nr, (const char *)a0, 0);
         int rc = stage_execve((const char *)a0, (char *const *)a1, (char *const *)a2);
         if (rc < 0) {
@@ -1333,12 +1330,12 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         } else {
             uc->uc_mcontext.pc = (uint64_t)(uintptr_t)in_process_execve_trampoline;
             uc->uc_mcontext.sp = (uint64_t)(uintptr_t)(g_loader_stack_mem + LOADER_STACK_SZ - 16);
-            return 0;
+            { *ret_out = 0; return 1; }
         }
         break;
     }
     case __NR_execveat: {
-        if (is_fast_path || !uc) { if (need_fallback) *need_fallback = 1; return 0; }
+        if (is_fast_path || !uc) { if (need_fallback) *need_fallback = 1; { *ret_out = 0; return 1; } }
         const char *path = (const char *)a1;
         int eflags = (int)a4;
         char full[MAX_PATH];
@@ -1377,15 +1374,73 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         } else {
             uc->uc_mcontext.pc = (uint64_t)(uintptr_t)in_process_execve_trampoline;
             uc->uc_mcontext.sp = (uint64_t)(uintptr_t)(g_loader_stack_mem + LOADER_STACK_SZ - 16);
-            return 0;
+            { *ret_out = 0; return 1; }
         }
         break;
     }
 
+
+    case __NR_accept:
+        ret = svc4(__NR_accept4, a0, a1, a2, 0);
+        break;
+    case __NR_prlimit64:
+        ret = svc4(__NR_prlimit64, a0, a1, a2, a3);
+        if (ret == -EPERM && (a0 == 0 || a0 == svc1(__NR_getpid, 0))) ret = 0; // Nginx/Redis try raising own RLIMIT_NOFILE
+        break;
+    case __NR_setpriority:
+    case __NR_sched_setscheduler:
+    case __NR_sched_setparam:
+    case __NR_sched_setaffinity:
+    case __NR_mlock:
+    case __NR_mlockall:
+    case __NR_set_robust_list:
+    case __NR_membarrier:
+        ret = 0;
+        break;
+    case __NR_prctl:
+        if (a0 == PR_SET_NO_NEW_PRIVS) {
+            ret = vseccomp_prctl_nnp(1, a1, a2, a3, a4);
+        } else if (a0 == PR_GET_NO_NEW_PRIVS) {
+            ret = vseccomp_prctl_nnp(0, a1, a2, a3, a4);
+        } else if (a0 == PR_GET_SECCOMP) {
+            ret = vseccomp_get_mode();
+        } else if (a0 == PR_SET_SECCOMP) {
+            ret = vseccomp_prctl_set(a1, (void *)a2);
+        } else {
+            ret = svc5(__NR_prctl, a0, a1, a2, a3, a4);
+        }
+        break;
+    case __NR_seccomp:
+        ret = vseccomp_syscall((unsigned int)a0, (unsigned int)a1, (void *)a2);
+        break;
+    case __NR_rseq:
+    case 436: // __NR_close_range
+    case 437: // __NR_openat2
+    case 425: // __NR_io_uring_setup
+        ret = -ENOSYS;
+        break;
+
+    default:
+        return 0;
+    }
+    if (g_vstate && g_vstate->trace) vk_trace_emit_host(nr, NULL, ret);
+    *ret_out = ret;
+    return 1;
+}
+
+static __attribute__((noinline)) int vk_ops_fs_read_fd(
+    long nr, long a0, long a1, long a2, long a3, long a4, long a5,
+    int is_fast_path, int *need_fallback, long *ret_out
+) {
+    (void)a5;
+    long ret = -ENOSYS;
+    char p1[MAX_PATH];
+    p1[0] = '\0';
+    switch (nr) {
     case __NR_openat: {
         if (is_fast_path && (a2 & O_DIRECTORY)) {
             if (need_fallback) *need_fallback = 1;
-            return 0;
+            { *ret_out = 0; return 1; }
         }
         // H-12: POSIX requires O_CREAT|O_EXCL not to follow a dangling symlink!
         int follow = !((a2 & O_NOFOLLOW) != 0 || ((a2 & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL)));
@@ -1418,7 +1473,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         if (is_fast_path && g_vstate && g_vstate->init_pid > 0 &&
             (k_strcmp(gpath, "/proc") == 0 || k_strcmp(gpath, "/proc/") == 0)) {
             if (need_fallback) *need_fallback = 1;
-            return 0;
+            { *ret_out = 0; return 1; }
         }
         // Virtual /proc PID namespace access check & synthetic files (/proc/stat, /proc/<pid>/stat, status, hostname)
         if (k_strncmp(gpath, "/proc", 5) == 0) {
@@ -1493,7 +1548,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
                             if (is_fast_path) {
                                 svc1(__NR_close, ret);
                                 if (need_fallback) *need_fallback = 1;
-                                return 0;
+                                { *ret_out = 0; return 1; }
                             }
                             ovl_dir_track((int)ret, gpath, open_lower);
                         }
@@ -1512,7 +1567,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
                 if (is_fast_path) {
                     svc1(__NR_close, ret);
                     if (need_fallback) *need_fallback = 1;
-                    return 0;
+                    { *ret_out = 0; return 1; }
                 }
                 ovl_dir_track((int)ret, gpath, 0);
             }
@@ -1520,13 +1575,13 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         break;
     }
     case __NR_getdents64: {
-        if (is_fast_path) { if (need_fallback) *need_fallback = 1; return 0; }
+        if (is_fast_path) { if (need_fallback) *need_fallback = 1; { *ret_out = 0; return 1; } }
         ret = vk_handle_getdents64(a0, a1, a2);
         break;
     }
     case __NR_lseek: {
         if (a1 == 0 && a2 == SEEK_SET && __atomic_load_n(&g_ovl_dir_active, __ATOMIC_ACQUIRE) > 0) {
-            if (is_fast_path) { if (need_fallback) *need_fallback = 1; return 0; }
+            if (is_fast_path) { if (need_fallback) *need_fallback = 1; { *ret_out = 0; return 1; } }
             uint64_t _sm_1374; k_lock_shield(&g_ovl_lock, &_sm_1374);
             for (int i = 0; i < MAX_OVL_DIRS; i++) {
                 if (g_ovl_dirs[i].in_use && g_ovl_dirs[i].fd == (int)a0) {
@@ -1554,7 +1609,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
                              vproc_dir_is_tracked((int)a0) ||
                              __atomic_load_n(&g_devfull_active, __ATOMIC_ACQUIRE) > 0)) {
             if (need_fallback) *need_fallback = 1;
-            return 0;
+            { *ret_out = 0; return 1; }
         }
         if (!is_fast_path) {
             vproc_dir_close((int)a0);
@@ -1743,6 +1798,47 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         ret = (long)olen;
         break;
     }
+
+    case __NR_statfs: {
+        int rc = resolve_path(AT_FDCWD, (const char *)a0, p1, sizeof(p1), NULL, 0, 1);
+        ret = (rc < 0) ? rc : svc_no_eintr2(__NR_statfs, (long)p1, a1);
+        break;
+    }
+    case __NR_chdir: {
+        int rc = resolve_path(AT_FDCWD, (const char *)a0, p1, sizeof(p1), NULL, 0, 1);
+        ret = (rc < 0) ? rc : k_chdir_path(p1);
+        break;
+    }
+    case __NR_getcwd: {
+        char host_cwd[MAX_PATH], guest_cwd[MAX_PATH];
+        long r2 = svc2(__NR_getcwd, (long)host_cwd, sizeof(host_cwd));
+        if (r2 < 0) { ret = r2; break; }
+        host_to_guest(host_cwd, guest_cwd, sizeof(guest_cwd));
+        size_t l = k_strlen(guest_cwd) + 1;
+        if (l > (size_t)a1) { ret = -ERANGE; break; }
+        k_memcpy((void *)a0, guest_cwd, l);
+        ret = (long)l;
+        break;
+    }
+
+    // --- Networking: IPv4 + IPv6 port map + AF_UNIX short-path remap! ---
+    default:
+        return 0;
+    }
+    if (g_vstate && g_vstate->trace) vk_trace_emit_host(nr, p1, ret);
+    *ret_out = ret;
+    return 1;
+}
+
+static __attribute__((noinline)) int vk_ops_fs_mutate(
+    long nr, long a0, long a1, long a2, long a3, long a4, long a5, long *ret_out
+) {
+    (void)a5;
+    long ret = -ENOSYS;
+    char p1[MAX_PATH], p2[MAX_PATH];
+    p1[0] = '\0';
+    p2[0] = '\0';
+    switch (nr) {
     case __NR_mkdirat: {
         char gpath[MAX_PATH];
         int rc = resolve_path((int)a0, (const char *)a1, p1, sizeof(p1), gpath, sizeof(gpath), 0);
@@ -2251,29 +2347,22 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         ret = svc2(__NR_truncate, (long)p1, a1);
         break;
     }
-    case __NR_statfs: {
-        int rc = resolve_path(AT_FDCWD, (const char *)a0, p1, sizeof(p1), NULL, 0, 1);
-        ret = (rc < 0) ? rc : svc_no_eintr2(__NR_statfs, (long)p1, a1);
-        break;
+    default:
+        return 0;
     }
-    case __NR_chdir: {
-        int rc = resolve_path(AT_FDCWD, (const char *)a0, p1, sizeof(p1), NULL, 0, 1);
-        ret = (rc < 0) ? rc : k_chdir_path(p1);
-        break;
-    }
-    case __NR_getcwd: {
-        char host_cwd[MAX_PATH], guest_cwd[MAX_PATH];
-        long r2 = svc2(__NR_getcwd, (long)host_cwd, sizeof(host_cwd));
-        if (r2 < 0) { ret = r2; break; }
-        host_to_guest(host_cwd, guest_cwd, sizeof(guest_cwd));
-        size_t l = k_strlen(guest_cwd) + 1;
-        if (l > (size_t)a1) { ret = -ERANGE; break; }
-        k_memcpy((void *)a0, guest_cwd, l);
-        ret = (long)l;
-        break;
-    }
+    if (g_vstate && g_vstate->trace) vk_trace_emit_host(nr, p1, ret);
+    *ret_out = ret;
+    return 1;
+}
 
-    // --- Networking: IPv4 + IPv6 port map + AF_UNIX short-path remap! ---
+static __attribute__((noinline)) int vk_ops_net(
+    long nr, long a0, long a1, long a2, long a3, long a4, long a5, long *ret_out
+) {
+    long ret = -ENOSYS;
+    char p1[MAX_PATH], p2[MAX_PATH];
+    p1[0] = '\0';
+    p2[0] = '\0';
+    switch (nr) {
     case __NR_bind:
     case __NR_connect: {
         if (a1 && a2 >= (long)sizeof(sa_family_t) && (uint64_t)a2 <= sizeof(struct sockaddr_storage)) {
@@ -2673,6 +2762,20 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
     }
 
     // --- Virtual SysV Shared Memory (vshm) for PostgreSQL & IPC (atomic spinlock-protected!) ---
+    default:
+        return 0;
+    }
+    if (g_vstate && g_vstate->trace) vk_trace_emit_host(nr, p1, ret);
+    *ret_out = ret;
+    return 1;
+}
+
+static __attribute__((noinline)) int vk_ops_ipc_shm(
+    long nr, long a0, long a1, long a2, long a3, long a4, long a5, long *ret_out
+) {
+    (void)a3; (void)a4; (void)a5;
+    long ret = -ENOSYS;
+    switch (nr) {
     case __NR_shmget: {
         // shmget(key, size, shmflg)
         int key = (int)a0;
@@ -2909,51 +3012,35 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
     }
 
     // --- Android Seccomp Polyfills ---
-    case __NR_accept:
-        ret = svc4(__NR_accept4, a0, a1, a2, 0);
-        break;
-    case __NR_prlimit64:
-        ret = svc4(__NR_prlimit64, a0, a1, a2, a3);
-        if (ret == -EPERM && (a0 == 0 || a0 == svc1(__NR_getpid, 0))) ret = 0; // Nginx/Redis try raising own RLIMIT_NOFILE
-        break;
-    case __NR_setpriority:
-    case __NR_sched_setscheduler:
-    case __NR_sched_setparam:
-    case __NR_sched_setaffinity:
-    case __NR_mlock:
-    case __NR_mlockall:
-    case __NR_set_robust_list:
-    case __NR_membarrier:
-        ret = 0;
-        break;
-    case __NR_prctl:
-        if (a0 == PR_SET_NO_NEW_PRIVS) {
-            ret = vseccomp_prctl_nnp(1, a1, a2, a3, a4);
-        } else if (a0 == PR_GET_NO_NEW_PRIVS) {
-            ret = vseccomp_prctl_nnp(0, a1, a2, a3, a4);
-        } else if (a0 == PR_GET_SECCOMP) {
-            ret = vseccomp_get_mode();
-        } else if (a0 == PR_SET_SECCOMP) {
-            ret = vseccomp_prctl_set(a1, (void *)a2);
-        } else {
-            ret = svc5(__NR_prctl, a0, a1, a2, a3, a4);
-        }
-        break;
-    case __NR_seccomp:
-        ret = vseccomp_syscall((unsigned int)a0, (unsigned int)a1, (void *)a2);
-        break;
-    case __NR_rseq:
-    case 436: // __NR_close_range
-    case 437: // __NR_openat2
-    case 425: // __NR_io_uring_setup
-        ret = -ENOSYS;
-        break;
-
     default:
-        if (vseccomp_active()) {
-            ret = svc6(nr, a0, a1, a2, a3, a4, a5);
-            break;
+        return 0;
+    }
+    if (g_vstate && g_vstate->trace) vk_trace_emit_host(nr, NULL, ret);
+    *ret_out = ret;
+    return 1;
+}
+
+// --- Virtual Kernel Syscall Core Router (shared by Zero-SIGSYS Rewriter & SIGSYS Fallback) ---
+long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, long a5,
+                         int is_fast_path, int *need_fallback, ucontext_t *uc) {
+    if (!is_fast_path && __builtin_expect(vseccomp_active(), 0)) {
+        long sc_ret = 0;
+        if (vseccomp_check(nr, a0, a1, a2, a3, a4, a5, uc ? uc->uc_mcontext.pc : 0, uc, &sc_ret)) {
+            if (need_fallback) *need_fallback = 0;
+            return sc_ret;
         }
+    }
+
+    long ret = -ENOSYS;
+    if (vk_ops_fs_read_fd(nr, a0, a1, a2, a3, a4, a5, is_fast_path, need_fallback, &ret)) return ret;
+    if (vk_ops_proc_sig(nr, a0, a1, a2, a3, a4, a5, is_fast_path, need_fallback, uc, &ret)) return ret;
+    if (vk_ops_fs_mutate(nr, a0, a1, a2, a3, a4, a5, &ret)) return ret;
+    if (vk_ops_net(nr, a0, a1, a2, a3, a4, a5, &ret)) return ret;
+    if (vk_ops_ipc_shm(nr, a0, a1, a2, a3, a4, a5, &ret)) return ret;
+
+    if (vseccomp_active()) {
+        ret = svc6(nr, a0, a1, a2, a3, a4, a5);
+    } else {
         if (g_vstate && g_vstate->debug) {
             char nb[32];
             k_utoa((unsigned long)nr, nb);
@@ -2962,16 +3049,8 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
             k_write_str(2, "]\n");
         }
         ret = -ENOSYS;
-        break;
     }
-
-    if (g_vstate && g_vstate->trace) {
-        char g_hint[MAX_PATH];
-        g_hint[0] = '\0';
-        if (p1[0]) host_to_guest(p1, g_hint, sizeof(g_hint));
-        vtrace_emit(nr, g_hint, ret);
-    }
-
+    if (g_vstate && g_vstate->trace) vk_trace_emit_host(nr, NULL, ret);
     return ret;
 }
 

@@ -1982,84 +1982,17 @@ static uint32_t vgpu_vk_map_guest_qfam(uint32_t guest_idx) {
     return g_qfam;
 }
 
-static void vgpu_handle_vk_session(int cfd, const struct vgpu_vk_hdr *first_hdr) {
-    if (first_hdr->magic != VGPU_VK_MAGIC || first_hdr->payload_len > VGPU_VK_MAX_PAYLOAD) return;
-
-    struct vgpu_vk_hdr hdr = *first_hdr;
-    int pre_authed = 0;
-
-    // C-15: Authenticate HELLO on the stack BEFORE allocating the ~3.33 MB vgpu_vk_session
-    // so unauthenticated clients cannot trigger OOM DoS!
-    if (g_require_auth) {
-        if (hdr.opcode != VGPU_VK_OP_HELLO ||
-            hdr.payload_len < sizeof(struct vgpu_vk_hello_auth_req) ||
-            hdr.payload_len > 4096U) {
-            (void)vgpu_vk_send(cfd, hdr.opcode, VGPU_VK_ERROR_INITIALIZATION_FAILED, NULL, 0);
-            return;
-        }
-        uint8_t abuf[4096];
-        if (read_exact(cfd, abuf, hdr.payload_len) != 0) return;
-        struct vgpu_vk_hello_auth_req aq;
-        memcpy(&aq, abuf, sizeof(aq));
-        if ((aq.client_flags & VGPU_HELLO_FLAG_HAS_TOKEN) == 0 ||
-            !ct_memeq32(aq.auth_token, g_auth_token)) {
-            (void)vgpu_vk_send(cfd, hdr.opcode, VGPU_VK_ERROR_INITIALIZATION_FAILED, NULL, 0);
-            return;
-        }
-        struct vgpu_vk_hello_resp r;
-        memset(&r, 0, sizeof(r));
-        r.proto_ver = VGPU_VK_PROTO_VER;
-        r.host_api_version = g_api_ver;
-        r.caps_flags = ((g_has_dmabuf_ext && g_has_dma_heap) ? 1U : 0U) |
-                       (vk.GetPhysicalDeviceProperties2 ? 2U : 0U) |
-                       (vk.GetPhysicalDeviceFeatures2 ? 4U : 0U);
-        if (vgpu_vk_send(cfd, hdr.opcode, VGPU_VK_SUCCESS, &r, sizeof(r)) != 0) return;
-        pre_authed = 1;
-        // Clear pre-auth 10s receive timeout now that the peer is authenticated!
-        struct timeval tv0 = { .tv_sec = 0, .tv_usec = 0 };
-        (void)setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv0, sizeof(tv0));
-        if (read_exact(cfd, &hdr, sizeof(hdr)) != 0) return;
-    } else {
-        struct timeval tv0 = { .tv_sec = 0, .tv_usec = 0 };
-        (void)setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv0, sizeof(tv0));
-    }
-
-    struct vgpu_vk_session *sess = calloc(1, sizeof(*sess));
-    if (!sess) return;
-    sess->next_id = 1;
-    sess->authenticated = pre_authed;
-    for (int i = 0; i < VGPU_SESS_MAX_MEMS; i++) sess->mems[i].shm_fd = -1;
-
-    uint64_t next_inst_id = 1;
-    uint8_t *pbuf = NULL;
-    size_t pbuf_cap = 0;
-    size_t host_ps = (size_t)sysconf(_SC_PAGESIZE);
-    if (host_ps < 4096) host_ps = 4096;
-    const char *tr_env = getenv("VGPU_TRACE_RPC");
-    int trace_rpc = (tr_env && tr_env[0] == '1');
-
-    for (;;) {
-        if (hdr.magic != VGPU_VK_MAGIC || hdr.payload_len > VGPU_VK_MAX_PAYLOAD) break;
-        // M7: Cap pre-authentication frame payload to 4 KiB to stop unauthenticated 16 MiB RAM DoS!
-        if (g_require_auth && !sess->authenticated && hdr.payload_len > 4096U) break;
-        if (trace_rpc) fprintf(stderr, "[vgpud-rpc] op=0x%04x len=%u\n", hdr.opcode, hdr.payload_len);
-        if (hdr.payload_len > 0) {
-            if (hdr.payload_len > pbuf_cap) {
-                uint8_t *nb = realloc(pbuf, hdr.payload_len);
-                if (!nb) break;
-                pbuf = nb;
-                pbuf_cap = hdr.payload_len;
-            }
-            if (read_exact(cfd, pbuf, hdr.payload_len) != 0) break;
-        }
-
-        int s_rc = 0;
-        int session_fatal = 0;
-        if (g_require_auth && !sess->authenticated && hdr.opcode != VGPU_VK_OP_HELLO) {
-            (void)vgpu_vk_send(cfd, hdr.opcode, VGPU_VK_ERROR_INITIALIZATION_FAILED, NULL, 0);
-            break;
-        }
-        switch (hdr.opcode) {
+// --- Modular Vulkan RPC v2 Domain Handlers (Stage 2B-2) ---
+static __attribute__((noinline)) int vgpu_vk_handle_discovery(
+    int cfd, struct vgpu_vk_session *sess, const struct vgpu_vk_hdr *hdrp,
+    const uint8_t *pbuf, uint64_t *next_inst_id, size_t host_ps,
+    int *s_rc_out, int *session_fatal_out
+) {
+    (void)host_ps;
+    struct vgpu_vk_hdr hdr = *hdrp;
+    int s_rc = 0;
+    int session_fatal = 0;
+    switch (hdr.opcode) {
         case VGPU_VK_OP_HELLO: {
             if (g_require_auth) {
                 if (hdr.payload_len < sizeof(struct vgpu_vk_hello_auth_req)) {
@@ -2088,7 +2021,7 @@ static void vgpu_handle_vk_session(int cfd, const struct vgpu_vk_hdr *first_hdr)
             break;
         }
         case VGPU_VK_OP_CREATE_INSTANCE: {
-            struct vgpu_vk_create_inst_resp r = { .inst_id = next_inst_id++ };
+            struct vgpu_vk_create_inst_resp r = { .inst_id = (*next_inst_id)++ };
             s_rc = vgpu_vk_send(cfd, hdr.opcode, VGPU_VK_SUCCESS, &r, sizeof(r));
             break;
         }
@@ -2186,6 +2119,24 @@ static void vgpu_handle_vk_session(int cfd, const struct vgpu_vk_hdr *first_hdr)
             s_rc = vgpu_vk_send(cfd, hdr.opcode, VGPU_VK_SUCCESS, &r, sizeof(r));
             break;
         }
+        default:
+            return 0;
+    }
+    *s_rc_out = s_rc;
+    *session_fatal_out = session_fatal;
+    return 1;
+}
+
+static __attribute__((noinline)) int vgpu_vk_handle_device_mem(
+    int cfd, struct vgpu_vk_session *sess, const struct vgpu_vk_hdr *hdrp,
+    const uint8_t *pbuf, uint64_t *next_inst_id, size_t host_ps,
+    int *s_rc_out, int *session_fatal_out
+) {
+    (void)next_inst_id;
+    struct vgpu_vk_hdr hdr = *hdrp;
+    int s_rc = 0;
+    int session_fatal = 0;
+    switch (hdr.opcode) {
         case VGPU_VK_OP_CREATE_DEVICE: {
             struct vgpu_vk_create_dev_resp r = {0};
             if (hdr.payload_len < sizeof(struct vgpu_vk_create_dev_req)) {
@@ -2733,6 +2684,25 @@ static void vgpu_handle_vk_session(int cfd, const struct vgpu_vk_hdr *first_hdr)
             break;
         }
         // --- M2b: Shaders, Descriptors, Pipelines, Fences & Batched QueueSubmit ---
+        default:
+            return 0;
+    }
+    *s_rc_out = s_rc;
+    *session_fatal_out = session_fatal;
+    return 1;
+}
+
+static __attribute__((noinline)) int vgpu_vk_handle_pipeline_exec(
+    int cfd, struct vgpu_vk_session *sess, const struct vgpu_vk_hdr *hdrp,
+    const uint8_t *pbuf, uint64_t *next_inst_id, size_t host_ps,
+    int *s_rc_out, int *session_fatal_out
+) {
+    (void)next_inst_id;
+    (void)host_ps;
+    struct vgpu_vk_hdr hdr = *hdrp;
+    int s_rc = 0;
+    int session_fatal = 0;
+    switch (hdr.opcode) {
         case VGPU_VK_OP_CREATE_SHADER_MODULE: {
             if (hdr.payload_len < sizeof(struct vgpu_vk_create_shader_req)) {
                 s_rc = vgpu_vk_send(cfd, hdr.opcode, VGPU_VK_ERROR_INITIALIZATION_FAILED, NULL, 0);
@@ -3731,8 +3701,94 @@ static void vgpu_handle_vk_session(int cfd, const struct vgpu_vk_hdr *first_hdr)
             break;
         }
         default:
-            s_rc = vgpu_vk_send(cfd, hdr.opcode, VGPU_VK_ERROR_INITIALIZATION_FAILED, NULL, 0);
+            return 0;
+    }
+    *s_rc_out = s_rc;
+    *session_fatal_out = session_fatal;
+    return 1;
+}
+
+static void vgpu_handle_vk_session(int cfd, const struct vgpu_vk_hdr *first_hdr) {
+    if (first_hdr->magic != VGPU_VK_MAGIC || first_hdr->payload_len > VGPU_VK_MAX_PAYLOAD) return;
+
+    struct vgpu_vk_hdr hdr = *first_hdr;
+    int pre_authed = 0;
+
+    // C-15: Authenticate HELLO on the stack BEFORE allocating the ~3.33 MB vgpu_vk_session
+    // so unauthenticated clients cannot trigger OOM DoS!
+    if (g_require_auth) {
+        if (hdr.opcode != VGPU_VK_OP_HELLO ||
+            hdr.payload_len < sizeof(struct vgpu_vk_hello_auth_req) ||
+            hdr.payload_len > 4096U) {
+            (void)vgpu_vk_send(cfd, hdr.opcode, VGPU_VK_ERROR_INITIALIZATION_FAILED, NULL, 0);
+            return;
+        }
+        uint8_t abuf[4096];
+        if (read_exact(cfd, abuf, hdr.payload_len) != 0) return;
+        struct vgpu_vk_hello_auth_req aq;
+        memcpy(&aq, abuf, sizeof(aq));
+        if ((aq.client_flags & VGPU_HELLO_FLAG_HAS_TOKEN) == 0 ||
+            !ct_memeq32(aq.auth_token, g_auth_token)) {
+            (void)vgpu_vk_send(cfd, hdr.opcode, VGPU_VK_ERROR_INITIALIZATION_FAILED, NULL, 0);
+            return;
+        }
+        struct vgpu_vk_hello_resp r;
+        memset(&r, 0, sizeof(r));
+        r.proto_ver = VGPU_VK_PROTO_VER;
+        r.host_api_version = g_api_ver;
+        r.caps_flags = ((g_has_dmabuf_ext && g_has_dma_heap) ? 1U : 0U) |
+                       (vk.GetPhysicalDeviceProperties2 ? 2U : 0U) |
+                       (vk.GetPhysicalDeviceFeatures2 ? 4U : 0U);
+        if (vgpu_vk_send(cfd, hdr.opcode, VGPU_VK_SUCCESS, &r, sizeof(r)) != 0) return;
+        pre_authed = 1;
+        // Clear pre-auth 10s receive timeout now that the peer is authenticated!
+        struct timeval tv0 = { .tv_sec = 0, .tv_usec = 0 };
+        (void)setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv0, sizeof(tv0));
+        if (read_exact(cfd, &hdr, sizeof(hdr)) != 0) return;
+    } else {
+        struct timeval tv0 = { .tv_sec = 0, .tv_usec = 0 };
+        (void)setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv0, sizeof(tv0));
+    }
+
+    struct vgpu_vk_session *sess = calloc(1, sizeof(*sess));
+    if (!sess) return;
+    sess->next_id = 1;
+    sess->authenticated = pre_authed;
+    for (int i = 0; i < VGPU_SESS_MAX_MEMS; i++) sess->mems[i].shm_fd = -1;
+
+    uint64_t next_inst_id = 1;
+    uint8_t *pbuf = NULL;
+    size_t pbuf_cap = 0;
+    size_t host_ps = (size_t)sysconf(_SC_PAGESIZE);
+    if (host_ps < 4096) host_ps = 4096;
+    const char *tr_env = getenv("VGPU_TRACE_RPC");
+    int trace_rpc = (tr_env && tr_env[0] == '1');
+
+    for (;;) {
+        if (hdr.magic != VGPU_VK_MAGIC || hdr.payload_len > VGPU_VK_MAX_PAYLOAD) break;
+        // M7: Cap pre-authentication frame payload to 4 KiB to stop unauthenticated 16 MiB RAM DoS!
+        if (g_require_auth && !sess->authenticated && hdr.payload_len > 4096U) break;
+        if (trace_rpc) fprintf(stderr, "[vgpud-rpc] op=0x%04x len=%u\n", hdr.opcode, hdr.payload_len);
+        if (hdr.payload_len > 0) {
+            if (hdr.payload_len > pbuf_cap) {
+                uint8_t *nb = realloc(pbuf, hdr.payload_len);
+                if (!nb) break;
+                pbuf = nb;
+                pbuf_cap = hdr.payload_len;
+            }
+            if (read_exact(cfd, pbuf, hdr.payload_len) != 0) break;
+        }
+
+        int s_rc = 0;
+        int session_fatal = 0;
+        if (g_require_auth && !sess->authenticated && hdr.opcode != VGPU_VK_OP_HELLO) {
+            (void)vgpu_vk_send(cfd, hdr.opcode, VGPU_VK_ERROR_INITIALIZATION_FAILED, NULL, 0);
             break;
+        }
+        if (!vgpu_vk_handle_discovery(cfd, sess, &hdr, pbuf, &next_inst_id, host_ps, &s_rc, &session_fatal) &&
+            !vgpu_vk_handle_device_mem(cfd, sess, &hdr, pbuf, &next_inst_id, host_ps, &s_rc, &session_fatal) &&
+            !vgpu_vk_handle_pipeline_exec(cfd, sess, &hdr, pbuf, &next_inst_id, host_ps, &s_rc, &session_fatal)) {
+            s_rc = vgpu_vk_send(cfd, hdr.opcode, VGPU_VK_ERROR_INITIALIZATION_FAILED, NULL, 0);
         }
 
         if (s_rc != 0 || session_fatal) break;
