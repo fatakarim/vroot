@@ -536,6 +536,13 @@ int main(int argc, char **argv) {
         (void)chdir(g_upper_len > 0 ? g_upper : g_rootfs);
     }
 
+    // Close any inherited non-CLOEXEC host FDs >= 3 BEFORE snapshotting host VMAs so any transient
+    // opendir()/closedir() buffers are already freed, and snapshot BEFORE stage_execve() so the
+    // transient g_exec_stage_buf (munmap'd when guest starts) is NEVER poisoned into g_host_vmas[]!
+    close_inherited_host_fds(restore_arg ? g_restore_fd : -1);
+    vroot_rewriter_init();
+    vroot_snapshot_host_vmas();
+
     if (!restore_arg) {
         char resolved_cmd[MAX_PATH];
         find_in_path(raw_cmd, resolved_cmd, sizeof(resolved_cmd));
@@ -545,12 +552,6 @@ int main(int argc, char **argv) {
             return 1;
         }
     }
-
-    vroot_rewriter_init();
-    vroot_snapshot_host_vmas();
-
-    // Close any inherited non-CLOEXEC host FDs >= 3 before forking the supervisor or entering guest.
-    close_inherited_host_fds(restore_arg ? g_restore_fd : -1);
 
     // Normalize container default umask to POSIX/OCI standard 0022 BEFORE forking the
     // --sandbox supervisor (Termux host defaults to 0077, which otherwise causes supervisor

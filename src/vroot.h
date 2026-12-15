@@ -264,6 +264,8 @@ struct bind_mount {
     int read_only;
 };
 
+#define MAX_VSHM_PIDS 64
+
 struct vshm_entry {
     int in_use;
     int id;
@@ -273,6 +275,8 @@ struct vshm_entry {
     int rmid;
     pid_t cpid;
     pid_t lpid;
+    pid_t attach_pids[MAX_VSHM_PIDS];
+    int attach_pid_count;
     char backing_path[MAX_PATH];
 };
 

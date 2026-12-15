@@ -419,20 +419,48 @@ int vroot_vma_overlaps_protected(uintptr_t start, uintptr_t end) {
 }
 
 void vroot_snapshot_host_vmas(void) {
-    // Called once in main() right before install_vroot_seccomp() and before any guest ELF is mapped!
+    // Called once in main() AFTER vroot_rewriter_init() & close_inherited_host_fds() and BEFORE
+    // stage_execve() / install_vroot_seccomp() / guest ELF load!
+    // CRITICAL: Must use raw svc openat/read/close with stack buffers ONLY (NEVER fopen/malloc!),
+    // otherwise stdio's transient 4 KiB read buffer gets recorded in g_host_vmas[], munmap'd by
+    // fclose(), reused by guest mmap() (e.g. musl mallocng meta_area), and then silently dropped
+    // from checkpoints causing SEGV_MAPERR on restore!
     g_host_vma_count = 0;
-    FILE *fp = fopen("/proc/self/maps", "r");
-    if (!fp) return;
-    char line[512];
-    while (fgets(line, sizeof(line), fp)) {
-        uint64_t lo = 0, hi = 0;
-        uint32_t pr = 0;
-        const char *path = NULL;
-        if (parse_maps_line(line, &lo, &hi, &pr, &path)) {
-            record_host_vma((uintptr_t)lo, (uintptr_t)hi);
+    int mfd = (int)svc4(__NR_openat, AT_FDCWD, (long)"/proc/self/maps", O_RDONLY | O_CLOEXEC, 0);
+    if (mfd < 0) return;
+    char rbuf[4096];
+    char line[1024];
+    size_t lpos = 0;
+    int eof = 0;
+    while (!eof) {
+        long r = svc3(__NR_read, mfd, (long)rbuf, (long)sizeof(rbuf));
+        if (r <= 0) {
+            eof = 1;
+            r = 0;
+        }
+        for (long i = 0; i <= r; i++) {
+            int flush = (i == r) ? (eof && lpos > 0) : (rbuf[i] == '\n');
+            if (!flush) {
+                if (i < r && lpos + 1 < sizeof(line)) line[lpos++] = rbuf[i];
+                continue;
+            }
+            line[lpos] = '\0';
+            lpos = 0;
+            uint64_t lo = 0, hi = 0;
+            uint32_t pr = 0;
+            const char *path = NULL;
+            if (parse_maps_line(line, &lo, &hi, &pr, &path) && hi > lo) {
+                // Never record transient g_exec_stage_buf (munmap'd once guest ELF stack is built).
+                if (g_exec_stage_buf && g_exec_stage_sz > 0) {
+                    uintptr_t slo = (uintptr_t)g_exec_stage_buf;
+                    uintptr_t shi = slo + g_exec_stage_sz;
+                    if ((uintptr_t)lo == slo && (uintptr_t)hi == shi) continue;
+                }
+                record_host_vma((uintptr_t)lo, (uintptr_t)hi);
+            }
         }
     }
-    fclose(fp);
+    svc1(__NR_close, mfd);
 }
 
 static struct fpsimd_context *find_fpsimd_ctx(ucontext_t *uc) {

@@ -69,6 +69,44 @@ static inline int vk_is_ro_guest(const char *gpath) {
     return (g_vstate->read_only && is_rootfs_guest_path(gpath));
 }
 
+static void vk_vshm_prune_dead(struct vshm_entry *e) {
+    if (!e || !e->in_use) return;
+    int dst = 0;
+    for (int i = 0; i < e->attach_pid_count; i++) {
+        pid_t p = e->attach_pids[i];
+        if (p <= 0) continue;
+        if (svc_no_eintr2(__NR_kill, (long)p, 0) == -ESRCH) continue;
+        e->attach_pids[dst++] = p;
+    }
+    e->attach_pid_count = dst;
+    e->nattch = dst;
+}
+
+static void vk_vshm_add_attacher(struct vshm_entry *e, pid_t pid) {
+    if (!e || !e->in_use || pid <= 0) return;
+    if (e->attach_pid_count >= MAX_VSHM_PIDS) {
+        vk_vshm_prune_dead(e);
+    }
+    if (e->attach_pid_count < MAX_VSHM_PIDS) {
+        e->attach_pids[e->attach_pid_count++] = pid;
+        e->nattch = e->attach_pid_count;
+    } else {
+        e->nattch++;
+    }
+}
+
+static void vk_vshm_remove_attacher(struct vshm_entry *e, pid_t pid) {
+    if (!e || !e->in_use) return;
+    for (int i = 0; i < e->attach_pid_count; i++) {
+        if (e->attach_pids[i] == pid) {
+            e->attach_pids[i] = e->attach_pids[e->attach_pid_count - 1];
+            e->attach_pid_count--;
+            break;
+        }
+    }
+    vk_vshm_prune_dead(e);
+}
+
 static __attribute__((noinline)) int vk_pids_prune_locked(void) {
     int dst = 0;
     for (int i = 0; i < g_vstate->tracked_pid_count; i++) {
@@ -1248,15 +1286,16 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
             vroot_rewriter_reset_lock();
             vroot_exec_stage_reset_lock();
             vproc_record_cmdline(NULL, 0);
-            // H-08: Increment vshm nattch for every inherited SysV SHM attachment across fork()!
+            // H-08: Record child PID in vshm attach_pids[] across fork() (auto-pruned on child exit!)
             if (g_vstate) {
+                pid_t my_pid = (pid_t)svc1(__NR_getpid, 0);
                 uint64_t _sm_1169; k_lock_shield(&g_vstate->shm_lock, &_sm_1169);
                 for (int k = 0; k < MAX_VSHM_ATTACH; k++) {
                     if (g_shm_attaches[k].addr != NULL) {
                         int sid = g_shm_attaches[k].shmid;
                         for (int s = 0; s < MAX_VSHM; s++) {
                             if (g_vstate->shms[s].in_use && g_vstate->shms[s].id == sid) {
-                                g_vstate->shms[s].nattch++;
+                                vk_vshm_add_attacher(&g_vstate->shms[s], my_pid);
                                 break;
                             }
                         }
@@ -2635,15 +2674,18 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         int shmflg = (int)a2;
         if (!g_vstate) { ret = -ENOSYS; break; }
         uint64_t _sm_2470; k_lock_shield(&g_vstate->shm_lock, &_sm_2470);
-        // Auto-GC orphaned IPC_RMID segments whose creator & last-attacher processes were SIGKILL'd!
+        // Auto-GC orphaned IPC_RMID segments whose attachers/creator/last-attacher exited!
         for (int k = 0; k < MAX_VSHM; k++) {
             struct vshm_entry *gc = &g_vstate->shms[k];
-            if (gc->in_use && gc->rmid) {
-                int c_dead = (gc->cpid <= 0) || (svc2(__NR_kill, gc->cpid, 0) == -ESRCH);
-                int l_dead = (gc->lpid <= 0) || (svc2(__NR_kill, gc->lpid, 0) == -ESRCH);
-                if (c_dead && l_dead) {
-                    svc3(__NR_unlinkat, AT_FDCWD, (long)gc->backing_path, 0);
-                    gc->in_use = 0;
+            if (gc->in_use) {
+                vk_vshm_prune_dead(gc);
+                if (gc->rmid && gc->nattch == 0) {
+                    int c_dead = (gc->cpid <= 0) || (svc_no_eintr2(__NR_kill, gc->cpid, 0) == -ESRCH);
+                    int l_dead = (gc->lpid <= 0) || (svc_no_eintr2(__NR_kill, gc->lpid, 0) == -ESRCH);
+                    if (c_dead && l_dead) {
+                        svc3(__NR_unlinkat, AT_FDCWD, (long)gc->backing_path, 0);
+                        gc->in_use = 0;
+                    }
                 }
             }
         }
@@ -2752,8 +2794,9 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         long addr = svc6(__NR_mmap, (long)shmaddr, (long)seg_sz, prot, flags, fd, 0);
         svc1(__NR_close, fd);
         if (addr < 0 && addr > -4096) { k_unlock_shield(&g_vstate->shm_lock, _sm_2559); ret = addr; break; }
-        e->nattch++;
-        e->lpid = (pid_t)svc1(__NR_getpid, 0);
+        pid_t att_pid = (pid_t)svc1(__NR_getpid, 0);
+        vk_vshm_add_attacher(e, att_pid);
+        e->lpid = att_pid;
         k_unlock_shield(&g_vstate->shm_lock, _sm_2559);
         uint64_t _sm_2580; k_lock_shield(&g_shm_att_lock, &_sm_2580);
         for (int k = 0; k < MAX_VSHM_ATTACH; k++) {
@@ -2783,10 +2826,11 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         k_unlock_shield(&g_shm_att_lock, _sm_2596);
         svc2(__NR_munmap, (long)shmaddr, (long)sz);
         if (g_vstate) {
+            pid_t my_pid = (pid_t)svc1(__NR_getpid, 0);
             uint64_t _sm_2608; k_lock_shield(&g_vstate->shm_lock, &_sm_2608);
             for (int k = 0; k < MAX_VSHM; k++) {
                 if (g_vstate->shms[k].in_use && g_vstate->shms[k].id == shmid) {
-                    if (g_vstate->shms[k].nattch > 0) g_vstate->shms[k].nattch--;
+                    vk_vshm_remove_attacher(&g_vstate->shms[k], my_pid);
                     if (g_vstate->shms[k].rmid && g_vstate->shms[k].nattch == 0) {
                         svc3(__NR_unlinkat, AT_FDCWD, (long)g_vstate->shms[k].backing_path, 0);
                         g_vstate->shms[k].in_use = 0;
@@ -2815,6 +2859,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         }
         if (!e) { k_unlock_shield(&g_vstate->shm_lock, _sm_2630); ret = -EINVAL; break; }
         if (cmd == 0) { // IPC_RMID
+            vk_vshm_prune_dead(e);
             e->rmid = 1;
             if (e->nattch == 0) {
                 svc3(__NR_unlinkat, AT_FDCWD, (long)e->backing_path, 0);
@@ -2822,6 +2867,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
             }
             ret = 0;
         } else if (cmd == 2 && buf) { // IPC_STAT
+            vk_vshm_prune_dead(e);
             // Linux AArch64 shmid64_ds layout
             struct v_ipc64_perm {
                 int key; uint32_t uid; uint32_t gid; uint32_t cuid; uint32_t cgid;
@@ -2956,11 +3002,12 @@ void vkernel_detach_shm_on_exec(void) {
     }
     k_unlock_shield(&g_shm_att_lock, _sm_det);
     if (cnt > 0 && g_vstate) {
+        pid_t my_pid = (pid_t)svc1(__NR_getpid, 0);
         uint64_t _sm_shm; k_lock_shield(&g_vstate->shm_lock, &_sm_shm);
         for (int i = 0; i < cnt; i++) {
             for (int s = 0; s < MAX_VSHM; s++) {
                 if (g_vstate->shms[s].in_use && g_vstate->shms[s].id == ids[i]) {
-                    if (g_vstate->shms[s].nattch > 0) g_vstate->shms[s].nattch--;
+                    vk_vshm_remove_attacher(&g_vstate->shms[s], my_pid);
                     if (g_vstate->shms[s].rmid && g_vstate->shms[s].nattch == 0) {
                         svc3(__NR_unlinkat, AT_FDCWD, (long)g_vstate->shms[s].backing_path, 0);
                         g_vstate->shms[s].in_use = 0;

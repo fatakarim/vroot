@@ -2918,6 +2918,13 @@ def cmd_checkpoint(args):
         print(f"vrun checkpoint: container '{cname}' not found", file=sys.stderr)
         sys.exit(1)
     st = json.loads(sf.read_text())
+    if st.get("sandbox") or st.get("sandbox_strict") or st.get("sandbox_audit"):
+        print(
+            f"vrun checkpoint: live checkpointing of --sandbox container '{cname}' is not supported "
+            "(the sandbox supervisor isolates the guest from host checkpoint paths; run without --sandbox or use --hardened).",
+            file=sys.stderr,
+        )
+        sys.exit(1)
     pid = st.get("pid", 0)
     if not pid_alive(pid):
         print(f"vrun checkpoint: container '{cname}' is not running (pid={pid})", file=sys.stderr)

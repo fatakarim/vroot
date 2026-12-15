@@ -272,6 +272,81 @@ int probe_main(long argc, char **argv) {
         return 0;
     }
 
+    if (streq(mode, "reg_vshm_fork_prune")) {
+        // Regression test: forked child exiting without shmdt() must NOT leak shm_nattch (Postgres 16)
+        long shmid = sc6(194 /* shmget */, 0 /* IPC_PRIVATE */, 4096, 01000 | 0600, 0, 0, 0);
+        long addr = (shmid >= 0) ? sc6(196 /* shmat */, shmid, 0, 0, 0, 0, 0) : -1;
+        long cpid = (addr > 0) ? sc6(220 /* clone */, 17 /* SIGCHLD */, 0, 0, 0, 0, 0) : -1;
+        if (cpid == 0) {
+            sc6(94 /* exit_group */, 0, 0, 0, 0, 0, 0);
+        }
+        int status = 0;
+        if (cpid > 0) sc6(260 /* wait4 */, cpid, (long)&status, 0, 0, 0, 0);
+        // struct shmid64_ds on aarch64: shm_nattch is unsigned long at offset 88
+        unsigned char ds[128];
+        for (int i = 0; i < 128; i++) ds[i] = 0;
+        long st1 = (shmid >= 0) ? sc6(195 /* shmctl */, shmid, 2 /* IPC_STAT */, (long)ds, 0, 0, 0) : -1;
+        unsigned long n1 = 0;
+        if (st1 == 0) n1 = *(unsigned long *)(ds + 88);
+        long dt = (addr > 0) ? sc6(197 /* shmdt */, addr, 0, 0, 0, 0, 0) : -1;
+        long st2 = (shmid >= 0) ? sc6(195 /* shmctl */, shmid, 2 /* IPC_STAT */, (long)ds, 0, 0, 0) : -1;
+        unsigned long n2 = 99;
+        if (st2 == 0) n2 = *(unsigned long *)(ds + 88);
+        if (shmid >= 0) sc6(195 /* shmctl */, shmid, 0 /* IPC_RMID */, 0, 0, 0, 0);
+        put_str("id="); put_i64(shmid >= 0 ? 1 : shmid);
+        put_str(" n1="); put_i64((long)n1);
+        put_str(" dt="); put_i64(dt);
+        put_str(" n2="); put_i64((long)n2);
+        put_str("\n");
+        return 0;
+    }
+
+    if (streq(mode, "reg_pdeathsig")) {
+        // Regression test: fatal-by-default SIGPWR(30)/SIGTERM(15) allowed, 0 and SIGCHLD(17) denied
+        long r_pwr  = sc6(167 /* prctl */, 1 /* PR_SET_PDEATHSIG */, 30 /* SIGPWR */, 0, 0, 0, 0);
+        long r_term = sc6(167 /* prctl */, 1 /* PR_SET_PDEATHSIG */, 15 /* SIGTERM */, 0, 0, 0, 0);
+        long r_zero = sc6(167 /* prctl */, 1 /* PR_SET_PDEATHSIG */, 0, 0, 0, 0, 0);
+        long r_chld = sc6(167 /* prctl */, 1 /* PR_SET_PDEATHSIG */, 17 /* SIGCHLD */, 0, 0, 0, 0);
+        put_str("pwr="); put_i64(r_pwr);
+        put_str(" term="); put_i64(r_term);
+        put_str(" zero="); put_i64(r_zero);
+        put_str(" chld="); put_i64(r_chld);
+        put_str("\n");
+        return 0;
+    }
+
+    if (streq(mode, "reg_ckpt_pages")) {
+        // Allocate 32 single-page anonymous VMAs (filling any top-down VA gaps near host VMAs),
+        // write unique sentinel markers, signal readiness via /tmp/ckpt_ready, then sleep until
+        // checkpointed + restored and verify every single page is still mapped and intact!
+        unsigned long *pages[32];
+        for (int i = 0; i < 32; i++) {
+            long m = sc6(222 /* mmap */, 0, 4096, 3 /* RW */, 0x22 /* PRIVATE|ANON */, -1, 0);
+            if (m < 0 && m > -4096) return 11;
+            pages[i] = (unsigned long *)m;
+            pages[i][0] = 0xCAFE0000UL + (unsigned long)i;
+            pages[i][511] = 0xBEEF0000UL + (unsigned long)i;
+        }
+        long rfd = sc6(56 /* openat */, -100, (long)"/tmp/ckpt_ready", 0100 | 01 | 01000, 0600, 0, 0);
+        if (rfd >= 0) { sc6(64 /* write */, rfd, (long)"OK\n", 3, 0, 0, 0); sc6(57 /* close */, rfd, 0, 0, 0, 0, 0); }
+        // Wait for /tmp/ckpt_go (created only after restore!)
+        struct { long s; long ns; } ts = { 0, 20000000 };
+        for (int w = 0; w < 400; w++) {
+            long gfd = sc6(56 /* openat */, -100, (long)"/tmp/ckpt_go", 0, 0, 0, 0);
+            if (gfd >= 0) { sc6(57 /* close */, gfd, 0, 0, 0, 0, 0); break; }
+            sc6(101 /* nanosleep */, (long)&ts, 0, 0, 0, 0, 0);
+        }
+        int intact = 0;
+        for (int i = 0; i < 32; i++) {
+            if (pages[i][0] == (0xCAFE0000UL + (unsigned long)i) &&
+                pages[i][511] == (0xBEEF0000UL + (unsigned long)i)) {
+                intact++;
+            }
+        }
+        put_str("intact="); put_i64(intact); put_str("\n");
+        return (intact == 32) ? 0 : 12;
+    }
+
     return 3;
 }
 
@@ -600,6 +675,82 @@ class TestIssue5Hardening(unittest.TestCase):
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait()
+
+    def test_reg_vshm_fork_child_exit_prunes_nattch(self):
+        r = self._run_probe("reg_vshm_fork_prune")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        kv = _parse_kv(r.stdout)
+        self.assertEqual(int(kv["id"]), 1, r.stdout)
+        self.assertEqual(int(kv["n1"]), 1, f"leaked nattch after forked child exit: {r.stdout}")
+        self.assertEqual(int(kv["dt"]), 0, r.stdout)
+        self.assertEqual(int(kv["n2"]), 0, f"nattch did not drop to 0 after shmdt: {r.stdout}")
+
+    def test_reg_pdeathsig_sigpwr_allowed_zero_and_sigchld_denied(self):
+        if not _sandbox_supported():
+            self.skipTest("sandbox unsupported")
+        r = self._run_probe("reg_pdeathsig", ["--sandbox-strict"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        kv = _parse_kv(r.stdout)
+        self.assertEqual(int(kv["pwr"]), 0, r.stdout)
+        self.assertEqual(int(kv["term"]), 0, r.stdout)
+        self.assertEqual(int(kv["zero"]), -1, r.stdout)
+        self.assertEqual(int(kv["chld"]), -1, r.stdout)
+
+    def test_reg_ckpt_vma_snapshot_no_transient_poison(self):
+        if not self.probe_bin or not VROOT_BIN.exists():
+            self.skipTest("vroot binary or compiler unavailable")
+        ctl = self.td / "ckpt_reg.ctl"
+        done = Path(str(ctl) + ".done")
+        img = self.td / "ckpt_reg.img"
+        ready = self.rootfs / "tmp" / "ckpt_ready"
+        go = self.rootfs / "tmp" / "ckpt_go"
+        for p in (ctl, done, img, ready, go):
+            p.unlink(missing_ok=True)
+        proc = subprocess.Popen(
+            [str(VROOT_BIN), "--ckpt-ctl", str(ctl), str(self.rootfs), "/probe", "reg_ckpt_pages"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            deadline = time.monotonic() + 5.0
+            while not ready.exists() and time.monotonic() < deadline:
+                self.assertIsNone(proc.poll(), "probe exited before ready")
+                time.sleep(0.02)
+            self.assertTrue(ready.exists(), "probe never signaled ready")
+            status_line = ""
+            for _ in range(25):
+                done.unlink(missing_ok=True)
+                ctl.write_text(str(img) + "\n")
+                os.kill(proc.pid, 63)  # VROOT_CKPT_SIG
+                d2 = time.monotonic() + 2.0
+                while time.monotonic() < d2:
+                    if done.exists() and done.read_text().strip():
+                        status_line = done.read_text().strip()
+                        break
+                    time.sleep(0.01)
+                if status_line.startswith("OK"):
+                    break
+                if status_line.startswith("RETRY"):
+                    time.sleep(0.01)
+                    continue
+                break
+            self.assertTrue(status_line.startswith("OK"), f"checkpoint failed: {status_line}")
+        finally:
+            proc.kill()
+            proc.wait(timeout=3)
+
+        go.write_text("GO\n")
+        rest = None
+        for _ in range(8):
+            rest = subprocess.run(
+                [str(VROOT_BIN), "--restore", str(img), str(self.rootfs), "/probe", "reg_ckpt_pages"],
+                capture_output=True, text=True, timeout=10,
+            )
+            if rest.returncode != 75:
+                break
+        self.assertIsNotNone(rest)
+        self.assertEqual(rest.returncode, 0, f"restore failed rc={rest.returncode} out={rest.stdout!r} err={rest.stderr!r}")
+        kv = _parse_kv(rest.stdout)
+        self.assertEqual(int(kv.get("intact", -1)), 32, rest.stdout)
 
 
 if __name__ == "__main__":
