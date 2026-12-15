@@ -477,11 +477,8 @@ void vkernel_install_vseccomp_trap(void) {
         f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JGT | BPF_K, lo32_end, 1, 0);
         f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
 
-        f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
-        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_clone, 0, 3);
-        f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0]));
-        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, CLONE_THREAD, 0, 1);
-        f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+        // C-13: Trap ALL guest syscalls outside real_svc_start..end (including clone(CLONE_THREAD))
+        // so guest seccomp filters are 100% enforced!
         f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP);
 
         struct sock_fprog prog = { .len = (unsigned short)idx, .filter = f };
@@ -489,8 +486,8 @@ void vkernel_install_vseccomp_trap(void) {
         if (svc3(277 /* __NR_seccomp */, 1 /* SECCOMP_SET_MODE_FILTER */,
                  1 /* SECCOMP_FILTER_FLAG_TSYNC */, (long)&prog) == 0) {
             __atomic_store_n(&g_vseccomp_trap_installed, 1, __ATOMIC_RELEASE);
-        } else {
-            (void)svc5(__NR_prctl, PR_SET_SECCOMP, SECCOMP_MODE_FILTER, (long)&prog, 0, 0);
+        } else if (svc5(__NR_prctl, PR_SET_SECCOMP, SECCOMP_MODE_FILTER, (long)&prog, 0, 0) == 0) {
+            __atomic_store_n(&g_vseccomp_trap_installed, 1, __ATOMIC_RELEASE);
         }
     }
     k_unlock_shield(&g_vseccomp_trap_lock, sm);
@@ -947,7 +944,7 @@ static __attribute__((noinline)) long vk_handle_sendmmsg(long a0, long a1, long 
 // --- Virtual Kernel Syscall Core (shared by Zero-SIGSYS Rewriter & SIGSYS Fallback) ---
 long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, long a5,
                          int is_fast_path, int *need_fallback, ucontext_t *uc) {
-    if (__builtin_expect(vseccomp_active(), 0)) {
+    if (!is_fast_path && __builtin_expect(vseccomp_active(), 0)) {
         long sc_ret = 0;
         if (vseccomp_check(nr, a0, a1, a2, a3, a4, a5, uc ? uc->uc_mcontext.pc : 0, uc, &sc_ret)) {
             if (need_fallback) *need_fallback = 0;
@@ -1219,6 +1216,15 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         long orig_stack = a1;
         if (g_vstate && g_vstate->pids_limit > 0 && !g_vstate->sandbox && !vk_pids_allow_clone()) {
             ret = -EAGAIN;
+            break;
+        }
+        if (flags & CLONE_THREAD) {
+            // C-13: Executed when guest seccomp traps clone(CLONE_THREAD) via SIGSYS and allows it!
+            uint64_t regs32[32];
+            for (int r = 0; r < 31; r++) regs32[r] = uc->uc_mcontext.regs[r];
+            regs32[31] = uc->uc_mcontext.pc;
+            volatile int child_done = 0;
+            ret = real_svc_clone_thread((long)flags, orig_stack, a2, a3, a4, regs32, &child_done);
             break;
         }
         if ((flags & CLONE_VFORK) && !(flags & CLONE_THREAD)) {

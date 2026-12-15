@@ -40,6 +40,8 @@
 
 extern char **environ;
 extern long real_svc6(long nr, long a0, long a1, long a2, long a3, long a4, long a5);
+long real_svc_clone_thread(long flags, long stack, long ptid, long tls, long ctid,
+                           const uint64_t *regs32, volatile int *done);
 extern char real_svc_start[];
 extern char real_svc_end[];
 extern void jump_to_guest(uintptr_t entry, uintptr_t guest_sp) __attribute__((noreturn));
@@ -602,8 +604,14 @@ void vroot_rewriter_on_guest_seccomp(void);
 void vroot_rewriter_reset_on_exec(void);
 size_t vroot_rewrite_region_prot(uintptr_t start, size_t len, int restore_prot);
 size_t vroot_rewrite_region(uintptr_t start, size_t len);
+struct rw_dispatch_ctx {
+    int need_fallback;
+    int _pad;
+    uintptr_t stub_ret;
+};
+
 long vroot_rewriter_dispatch(long nr, long a0, long a1, long a2, long a3, long a4, long a5,
-                             int *need_fallback);
+                             struct rw_dispatch_ctx *ctx);
 int vroot_rw_island_count(void);
 uintptr_t vroot_rw_island_base(int idx);
 uint32_t vroot_rw_island_size(void);

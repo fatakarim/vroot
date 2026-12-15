@@ -478,9 +478,14 @@ int vseccomp_check(long nr, long a0, long a1, long a2, long a3, long a4, long a5
             }
             uint64_t old_sigmask = 0;
             uint64_t blk_mask = ga.mask;
-            if (!(ga.flags & SA_NODEFER)) blk_mask |= (1ULL << (SIGSYS - 1));
-            blk_mask &= ~((1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)));
-            int masked_ok = (svc4(__NR_rt_sigprocmask, SIG_BLOCK, (long)&blk_mask, (long)&old_sigmask, 8) == 0);
+            // C-13: Never mask SIGSYS (or vroot's checkpoint/kill-thread signals) while running
+            // the guest's SIGSYS handler, because any vroot-trapped syscall inside the guest
+            // handler needs kernel SECCOMP_RET_TRAP -> SIGSYS delivery (otherwise kernel force-kills)!
+            blk_mask &= ~((1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)) |
+                          (1ULL << (SIGSYS - 1)) | (1ULL << (VROOT_CKPT_SIG - 1)) |
+                          (1ULL << (VROOT_KILL_THREAD_SIG - 1)));
+            int masked_ok = (blk_mask != 0) &&
+                            (svc4(__NR_rt_sigprocmask, SIG_BLOCK, (long)&blk_mask, (long)&old_sigmask, 8) == 0);
             if (ga.flags & SA_SIGINFO) {
                 void (*fn)(int, siginfo_t *, void *) = (void (*)(int, siginfo_t *, void *))ga.handler;
                 fn(SIGSYS, &si, ucp);

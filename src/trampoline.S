@@ -24,8 +24,58 @@ real_svc6:
     mov x5, x6
 real_svc_start:
     svc #0
-real_svc_end:
     ret
+
+// long real_svc_clone_thread(long flags, long stack, long ptid, long tls, long ctid,
+//                            const uint64_t *regs32, volatile int *done)
+// C-13: Safely executes CLONE_THREAD from SIGSYS handler when guest seccomp traps clone().
+.balign 16
+.global real_svc_clone_thread
+real_svc_clone_thread:
+    stp x19, x20, [sp, #-32]!
+    stp x29, x30, [sp, #16]
+    mov x19, x5
+    mov x20, x6
+    mov x8, #220
+    svc #0
+real_svc_end:
+    cbz x0, .L_clone_thr_child
+    cmp x0, #0
+    b.lt .L_clone_thr_parent_ret
+.L_clone_thr_wait:
+    ldar w9, [x20]
+    cbnz w9, .L_clone_thr_parent_ret
+    yield
+    b   .L_clone_thr_wait
+.L_clone_thr_parent_ret:
+    ldp x29, x30, [sp, #16]
+    ldp x19, x20, [sp], #32
+    ret
+.L_clone_thr_child:
+    ldr x16, [x19, #248]        // regs32[31] = guest pc
+    ldp x9,  x10, [x19, #152]   // guest x19, x20
+    stp x9,  x10, [sp, #-32]!
+    str x16, [sp, #16]
+    ldp x0,  x1,  [x19, #0]
+    ldp x2,  x3,  [x19, #16]
+    ldp x4,  x5,  [x19, #32]
+    ldp x6,  x7,  [x19, #48]
+    ldp x8,  x9,  [x19, #64]
+    ldp x10, x11, [x19, #80]
+    ldp x12, x13, [x19, #96]
+    ldp x14, x15, [x19, #112]
+    ldr x18, [x19, #144]
+    ldp x21, x22, [x19, #168]
+    ldp x23, x24, [x19, #184]
+    ldp x25, x26, [x19, #200]
+    ldp x27, x28, [x19, #216]
+    ldp x29, x30, [x19, #232]
+    mov w17, #1
+    stlr w17, [x20]             // Release parent stack frame
+    ldr x16, [sp, #16]
+    ldp x19, x20, [sp], #32
+    mov x0, #0
+    br  x16
 
 // void jump_to_guest(uintptr_t entry, uintptr_t guest_sp)
 .global jump_to_guest
@@ -217,14 +267,15 @@ vroot_rewriter_bridge:
     mov  x21, x16                       // stub_ret
     mov  x22, x14                       // guest NZCV
     mov  x29, #0
-    str  wzr, [sp, #144]                // need_fallback = 0
+    str  wzr, [sp, #144]                // ctx.need_fallback = 0
+    str  x21, [sp, #152]                // ctx.stub_ret = stub_ret (for C-13 exact guest IP)
 
-    // Call C: vroot_rewriter_dispatch(nr, a0, a1, a2, a3, a4, a5, &need_fallback)
+    // Call C: vroot_rewriter_dispatch(nr, a0, a1, a2, a3, a4, a5, &ctx)
     ldr  x0,  [sp, #64]                 // nr (guest x8)
     ldp  x1,  x2, [sp, #0]              // a0, a1
     ldp  x3,  x4, [sp, #16]             // a2, a3
     ldp  x5,  x6, [sp, #32]             // a4, a5
-    add  x7,  sp, #144                  // &need_fallback
+    add  x7,  sp, #144                  // &ctx
     bl   vroot_rewriter_dispatch
 
     ldr  w9,  [sp, #144]

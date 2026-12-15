@@ -170,8 +170,11 @@ void vroot_rewriter_init(void) {
 static size_t vroot_rewrite_region_prot_ex(uintptr_t start, size_t len, int restore_prot, int blocking);
 
 void vroot_rewriter_on_guest_seccomp(void) {
+    // C-13: ALWAYS install kernel SECCOMP_RET_TRAP safety net (both Fast Mode & --no-rewrite)
+    // so unrewritten/elided/JIT svc #0 sites CANNOT bypass guest seccomp, without blindly
+    // rewriting merged R+E .rodata pages!
+    vkernel_install_vseccomp_trap();
     if (g_vstate && g_vstate->no_rewrite) {
-        vkernel_install_vseccomp_trap();
         return;
     }
     for (int nr = 0; nr < 512; nr++) {
@@ -191,53 +194,6 @@ void vroot_rewriter_on_guest_seccomp(void) {
     }
     __atomic_store_n(&g_syscall_class[__NR_mmap], RW_CLASS_FAST, __ATOMIC_RELEASE);
     __atomic_store_n(&g_syscall_class[__NR_mprotect], RW_CLASS_FAST, __ATOMIC_RELEASE);
-
-    // Re-scan currently mapped guest executable VMAs so any previously statically-elided
-    // RW_CLASS_FALLBACK svc #0 sites (read/write/socket/ioctl/fcntl/futex/etc.) are now
-    // patched to route through vroot_rewriter_bridge -> vseccomp_check()!
-    int mfd = (int)svc4(__NR_openat, AT_FDCWD, (long)"/proc/self/maps", O_RDONLY | O_CLOEXEC, 0);
-    if (mfd >= 0) {
-        char rbuf[4096], line[512];
-        size_t lpos = 0;
-        for (;;) {
-            long nr = svc3(__NR_read, mfd, (long)rbuf, sizeof(rbuf));
-            if (nr <= 0) break;
-            for (long i = 0; i < nr; i++) {
-                if (rbuf[i] != '\n') {
-                    if (lpos + 1 < sizeof(line)) line[lpos++] = rbuf[i];
-                    continue;
-                }
-                line[lpos] = '\0';
-                lpos = 0;
-                const char *p = line;
-                uintptr_t lo = 0, hi = 0;
-                while ((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f')) {
-                    lo = (lo << 4) | (uintptr_t)((*p <= '9') ? (*p - '0') : (*p - 'a' + 10));
-                    p++;
-                }
-                if (*p != '-') continue;
-                p++;
-                while ((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f')) {
-                    hi = (hi << 4) | (uintptr_t)((*p <= '9') ? (*p - '0') : (*p - 'a' + 10));
-                    p++;
-                }
-                if (*p != ' ' || hi <= lo) continue;
-                while (*p == ' ') p++;
-                int r = (p[0] == 'r'), w = (p[1] == 'w'), x = (p[2] == 'x');
-                if (!x || !r) continue;
-                // Skip kernel special mappings ([vdso], [vvar]) only when the pathname column starts with '['
-                const char *sp = p;
-                for (int col = 0; col < 4 && *sp; col++) {
-                    while (*sp && *sp != ' ' && *sp != '\t') sp++;
-                    while (*sp == ' ' || *sp == '\t') sp++;
-                }
-                if (*sp == '[') continue;
-                int prot = PROT_READ | PROT_EXEC | (w ? PROT_WRITE : 0);
-                vroot_rewrite_region_prot_ex(lo, (size_t)(hi - lo), prot, 1);
-            }
-        }
-        svc1(__NR_close, mfd);
-    }
 }
 
 void vroot_rewriter_reset_lock(void) {
@@ -779,15 +735,34 @@ static inline int rw_needs_sandbox_sigshield(long nr, long a2) {
     }
 }
 
+static inline uint64_t rw_decode_guest_ip(uintptr_t stub_ret) {
+    if (!stub_ret) return 0;
+    uintptr_t b_pc = stub_ret + 4;
+    uint32_t insn = *(const uint32_t *)b_pc;
+    if ((insn & 0xFC000000U) != 0x14000000U) return 0;
+    int64_t imm26 = (int64_t)(insn & 0x03FFFFFFU);
+    if (imm26 & (1LL << 25)) imm26 -= (1LL << 26);
+    return (uint64_t)((int64_t)b_pc + (imm26 << 2));
+}
+
 long vroot_rewriter_dispatch(long nr, long a0, long a1, long a2, long a3, long a4, long a5,
-                             int *need_fallback) {
+                             struct rw_dispatch_ctx *ctx) {
+    int *need_fallback = &ctx->need_fallback;
     // Guest-installed seccomp cBPF gate for native (otherwise untrapped) syscalls
     if (nr >= 0 && nr < 512 &&
         __atomic_load_n(&g_syscall_class[nr], __ATOMIC_ACQUIRE) == RW_CLASS_SECCOMP_GATE) {
+        uint64_t gip = rw_decode_guest_ip(ctx->stub_ret);
         long sc_ret = 0;
-        if (vseccomp_check(nr, a0, a1, a2, a3, a4, a5, 0, NULL, &sc_ret)) {
+        if (vseccomp_check(nr, a0, a1, a2, a3, a4, a5, gip, NULL, &sc_ret)) {
             *need_fallback = 0;
             return sc_ret;
+        }
+        // C-13: Now that vkernel_install_vseccomp_trap() is active, execute allowed native
+        // syscalls directly via real_svc6() (except __NR_clone which needs guest stack!)
+        // so we don't pay a redundant SIGSYS round-trip!
+        if (nr != __NR_clone) {
+            *need_fallback = 0;
+            return svc6(nr, a0, a1, a2, a3, a4, a5);
         }
         *need_fallback = 1;
         return 0;
@@ -796,8 +771,9 @@ long vroot_rewriter_dispatch(long nr, long a0, long a1, long a2, long a3, long a
     // Handle dynamic shared-library loading hooks: mmap(PROT_EXEC) & mprotect(PROT_EXEC)
     if (nr == __NR_mmap) {
         if (__builtin_expect(vseccomp_active(), 0)) {
+            uint64_t gip = rw_decode_guest_ip(ctx->stub_ret);
             long sc_ret = 0;
-            if (vseccomp_check(nr, a0, a1, a2, a3, a4, a5, 0, NULL, &sc_ret)) {
+            if (vseccomp_check(nr, a0, a1, a2, a3, a4, a5, gip, NULL, &sc_ret)) {
                 *need_fallback = 0;
                 return sc_ret;
             }
@@ -811,8 +787,9 @@ long vroot_rewriter_dispatch(long nr, long a0, long a1, long a2, long a3, long a
     }
     if (nr == __NR_mprotect) {
         if (__builtin_expect(vseccomp_active(), 0)) {
+            uint64_t gip = rw_decode_guest_ip(ctx->stub_ret);
             long sc_ret = 0;
-            if (vseccomp_check(nr, a0, a1, a2, a3, a4, a5, 0, NULL, &sc_ret)) {
+            if (vseccomp_check(nr, a0, a1, a2, a3, a4, a5, gip, NULL, &sc_ret)) {
                 *need_fallback = 0;
                 return sc_ret;
             }
@@ -824,6 +801,15 @@ long vroot_rewriter_dispatch(long nr, long a0, long a1, long a2, long a3, long a
         }
         *need_fallback = 0;
         return ret;
+    }
+
+    if (__builtin_expect(vseccomp_active(), 0)) {
+        uint64_t gip = rw_decode_guest_ip(ctx->stub_ret);
+        long sc_ret = 0;
+        if (vseccomp_check(nr, a0, a1, a2, a3, a4, a5, gip, NULL, &sc_ret)) {
+            *need_fallback = 0;
+            return sc_ret;
+        }
     }
 
     int shielded = (g_vstate && g_vstate->sandbox && rw_needs_sandbox_sigshield(nr, a2));

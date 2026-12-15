@@ -490,8 +490,8 @@ static int resolve_dump_pc(uint64_t raw_pc, uint64_t *out_pc) {
     return 0;
 }
 
-static void emit_guest_vma_subtracted(uint64_t lo, uint64_t hi, uint32_t pr, const char *mpath,
-                                      struct ckpt_vma_desc *vmas, uint32_t *vma_cnt) {
+static int emit_guest_vma_subtracted(uint64_t lo, uint64_t hi, uint32_t pr, const char *mpath,
+                                     struct ckpt_vma_desc *vmas, uint32_t *vma_cnt) {
     // Skip named kernel/host mappings directly
     if (mpath) {
         if (k_strncmp(mpath, "[vdso]", 6) == 0 ||
@@ -504,7 +504,7 @@ static void emit_guest_vma_subtracted(uint64_t lo, uint64_t hi, uint32_t pr, con
             k_strncmp(mpath, "/apex/", 6) == 0 ||
             k_strncmp(mpath, "/vendor/", 8) == 0 ||
             k_strncmp(mpath, "/dev/__properties__", 19) == 0) {
-            return;
+            return 0;
         }
     }
     // Subtract any overlapping host/vroot intervals so Linux vma_merge() of adjacent rw-p
@@ -532,9 +532,10 @@ static void emit_guest_vma_subtracted(uint64_t lo, uint64_t hi, uint32_t pr, con
         for (int s = 0; s < nsegs; s++) segs[s] = next[s];
     }
 
-    for (int s = 0; s < nsegs && *vma_cnt < MAX_CKPT_VMAS; s++) {
+    for (int s = 0; s < nsegs; s++) {
         if (segs[s].end <= segs[s].start) continue;
         if (is_host_or_internal_vma(segs[s].start, segs[s].end, mpath)) continue;
+        if (*vma_cnt >= MAX_CKPT_VMAS) return -ENOSPC;
         struct ckpt_vma_desc *d = &vmas[(*vma_cnt)++];
         d->start = (uint64_t)segs[s].start;
         d->end = (uint64_t)segs[s].end;
@@ -542,6 +543,7 @@ static void emit_guest_vma_subtracted(uint64_t lo, uint64_t hi, uint32_t pr, con
         d->is_island = 0;
         d->data_bytes = (pr & PROT_READ) ? (d->end - d->start) : 0;
     }
+    return 0;
 }
 
 static void ckpt_pause_us(long us) {
@@ -641,9 +643,8 @@ static void mt_release_and_reset(int phase_out) {
         svc1(__NR_sched_yield, 0);
         if ((w & 63) == 63) ckpt_pause_us(100);
     }
-    if (__atomic_load_n(&g_mt_ckpt.parked_siblings, __ATOMIC_ACQUIRE) == 0) {
-        __atomic_store_n(&g_mt_ckpt.phase, MT_IDLE, __ATOMIC_RELEASE);
-    }
+    // H-13: Always reset phase to MT_IDLE after waiting so a stalled sibling never wedges future checkpoints!
+    __atomic_store_n(&g_mt_ckpt.phase, MT_IDLE, __ATOMIC_RELEASE);
 }
 
 static void handle_sibling_capture(ucontext_t *uc) {
@@ -718,22 +719,33 @@ static void reinject_pipe_nonblock(int wfd, const uint8_t *buf, size_t n) {
 static size_t peek_pipe_nondestructive(int rfd, int wfd, uint8_t *buf, size_t want) {
     int sp[2] = { -1, -1 };
     if (svc2(__NR_pipe2, (long)sp, O_CLOEXEC | O_NONBLOCK) == 0) {
-        long copied = svc4(__NR_tee, rfd, sp[1], (long)want, SPLICE_F_NONBLOCK);
-        if (copied == (long)want) {
+        if (want > 65536) {
+            (void)svc3(__NR_fcntl, sp[1], 1031 /* F_SETPIPE_SZ */, (long)want);
+        }
+        long copied;
+        do {
+            copied = svc4(__NR_tee, rfd, sp[1], (long)want, SPLICE_F_NONBLOCK);
+        } while (copied == -EINTR);
+        if (copied > 0) {
+            size_t target = ((size_t)copied < want) ? (size_t)copied : want;
             size_t got = 0;
-            while (got < want) {
-                long r = svc3(__NR_read, sp[0], (long)(buf + got), (long)(want - got));
+            while (got < target) {
+                long r = svc3(__NR_read, sp[0], (long)(buf + got), (long)(target - got));
                 if (r > 0) got += (size_t)r;
                 else if (r == -EINTR) continue;
                 else break;
             }
             svc1(__NR_close, sp[0]);
             svc1(__NR_close, sp[1]);
-            if (got == want) return got;
+            // H-13: Never destructively drain a half-closed pipe (wfd < 0)!
+            if (got == want || wfd < 0) return got;
         } else {
             svc1(__NR_close, sp[0]);
             svc1(__NR_close, sp[1]);
+            if (wfd < 0) return 0;
         }
+    } else if (wfd < 0) {
+        return 0;
     }
     size_t got = drain_pipe_nonblock(rfd, buf, want);
     if (wfd >= 0 && got > 0) reinject_pipe_nonblock(wfd, buf, got);
@@ -983,13 +995,14 @@ static __attribute__((noinline)) void perform_live_checkpoint_coord(ucontext_t *
 
     size_t lpos = 0;
     int eof = 0;
-    while (!eof && vma_cnt < MAX_CKPT_VMAS) {
+    int vma_overflow = 0;
+    while (!eof && !vma_overflow) {
         long r = svc3(__NR_read, mfd, (long)maps_rbuf, (long)sizeof(maps_rbuf));
         if (r <= 0) {
             eof = 1;
             r = 0;
         }
-        for (long i = 0; i <= r && vma_cnt < MAX_CKPT_VMAS; i++) {
+        for (long i = 0; i <= r && !vma_overflow; i++) {
             int flush = (i == r) ? (eof && lpos > 0) : (maps_rbuf[i] == '\n');
             if (!flush) {
                 if (i < r && lpos + 1 < sizeof(maps_line)) {
@@ -1013,6 +1026,7 @@ static __attribute__((noinline)) void perform_live_checkpoint_coord(ucontext_t *
                     }
                 }
                 if (is_isl) {
+                    if (vma_cnt >= MAX_CKPT_VMAS) { vma_overflow = 1; break; }
                     vmas[vma_cnt].start = lo;
                     vmas[vma_cnt].end = hi;
                     vmas[vma_cnt].prot = pr;
@@ -1021,12 +1035,20 @@ static __attribute__((noinline)) void perform_live_checkpoint_coord(ucontext_t *
                     isl_cnt++;
                     vma_cnt++;
                 } else {
-                    emit_guest_vma_subtracted(lo, hi, pr, mpath, vmas, &vma_cnt);
+                    if (emit_guest_vma_subtracted(lo, hi, pr, mpath, vmas, &vma_cnt) < 0) {
+                        vma_overflow = 1;
+                        break;
+                    }
                 }
             }
         }
     }
     svc1(__NR_close, mfd);
+    if (vma_overflow) {
+        mt_release_and_reset(MT_RELEASE);
+        write_ctl_status("ERR_TOO_MANY_VMAS\n");
+        return;
+    }
 
     // 4. Open checkpoint image output file BEFORE enumerating FDs so we skip out_fd itself
     //    O_RDWR | O_NOFOLLOW allows CRC-32 hashing directly on the same FD (zero path TOCTOU!)
@@ -1051,17 +1073,22 @@ static __attribute__((noinline)) void perform_live_checkpoint_coord(ucontext_t *
     uint32_t sock_cnt = 0;
     uint32_t epoll_cnt = 0;
     int dfd = (int)svc4(__NR_openat, AT_FDCWD, (long)"/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+    int fd_overflow = 0;
     if (dfd >= 0) {
         char dbuf[4096];
         for (;;) {
             long n = svc3(__NR_getdents64, dfd, (long)dbuf, sizeof(dbuf));
-            if (n <= 0) break;
+            if (n <= 0 || fd_overflow) break;
             long pos = 0;
-            while (pos < n && fd_cnt < MAX_CKPT_FDS) {
+            while (pos < n) {
                 struct v_dirent64 *d = (struct v_dirent64 *)(dbuf + pos);
                 if (d->d_name[0] >= '0' && d->d_name[0] <= '9') {
                     int gfd = (int)k_atou(d->d_name);
                     if (gfd >= 3 && gfd != dfd && gfd != out_fd && gfd != vmeta_internal_fd()) {
+                        if (fd_cnt >= MAX_CKPT_FDS || gfd >= 256) {
+                            fd_overflow = 1;
+                            break;
+                        }
                         char lpath[64];
                         static char htarget[MAX_PATH];
                         k_strlcpy(lpath, "/proc/self/fd/", sizeof(lpath));
@@ -1181,6 +1208,12 @@ static __attribute__((noinline)) void perform_live_checkpoint_coord(ucontext_t *
             }
         }
         svc1(__NR_close, dfd);
+    }
+    if (fd_overflow) {
+        svc1(__NR_close, out_fd);
+        mt_release_and_reset(MT_RELEASE);
+        write_ctl_status("ERR_TOO_MANY_FDS\n");
+        return;
     }
 
     // Query exact in-flight byte count for each anonymous pipe while all threads are quiesced
@@ -1429,6 +1462,10 @@ static void __attribute__((noreturn)) restore_on_loader_stack(void) {
         svc1(__NR_close, fd);
         svc1(__NR_exit_group, 125);
     }
+    // H-13: Force NUL-termination on all fixed-size header strings from checkpoint image!
+    g_restore_hdr.current_exe[sizeof(g_restore_hdr.current_exe) - 1] = '\0';
+    g_restore_hdr.cwd_guest[sizeof(g_restore_hdr.cwd_guest) - 1] = '\0';
+    g_restore_hdr.hostname[sizeof(g_restore_hdr.hostname) - 1] = '\0';
 
     // Whole-image CRC-32 integrity gate (crc32 field itself hashed as zero —
     // identical to the save-side stamp): reject truncated or tampered images
@@ -1508,6 +1545,9 @@ static void __attribute__((noreturn)) restore_on_loader_stack(void) {
             k_write_str(2, "vroot-restore: truncated fd table\n");
             svc1(__NR_exit_group, 125);
         }
+        for (uint32_t i = 0; i < g_restore_hdr.fd_count; i++) {
+            fds[i].guest_path[sizeof(fds[i].guest_path) - 1] = '\0';
+        }
     }
     if (g_restore_hdr.vma_count > 0) {
         size_t vsz = (size_t)g_restore_hdr.vma_count * sizeof(vmas[0]);
@@ -1546,38 +1586,42 @@ static void __attribute__((noreturn)) restore_on_loader_stack(void) {
         }
     }
     // Live /proc/self/maps sweep (never truncated even if process has > MAX_HOST_VMAS mappings!)
+    // H-13: Fail closed if /proc/self/maps cannot be opened!
     {
         int mfd = (int)svc4(__NR_openat, AT_FDCWD, (long)"/proc/self/maps", O_RDONLY | O_CLOEXEC, 0);
-        if (mfd >= 0) {
-            char rbuf[4096], line[512];
-            size_t lpos = 0;
-            for (;;) {
-                long nr = svc3(__NR_read, mfd, (long)rbuf, sizeof(rbuf));
-                if (nr <= 0) break;
-                for (long k = 0; k < nr; k++) {
-                    if (rbuf[k] != '\n') {
-                        if (lpos + 1 < sizeof(line)) line[lpos++] = rbuf[k];
-                        continue;
-                    }
-                    line[lpos] = '\0';
-                    lpos = 0;
-                    const char *p = line;
-                    uint64_t mlo = 0, mhi = 0;
-                    if (!parse_hex_u64(&p, &mlo) || *p != '-') continue;
-                    p++;
-                    if (!parse_hex_u64(&p, &mhi) || mhi <= mlo) continue;
-                    for (uint32_t i = 0; i < g_restore_hdr.vma_count; i++) {
-                        if (vmas[i].start < mhi && vmas[i].end > mlo) {
-                            svc1(__NR_close, mfd);
-                            svc1(__NR_close, fd);
-                            k_write_str(2, "vroot-restore: EADDRINUSE live-map collision (retry restore)\n");
-                            svc1(__NR_exit_group, 75);
-                        }
+        if (mfd < 0) {
+            k_write_str(2, "vroot-restore: cannot open /proc/self/maps for collision check\n");
+            svc1(__NR_close, fd);
+            svc1(__NR_exit_group, 125);
+        }
+        char rbuf[4096], line[512];
+        size_t lpos = 0;
+        for (;;) {
+            long nr = svc3(__NR_read, mfd, (long)rbuf, sizeof(rbuf));
+            if (nr <= 0) break;
+            for (long k = 0; k < nr; k++) {
+                if (rbuf[k] != '\n') {
+                    if (lpos + 1 < sizeof(line)) line[lpos++] = rbuf[k];
+                    continue;
+                }
+                line[lpos] = '\0';
+                lpos = 0;
+                const char *p = line;
+                uint64_t mlo = 0, mhi = 0;
+                if (!parse_hex_u64(&p, &mlo) || *p != '-') continue;
+                p++;
+                if (!parse_hex_u64(&p, &mhi) || mhi <= mlo) continue;
+                for (uint32_t i = 0; i < g_restore_hdr.vma_count; i++) {
+                    if (vmas[i].start < mhi && vmas[i].end > mlo) {
+                        svc1(__NR_close, mfd);
+                        svc1(__NR_close, fd);
+                        k_write_str(2, "vroot-restore: EADDRINUSE live-map collision (retry restore)\n");
+                        svc1(__NR_exit_group, 75);
                     }
                 }
             }
-            svc1(__NR_close, mfd);
         }
+        svc1(__NR_close, mfd);
     }
 
     // 1b. Recreate anonymous pipes at collision-free high FDs (>=256) and inject saved in-flight bytes!
@@ -1618,7 +1662,11 @@ static void __attribute__((noreturn)) restore_on_loader_stack(void) {
         }
     }
 
+#ifndef MAP_FIXED_NOREPLACE
+#define MAP_FIXED_NOREPLACE 0x100000
+#endif
     // 2. Restore every Guest VMA + Zero-SIGSYS Trampoline Island at its EXACT virtual address!
+    //    H-13: Prefer MAP_FIXED_NOREPLACE so a late-arriving host mapping can NEVER be overwritten!
     vroot_rewriter_reset_on_exec();
     for (uint32_t i = 0; i < g_restore_hdr.vma_count; i++) {
         uintptr_t lo = (uintptr_t)vmas[i].start;
@@ -1627,7 +1675,15 @@ static void __attribute__((noreturn)) restore_on_loader_stack(void) {
 
         if (vmas[i].data_bytes == 0) {
             long m = svc6(__NR_mmap, (long)lo, (long)len, (long)prot,
-                          MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+                          MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+            if (m == -EEXIST) {
+                k_write_str(2, "vroot-restore: EADDRINUSE MAP_FIXED_NOREPLACE collision (retry restore)\n");
+                svc1(__NR_exit_group, 75);
+            }
+            if (m == -EINVAL || m == -EOPNOTSUPP) {
+                m = svc6(__NR_mmap, (long)lo, (long)len, (long)prot,
+                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+            }
             if (m < 0 && m > -4096) {
                 k_write_str(2, "vroot-restore: mmap PROT_NONE failed\n");
                 svc1(__NR_exit_group, 125);
@@ -1636,7 +1692,15 @@ static void __attribute__((noreturn)) restore_on_loader_stack(void) {
         }
 
         long m = svc6(__NR_mmap, (long)lo, (long)len, PROT_READ | PROT_WRITE,
-                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+        if (m == -EEXIST) {
+            k_write_str(2, "vroot-restore: EADDRINUSE MAP_FIXED_NOREPLACE collision (retry restore)\n");
+            svc1(__NR_exit_group, 75);
+        }
+        if (m == -EINVAL || m == -EOPNOTSUPP) {
+            m = svc6(__NR_mmap, (long)lo, (long)len, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+        }
         if (m < 0 && m > -4096) {
             k_write_str(2, "vroot-restore: mmap MAP_FIXED failed\n");
             svc1(__NR_exit_group, 125);
@@ -1710,16 +1774,20 @@ static void __attribute__((noreturn)) restore_on_loader_stack(void) {
             if (ulen >= sizeof(upath)) ulen = sizeof(upath) - 1;
             k_memcpy(upath, sd->addr + 2, ulen);
             upath[ulen] = '\0';
-            // H4.1: Never unlinkat/bind arbitrary host paths from untrusted checkpoint images!
+            // H4.1 + H-13: Never unlinkat/bind arbitrary host paths, symlinks, or --read-only rootfs!
             int safe_u = 0;
             size_t sdl = k_strlen(g_sock_dir);
+            int is_sock_dir = 0;
             if (sdl > 0 && k_strncmp(upath, g_sock_dir, sdl) == 0 &&
                 k_strncmp(upath + sdl, "/vr-", 4) == 0) {
                 safe_u = 1;
-            } else if (g_upper_len > 0 && k_strncmp(upath, g_upper, g_upper_len) == 0 &&
+                is_sock_dir = 1;
+            } else if (!(g_vstate && g_vstate->read_only) &&
+                       g_upper_len > 0 && k_strncmp(upath, g_upper, g_upper_len) == 0 &&
                        upath[g_upper_len] == '/') {
                 safe_u = 1;
-            } else if (g_rootfs_len > 0 && k_strncmp(upath, g_rootfs, g_rootfs_len) == 0 &&
+            } else if (!(g_vstate && g_vstate->read_only) &&
+                       g_rootfs_len > 0 && k_strncmp(upath, g_rootfs, g_rootfs_len) == 0 &&
                        upath[g_rootfs_len] == '/') {
                 safe_u = 1;
             }
@@ -1729,6 +1797,32 @@ static void __attribute__((noreturn)) restore_on_loader_stack(void) {
                 while (*e && *e != '/') e++;
                 if ((e - p) == 2 && p[0] == '.' && p[1] == '.') safe_u = 0;
                 p = e;
+            }
+            if (safe_u && !is_sock_dir) {
+                // Verify no symlink exists at any subpath under rootfs/upper!
+                size_t root_pref = (g_upper_len > 0 && k_strncmp(upath, g_upper, g_upper_len) == 0)
+                                       ? g_upper_len : g_rootfs_len;
+                char sub[128];
+                k_strlcpy(sub, upath, sizeof(sub));
+                for (size_t k = root_pref + 1; sub[k]; k++) {
+                    if (sub[k] == '/') {
+                        sub[k] = '\0';
+                        struct stat pst;
+                        if (svc4(__NR_newfstatat, AT_FDCWD, (long)sub, (long)&pst, AT_SYMLINK_NOFOLLOW) == 0 &&
+                            S_ISLNK(pst.st_mode)) {
+                            safe_u = 0;
+                            break;
+                        }
+                        sub[k] = '/';
+                    }
+                }
+            }
+            if (safe_u) {
+                struct stat ust;
+                if (svc4(__NR_newfstatat, AT_FDCWD, (long)upath, (long)&ust, AT_SYMLINK_NOFOLLOW) == 0 &&
+                    !S_ISSOCK(ust.st_mode)) {
+                    safe_u = 0;
+                }
             }
             if (!safe_u) {
                 k_write_str(2, "vroot-restore: rejected unsafe AF_UNIX socket path\n");
