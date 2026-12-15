@@ -136,7 +136,7 @@ static __attribute__((noinline)) void vk_pids_add_locked(pid_t p) {
 static __attribute__((noinline)) int vk_pids_allow_clone(void) {
     if (!g_vstate || g_vstate->pids_limit <= 0) return 1;
     uint64_t sm = k_async_sig_shield_enter();
-    k_lock(&g_vstate->pids_lock);
+    k_lock_shared(&g_vstate->pids_lock);
     pid_t me = (pid_t)svc1(__NR_getpid, 0);
     vk_pids_add_locked(me);
     if (g_vstate->tracked_pid_count >= g_vstate->pids_limit) {
@@ -151,7 +151,7 @@ static __attribute__((noinline)) int vk_pids_allow_clone(void) {
 static __attribute__((noinline)) void vk_pids_record_child(pid_t child) {
     if (!g_vstate || g_vstate->pids_limit <= 0 || child <= 1) return;
     uint64_t sm = k_async_sig_shield_enter();
-    k_lock(&g_vstate->pids_lock);
+    k_lock_shared(&g_vstate->pids_lock);
     vk_pids_add_locked(child);
     k_unlock(&g_vstate->pids_lock);
     k_async_sig_shield_exit(sm);
@@ -605,7 +605,7 @@ static __attribute__((noinline)) long vk_open_virtual_devfull(long flags) {
 // --- AF_UNIX Path Mapping & Reverse-Mapping (for sendto/sendmsg + getsockname/getpeername/recvfrom/recvmsg) ---
 static void vunix_record_map(const char *host_sock, const char *guest_sock, int is_bound) {
     if (!g_vstate || !host_sock || !guest_sock || !host_sock[0] || !guest_sock[0]) return;
-    uint64_t _sm_505; k_lock_shield(&g_vstate->unix_lock, &_sm_505);
+    uint64_t _sm_505; k_lock_shared_shield(&g_vstate->unix_lock, &_sm_505);
     int slot = -1;
     int empty = -1;
     for (int i = 0; i < MAX_VUNIX_MAPS; i++) {
@@ -636,7 +636,7 @@ static void vunix_record_map(const char *host_sock, const char *guest_sock, int 
 
 static void vunix_mark_bound(const char *host_sock) {
     if (!g_vstate || !host_sock || !host_sock[0]) return;
-    uint64_t _sm_536; k_lock_shield(&g_vstate->unix_lock, &_sm_536);
+    uint64_t _sm_536; k_lock_shared_shield(&g_vstate->unix_lock, &_sm_536);
     for (int i = 0; i < MAX_VUNIX_MAPS; i++) {
         if (g_vstate->vunix_maps[i].host_path[0] &&
             k_strcmp(g_vstate->vunix_maps[i].host_path, host_sock) == 0) {
@@ -649,7 +649,7 @@ static void vunix_mark_bound(const char *host_sock) {
 
 static void vunix_remove_map(const char *host_sock) {
     if (!g_vstate || !host_sock || !host_sock[0] || g_vstate->unix_map_next == 0) return;
-    uint64_t _sm_549; k_lock_shield(&g_vstate->unix_lock, &_sm_549);
+    uint64_t _sm_549; k_lock_shared_shield(&g_vstate->unix_lock, &_sm_549);
     for (int i = 0; i < MAX_VUNIX_MAPS; i++) {
         if (g_vstate->vunix_maps[i].host_path[0] &&
             k_strcmp(g_vstate->vunix_maps[i].host_path, host_sock) == 0) {
@@ -670,7 +670,7 @@ static __attribute__((noinline)) int vunix_is_socket_placeholder(const char *gpa
     remap_unix_path(gpath, usock, sizeof(usock));
     if (g_vstate && g_vstate->unix_map_next > 0) {
         int hit = 0;
-        uint64_t _sm_570; k_lock_shield(&g_vstate->unix_lock, &_sm_570);
+        uint64_t _sm_570; k_lock_shared_shield(&g_vstate->unix_lock, &_sm_570);
         for (int i = 0; i < MAX_VUNIX_MAPS; i++) {
             if (g_vstate->vunix_maps[i].is_bound &&
                 k_strcmp(g_vstate->vunix_maps[i].host_path, usock) == 0) {
@@ -782,7 +782,7 @@ static __attribute__((noinline)) void vunix_reverse_sockaddr(struct sockaddr *sa
     char mapped[108];
     int found = 0;
     if (g_vstate) {
-        uint64_t _sm_682; k_lock_shield(&g_vstate->unix_lock, &_sm_682);
+        uint64_t _sm_682; k_lock_shared_shield(&g_vstate->unix_lock, &_sm_682);
         for (int i = 0; i < MAX_VUNIX_MAPS; i++) {
             if (g_vstate->vunix_maps[i].host_path[0] &&
                 k_strcmp(g_vstate->vunix_maps[i].host_path, cur_hp) == 0) {
@@ -814,7 +814,7 @@ static __attribute__((noinline)) void vunix_reverse_sockaddr(struct sockaddr *sa
 
 static void vnet_record_bound(uint16_t host_port, uint32_t ip_net, int overwrite) {
     if (!g_vstate || host_port == 0 || ip_net == 0) return;
-    uint64_t _sm_714; k_lock_shield(&g_vstate->vnet_lock, &_sm_714);
+    uint64_t _sm_714; k_lock_shared_shield(&g_vstate->vnet_lock, &_sm_714);
     int slot = -1;
     for (int i = 0; i < MAX_VNET_BOUND_PORTS; i++) {
         if (g_vstate->vnet_bound[i].port == host_port) {
@@ -838,7 +838,7 @@ static void vnet_record_bound(uint16_t host_port, uint32_t ip_net, int overwrite
 static uint32_t vnet_lookup_bound_ip(uint16_t host_port) {
     if (!g_vstate || host_port == 0 || g_vstate->vnet_bound_next == 0) return 0;
     uint32_t ip = 0;
-    uint64_t _sm_738; k_lock_shield(&g_vstate->vnet_lock, &_sm_738);
+    uint64_t _sm_738; k_lock_shared_shield(&g_vstate->vnet_lock, &_sm_738);
     for (int i = 0; i < MAX_VNET_BOUND_PORTS; i++) {
         if (g_vstate->vnet_bound[i].port == host_port) {
             ip = g_vstate->vnet_bound[i].ip;
@@ -1286,22 +1286,28 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
             vroot_rewriter_reset_lock();
             vroot_exec_stage_reset_lock();
             vproc_record_cmdline(NULL, 0);
-            // H-08: Record child PID in vshm attach_pids[] across fork() (auto-pruned on child exit!)
+            // H-08: Record child PID in vshm attach_pids[] across fork() ONLY if process actually has attached SHM!
             if (g_vstate) {
-                pid_t my_pid = (pid_t)svc1(__NR_getpid, 0);
-                uint64_t _sm_1169; k_lock_shield(&g_vstate->shm_lock, &_sm_1169);
+                int has_att = 0;
                 for (int k = 0; k < MAX_VSHM_ATTACH; k++) {
-                    if (g_shm_attaches[k].addr != NULL) {
-                        int sid = g_shm_attaches[k].shmid;
-                        for (int s = 0; s < MAX_VSHM; s++) {
-                            if (g_vstate->shms[s].in_use && g_vstate->shms[s].id == sid) {
-                                vk_vshm_add_attacher(&g_vstate->shms[s], my_pid);
-                                break;
+                    if (g_shm_attaches[k].addr != NULL) { has_att = 1; break; }
+                }
+                if (has_att) {
+                    pid_t my_pid = (pid_t)svc1(__NR_getpid, 0);
+                    uint64_t _sm_1169; k_lock_shared_shield(&g_vstate->shm_lock, &_sm_1169);
+                    for (int k = 0; k < MAX_VSHM_ATTACH; k++) {
+                        if (g_shm_attaches[k].addr != NULL) {
+                            int sid = g_shm_attaches[k].shmid;
+                            for (int s = 0; s < MAX_VSHM; s++) {
+                                if (g_vstate->shms[s].in_use && g_vstate->shms[s].id == sid) {
+                                    vk_vshm_add_attacher(&g_vstate->shms[s], my_pid);
+                                    break;
+                                }
                             }
                         }
                     }
+                    k_unlock_shield(&g_vstate->shm_lock, _sm_1169);
                 }
-                k_unlock_shield(&g_vstate->shm_lock, _sm_1169);
             }
         }
         if (ret == 0 && orig_stack != 0) {
@@ -2673,7 +2679,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         size_t size = (size_t)a1;
         int shmflg = (int)a2;
         if (!g_vstate) { ret = -ENOSYS; break; }
-        uint64_t _sm_2470; k_lock_shield(&g_vstate->shm_lock, &_sm_2470);
+        uint64_t _sm_2470; k_lock_shared_shield(&g_vstate->shm_lock, &_sm_2470);
         // Auto-GC orphaned IPC_RMID segments whose attachers/creator/last-attacher exited!
         for (int k = 0; k < MAX_VSHM; k++) {
             struct vshm_entry *gc = &g_vstate->shms[k];
@@ -2766,7 +2772,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         void *shmaddr = (void *)a1;
         int shmflg = (int)a2;
         if (!g_vstate) { ret = -ENOSYS; break; }
-        uint64_t _sm_2559; k_lock_shield(&g_vstate->shm_lock, &_sm_2559);
+        uint64_t _sm_2559; k_lock_shared_shield(&g_vstate->shm_lock, &_sm_2559);
         struct vshm_entry *e = NULL;
         for (int k = 0; k < MAX_VSHM; k++) {
             if (g_vstate->shms[k].in_use && g_vstate->shms[k].id == shmid) {
@@ -2827,7 +2833,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         svc2(__NR_munmap, (long)shmaddr, (long)sz);
         if (g_vstate) {
             pid_t my_pid = (pid_t)svc1(__NR_getpid, 0);
-            uint64_t _sm_2608; k_lock_shield(&g_vstate->shm_lock, &_sm_2608);
+            uint64_t _sm_2608; k_lock_shared_shield(&g_vstate->shm_lock, &_sm_2608);
             for (int k = 0; k < MAX_VSHM; k++) {
                 if (g_vstate->shms[k].in_use && g_vstate->shms[k].id == shmid) {
                     vk_vshm_remove_attacher(&g_vstate->shms[k], my_pid);
@@ -2849,7 +2855,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         int cmd = (int)a1 & ~0x100; // mask IPC_64
         void *buf = (void *)a2;
         if (!g_vstate) { ret = -ENOSYS; break; }
-        uint64_t _sm_2630; k_lock_shield(&g_vstate->shm_lock, &_sm_2630);
+        uint64_t _sm_2630; k_lock_shared_shield(&g_vstate->shm_lock, &_sm_2630);
         struct vshm_entry *e = NULL;
         for (int k = 0; k < MAX_VSHM; k++) {
             if (g_vstate->shms[k].in_use && g_vstate->shms[k].id == shmid) {
@@ -3003,7 +3009,7 @@ void vkernel_detach_shm_on_exec(void) {
     k_unlock_shield(&g_shm_att_lock, _sm_det);
     if (cnt > 0 && g_vstate) {
         pid_t my_pid = (pid_t)svc1(__NR_getpid, 0);
-        uint64_t _sm_shm; k_lock_shield(&g_vstate->shm_lock, &_sm_shm);
+        uint64_t _sm_shm; k_lock_shared_shield(&g_vstate->shm_lock, &_sm_shm);
         for (int i = 0; i < cnt; i++) {
             for (int s = 0; s < MAX_VSHM; s++) {
                 if (g_vstate->shms[s].in_use && g_vstate->shms[s].id == ids[i]) {

@@ -529,7 +529,7 @@ static void vproc_publish_cmdline_slot(void) {
     if (my_pid <= 0) return;
     size_t clen = g_current_cmdline_len;
     if (clen > sizeof(g_vstate->vproc_cmds[0].data)) clen = sizeof(g_vstate->vproc_cmds[0].data);
-    uint64_t _sm_496; k_lock_shield(&g_vstate->cmd_lock, &_sm_496);
+    uint64_t _sm_496; k_lock_shared_shield(&g_vstate->cmd_lock, &_sm_496);
     int slot = -1;
     int free_slot = -1;
     int dead_slot = -1;
@@ -574,7 +574,7 @@ static int vproc_synth_cmdline(long target_host_pid, long open_flags) {
     char buf[512];
     size_t len = 0;
     int found = 0;
-    uint64_t _sm_541; k_lock_shield(&g_vstate->cmd_lock, &_sm_541);
+    uint64_t _sm_541; k_lock_shared_shield(&g_vstate->cmd_lock, &_sm_541);
     for (int i = 0; i < MAX_VPROC_CMDS; i++) {
         if ((long)g_vstate->vproc_cmds[i].host_pid == target_host_pid &&
             g_vstate->vproc_cmds[i].len > 0) {

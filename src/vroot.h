@@ -201,6 +201,71 @@ static inline void k_unlock_shield(volatile int *lk, uint64_t old_mask) {
     k_async_sig_shield_exit(old_mask);
 }
 
+// Resilient PID-owned cross-process lock for MAP_SHARED g_vstate spinlocks:
+// if a container process is killed by SIGKILL while holding a shared lock,
+// subsequent waiters detect the dead/zombie owner and atomically recover it.
+static inline int k_pid_is_dead_or_zombie(int pid) {
+    if (pid <= 1) return 0;
+    long kr = svc2(__NR_kill, (long)pid, 0);
+    if (kr == -ESRCH) return 1;
+    char pbuf[40];
+    pbuf[0] = '/'; pbuf[1] = 'p'; pbuf[2] = 'r'; pbuf[3] = 'o'; pbuf[4] = 'c'; pbuf[5] = '/';
+    k_utoa((unsigned long)(unsigned int)pid, pbuf + 6);
+    size_t pl = k_strlen(pbuf);
+    pbuf[pl] = '/'; pbuf[pl + 1] = 's'; pbuf[pl + 2] = 't'; pbuf[pl + 3] = 'a'; pbuf[pl + 4] = 't'; pbuf[pl + 5] = '\0';
+    int fd = (int)svc4(__NR_openat, AT_FDCWD, (long)pbuf, O_RDONLY | O_CLOEXEC, 0);
+    if (fd < 0) {
+        if (fd == -ENOENT || (fd == -EACCES && kr == -EPERM)) return 1;
+        return 0;
+    }
+    char sb[160];
+    long n = svc3(__NR_read, fd, (long)sb, (long)(sizeof(sb) - 1));
+    svc1(__NR_close, fd);
+    if (n <= 0) return 0;
+    sb[n] = '\0';
+    long rp = -1;
+    for (long i = n - 1; i >= 0; i--) {
+        if (sb[i] == ')') { rp = i; break; }
+    }
+    if (rp >= 0 && rp + 2 < n && (sb[rp + 2] == 'Z' || sb[rp + 2] == 'X')) return 1;
+    return 0;
+}
+
+static inline void k_lock_shared(volatile int *lk) {
+    int me = (int)svc1(__NR_getpid, 0);
+    if (me <= 0) me = 1;
+    unsigned int yields = 0;
+    for (;;) {
+        int exp = 0;
+        if (__atomic_compare_exchange_n(lk, &exp, me, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+            return;
+        }
+        for (int s = 0; s < 256; s++) {
+            if (__atomic_load_n(lk, __ATOMIC_RELAXED) == 0) break;
+            __asm__ volatile("yield");
+        }
+        exp = 0;
+        if (__atomic_compare_exchange_n(lk, &exp, me, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+            return;
+        }
+        svc1(__NR_sched_yield, 0);
+        yields++;
+        if ((yields & 31U) == 0) {
+            int owner = __atomic_load_n(lk, __ATOMIC_RELAXED);
+            if (owner > 1 && owner != me && k_pid_is_dead_or_zombie(owner)) {
+                if (__atomic_compare_exchange_n(lk, &owner, me, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+static inline void k_lock_shared_shield(volatile int *lk, uint64_t *old_mask) {
+    *old_mask = k_async_sig_shield_enter();
+    k_lock_shared(lk);
+}
+
 static inline void k_hex64(uint64_t v, char *buf) {
     static const char hex[] = "0123456789abcdef";
     buf[0] = '0'; buf[1] = 'x';
