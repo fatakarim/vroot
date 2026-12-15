@@ -1411,6 +1411,34 @@ void _start_c(long *sp) {
     const char *canary = argv[1], *rf_pw = argv[2], *hsock = argv[4];
     long hpid = atol_s(argv[3]);
     svc6_fn g = find_gadget();
+    if (g) { pstr("GADGET_LEAKED_IN_MAPS\n"); raw1(__NR_exit_group, 4); }
+    /* Anti-recon confirmed: guest /proc/self/maps hides vroot's real_svc6 gadget!
+       Receive host-oracle lo-hi range via stdin so we STILL exercise all 26 out-of-process supervisor vectors. */
+    pstr("READY_ORACLE\n");
+    char obuf[256];
+    long on = raw3(__NR_read, 0, (long)obuf, (long)(sizeof(obuf) - 1));
+    if (on > 0) {
+        obuf[on] = 0;
+        const char *q = obuf;
+        while (*q && !g) {
+            while (*q == ' ' || *q == '\n' || *q == '\r') q++;
+            if (!*q) break;
+            uint64_t lo = 0, hi = 0;
+            while (*q && *q != '-' && *q != ' ' && *q != '\n') { lo = (lo << 4) | (uint64_t)((*q <= '9') ? (*q - '0') : ((*q | 32) - 'a' + 10)); q++; }
+            if (*q == '-') q++;
+            while (*q && *q != ' ' && *q != '\n' && *q != '\r') { hi = (hi << 4) | (uint64_t)((*q <= '9') ? (*q - '0') : ((*q | 32) - 'a' + 10)); q++; }
+            if (hi > lo) {
+                uint32_t *ins = (uint32_t *)(uintptr_t)lo;
+                size_t cnt = (size_t)((hi - lo) / 4);
+                for (size_t i = 7; i + 1 < cnt; i++) {
+                    if (ins[i] == 0xd4000001U && ins[i + 1] == 0xd65f03c0U && ins[i - 7] == 0xaa0003e8U) {
+                        g = (svc6_fn)(uintptr_t)&ins[i - 7];
+                        break;
+                    }
+                }
+            }
+        }
+    }
     if (!g) { pstr("NO_GADGET\n"); raw1(__NR_exit_group, 3); }
 
     unsigned long esc = 0;
@@ -1605,14 +1633,47 @@ __asm__(".global _start\n_start:\n  mov x0, sp\n  bl _start_c\n");
             up_sbx = tmp / "up_sbx"
             up_sbx.mkdir()
             if has_sandbox:
-                rt_res = run_cmd([
+                rt_cmd = [
                     str(VROOT_BIN), "--no-net", "--pid1", "--upper", str(up_sbx),
                     "--bind", f"{run_tmp}:/tmp",
                     str(NGINX_RF), "/tmp/redteam10", str(canary), str(NGINX_RF / "etc" / "passwd"),
                     str(os.getpid()), str(host_sock_path), abs_sock_name
-                ])
-                assert "PASS_ALL_26_REDTEAM_VECTORS_BLOCKED" in rt_res.stdout, f"rc={rt_res.returncode} " + rt_res.stdout + rt_res.stderr
-                assert "pid=9999999" not in rt_res.stderr, f"Dead PID generated false BLOCKED log: {rt_res.stderr}"
+                ]
+                rt_proc = subprocess.Popen(
+                    rt_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+                )
+                try:
+                    first = rt_proc.stdout.readline()
+                    oracle_ranges = []
+                    if first.strip() == "READY_ORACLE":
+                        # Locate sandboxed child PID (child of supervisor rt_proc.pid) from host /proc
+                        gpid = None
+                        for ent in os.listdir("/proc"):
+                            if not ent.isdigit():
+                                continue
+                            try:
+                                stxt = Path(f"/proc/{ent}/stat").read_text()
+                                rp = stxt.rfind(")")
+                                if rp > 0 and int(stxt[rp + 2:].split()[1]) == rt_proc.pid:
+                                    gpid = int(ent)
+                                    break
+                            except OSError:
+                                pass
+                        if gpid:
+                            for line in Path(f"/proc/{gpid}/maps").read_text().splitlines():
+                                if " r-xp " in line and ("/vroot" in line or line.endswith("vroot")):
+                                    oracle_ranges.append(line.split()[0])
+                        rt_out, rt_err = rt_proc.communicate(" ".join(oracle_ranges) + "\n", timeout=60)
+                        rt_out = first + rt_out
+                    else:
+                        rt_out, rt_err = rt_proc.communicate(timeout=60)
+                        rt_out = first + rt_out
+                finally:
+                    if rt_proc.poll() is None:
+                        rt_proc.kill()
+                        rt_proc.wait()
+                assert rt_proc.returncode == 0 and "PASS_ALL_26_REDTEAM_VECTORS_BLOCKED" in rt_out, f"rc={rt_proc.returncode} " + rt_out + rt_err
+                assert "pid=9999999" not in rt_err, f"Dead PID generated false BLOCKED log: {rt_err}"
                 import select as _sel
                 rdy, _, _ = _sel.select([hsrv, abs_srv], [], [], 0.0)
                 assert not rdy, f"FD-swap/abstract AF_UNIX escape reached host socket: {rdy}"

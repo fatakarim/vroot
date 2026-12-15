@@ -176,7 +176,7 @@ def gate_5_elf_and_api26() -> None:
                 fail(f"Gate 5: libvulkan_vroot.so has DT_NEEDED:\n{dyn_sec}")
             unds = [l for l in dyn.splitlines() if len(l.split()) >= 8 and l.split()[6] == "UND"]
             if unds:
-                fail(f"Gate 5: libvulkan_vroot.so has UND dyn-syms:\n" + "\n".join(unds))
+                fail("Gate 5: libvulkan_vroot.so has UND dyn-syms:\n" + "\n".join(unds))
         else:
             # Check Android/Bionic post-API-26 strong imports (when linked against Bionic libc.so)
             is_bionic = bool(re.search(r"\(NEEDED\).*\[libc\.so\]", dyn_sec))
