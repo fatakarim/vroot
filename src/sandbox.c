@@ -194,6 +194,7 @@ struct sup_verdict {
 #endif
 
 static volatile pid_t g_sup_child_pgid = 0;
+static volatile sig_atomic_t g_sup_ckpt_requested = 0;
 
 static void sup_forward_term(int sig) {
     pid_t pg = g_sup_child_pgid;
@@ -201,6 +202,48 @@ static void sup_forward_term(int sig) {
         (void)kill(-pg, sig);
         if (sig == SIGTERM || sig == SIGINT || sig == SIGHUP) (void)kill(-pg, SIGCONT);
     }
+}
+
+static void sup_on_ckpt_sig(int sig) {
+    (void)sig;
+    g_sup_ckpt_requested = 1;
+}
+
+static void sup_sigchld_noop(int sig) { (void)sig; }
+
+static uint64_t sup_now_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+static int sup_canon_parent_leaf(const char *in, char *out, size_t osz) {
+    if (!in || in[0] != '/' || !out || osz < 4) return -1;
+    const char *sl = strrchr(in, '/');
+    if (!sl || !sl[1]) return -1;
+    const char *leaf = sl + 1;
+    if (strcmp(leaf, ".") == 0 || strcmp(leaf, "..") == 0) return -1;
+    char pdir[MAX_PATH];
+    if (sl == in) {
+        pdir[0] = '/'; pdir[1] = '\0';
+    } else {
+        size_t plen = (size_t)(sl - in);
+        if (plen >= sizeof(pdir)) return -1;
+        memcpy(pdir, in, plen);
+        pdir[plen] = '\0';
+    }
+    char rp[MAX_PATH];
+    if (!realpath(pdir, rp)) {
+        snprintf(rp, sizeof(rp), "%s", pdir);
+    }
+    size_t rlen = strlen(rp);
+    int n;
+    if (rlen == 1 && rp[0] == '/') {
+        n = snprintf(out, osz, "/%s", leaf);
+    } else {
+        n = snprintf(out, osz, "%s/%s", rp, leaf);
+    }
+    return (n > 0 && (size_t)n < osz) ? 0 : -1;
 }
 
 // Fixed Linux AArch64 kernel ABI struct sizes (raw syscalls bypass libc struct padding!)
@@ -280,6 +323,12 @@ struct sandbox_policy {
     int published_port_count;
     int own_pts_nums[SUP_MAX_OWN_PTS];
     int own_pts_count;
+    // Supervisor-mediated one-shot live checkpoint authorization (Mini-CRIU v6)
+    int ckpt_active;
+    uint64_t ckpt_armed_ms;
+    char ckpt_ctl_path[MAX_PATH];
+    char ckpt_done_path[MAX_PATH];
+    char ckpt_out_path[MAX_PATH];
 };
 
 static void sup_add_port_unique(uint16_t *arr, int *cnt, uint16_t port) {
@@ -334,6 +383,78 @@ static int sup_is_vmeta_grow_open(const struct sandbox_policy *pol, const char *
     if ((flags & O_NOFOLLOW) == 0) return 0;
     if (strncmp(canon, pol->meta_dir, pol->meta_dir_len) != 0) return 0;
     return strcmp(canon + pol->meta_dir_len, "/.vroot_meta") == 0;
+}
+
+static int sup_tid_in_root_tgid(const struct sandbox_policy *pol, pid_t tid) {
+    if (!pol || pol->root_child_pid <= 0 || tid <= 0) return 0;
+    if (tid == pol->root_child_pid) return 1;
+    char spath[64];
+    snprintf(spath, sizeof(spath), "/proc/%d/status", (int)tid);
+    int fd = open(spath, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    char buf[1024];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return 0;
+    buf[n] = '\0';
+    const char *p = strstr(buf, "Tgid:");
+    if (!p) return 0;
+    p += 5;
+    while (*p == ' ' || *p == '\t') p++;
+    return (pid_t)atoi(p) == pol->root_child_pid;
+}
+
+static void sup_arm_and_forward_ckpt(struct sandbox_policy *pol) {
+    g_sup_ckpt_requested = 0;
+    if (!pol || !pol->ckpt_ctl_path[0] || pol->root_child_pid <= 0) return;
+    pol->ckpt_out_path[0] = '\0';
+    int cfd = open(pol->ckpt_ctl_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (cfd >= 0) {
+        char raw_out[MAX_PATH];
+        ssize_t n = read(cfd, raw_out, sizeof(raw_out) - 1);
+        close(cfd);
+        if (n > 0) {
+            raw_out[n] = '\0';
+            while (n > 0 && (raw_out[n - 1] == '\n' || raw_out[n - 1] == '\r' || raw_out[n - 1] == ' ')) {
+                raw_out[--n] = '\0';
+            }
+            if (n > 0) {
+                (void)sup_canon_parent_leaf(raw_out, pol->ckpt_out_path, sizeof(pol->ckpt_out_path));
+            }
+        }
+    }
+    pol->ckpt_active = 1;
+    pol->ckpt_armed_ms = sup_now_ms();
+    (void)kill(pol->root_child_pid, VROOT_CKPT_SIG);
+}
+
+static int sup_is_ckpt_allowed_open(struct sandbox_policy *pol, pid_t rpid,
+                                    const char *canon, int flags, int *ckpt_kind_out) {
+    if (ckpt_kind_out) *ckpt_kind_out = 0;
+    if (!pol || !pol->ckpt_active || !canon) return 0;
+    if (sup_now_ms() - pol->ckpt_armed_ms > 30000ULL) {
+        pol->ckpt_active = 0;
+        pol->ckpt_out_path[0] = '\0';
+        return 0;
+    }
+    if ((flags & O_NOFOLLOW) == 0) return 0;
+    if (!sup_tid_in_root_tgid(pol, rpid)) return 0;
+    int want_write = (flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND)) != 0;
+    if (!want_write && pol->ckpt_ctl_path[0] && strcmp(canon, pol->ckpt_ctl_path) == 0) {
+        if (ckpt_kind_out) *ckpt_kind_out = 1;
+        return 1;
+    }
+    if (pol->ckpt_out_path[0] && strcmp(canon, pol->ckpt_out_path) == 0) {
+        if (ckpt_kind_out) *ckpt_kind_out = 2;
+        return 1;
+    }
+    if (want_write && pol->ckpt_done_path[0] && strcmp(canon, pol->ckpt_done_path) == 0) {
+        if (ckpt_kind_out) *ckpt_kind_out = 3;
+        pol->ckpt_active = 0;
+        pol->ckpt_out_path[0] = '\0';
+        return 1;
+    }
+    return 0;
 }
 
 static void sup_add_bound_endpoint(struct sandbox_policy *pol, const struct sup_bound_endpoint *ep) {
@@ -2657,10 +2778,16 @@ static int supervisor_loop(int nfd, struct sandbox_policy *pol, int *reaped_stat
     unsigned int loop_iter = 0;
 
     for (;;) {
+        if (g_sup_ckpt_requested) {
+            sup_arm_and_forward_ckpt(pol);
+        }
         pfd.revents = 0;
         int pr = poll(&pfd, 1, 50);
         if (pr < 0) {
-            if (errno == EINTR) continue;
+            if (errno == EINTR) {
+                if (g_sup_ckpt_requested) sup_arm_and_forward_ckpt(pol);
+                continue;
+            }
             break;
         }
         if (pr == 0 || (++loop_iter & 63U) == 0) {
@@ -2753,7 +2880,9 @@ static int supervisor_loop(int nfd, struct sandbox_policy *pol, int *reaped_stat
             int crc = canonicalize_host_path(pol, nfd, req.id, rpid, (int)a[0], raw, follow, canon, sizeof(canon));
             if (crc < 0) { resp.error = crc; break; }
             int al = sandbox_path_allowed(pol, rpid, canon, want_write);
+            int ckpt_open = 0;
             if (al == 0 && sup_is_vmeta_grow_open(pol, canon, flags)) al = 1;
+            if (al == 0 && sup_is_ckpt_allowed_open(pol, rpid, canon, flags, &ckpt_open)) al = 1;
             if (al == 1 && sup_open_denied(canon)) al = 0;
             if (al != 1) {
                 if (al == 0 || pol->debug) supervisor_log_block(pol, rpid, "openat", canon);
@@ -2781,7 +2910,7 @@ static int supervisor_loop(int nfd, struct sandbox_policy *pol, int *reaped_stat
                 }
                 probe_nb = 1;
             }
-            if (!want_write) {
+            if (!want_write && !ckpt_open) {
                 sup_ro_cache_store(pol, raw, follow, canon);
             }
             // TOCTOU-FREE: openat2(RESOLVE_IN_ROOT) when supported, else confined O_NOFOLLOW walk + atomic ADDFD!
@@ -4239,7 +4368,9 @@ static void pt_handle_seccomp_stop(struct sandbox_policy *pol, struct pt_task_ta
         int crc = canonicalize_host_path(pol, -1, 0, tid, (int)a[0], raw, follow, canon, sizeof(canon));
         if (crc < 0) { (void)pt_skip_syscall(tid, &regs, crc); break; }
         int al = sandbox_path_allowed(pol, tid, canon, want_write);
+        int ckpt_open = 0;
         if (al == 0 && sup_is_vmeta_grow_open(pol, canon, flags)) al = 1;
+        if (al == 0 && sup_is_ckpt_allowed_open(pol, tid, canon, flags, &ckpt_open)) al = 1;
         if (al == 1 && sup_open_denied(canon)) al = 0;
         if (al != 1) {
             if (al == 0 || pol->debug) supervisor_log_block(pol, tid, "openat", canon);
@@ -4599,10 +4730,38 @@ static int ptrace_supervisor_loop(struct sandbox_policy *pol, int *reaped_status
     memset(&tbl, 0, sizeof(tbl));
     pt_task_add(&tbl, pol->root_child_pid, pol->root_child_pid);
 
+    int use_ckpt_wait = (pol->ckpt_ctl_path[0] != '\0');
+    sigset_t ckpt_blk, ckpt_orig;
+    sigemptyset(&ckpt_blk);
+    sigemptyset(&ckpt_orig);
+    if (use_ckpt_wait) {
+        struct sigaction csa_chld;
+        memset(&csa_chld, 0, sizeof(csa_chld));
+        csa_chld.sa_handler = sup_sigchld_noop;
+        sigemptyset(&csa_chld.sa_mask);
+        sigaction(SIGCHLD, &csa_chld, NULL);
+        sigaddset(&ckpt_blk, SIGCHLD);
+        sigaddset(&ckpt_blk, VROOT_CKPT_SIG);
+        sigprocmask(SIG_BLOCK, &ckpt_blk, &ckpt_orig);
+    }
+
     int root_reaped = 0;
     for (;;) {
+        if (g_sup_ckpt_requested) {
+            sup_arm_and_forward_ckpt(pol);
+        }
         int st = 0;
-        pid_t tid = waitpid(-1, &st, __WALL);
+        pid_t tid;
+        if (use_ckpt_wait) {
+            tid = waitpid(-1, &st, __WALL | WNOHANG);
+            if (tid == 0) {
+                struct timespec ts = { .tv_sec = 0, .tv_nsec = 50000000L };
+                (void)ppoll(NULL, 0, &ts, &ckpt_orig);
+                continue;
+            }
+        } else {
+            tid = waitpid(-1, &st, __WALL);
+        }
         if (tid < 0) {
             if (errno == EINTR) continue;
             if (errno == ECHILD) break;
@@ -4667,6 +4826,9 @@ static int ptrace_supervisor_loop(struct sandbox_policy *pol, int *reaped_status
             }
         }
     }
+    if (use_ckpt_wait) {
+        sigprocmask(SIG_SETMASK, &ckpt_orig, NULL);
+    }
     return root_reaped;
 }
 
@@ -4690,6 +4852,11 @@ static void sup_init_policy(struct sandbox_policy *pol, int no_net, int sandbox_
     pol->meta_dir_len = g_meta_dir_len;
     snprintf(pol->sock_dir, sizeof(pol->sock_dir), "%s", g_sock_dir);
     pol->sock_dir_len = strlen(pol->sock_dir);
+    if (g_ckpt_ctl_path[0]) {
+        if (sup_canon_parent_leaf(g_ckpt_ctl_path, pol->ckpt_ctl_path, sizeof(pol->ckpt_ctl_path)) == 0) {
+            snprintf(pol->ckpt_done_path, sizeof(pol->ckpt_done_path), "%s.done", pol->ckpt_ctl_path);
+        }
+    }
     if (g_vstate) {
         pol->bind_count = g_vstate->bind_count;
         for (int i = 0; i < pol->bind_count; i++) pol->binds[i] = g_vstate->binds[i];
@@ -4927,6 +5094,10 @@ int enter_sandbox_supervisor(int no_net, int sandbox_mode) {
 
     // Parent = Out-of-Process Security Supervisor!
     close(sp[1]);
+    if (g_restore_fd >= 0) {
+        close(g_restore_fd);
+        g_restore_fd = -1;
+    }
     (void)setpgid(cpid, cpid);
     g_sup_child_pgid = cpid;
     {
@@ -4937,12 +5108,14 @@ int enter_sandbox_supervisor(int no_net, int sandbox_mode) {
         sigaction(SIGTERM, &fsa, NULL);
         sigaction(SIGINT, &fsa, NULL);
         sigaction(SIGHUP, &fsa, NULL);
-        // Never allow VROOT_CKPT_SIG to trigger in-process checkpointing of the supervisor itself!
-        struct sigaction cign;
-        memset(&cign, 0, sizeof(cign));
-        cign.sa_handler = SIG_IGN;
-        sigemptyset(&cign.sa_mask);
-        sigaction(VROOT_CKPT_SIG, &cign, NULL);
+        // Supervisor-mediated live checkpointing (Mini-CRIU v6): never checkpoint the supervisor
+        // itself; instead arm one-shot authorization for the exact ctl/out/done paths and forward
+        // VROOT_CKPT_SIG to pol.root_child_pid! (sa_flags=0 so poll()/ppoll() wake immediately.)
+        struct sigaction csa_sup;
+        memset(&csa_sup, 0, sizeof(csa_sup));
+        csa_sup.sa_handler = sup_on_ckpt_sig;
+        sigemptyset(&csa_sup.sa_mask);
+        sigaction(VROOT_CKPT_SIG, &csa_sup, NULL);
     }
     if (sup_had_fg_tty && sup_tty_fd >= 0) {
         struct sigaction ign;

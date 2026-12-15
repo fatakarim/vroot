@@ -26,6 +26,8 @@ char g_meta_dir[MAX_PATH] = "/var/vroot/meta";
 size_t g_meta_dir_len = 15;
 char g_sock_dir[128] = "/tmp";
 int g_sock_dir_ephemeral = 0;
+char g_ckpt_ctl_path[MAX_PATH] = "";
+int g_restore_fd = -1;
 size_t g_page_size = 4096;
 struct vkernel_state *g_vstate = NULL;
 long real_svc6(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
@@ -210,6 +212,47 @@ int main(void) {
         }
         if (sandbox_path_allowed(&pol, me, "/dev/null", 1) != 1) {
             fprintf(stderr, "FAIL: --read-only /dev/null write denied\n"); return 1;
+        }
+
+        // --- 3b. Mini-CRIU v6 Supervisor-Mediated One-Shot Checkpoint Window Assertions ---
+        snprintf(pol.ckpt_ctl_path, sizeof(pol.ckpt_ctl_path), "/var/vroot/c1/ckpt.ctl");
+        snprintf(pol.ckpt_done_path, sizeof(pol.ckpt_done_path), "/var/vroot/c1/ckpt.ctl.done");
+        snprintf(pol.ckpt_out_path, sizeof(pol.ckpt_out_path), "/var/vroot/ckpts/s1/ckpt.img");
+        pol.ckpt_active = 0;
+        int ck = 0;
+        if (sup_is_ckpt_allowed_open(&pol, me, pol.ckpt_ctl_path, O_RDONLY | O_NOFOLLOW, &ck) != 0) {
+            fprintf(stderr, "FAIL: ckpt.ctl allowed while disarmed\n"); return 1;
+        }
+        pol.ckpt_active = 1;
+        pol.ckpt_armed_ms = sup_now_ms();
+        // Missing O_NOFOLLOW, write to ctl, wrong PID, or arbitrary sibling file MUST be denied!
+        if (sup_is_ckpt_allowed_open(&pol, me, pol.ckpt_ctl_path, O_RDONLY, &ck) != 0) {
+            fprintf(stderr, "FAIL: ckpt.ctl allowed without O_NOFOLLOW\n"); return 1;
+        }
+        if (sup_is_ckpt_allowed_open(&pol, me, pol.ckpt_ctl_path, O_RDWR | O_NOFOLLOW, &ck) != 0) {
+            fprintf(stderr, "FAIL: ckpt.ctl write allowed\n"); return 1;
+        }
+        if (sup_is_ckpt_allowed_open(&pol, 1, pol.ckpt_ctl_path, O_RDONLY | O_NOFOLLOW, &ck) != 0) {
+            fprintf(stderr, "FAIL: ckpt.ctl allowed for non-root-child PID\n"); return 1;
+        }
+        if (sup_is_ckpt_allowed_open(&pol, me, "/var/vroot/c1/state.json", O_RDONLY | O_NOFOLLOW, &ck) != 0) {
+            fprintf(stderr, "FAIL: sibling state.json allowed during ckpt window\n"); return 1;
+        }
+        // Exact ctl (RO), exact out (RW|O_NOFOLLOW), and exact done (WO|O_NOFOLLOW -> auto-disarm!)
+        if (sup_is_ckpt_allowed_open(&pol, me, pol.ckpt_ctl_path, O_RDONLY | O_NOFOLLOW, &ck) != 1 || ck != 1) {
+            fprintf(stderr, "FAIL: armed ckpt.ctl denied\n"); return 1;
+        }
+        if (sup_is_ckpt_allowed_open(&pol, me, pol.ckpt_out_path, O_RDWR | O_CREAT | O_TRUNC | O_NOFOLLOW, &ck) != 1 || ck != 2) {
+            fprintf(stderr, "FAIL: armed ckpt.img denied\n"); return 1;
+        }
+        if (sup_is_ckpt_allowed_open(&pol, me, pol.ckpt_done_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, &ck) != 1 || ck != 3) {
+            fprintf(stderr, "FAIL: armed ckpt.ctl.done denied\n"); return 1;
+        }
+        // Must auto-disarm immediately after ckpt.ctl.done open!
+        if (pol.ckpt_active != 0 ||
+            sup_is_ckpt_allowed_open(&pol, me, pol.ckpt_ctl_path, O_RDONLY | O_NOFOLLOW, &ck) != 0 ||
+            sup_is_ckpt_allowed_open(&pol, me, "/var/vroot/ckpts/s1/ckpt.img", O_RDWR | O_NOFOLLOW, &ck) != 0) {
+            fprintf(stderr, "FAIL: ckpt window did not auto-disarm after .done open\n"); return 1;
         }
     }
 
