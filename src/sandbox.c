@@ -16,6 +16,8 @@
 #include <poll.h>
 #include <pthread.h>
 #include <stdlib.h>
+#include <sys/resource.h>
+#include <termios.h>
 
 // --- Out-of-Process Security Supervisor (--sandbox / --sandbox-strict) ---
 // Runs in a SEPARATE OS process (memory untouchable by guest) with ZERO IP-range bypass!
@@ -228,6 +230,16 @@ struct sup_ro_cache_entry {
     char canon[MAX_PATH];
 };
 
+#define SUP_MAX_OWN_PTS 32
+struct sup_bound_endpoint {
+    uint16_t port;
+    uint16_t family;    /* AF_INET or AF_INET6 */
+    int socktype;       /* SOCK_STREAM, SOCK_DGRAM, etc. */
+    uint32_t v4_ip;     /* host-order IPv4 (0 = INADDR_ANY) */
+    int is_v6_any;      /* 1 if :: */
+    int is_v6_loop;     /* 1 if ::1 */
+};
+
 struct sandbox_policy {
     char rootfs[MAX_PATH];
     size_t rootfs_len;
@@ -260,10 +272,12 @@ struct sandbox_policy {
     struct sup_ro_cache_entry ro_cache[SUP_RO_CACHE_SZ];
     uint16_t allow_ports[MAX_LOOPBACK_PORTS];
     int allow_port_count;
-    uint16_t bound_ports[MAX_LOOPBACK_PORTS];
-    int bound_port_count;
+    struct sup_bound_endpoint bound_eps[MAX_LOOPBACK_PORTS];
+    int bound_ep_count;
     uint16_t published_ports[MAX_LOOPBACK_PORTS];
     int published_port_count;
+    int own_pts_nums[SUP_MAX_OWN_PTS];
+    int own_pts_count;
 };
 
 static void sup_add_port_unique(uint16_t *arr, int *cnt, uint16_t port) {
@@ -276,19 +290,104 @@ static void sup_add_port_unique(uint16_t *arr, int *cnt, uint16_t port) {
     }
 }
 
+static void sup_add_own_pts(struct sandbox_policy *pol, int ptn) {
+    if (!pol || ptn < 0) return;
+    for (int i = 0; i < pol->own_pts_count; i++) {
+        if (pol->own_pts_nums[i] == ptn) return;
+    }
+    if (pol->own_pts_count < SUP_MAX_OWN_PTS) {
+        pol->own_pts_nums[pol->own_pts_count++] = ptn;
+    }
+}
+
+static int sup_pts_allowed(const struct sandbox_policy *pol, const char *canon) {
+    if (!pol || !canon || strncmp(canon, "/dev/pts/", 9) != 0) return 0;
+    const char *p = canon + 9;
+    if (*p < '0' || *p > '9') return 0;
+    unsigned long v = 0;
+    while (*p >= '0' && *p <= '9') {
+        if (v > 1000000UL) return 0;
+        v = v * 10UL + (unsigned long)(*p - '0');
+        p++;
+    }
+    if (*p != '\0') return 0;
+    for (int i = 0; i < pol->own_pts_count; i++) {
+        if (pol->own_pts_nums[i] == (int)v) return 1;
+    }
+    return 0;
+}
+
+static int sup_is_upper_sidecar(const struct sandbox_policy *pol, const char *canon) {
+    if (!pol || pol->upper_len == 0 || !canon) return 0;
+    if (strncmp(canon, pol->upper, pol->upper_len) != 0) return 0;
+    const char *tail = canon + pol->upper_len;
+    return (strcmp(tail, "/.vroot_meta") == 0 || strcmp(tail, "/.wh..wh..shm") == 0);
+}
+
+static void sup_add_bound_endpoint(struct sandbox_policy *pol, const struct sup_bound_endpoint *ep) {
+    if (!pol || !ep || ep->port == 0) return;
+    for (int i = 0; i < pol->bound_ep_count; i++) {
+        const struct sup_bound_endpoint *e = &pol->bound_eps[i];
+        if (e->port == ep->port && e->family == ep->family && e->socktype == ep->socktype &&
+            e->v4_ip == ep->v4_ip && e->is_v6_any == ep->is_v6_any && e->is_v6_loop == ep->is_v6_loop) {
+            return;
+        }
+    }
+    if (pol->bound_ep_count < MAX_LOOPBACK_PORTS) {
+        pol->bound_eps[pol->bound_ep_count++] = *ep;
+    }
+}
+
+static int sup_parse_bound_endpoint(const struct sockaddr_storage *bss, size_t blen,
+                                    int socktype, struct sup_bound_endpoint *out) {
+    memset(out, 0, sizeof(*out));
+    out->socktype = socktype;
+    if (bss->ss_family == AF_INET && blen >= sizeof(struct sockaddr_in)) {
+        const struct sockaddr_in *s4 = (const struct sockaddr_in *)bss;
+        out->family = AF_INET;
+        out->port = ntohs(s4->sin_port);
+        out->v4_ip = ntohl(s4->sin_addr.s_addr);
+        return out->port != 0;
+    }
+    if (bss->ss_family == AF_INET6 && blen >= sizeof(struct sockaddr_in6)) {
+        const struct sockaddr_in6 *s6 = (const struct sockaddr_in6 *)bss;
+        const uint8_t *b = s6->sin6_addr.s6_addr;
+        out->family = AF_INET6;
+        out->port = ntohs(s6->sin6_port);
+        int z15 = 1;
+        for (int i = 0; i < 15; i++) {
+            if (b[i] != 0) { z15 = 0; break; }
+        }
+        if (z15 && b[15] == 0) out->is_v6_any = 1;
+        else if (z15 && b[15] == 1) out->is_v6_loop = 1;
+        else {
+            int v4m = 1;
+            for (int i = 0; i < 10; i++) {
+                if (b[i] != 0) { v4m = 0; break; }
+            }
+            if (v4m && b[10] == 0xff && b[11] == 0xff) {
+                out->v4_ip = ((uint32_t)b[12] << 24) | ((uint32_t)b[13] << 16) |
+                             ((uint32_t)b[14] << 8) | (uint32_t)b[15];
+            }
+        }
+        return out->port != 0;
+    }
+    return 0;
+}
+
 static void sup_record_bound_socket(struct sandbox_policy *pol, int sfd, int dom) {
     if (dom != AF_INET && dom != AF_INET6) return;
     struct sockaddr_storage bss;
     socklen_t blen = sizeof(bss);
     memset(&bss, 0, sizeof(bss));
     if (getsockname(sfd, (struct sockaddr *)&bss, &blen) != 0) return;
-    uint16_t port = 0;
-    if (bss.ss_family == AF_INET && blen >= sizeof(struct sockaddr_in)) {
-        port = ntohs(((const struct sockaddr_in *)&bss)->sin_port);
-    } else if (bss.ss_family == AF_INET6 && blen >= sizeof(struct sockaddr_in6)) {
-        port = ntohs(((const struct sockaddr_in6 *)&bss)->sin6_port);
+    int stype = 0;
+    socklen_t stl = sizeof(stype);
+    (void)getsockopt(sfd, SOL_SOCKET, SO_TYPE, &stype, &stl);
+    struct sup_bound_endpoint ep;
+    if (sup_parse_bound_endpoint(&bss, (size_t)blen, stype, &ep)) {
+        sup_add_bound_endpoint(pol, &ep);
     }
-    sup_add_port_unique(pol->bound_ports, &pol->bound_port_count, port);
 }
 
 static int sup_is_loopback_sockaddr(const struct sockaddr_storage *ss, size_t alen,
@@ -330,9 +429,9 @@ static int sup_is_loopback_sockaddr(const struct sockaddr_storage *ss, size_t al
     return 0;
 }
 
-static int sup_loopback_connect_allowed(const struct sandbox_policy *pol,
-                                        const struct sockaddr_storage *ss, size_t alen,
-                                        char *desc_out, size_t desc_sz) {
+static int sup_loopback_connect_allowed_ex(const struct sandbox_policy *pol, int socktype,
+                                           const struct sockaddr_storage *ss, size_t alen,
+                                           char *desc_out, size_t desc_sz) {
     uint16_t port = 0;
     uint32_t v4_h = 0;
     int is_v6 = 0;
@@ -342,8 +441,23 @@ static int sup_loopback_connect_allowed(const struct sandbox_policy *pol,
     if (port == 0) return 1;
     // Allow Ubuntu/systemd-resolved local DNS stub (127.0.0.53:53)
     if (v4_h == 0x7f000035U && port == 53) return 1;
-    for (int i = 0; i < pol->bound_port_count; i++) {
-        if (pol->bound_ports[i] == port) return 1;
+    // C-03: Match exact (protocol, bound IP/family, port) tuple — UDP bind never unlocks TCP,
+    // and binding 127.0.0.2:P never unlocks 127.0.0.1:P or [::1]:P!
+    uint32_t eff_v4 = (v4_h == 0 && (!is_v6 || ss->ss_family == AF_INET)) ? 0x7f000001U : v4_h;
+    int dst_is_v6_native = (is_v6 && v4_h == 0);
+    for (int i = 0; i < pol->bound_ep_count; i++) {
+        const struct sup_bound_endpoint *ep = &pol->bound_eps[i];
+        if (ep->port != port) continue;
+        if (socktype != 0 && ep->socktype != 0 && ep->socktype != socktype) continue;
+        if (dst_is_v6_native) {
+            if (ep->family == AF_INET6 && (ep->is_v6_loop || ep->is_v6_any)) return 1;
+        } else {
+            if (ep->family == AF_INET) {
+                if (ep->v4_ip == 0 || ep->v4_ip == eff_v4) return 1;
+            } else if (ep->family == AF_INET6) {
+                if (ep->is_v6_any || (ep->v4_ip != 0 && ep->v4_ip == eff_v4)) return 1;
+            }
+        }
     }
     for (int i = 0; i < pol->allow_port_count; i++) {
         if (pol->allow_ports[i] == port) return 1;
@@ -358,6 +472,12 @@ static int sup_loopback_connect_allowed(const struct sandbox_policy *pol,
         }
     }
     return 0;
+}
+
+static __attribute__((unused)) int sup_loopback_connect_allowed(const struct sandbox_policy *pol,
+                                        const struct sockaddr_storage *ss, size_t alen,
+                                        char *desc_out, size_t desc_sz) {
+    return sup_loopback_connect_allowed_ex(pol, 0, ss, alen, desc_out, desc_sz);
 }
 
 static int sup_is_published_udp_reply(const struct sandbox_policy *pol, int sfd,
@@ -405,14 +525,15 @@ static int safe_resolve_confined(const struct sandbox_policy *pol, const char *c
         root_fd = pol->upper_fd;
         rel = canon + pol->upper_len;
     } else {
+        size_t best_hl = 0;
         for (int i = 0; i < pol->bind_count; i++) {
             size_t hl = strlen(pol->binds[i].host_prefix);
-            if (pol->bind_fds[i] >= 0 && hl > 0 &&
+            if (pol->bind_fds[i] >= 0 && hl > best_hl &&
                 strncmp(canon, pol->binds[i].host_prefix, hl) == 0 &&
                 (canon[hl] == '\0' || canon[hl] == '/')) {
+                best_hl = hl;
                 root_fd = pol->bind_fds[i];
                 rel = canon + hl;
-                break;
             }
         }
     }
@@ -830,7 +951,7 @@ static int sup_pid_in_sandbox(const struct sandbox_policy *pol, pid_t pid) {
     if (pid == pol->root_child_pid) return 1;
     if (pol->sup_pid > 0 && pid == pol->sup_pid) return 0;
     pid_t cur = pid;
-    for (int hop = 0; hop < 64; hop++) {
+    for (int hop = 0; hop < 4096; hop++) {
         char sp[64], buf[512];
         snprintf(sp, sizeof(sp), "/proc/%d/stat", (int)cur);
         int fd = open(sp, O_RDONLY | O_CLOEXEC);
@@ -939,9 +1060,11 @@ static int canonicalize_host_path(const struct sandbox_policy *pol, int nfd, uin
         else snprintf(linkp, sizeof(linkp), "/proc/%d/fd/%d", (int)pid, dirfd);
         ssize_t n = readlink(linkp, base, sizeof(base) - 1);
         if (n <= 0) return -ENOENT;
+        if (check_notif_valid(nfd, id) != 0) return -ENOENT;
         base[n] = '\0';
         if (base[0] != '/') return -ENOTDIR;
-        snprintf(abs_p, sizeof(abs_p), "%s/%s", base, raw);
+        int aw = snprintf(abs_p, sizeof(abs_p), "%s/%s", base, raw);
+        if (aw < 0 || (size_t)aw >= sizeof(abs_p)) return -ENAMETOOLONG;
     }
 
     // Special handling for /proc/...: resolve self/thread-self and ALWAYS resolve magic proc symlinks
@@ -955,7 +1078,8 @@ static int canonicalize_host_path(const struct sandbox_policy *pol, int nfd, uin
         for (char *tok = strtok_r(copy, "/", &save); tok; tok = strtok_r(NULL, "/", &save)) {
             if (strcmp(tok, ".") == 0) continue;
             if (strcmp(tok, "..") == 0) { if (np > 0) np--; continue; }
-            if (np < 128) parts[np++] = tok;
+            if (np >= 128) return -ENAMETOOLONG;
+            parts[np++] = tok;
         }
         if (np == 0) {
             snprintf(abs_p, sizeof(abs_p), "/");
@@ -964,7 +1088,7 @@ static int canonicalize_host_path(const struct sandbox_policy *pol, int nfd, uin
             abs_p[0] = '\0';
             for (int i = 0; i < np; i++) {
                 int w = snprintf(abs_p + pos, sizeof(abs_p) - pos, "/%s", parts[i]);
-                if (w < 0 || (size_t)w >= sizeof(abs_p) - pos) break;
+                if (w < 0 || (size_t)w >= sizeof(abs_p) - pos) return -ENAMETOOLONG;
                 pos += (size_t)w;
             }
         } else if (np == 1) {
@@ -987,9 +1111,9 @@ static int canonicalize_host_path(const struct sandbox_policy *pol, int nfd, uin
             } else {
                 pos = (size_t)snprintf(proc_host, sizeof(proc_host), "/proc/%s", parts[1]);
             }
-            for (int i = 2; i < np && pos + 2 < sizeof(proc_host); i++) {
+            for (int i = 2; i < np; i++) {
                 int w = snprintf(proc_host + pos, sizeof(proc_host) - pos, "/%s", parts[i]);
-                if (w < 0 || (size_t)w >= sizeof(proc_host) - pos) break;
+                if (w < 0 || (size_t)w >= sizeof(proc_host) - pos) return -ENAMETOOLONG;
                 pos += (size_t)w;
             }
 
@@ -1021,32 +1145,32 @@ static int canonicalize_host_path(const struct sandbox_policy *pol, int nfd, uin
                     if (follow_last) {
                         char tgt[MAX_PATH * 2];
                         ssize_t tn = readlink(proc_host, tgt, sizeof(tgt) - 1);
-                        if (tn > 0) {
-                            tgt[tn] = '\0';
-                            if (tgt[0] == '/') {
-                                char rp[MAX_PATH];
-                                if (realpath(proc_host, rp)) {
-                                    snprintf(canon_out, csz, "%s", rp);
-                                    return 0;
-                                }
-                                size_t tl = (size_t)tn;
-                                if (tl > 10 && strcmp(tgt + tl - 10, " (deleted)") == 0) {
-                                    tgt[tl - 10] = '\0';
-                                    if (!sandbox_path_allowed(pol, pid, tgt, 0)) return -EACCES;
-                                    snprintf(canon_out, csz, "%s", proc_host);
-                                    return 0;
-                                }
-                                snprintf(abs_p, sizeof(abs_p), "%s", proc_host);
-                                goto realpath_resolve;
+                        if (tn <= 0) return -ENOENT;
+                        tgt[tn] = '\0';
+                        if (tgt[0] == '/') {
+                            char rp[MAX_PATH];
+                            if (realpath(proc_host, rp)) {
+                                snprintf(canon_out, csz, "%s", rp);
+                                return 0;
                             }
-                            // Anonymous kernel FD (pipe:[...], socket:[...], memfd:...): safe
-                            snprintf(canon_out, csz, "%s", proc_host);
-                            return 0;
+                            size_t tl = (size_t)tn;
+                            if (tl > 10 && strcmp(tgt + tl - 10, " (deleted)") == 0) {
+                                tgt[tl - 10] = '\0';
+                                if (!sandbox_path_allowed(pol, pid, tgt, 0)) return -EACCES;
+                                snprintf(canon_out, csz, "%s", proc_host);
+                                return 0;
+                            }
+                            snprintf(abs_p, sizeof(abs_p), "%s", proc_host);
+                            goto realpath_resolve;
                         }
+                        // Anonymous kernel FD (pipe:[...], socket:[...], memfd:...): safe
+                        snprintf(canon_out, csz, "%s", proc_host);
+                        return 0;
                     }
                 }
             }
-            snprintf(canon_out, csz, "%s", proc_host);
+            int cw = snprintf(canon_out, csz, "%s", proc_host);
+            if (cw < 0 || (size_t)cw >= csz) return -ENAMETOOLONG;
             return 0;
         }
     }
@@ -1093,8 +1217,10 @@ realpath_resolve:
                 if ((te - tp) == 2 && tp[0] == '.' && tp[1] == '.') return -EACCES;
                 tp = te;
             }
-            if (strcmp(rp, "/") == 0) snprintf(canon_out, csz, "/%s", tail);
-            else snprintf(canon_out, csz, "%s/%s", rp, tail);
+            int cw = (strcmp(rp, "/") == 0)
+                         ? snprintf(canon_out, csz, "/%s", tail)
+                         : snprintf(canon_out, csz, "%s/%s", rp, tail);
+            if (cw < 0 || (size_t)cw >= csz) return -ENAMETOOLONG;
             return 0;
         }
         if (slash == work) break;
@@ -1115,11 +1241,19 @@ static int sandbox_path_allowed(const struct sandbox_policy *pol, pid_t req_pid,
         if (want_write && pol->read_only) return -EROFS;
         return 1;
     }
-    // 2. Container bind mounts (honors per-mount :ro; RW binds stay writable even under --read-only)
-    for (int i = 0; i < pol->bind_count; i++) {
-        size_t hl = strlen(pol->binds[i].host_prefix);
-        if (is_under_prefix(canon, pol->binds[i].host_prefix, hl)) {
-            if (want_write && pol->binds[i].read_only) return -EROFS;
+    // 2. Container bind mounts (longest-prefix match so nested :ro submounts override parent :rw!)
+    {
+        size_t best_hl = 0;
+        int best_ro = 0;
+        for (int i = 0; i < pol->bind_count; i++) {
+            size_t hl = strlen(pol->binds[i].host_prefix);
+            if (hl > best_hl && is_under_prefix(canon, pol->binds[i].host_prefix, hl)) {
+                best_hl = hl;
+                best_ro = pol->binds[i].read_only;
+            }
+        }
+        if (best_hl > 0) {
+            if (want_write && best_ro) return -EROFS;
             return 1;
         }
     }
@@ -1131,21 +1265,20 @@ static int sandbox_path_allowed(const struct sandbox_policy *pol, pid_t req_pid,
         }
         return 1;
     }
-    // 4. AF_UNIX short-path sockets ONLY matching <isolated_sock_dir>/vr-*.sock (no nested subdirs!)
+    // 4. AF_UNIX short-path sockets & isolated vshm ONLY matching <isolated_sock_dir>/vr-* (no nested subdirs!)
     if (pol->sock_dir_len > 0 && strncmp(canon, pol->sock_dir, pol->sock_dir_len) == 0 &&
         strncmp(canon + pol->sock_dir_len, "/vr-", 4) == 0 &&
         strchr(canon + pol->sock_dir_len + 1, '/') == NULL) {
         return 1;
     }
     // 5. Safe pseudo-devices (+ /dev/kgsl-3d0 ONLY when --gpu is explicitly enabled!)
-    // Read-only metadata on "/dev" itself (stat/access) is permitted so os.path.isdir("/dev")
-    // and ls -la / work cleanly; openat("/dev") is still blocked in sup_open_denied()!
+    // C-04: Never allow wildcard /dev/pts/* — permit ONLY own container PTYs!
     if ((!want_write && strcmp(canon, "/dev") == 0) ||
         strcmp(canon, "/dev/null") == 0 || strcmp(canon, "/dev/zero") == 0 ||
         strcmp(canon, "/dev/full") == 0 ||
         strcmp(canon, "/dev/random") == 0 || strcmp(canon, "/dev/urandom") == 0 ||
         strcmp(canon, "/dev/tty") == 0 || strcmp(canon, "/dev/ptmx") == 0 ||
-        strncmp(canon, "/dev/pts/", 9) == 0) {
+        sup_pts_allowed(pol, canon)) {
         return 1;
     }
     if (pol->gpu && strcmp(canon, "/dev/kgsl-3d0") == 0) {
@@ -1161,7 +1294,8 @@ static int sandbox_path_allowed(const struct sandbox_policy *pol, pid_t req_pid,
         if (strcmp(canon, "/proc/meminfo") == 0 || strcmp(canon, "/proc/cpuinfo") == 0 ||
             strcmp(canon, "/proc/stat") == 0 || strcmp(canon, "/proc/uptime") == 0 ||
             strcmp(canon, "/proc/loadavg") == 0 || strcmp(canon, "/proc/filesystems") == 0 ||
-            strcmp(canon, "/proc/mounts") == 0 || strncmp(canon, "/proc/net/", 10) == 0 ||
+            strcmp(canon, "/proc/mounts") == 0 ||
+            (!pol->no_net && strncmp(canon, "/proc/net/", 10) == 0) ||
             strncmp(canon, "/proc/sys/", 10) == 0 || strncmp(canon, "/sys/devices/system/cpu", 23) == 0) {
             return 1;
         }
@@ -1282,8 +1416,11 @@ static int sup_validate_dest_sockaddr(const struct sandbox_policy *pol, int nfd,
         return -EACCES;
     }
     if (dom == AF_INET || dom == AF_INET6) {
+        int stype = 0;
+        socklen_t stl = sizeof(stype);
+        if (sfd >= 0) (void)getsockopt(sfd, SOL_SOCKET, SO_TYPE, &stype, &stl);
         char lb_desc[64];
-        if (!sup_loopback_connect_allowed(pol, out_ss, alen, lb_desc, sizeof(lb_desc)) &&
+        if (!sup_loopback_connect_allowed_ex(pol, stype, out_ss, alen, lb_desc, sizeof(lb_desc)) &&
             !sup_is_published_udp_reply(pol, sfd, out_ss, alen)) {
             supervisor_log_block(pol, rpid, op_name, lb_desc);
             return -EACCES;
@@ -1304,9 +1441,15 @@ static int sup_validate_dest_sockaddr(const struct sandbox_policy *pol, int nfd,
         memcpy(raw_u, su->sun_path, plen);
         raw_u[plen] = '\0';
         char canon[MAX_PATH];
-        int crc = canonicalize_host_path(pol, nfd, id, rpid, AT_FDCWD, raw_u, 0, canon, sizeof(canon));
+        // C-01: Linux follows the final symlink component on AF_UNIX connect/sendto/sendmsg!
+        int crc = canonicalize_host_path(pol, nfd, id, rpid, AT_FDCWD, raw_u, 1, canon, sizeof(canon));
         if (crc < 0 || sandbox_path_allowed(pol, rpid, canon, 1) != 1) {
             supervisor_log_block(pol, rpid, op_name, crc == 0 ? canon : raw_u);
+            return -EACCES;
+        }
+        struct stat ust;
+        if (lstat(canon, &ust) == 0 && S_ISLNK(ust.st_mode)) {
+            supervisor_log_block(pol, rpid, op_name, canon);
             return -EACCES;
         }
         size_t cl = strlen(canon);
@@ -1357,6 +1500,30 @@ static int sup_sock_is_connected_stream(int sfd) {
     struct sockaddr_storage peer;
     socklen_t plen = sizeof(peer);
     return (getpeername(sfd, (struct sockaddr *)&peer, &plen) == 0);
+}
+
+static int sup_check_guest_fd_writable(const struct sandbox_policy *pol, int nfd, uint64_t id,
+                                       pid_t rpid, int gfd, const char *op_name) {
+    if (gfd < 0) return -EBADF;
+    char linkp[64], tgt[MAX_PATH * 2];
+    snprintf(linkp, sizeof(linkp), "/proc/%d/fd/%d", (int)rpid, gfd);
+    ssize_t n = readlink(linkp, tgt, sizeof(tgt) - 1);
+    if (n <= 0) return -EBADF;
+    if (check_notif_valid(nfd, id) != 0) return -ENOENT;
+    tgt[n] = '\0';
+    if (tgt[0] == '/') {
+        size_t tl = (size_t)n;
+        if (tl > 10 && strcmp(tgt + tl - 10, " (deleted)") == 0) {
+            tgt[tl - 10] = '\0';
+        }
+        int al = sandbox_path_allowed(pol, rpid, tgt, 1);
+        if (al == 1 && sup_is_upper_sidecar(pol, tgt)) al = 0;
+        if (al != 1) {
+            if (al == 0 || pol->debug) supervisor_log_block(pol, rpid, op_name, tgt);
+            return (al < 0) ? al : -EACCES;
+        }
+    }
+    return 0;
 }
 
 static int sup_signal_deny(const struct sandbox_policy *pol, pid_t rpid,
@@ -1736,6 +1903,7 @@ static int sup_dispatch_common_syscall(struct sandbox_policy *pol, int nfd, uint
         int crc = canonicalize_host_path(pol, nfd, id, rpid, (int)a[0], raw, 0, canon, sizeof(canon));
         if (crc < 0) { out->err = crc; return 1; }
         int al = sandbox_path_allowed(pol, rpid, canon, 1);
+        if (al == 1 && sup_is_upper_sidecar(pol, canon)) al = 0;
         if (al != 1) {
             if (al == 0 || pol->debug) supervisor_log_block(pol, rpid, "unlinkat", canon);
             out->err = (al < 0) ? al : -EACCES;
@@ -1814,6 +1982,12 @@ static int sup_dispatch_common_syscall(struct sandbox_policy *pol, int nfd, uint
         int crc = canonicalize_host_path(pol, nfd, id, rpid, (int)a[1], raw, 0, canon, sizeof(canon));
         if (crc < 0) { out->err = crc; return 1; }
         int al = sandbox_path_allowed(pol, rpid, canon, 1);
+        // C-01 & C-05: Never allow creating symlinks inside isolated sock_dir or over upper sidecars!
+        if (al == 1 &&
+            ((pol->sock_dir_len > 0 && is_under_prefix(canon, pol->sock_dir, pol->sock_dir_len)) ||
+             sup_is_upper_sidecar(pol, canon))) {
+            al = 0;
+        }
         if (al != 1) {
             if (al == 0 || pol->debug) supervisor_log_block(pol, rpid, "symlinkat", canon);
             out->err = (al < 0) ? al : -EACCES;
@@ -1843,6 +2017,8 @@ static int sup_dispatch_common_syscall(struct sandbox_policy *pol, int nfd, uint
         if (rc2 < 0) { out->err = rc2; return 1; }
         int al1 = sandbox_path_allowed(pol, rpid, c1, 1);
         int al2 = sandbox_path_allowed(pol, rpid, c2, 1);
+        if (al1 == 1 && sup_is_upper_sidecar(pol, c1)) al1 = 0;
+        if (al2 == 1 && sup_is_upper_sidecar(pol, c2)) al2 = 0;
         if (al1 != 1 || al2 != 1) {
             int err = (al1 == 0 || al2 == 0) ? -EACCES : ((al1 < 0) ? al1 : al2);
             if (err == -EACCES || pol->debug) supervisor_log_block(pol, rpid, "renameat", c1);
@@ -1874,6 +2050,7 @@ static int sup_dispatch_common_syscall(struct sandbox_policy *pol, int nfd, uint
         int crc = canonicalize_host_path(pol, nfd, id, rpid, AT_FDCWD, raw, 1, canon, sizeof(canon));
         if (crc < 0) { out->err = crc; return 1; }
         int al = sandbox_path_allowed(pol, rpid, canon, 1);
+        if (al == 1 && sup_is_upper_sidecar(pol, canon)) al = 0;
         if (al != 1) {
             if (al == 0 || pol->debug) supervisor_log_block(pol, rpid, "truncate", canon);
             out->err = (al < 0) ? al : -EACCES;
@@ -1884,11 +2061,17 @@ static int sup_dispatch_common_syscall(struct sandbox_policy *pol, int nfd, uint
         char leaf[MAX_PATH];
         int rsc = safe_resolve_confined(pol, canon, &pdir, &pdir_owned, leaf, sizeof(leaf));
         if (rsc < 0) { out->err = rsc; return 1; }
-        int tfd = openat(pdir, leaf, O_WRONLY | O_CLOEXEC | (pdir != AT_FDCWD ? O_NOFOLLOW : 0));
+        // H-06: Open with O_NONBLOCK so truncate(FIFO) NEVER deadlocks the supervisor!
+        int tfd = openat(pdir, leaf, O_WRONLY | O_NONBLOCK | O_CLOEXEC | (pdir != AT_FDCWD ? O_NOFOLLOW : 0));
         if (tfd < 0) {
-            out->err = -errno;
+            out->err = (errno == ENXIO) ? -EINVAL : -errno;
         } else {
-            if (ftruncate(tfd, (off_t)a[1]) != 0) out->err = -errno;
+            struct stat tst;
+            if (fstat(tfd, &tst) == 0 && S_ISFIFO(tst.st_mode)) {
+                out->err = -EINVAL;
+            } else if (ftruncate(tfd, (off_t)a[1]) != 0) {
+                out->err = -errno;
+            }
             close(tfd);
         }
         if (pdir_owned) close(pdir);
@@ -2211,8 +2394,14 @@ static int sup_dispatch_common_syscall(struct sandbox_policy *pol, int nfd, uint
         int rc2 = canonicalize_host_path(pol, nfd, id, rpid, (int)a[2], raw2, 0, c2, sizeof(c2));
         if (rc1 < 0) { out->err = rc1; return 1; }
         if (rc2 < 0) { out->err = rc2; return 1; }
-        int al1 = sandbox_path_allowed(pol, rpid, c1, 0);
+        // C-02 & C-01/C-05: Require write permission on BOTH linkat source (hardlinks share inode!)
+        // and destination; reject sock_dir and upper sidecars.
+        int al1 = sandbox_path_allowed(pol, rpid, c1, 1);
         int al2 = sandbox_path_allowed(pol, rpid, c2, 1);
+        if (al1 == 1 && (sup_is_upper_sidecar(pol, c1) ||
+                         (pol->sock_dir_len > 0 && is_under_prefix(c1, pol->sock_dir, pol->sock_dir_len)))) al1 = 0;
+        if (al2 == 1 && (sup_is_upper_sidecar(pol, c2) ||
+                         (pol->sock_dir_len > 0 && is_under_prefix(c2, pol->sock_dir, pol->sock_dir_len)))) al2 = 0;
         if (al1 != 1 || al2 != 1) {
             int err = (al1 == 0 || al2 == 0) ? -EACCES : ((al2 < 0) ? al2 : al1);
             if (err == -EACCES || pol->debug) supervisor_log_block(pol, rpid, "linkat", c1);
@@ -2236,6 +2425,20 @@ static int sup_dispatch_common_syscall(struct sandbox_policy *pol, int nfd, uint
         if (pdir2_owned) close(pdir2);
         return 1;
     }
+    case __NR_fchmod: {
+        // H-03: Block fchmod() on read-only base-image / :ro bind FDs!
+        int wrc = sup_check_guest_fd_writable(pol, nfd, id, rpid, (int)a[0], "fchmod");
+        if (wrc < 0) { out->err = wrc; return 1; }
+        if (nfd < 0) {
+            out->kind = SUP_VERDICT_CONTINUE;
+            return 1;
+        }
+        int sfd = dup_guest_fd(nfd, id, rpid, (int)a[0], 0);
+        if (sfd < 0) { out->err = sfd; return 1; }
+        if (fchmod(sfd, (mode_t)a[1]) != 0) out->err = -errno;
+        close(sfd);
+        return 1;
+    }
     case __NR_utimensat: {
         struct timespec ts[2];
         const struct timespec *tsp = NULL;
@@ -2245,8 +2448,10 @@ static int sup_dispatch_common_syscall(struct sandbox_policy *pol, int nfd, uint
             tsp = ts;
         }
         if (a[1] == 0) {
+            // H-03: Validate FD target path is writable (blocks base-image / :ro bind timestamp tampering!)
+            int wrc = sup_check_guest_fd_writable(pol, nfd, id, rpid, (int)a[0], "utimensat(fd)");
+            if (wrc < 0) { out->err = wrc; return 1; }
             if (nfd < 0) {
-                if (pol->read_only) { out->err = -EROFS; return 1; }
                 out->kind = SUP_VERDICT_CONTINUE;
                 return 1;
             }
@@ -2276,6 +2481,41 @@ static int sup_dispatch_common_syscall(struct sandbox_policy *pol, int nfd, uint
         int ufl = (int)a[3] | (pdir != AT_FDCWD ? AT_SYMLINK_NOFOLLOW : 0);
         if (syscall(__NR_utimensat, pdir, leaf, tsp, ufl) != 0) out->err = -errno;
         if (pdir_owned) close(pdir);
+        return 1;
+    }
+    case __NR_prlimit64:
+    case __NR_sched_setaffinity:
+    case __NR_sched_setparam:
+    case __NR_sched_setscheduler: {
+        // H-02: Prevent same-UID cross-process resource/scheduler DoS against host/supervisor!
+        pid_t target = (pid_t)a[0];
+        if (target == 0 || target == rpid || sup_pid_in_sandbox(pol, target)) {
+            out->kind = SUP_VERDICT_CONTINUE;
+            return 1;
+        }
+        char nb[32];
+        snprintf(nb, sizeof(nb), "pid=%d", (int)target);
+        supervisor_log_block(pol, rpid, sandbox_syscall_name(nr), nb);
+        out->err = -EPERM;
+        return 1;
+    }
+    case __NR_setpriority: {
+        int which = (int)a[0];
+        pid_t who = (pid_t)a[1];
+        int allow = 0;
+        if (which == PRIO_PROCESS) {
+            allow = (who == 0 || who == rpid || sup_pid_in_sandbox(pol, who));
+        } else if (which == PRIO_PGRP) {
+            allow = (who == 0 || who == pol->root_child_pid || sup_pid_in_sandbox(pol, who));
+        }
+        if (allow) {
+            out->kind = SUP_VERDICT_CONTINUE;
+            return 1;
+        }
+        char nb[40];
+        snprintf(nb, sizeof(nb), "which=%d who=%d", which, (int)who);
+        supervisor_log_block(pol, rpid, "setpriority", nb);
+        out->err = -EPERM;
         return 1;
     }
     case __NR_clone: {
@@ -2367,6 +2607,7 @@ static int supervisor_loop(int nfd, struct sandbox_policy *pol, int *reaped_stat
     pfd.fd = nfd;
     pfd.events = POLLIN;
     int reaped = 0;
+    unsigned int loop_iter = 0;
 
     for (;;) {
         pfd.revents = 0;
@@ -2375,8 +2616,10 @@ static int supervisor_loop(int nfd, struct sandbox_policy *pol, int *reaped_stat
             if (errno == EINTR) continue;
             break;
         }
-        if (pr == 0) {
+        if (pr == 0 || (++loop_iter & 63U) == 0) {
             sup_cancel_stale_open_workers(nfd);
+        }
+        if (pr == 0) {
             int wst = 0;
             if (waitpid(pol->root_child_pid, &wst, WNOHANG) == pol->root_child_pid) {
                 if (reaped_status) *reaped_status = wst;
@@ -2437,9 +2680,15 @@ static int supervisor_loop(int nfd, struct sandbox_policy *pol, int *reaped_stat
                     if (sfd >= 0) {
                         inject_open_fd(nfd, req.id, sfd, flags, &resp, &already_sent);
                         if (!already_sent && resp.error == -EBADF && (flags & O_PATH)) {
-                            int rflags = (flags & ~O_PATH) | O_RDONLY | O_CLOEXEC | O_NOFOLLOW;
+                            int rflags = (flags & ~O_PATH) | O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW;
                             int rsfd = openat(pol->rootfs_fd, ce->rel, rflags, mode);
                             if (rsfd >= 0) {
+                                struct stat rst;
+                                if (fstat(rsfd, &rst) == 0 && !S_ISFIFO(rst.st_mode)) {
+                                    int fl = fcntl(rsfd, F_GETFL);
+                                    if (fl >= 0 && (fl & O_NONBLOCK) && !(flags & O_NONBLOCK))
+                                        (void)fcntl(rsfd, F_SETFL, fl & ~O_NONBLOCK);
+                                }
                                 resp.error = 0;
                                 inject_open_fd(nfd, req.id, rsfd, rflags, &resp, &already_sent);
                             }
@@ -2524,13 +2773,29 @@ static int supervisor_loop(int nfd, struct sandbox_policy *pol, int *reaped_stat
                 resp.error = sfd;
                 break;
             }
+            // C-04: Track container-allocated PTY numbers from /dev/ptmx so container pty works
+            // while blocking all foreign host /dev/pts/* terminals!
+            if (strcmp(canon, "/dev/ptmx") == 0) {
+                int ptn = -1;
+#ifdef TIOCGPTN
+                if (ioctl(sfd, TIOCGPTN, &ptn) == 0 && ptn >= 0) sup_add_own_pts(pol, ptn);
+#else
+                if (ioctl(sfd, 0x80045430U, &ptn) == 0 && ptn >= 0) sup_add_own_pts(pol, ptn);
+#endif
+            }
             inject_open_fd(nfd, req.id, sfd, flags, &resp, &already_sent);
             // Linux 5.15 SECCOMP_IOCTL_NOTIF_ADDFD uses fget(), which rejects O_PATH FDs with -EBADF.
-            // Retry with O_RDONLY (strictly when target is allowed and not an O_NOFOLLOW symlink).
+            // Retry with O_RDONLY | O_NONBLOCK (H-06: never deadlock supervisor on FIFO!).
             if (!already_sent && resp.error == -EBADF && (flags & O_PATH)) {
-                int rflags = (flags & ~O_PATH) | O_RDONLY;
+                int rflags = (flags & ~O_PATH) | O_RDONLY | O_NONBLOCK;
                 int rsfd = sup_openat_confined(pol, canon, rflags, mode);
                 if (rsfd >= 0) {
+                    struct stat rst;
+                    if (fstat(rsfd, &rst) == 0 && !S_ISFIFO(rst.st_mode)) {
+                        int fl = fcntl(rsfd, F_GETFL);
+                        if (fl >= 0 && (fl & O_NONBLOCK) && !(flags & O_NONBLOCK))
+                            (void)fcntl(rsfd, F_SETFL, fl & ~O_NONBLOCK);
+                    }
                     resp.error = 0;
                     inject_open_fd(nfd, req.id, rsfd, rflags | O_CLOEXEC, &resp, &already_sent);
                 }
@@ -2578,8 +2843,11 @@ static int supervisor_loop(int nfd, struct sandbox_policy *pol, int *reaped_stat
                     break;
                 }
                 if (dom == AF_INET || dom == AF_INET6) {
+                    int c_stype = 0;
+                    socklen_t c_stl = sizeof(c_stype);
+                    (void)getsockopt(sfd, SOL_SOCKET, SO_TYPE, &c_stype, &c_stl);
                     char lb_desc[64];
-                    if (!sup_loopback_connect_allowed(pol, &ss, alen, lb_desc, sizeof(lb_desc))) {
+                    if (!sup_loopback_connect_allowed_ex(pol, c_stype, &ss, alen, lb_desc, sizeof(lb_desc))) {
                         supervisor_log_block(pol, rpid, "connect(loopback)", lb_desc);
                         close(sfd);
                         resp.error = -EACCES;
@@ -2676,13 +2944,24 @@ static int supervisor_loop(int nfd, struct sandbox_policy *pol, int *reaped_stat
             memcpy(raw_u, su.sun_path, plen);
             raw_u[plen] = '\0';
             char canon[MAX_PATH];
-            int crc = canonicalize_host_path(pol, nfd, req.id, rpid, AT_FDCWD, raw_u, 0, canon, sizeof(canon));
+            // C-01: Linux follows final symlink on AF_UNIX connect() (NOT bind())!
+            int follow_u = (nr == __NR_connect) ? 1 : 0;
+            int crc = canonicalize_host_path(pol, nfd, req.id, rpid, AT_FDCWD, raw_u, follow_u, canon, sizeof(canon));
             if (crc < 0 || sandbox_path_allowed(pol, rpid, canon, 1) != 1) {
                 supervisor_log_block(pol, rpid, nr == __NR_connect ? "connect(AF_UNIX)" : "bind(AF_UNIX)",
                                      crc == 0 ? canon : raw_u);
                 close(sfd);
                 resp.error = -EACCES;
                 break;
+            }
+            if (nr == __NR_connect) {
+                struct stat ust;
+                if (lstat(canon, &ust) == 0 && S_ISLNK(ust.st_mode)) {
+                    supervisor_log_block(pol, rpid, "connect(AF_UNIX)", canon);
+                    close(sfd);
+                    resp.error = -EACCES;
+                    break;
+                }
             }
             struct sockaddr_un su_c;
             memset(&su_c, 0, sizeof(su_c));
@@ -2734,14 +3013,11 @@ static int supervisor_loop(int nfd, struct sandbox_policy *pol, int *reaped_stat
             break;
         }
         case __NR_sendmsg: {
+            // H-01: NEVER use SECCOMP_USER_NOTIF_FLAG_CONTINUE (eliminates FD-swap TOCTOU!).
+            // Execute directly on borrowed sfd, translating SCM_RIGHTS FDs via pidfd_getfd if present.
             int sfd = dup_guest_fd(nfd, req.id, rpid, (int)a[0], 0);
             if (sfd < 0) { resp.error = sfd; break; }
-            // Connected SOCK_STREAM / SOCK_SEQPACKET ignores msg_name in kernel (zero TOCTOU, keeps SCM_RIGHTS!)
-            if (sup_sock_is_connected_stream(sfd)) {
-                close(sfd);
-                resp.flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
-                break;
-            }
+            int is_conn_stream = sup_sock_is_connected_stream(sfd);
             int dom = -1;
             socklen_t dl = sizeof(dom);
             if (getsockopt(sfd, SOL_SOCKET, SO_DOMAIN, &dom, &dl) != 0) {
@@ -2753,7 +3029,7 @@ static int supervisor_loop(int nfd, struct sandbox_policy *pol, int *reaped_stat
             struct sockaddr_storage dst_ss;
             socklen_t dst_len = 0;
             struct sockaddr *dst_ptr = NULL;
-            if (gmsg.msg_name && gmsg.msg_namelen > 0) {
+            if (!is_conn_stream && gmsg.msg_name && gmsg.msg_namelen > 0) {
                 int vrc = sup_validate_dest_sockaddr(pol, nfd, req.id, rpid, sfd, dom,
                                                      (uint64_t)(uintptr_t)gmsg.msg_name, gmsg.msg_namelen,
                                                      &dst_ss, &dst_len, "sendmsg");
@@ -2765,22 +3041,66 @@ static int supervisor_loop(int nfd, struct sandbox_policy *pol, int *reaped_stat
                                              (uint64_t)(uintptr_t)gmsg.msg_iov, gmsg.msg_iovlen,
                                              &payload, 262144);
             if (plen < 0) { close(sfd); resp.error = (int)plen; break; }
-            ssize_t sn = sendto(sfd, payload ? (const void *)payload : (const void *)"", (size_t)plen,
-                                (int)a[2], dst_ptr, dst_len);
-            if (sn < 0) resp.error = -errno;
-            else resp.val = (int64_t)sn;
+            if (gmsg.msg_control && gmsg.msg_controllen > 0) {
+                if (gmsg.msg_controllen > 4096) { free(payload); close(sfd); resp.error = -EINVAL; break; }
+                union {
+                    struct cmsghdr align;
+                    uint8_t buf[4096];
+                } cb;
+                memset(cb.buf, 0, sizeof(cb.buf));
+                int crc = read_guest_mem(nfd, req.id, rpid, (uint64_t)(uintptr_t)gmsg.msg_control,
+                                         cb.buf, gmsg.msg_controllen);
+                if (crc < 0) { free(payload); close(sfd); resp.error = crc; break; }
+                struct iovec iov = { payload ? (void *)payload : (void *)"", (size_t)plen };
+                struct msghdr sm;
+                memset(&sm, 0, sizeof(sm));
+                sm.msg_name = dst_ptr;
+                sm.msg_namelen = dst_len;
+                sm.msg_iov = &iov;
+                sm.msg_iovlen = 1;
+                sm.msg_control = cb.buf;
+                sm.msg_controllen = gmsg.msg_controllen;
+                int dup_fds[128];
+                int n_dup = 0;
+                int cmsg_err = 0;
+                for (struct cmsghdr *cm = CMSG_FIRSTHDR(&sm); cm; cm = CMSG_NXTHDR(&sm, cm)) {
+                    if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) {
+                        size_t dlen = (cm->cmsg_len >= CMSG_LEN(0)) ? (cm->cmsg_len - CMSG_LEN(0)) : 0;
+                        int nfds = (int)(dlen / sizeof(int));
+                        int *farr = (int *)CMSG_DATA(cm);
+                        for (int fi = 0; fi < nfds; fi++) {
+                            if (n_dup >= 128) { cmsg_err = -EMFILE; break; }
+                            int bfd = dup_guest_fd(nfd, req.id, rpid, farr[fi], 0);
+                            if (bfd < 0) { cmsg_err = bfd; break; }
+                            dup_fds[n_dup++] = bfd;
+                            farr[fi] = bfd;
+                        }
+                        if (cmsg_err) break;
+                    }
+                }
+                if (cmsg_err) {
+                    resp.error = cmsg_err;
+                } else {
+                    ssize_t sn = sendmsg(sfd, &sm, (int)a[2]);
+                    if (sn < 0) resp.error = -errno;
+                    else resp.val = (int64_t)sn;
+                }
+                for (int fi = 0; fi < n_dup; fi++) close(dup_fds[fi]);
+            } else {
+                ssize_t sn = sendto(sfd, payload ? (const void *)payload : (const void *)"", (size_t)plen,
+                                    (int)a[2], dst_ptr, dst_len);
+                if (sn < 0) resp.error = -errno;
+                else resp.val = (int64_t)sn;
+            }
             free(payload);
             close(sfd);
             break;
         }
         case __NR_sendmmsg: {
+            // H-01: Execute directly on borrowed sfd (zero CONTINUE -> zero FD-swap TOCTOU!).
             int sfd = dup_guest_fd(nfd, req.id, rpid, (int)a[0], 0);
             if (sfd < 0) { resp.error = sfd; break; }
-            if (sup_sock_is_connected_stream(sfd)) {
-                close(sfd);
-                resp.flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;
-                break;
-            }
+            int is_conn_stream = sup_sock_is_connected_stream(sfd);
             int dom = -1;
             socklen_t dl = sizeof(dom);
             if (getsockopt(sfd, SOL_SOCKET, SO_DOMAIN, &dom, &dl) != 0) {
@@ -2799,7 +3119,7 @@ static int supervisor_loop(int nfd, struct sandbox_policy *pol, int *reaped_stat
                 struct sockaddr_storage dst_ss;
                 socklen_t dst_len = 0;
                 struct sockaddr *dst_ptr = NULL;
-                if (gm->msg_name && gm->msg_namelen > 0) {
+                if (!is_conn_stream && gm->msg_name && gm->msg_namelen > 0) {
                     int vrc = sup_validate_dest_sockaddr(pol, nfd, req.id, rpid, sfd, dom,
                                                          (uint64_t)(uintptr_t)gm->msg_name, gm->msg_namelen,
                                                          &dst_ss, &dst_len, "sendmmsg");
@@ -2979,9 +3299,66 @@ static int bpf_emit_bsearch_table(struct sock_filter *f, size_t *idx, size_t cap
 #ifndef __NR_epoll_pwait2
 #define __NR_epoll_pwait2 441
 #endif
+#ifndef __NR_statmount
+#define __NR_statmount 457
+#endif
+#ifndef __NR_listmount
+#define __NR_listmount 458
+#endif
+#ifndef __NR_setxattrat
+#define __NR_setxattrat 463
+#endif
+#ifndef __NR_getxattrat
+#define __NR_getxattrat 464
+#endif
+#ifndef __NR_listxattrat
+#define __NR_listxattrat 465
+#endif
+#ifndef __NR_removexattrat
+#define __NR_removexattrat 466
+#endif
+#ifndef __NR_file_getattr
+#define __NR_file_getattr 468
+#endif
+#ifndef __NR_file_setattr
+#define __NR_file_setattr 469
+#endif
+#ifndef __NR_tkill
+#define __NR_tkill 130
+#endif
+#ifndef __NR_rt_sigqueueinfo
+#define __NR_rt_sigqueueinfo 138
+#endif
+#ifndef __NR_rt_tgsigqueueinfo
+#define __NR_rt_tgsigqueueinfo 240
+#endif
+#ifndef __NR_msgget
+#define __NR_msgget 186
+#endif
+#ifndef __NR_msgctl
+#define __NR_msgctl 187
+#endif
+#ifndef __NR_msgrcv
+#define __NR_msgrcv 188
+#endif
+#ifndef __NR_msgsnd
+#define __NR_msgsnd 189
+#endif
+#ifndef __NR_semget
+#define __NR_semget 190
+#endif
+#ifndef __NR_semctl
+#define __NR_semctl 191
+#endif
+#ifndef __NR_semtimedop
+#define __NR_semtimedop 192
+#endif
+#ifndef __NR_semop
+#define __NR_semop 193
+#endif
 
-// Shared 62 dangerous escape/host-inspection syscalls hard-denied in kernel
-// for BOTH --sandbox (5.9+) and Hardened Fast Mode (--hardened / --no-net on 4.14+).
+// Shared dangerous escape/host-inspection/cross-process syscalls hard-denied in kernel
+// for BOTH --sandbox (5.9+/4.14+) and Hardened Fast Mode (--hardened / --no-net).
 static const uint32_t g_sandbox_deny_syscalls[] = {
     __NR_ptrace, __NR_process_vm_readv, __NR_process_vm_writev,
     __NR_bpf, __NR_kexec_load, __NR_init_module, __NR_finit_module,
@@ -3004,14 +3381,21 @@ static const uint32_t g_sandbox_deny_syscalls[] = {
     __NR_mq_open, __NR_mq_unlink,
     __NR_quotactl, __NR_acct,
     __NR_shmget, __NR_shmctl, __NR_shmat, __NR_shmdt,
+    // C-08 & H-05: Same-UID signal bypasses, SysV msg/sem IPC, and Linux 6.x mount/xattrat/file_setattr
+    __NR_tkill, __NR_rt_sigqueueinfo, __NR_rt_tgsigqueueinfo,
+    __NR_msgget, __NR_msgctl, __NR_msgrcv, __NR_msgsnd,
+    __NR_semget, __NR_semctl, __NR_semtimedop, __NR_semop,
+    __NR_statmount, __NR_listmount,
+    __NR_setxattrat, __NR_getxattrat, __NR_listxattrat, __NR_removexattrat,
+    __NR_file_getattr, __NR_file_setattr,
 };
 
 // Pure-cBPF outer filter for Hardened Fast Mode (works down to Linux 4.14/4.19!):
-// No USER_NOTIF overhead and NO real_svc_start IP-range bypass — blocks 62 dangerous
-// syscalls (EPERM), enforces AUDIT_ARCH_AARCH64, and optionally blocks AF_INET/AF_INET6
-// (EACCES) while keeping AF_UNIX (local IPC + vgpud Vulkan RPC) allowed.
+// No USER_NOTIF overhead and NO real_svc_start IP-range bypass — blocks dangerous
+// syscalls (EPERM), TIOCSTI/TIOCLINUX, clone3, CLONE_PARENT/NEW*, prctl escapes,
+// enforces AUDIT_ARCH_AARCH64, and optionally blocks AF_INET/AF_INET6 (EACCES).
 int install_hardened_fast_filter(int no_net) {
-    struct sock_filter f[256];
+    struct sock_filter f[512];
     const size_t f_cap = sizeof(f) / sizeof(f[0]);
     size_t idx = 0;
 
@@ -3026,6 +3410,27 @@ int install_hardened_fast_filter(int no_net) {
     size_t arch_kill_idx = idx;
     f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS);
 
+    f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
+    // H-05: Block clone3 (-> ENOSYS), CLONE_PARENT/NEW*, dangerous prctl, and TIOCSTI/TIOCLINUX!
+    f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_clone3, 0, 1);
+    f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ENOSYS);
+    f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_clone, 0, 4);
+    f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0]));
+    f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, 0x7e028000U, 0, 1);
+    f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM);
+    f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
+    f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_prctl, 0, 6);
+    f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0]));
+    f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 1U /* PR_SET_PDEATHSIG */, 2, 0);
+    f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 35U /* PR_SET_MM */, 1, 0);
+    f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0x59616d61U /* PR_SET_PTRACER */, 0, 1);
+    f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM);
+    f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
+    f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_ioctl, 0, 5);
+    f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[1]));
+    f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0x5412U /* TIOCSTI */, 1, 0);
+    f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0x541CU /* TIOCLINUX */, 0, 1);
+    f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM);
     f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
     // Allow mknodat ONLY for S_IFIFO (named pipes / mkfifo); deny S_IFCHR/S_IFBLK device nodes with EPERM!
     f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_mknodat, 0, 5);
@@ -3070,10 +3475,12 @@ static int build_sandbox_bpf_filter(struct sock_filter *f, size_t f_cap,
     // Enforce out-of-process supervisor execution (ZERO IP-range bypass!)
     static const uint32_t notif_syscalls[] = {
         __NR_openat, __NR_unlinkat, __NR_mkdirat, __NR_mknodat, __NR_symlinkat, __NR_linkat,
-        __NR_renameat, __NR_renameat2, __NR_truncate, __NR_fchmodat, __NR_fchmodat2, __NR_utimensat,
+        __NR_renameat, __NR_renameat2, __NR_truncate, __NR_fchmodat, __NR_fchmodat2, __NR_fchmod,
+        __NR_utimensat,
         __NR_newfstatat, __NR_statx, __NR_faccessat, __NR_faccessat2, __NR_readlinkat, __NR_statfs,
         __NR_connect, __NR_bind, __NR_sendmsg, __NR_sendmmsg,
         __NR_kill, __NR_tgkill,
+        __NR_prlimit64, __NR_setpriority, __NR_sched_setaffinity, __NR_sched_setparam, __NR_sched_setscheduler,
         __NR_inotify_add_watch,
     };
     // Default-deny allowlist for --sandbox-strict (and baseline for --sandbox-audit).
@@ -3083,7 +3490,7 @@ static int build_sandbox_bpf_filter(struct sock_filter *f, size_t f_cap,
         __NR_getcwd, __NR_eventfd2, __NR_epoll_create1, __NR_epoll_ctl, __NR_epoll_pwait,
         __NR_dup, __NR_dup3, __NR_fcntl, __NR_inotify_init1, __NR_inotify_rm_watch,
         __NR_ioctl, __NR_flock, __NR_fstatfs, __NR_ftruncate, __NR_fallocate,
-        __NR_fchdir, __NR_fchmod, __NR_fchown, __NR_close, __NR_pipe2,
+        __NR_fchdir, __NR_fchown, __NR_close, __NR_pipe2,
         __NR_getdents64, __NR_lseek, __NR_read, __NR_write, __NR_readv, __NR_writev,
         __NR_pread64, __NR_pwrite64, __NR_preadv, __NR_pwritev, __NR_sendfile,
         __NR_pselect6, __NR_ppoll, __NR_signalfd4, __NR_splice, __NR_tee,
@@ -3097,20 +3504,19 @@ static int build_sandbox_bpf_filter(struct sock_filter *f, size_t f_cap,
         __NR_nanosleep, __NR_clock_nanosleep, __NR_getitimer, __NR_setitimer,
         __NR_timer_create, __NR_timer_gettime, __NR_timer_getoverrun,
         __NR_timer_settime, __NR_timer_delete, __NR_clock_gettime, __NR_clock_getres,
-        __NR_sched_setparam, __NR_sched_setscheduler, __NR_sched_getscheduler,
-        __NR_sched_getparam, __NR_sched_setaffinity, __NR_sched_getaffinity,
+        __NR_sched_getscheduler, __NR_sched_getparam, __NR_sched_getaffinity,
         __NR_sched_yield, __NR_sched_get_priority_max, __NR_sched_get_priority_min,
         __NR_sched_rr_get_interval, __NR_restart_syscall,
         __NR_sigaltstack, __NR_rt_sigsuspend, __NR_rt_sigaction,
         __NR_rt_sigprocmask, __NR_rt_sigpending, __NR_rt_sigtimedwait,
         __NR_rt_sigreturn,
-        __NR_setpriority, __NR_getpriority, __NR_setpgid, __NR_getpgid,
+        __NR_getpriority, __NR_setpgid, __NR_getpgid,
         __NR_getsid, __NR_setsid, __NR_getgroups, __NR_uname, __NR_umask,
         __NR_prctl, __NR_getcpu, __NR_gettimeofday, __NR_getrlimit, __NR_setrlimit,
         __NR_getrusage, __NR_sysinfo, __NR_times,
         __NR_getpid, __NR_getppid, __NR_getuid, __NR_geteuid,
         __NR_getgid, __NR_getegid, __NR_gettid, __NR_getresuid, __NR_getresgid,
-        __NR_clone, __NR_wait4, __NR_prlimit64, __NR_getrandom, __NR_membarrier, __NR_rseq,
+        __NR_clone, __NR_wait4, __NR_getrandom, __NR_membarrier, __NR_rseq,
         // Sockets (connect & bind are intercepted above by notif_syscalls; socket checked by no_net)
         __NR_socket, __NR_socketpair, __NR_listen, __NR_accept, __NR_accept4,
         __NR_getsockname, __NR_getpeername, __NR_recvfrom,
@@ -3184,18 +3590,23 @@ static int build_sandbox_bpf_filter(struct sock_filter *f, size_t f_cap,
     f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0x541CU /* TIOCLINUX */, 0, 1);
     f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM);
     f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
-    // Phase 2 RET_TRACE memory-protection guards for 64 KiB PROT_READ scratch region:
-    // - Fast-path all non-MAP_FIXED mmap() calls (0 ptrace stops); trap MAP_FIXED (0x10) for exact 64-bit overlap check.
-    // - Trap mprotect/munmap/mremap for exact 64-bit overlap check against [scratch_lo, scratch_hi).
+    // Phase 2 RET_TRACE memory-protection & socket/PTY tracking guards (ptrace backend only):
     if (scratch_lo != 0 && scratch_hi > scratch_lo) {
         f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_mmap, 0, 4);
         f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[3]));
         f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, MAP_FIXED, 0, 1);
         f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, notify_action);
         f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
-        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_mprotect, 2, 0);
-        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_munmap, 1, 0);
-        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_mremap, 0, 1);
+        // C-04: Track container-allocated PTY numbers via ioctl(TIOCGPTN) with zero overhead on other ioctls
+        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_ioctl, 0, 4);
+        f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[1]));
+        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0x80045430U /* TIOCGPTN */, 0, 1);
+        f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, notify_action);
+        f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
+        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_mprotect, 3, 0);
+        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_munmap, 2, 0);
+        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_mremap, 1, 0);
+        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_socket, 0, 1);
         f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, notify_action);
     }
     if (bpf_emit_bsearch_table(f, &idx, f_cap, g_sandbox_deny_syscalls,
@@ -3235,7 +3646,7 @@ static int build_sandbox_bpf_filter(struct sock_filter *f, size_t f_cap,
 }
 
 static int install_sandbox_unotif_filter(int no_net, int pids_limit, int sandbox_mode) {
-    struct sock_filter f[768];
+    struct sock_filter f[1024];
     size_t flen = 0;
     if (build_sandbox_bpf_filter(f, sizeof(f) / sizeof(f[0]), no_net, pids_limit, sandbox_mode,
                                  SECCOMP_RET_USER_NOTIF, 0, 0, &flen, NULL) != 0) {
@@ -3248,7 +3659,7 @@ static int install_sandbox_unotif_filter(int no_net, int pids_limit, int sandbox
 
 static int install_sandbox_trace_filter(int no_net, int pids_limit, int sandbox_mode,
                                         uint64_t scratch_lo, uint64_t scratch_hi) {
-    struct sock_filter f[768];
+    struct sock_filter f[1024];
     size_t flen = 0, arch_kill_idx = 0;
     if (build_sandbox_bpf_filter(f, sizeof(f) / sizeof(f[0]), no_net, pids_limit, sandbox_mode,
                                  SECCOMP_RET_TRACE | VROOT_TRACE_EVENT_SYSCALL,
@@ -3309,9 +3720,13 @@ struct pt_task_entry {
     enum pt_task_state state;
     int scratch_slot;    /* 0..PT_SCRATCH_SLOTS-1, or -1 */
     int holds_barrier;   /* 1 if this in-flight non-blocking openat holds the TOCTOU barrier */
-    int is_bind_track;   /* 1 if bind() exit should record bind_port on x0 == 0 */
+    int is_bind_track;   /* 1 if bind() exit should record bind_ep on x0 == 0 */
+    int is_sock_track;   /* 1 if socket() exit should record (tgid, fd)->socktype */
+    int is_gptn_track;   /* 1 if ioctl(TIOCGPTN) exit should record own_pts */
     int bind_fd;
-    uint16_t bind_port;
+    struct sup_bound_endpoint bind_ep;
+    int pending_socktype;
+    uint64_t gptn_uaddr;
     long saved_nr;
     uint64_t saved_x[6]; /* original x0..x5 saved before scratch rewrite; x1..x5 restored on syscall-exit */
 };
@@ -3321,6 +3736,14 @@ struct pt_pub_sock {
     pid_t tgid;
     int fd;
     uint16_t port;
+    int socktype;
+};
+
+#define PT_MAX_SOCK_TYPES 256
+struct pt_sock_type_ent {
+    pid_t tgid;
+    int fd;
+    int socktype;
 };
 
 struct pt_task_table {
@@ -3330,6 +3753,8 @@ struct pt_task_table {
     int in_flight_barrier;
     struct pt_pub_sock pub_socks[PT_MAX_PUB_SOCKS];
     int pub_sock_count;
+    struct pt_sock_type_ent sock_types[PT_MAX_SOCK_TYPES];
+    int sock_type_next;
     pid_t slot_wait_q[PT_MAX_TASKS];
     int slot_wait_head;
     int slot_wait_tail;
@@ -3451,9 +3876,42 @@ static int pt_is_barrier_mutating_nr(long nr) {
             nr == __NR_unlinkat);
 }
 
+static void pt_record_sock_type(struct pt_task_table *tbl, pid_t tgid, int fd, int stype) {
+    if (fd < 0) return;
+    // Also clear any stale published-UDP entry on recycled FD!
+    for (int i = 0; i < tbl->pub_sock_count; ) {
+        if (tbl->pub_socks[i].tgid == tgid && tbl->pub_socks[i].fd == fd) {
+            tbl->pub_socks[i] = tbl->pub_socks[--tbl->pub_sock_count];
+        } else {
+            i++;
+        }
+    }
+    for (int i = 0; i < PT_MAX_SOCK_TYPES; i++) {
+        if (tbl->sock_types[i].tgid == tgid && tbl->sock_types[i].fd == fd) {
+            tbl->sock_types[i].socktype = stype;
+            return;
+        }
+    }
+    int idx = tbl->sock_type_next % PT_MAX_SOCK_TYPES;
+    tbl->sock_type_next = (idx + 1) % PT_MAX_SOCK_TYPES;
+    tbl->sock_types[idx].tgid = tgid;
+    tbl->sock_types[idx].fd = fd;
+    tbl->sock_types[idx].socktype = stype;
+}
+
+static int pt_lookup_sock_type(const struct pt_task_table *tbl, pid_t tgid, int fd) {
+    if (fd < 0) return 0;
+    for (int i = 0; i < PT_MAX_SOCK_TYPES; i++) {
+        if (tbl->sock_types[i].tgid == tgid && tbl->sock_types[i].fd == fd) {
+            return tbl->sock_types[i].socktype;
+        }
+    }
+    return 0;
+}
+
 static void pt_record_pub_sock(const struct sandbox_policy *pol, struct pt_task_table *tbl,
-                               pid_t tgid, int fd, uint16_t port) {
-    if (fd < 0 || port == 0) return;
+                               pid_t tgid, int fd, uint16_t port, int socktype) {
+    if (fd < 0 || port == 0 || socktype != SOCK_DGRAM) return;
     int is_pub = 0;
     for (int i = 0; i < pol->published_port_count; i++) {
         if (pol->published_ports[i] == port) { is_pub = 1; break; }
@@ -3462,6 +3920,7 @@ static void pt_record_pub_sock(const struct sandbox_policy *pol, struct pt_task_
     for (int i = 0; i < tbl->pub_sock_count; i++) {
         if (tbl->pub_socks[i].tgid == tgid && tbl->pub_socks[i].fd == fd) {
             tbl->pub_socks[i].port = port;
+            tbl->pub_socks[i].socktype = socktype;
             return;
         }
     }
@@ -3469,6 +3928,7 @@ static void pt_record_pub_sock(const struct sandbox_policy *pol, struct pt_task_
         tbl->pub_socks[tbl->pub_sock_count].tgid = tgid;
         tbl->pub_socks[tbl->pub_sock_count].fd = fd;
         tbl->pub_socks[tbl->pub_sock_count].port = port;
+        tbl->pub_socks[tbl->pub_sock_count].socktype = socktype;
         tbl->pub_sock_count++;
     }
 }
@@ -3482,7 +3942,8 @@ static int pt_is_published_udp_reply(const struct sandbox_policy *pol, const str
     if (!sup_is_loopback_sockaddr(ss, alen, &dst_port, &dv4, &dis_v6)) return 0;
     if (dst_port < 32768) return 0;
     for (int i = 0; i < tbl->pub_sock_count; i++) {
-        if (tbl->pub_socks[i].tgid == tgid && tbl->pub_socks[i].fd == fd) return 1;
+        if (tbl->pub_socks[i].tgid == tgid && tbl->pub_socks[i].fd == fd &&
+            tbl->pub_socks[i].socktype == SOCK_DGRAM) return 1;
     }
     return 0;
 }
@@ -3490,13 +3951,17 @@ static int pt_is_published_udp_reply(const struct sandbox_policy *pol, const str
 static void pt_enter_rewritten_syscall(struct pt_task_table *tbl, struct pt_task_entry *e,
                                        pid_t tid, const struct vroot_pt_regs *new_regs,
                                        int slot, int holds_barrier,
-                                       int is_bind_track, int bind_fd, uint16_t bind_port) {
+                                       int is_bind_track, int bind_fd,
+                                       const struct sup_bound_endpoint *bind_ep) {
     e->state = PT_STATE_IN_SYSCALL;
     e->scratch_slot = slot;
     e->holds_barrier = holds_barrier;
     e->is_bind_track = is_bind_track;
+    e->is_sock_track = 0;
+    e->is_gptn_track = 0;
     e->bind_fd = bind_fd;
-    e->bind_port = bind_port;
+    if (bind_ep) e->bind_ep = *bind_ep;
+    else memset(&e->bind_ep, 0, sizeof(e->bind_ep));
     e->saved_nr = (long)new_regs->regs[8];
     if (holds_barrier) tbl->in_flight_barrier++;
     if (pt_set_regs(tid, new_regs) != 0) {
@@ -3565,13 +4030,22 @@ static void pt_handle_syscall_exit(struct sandbox_policy *pol, struct pt_task_ta
     struct vroot_pt_regs exit_regs;
     if (pt_get_regs(tid, &exit_regs) == 0) {
         int64_t ret_x0 = (int64_t)exit_regs.regs[0];
-        if (e->is_bind_track && ret_x0 == 0 && e->bind_port > 0) {
-            sup_add_port_unique(pol->bound_ports, &pol->bound_port_count, e->bind_port);
-            pt_record_pub_sock(pol, tbl, e->tgid, e->bind_fd, e->bind_port);
+        if (e->is_sock_track && ret_x0 >= 0) {
+            pt_record_sock_type(tbl, e->tgid, (int)ret_x0, e->pending_socktype);
+        } else if (e->is_gptn_track && ret_x0 == 0 && e->gptn_uaddr != 0) {
+            int ptn = -1;
+            if (read_guest_mem(-1, 0, tid, e->gptn_uaddr, &ptn, sizeof(ptn)) == 0 && ptn >= 0) {
+                sup_add_own_pts(pol, ptn);
+            }
+        } else if (e->is_bind_track && ret_x0 == 0 && e->bind_ep.port > 0) {
+            sup_add_bound_endpoint(pol, &e->bind_ep);
+            pt_record_pub_sock(pol, tbl, e->tgid, e->bind_fd, e->bind_ep.port, e->bind_ep.socktype);
         }
         // Preserve AArch64 ABI: keep kernel return value in x0, restore original x1..x5 verbatim!
-        for (int r = 1; r <= 5; r++) exit_regs.regs[r] = e->saved_x[r];
-        (void)pt_set_regs(tid, &exit_regs);
+        if (e->scratch_slot >= 0) {
+            for (int r = 1; r <= 5; r++) exit_regs.regs[r] = e->saved_x[r];
+            (void)pt_set_regs(tid, &exit_regs);
+        }
     }
     if (e->scratch_slot >= 0) {
         pt_free_slot(tbl, e->scratch_slot);
@@ -3582,7 +4056,9 @@ static void pt_handle_syscall_exit(struct sandbox_policy *pol, struct pt_task_ta
         e->holds_barrier = 0;
     }
     e->is_bind_track = 0;
-    e->bind_port = 0;
+    e->is_sock_track = 0;
+    e->is_gptn_track = 0;
+    memset(&e->bind_ep, 0, sizeof(e->bind_ep));
     e->state = PT_STATE_RUNNING;
     (void)ptrace(PTRACE_CONT, tid, 0, 0);
     pt_drain_waiters(pol, tbl);
@@ -3631,6 +4107,30 @@ static void pt_handle_seccomp_stop(struct sandbox_policy *pol, struct pt_task_ta
             (void)pt_skip_syscall(tid, &regs, -EPERM);
         }
         (void)ptrace(PTRACE_CONT, tid, 0, 0);
+        return;
+    }
+
+    // 0b) Ptrace-only lightweight exit tracking for socket() (SOCK_STREAM vs SOCK_DGRAM) and ioctl(TIOCGPTN)
+    if (nr == __NR_socket && e) {
+        e->state = PT_STATE_IN_SYSCALL;
+        e->scratch_slot = -1;
+        e->holds_barrier = 0;
+        e->is_bind_track = 0;
+        e->is_sock_track = 1;
+        e->is_gptn_track = 0;
+        e->pending_socktype = (int)(a[1] & 0xfU);
+        (void)ptrace(PTRACE_SYSCALL, tid, 0, 0);
+        return;
+    }
+    if (nr == __NR_ioctl && (uint32_t)a[1] == 0x80045430U /* TIOCGPTN */ && e) {
+        e->state = PT_STATE_IN_SYSCALL;
+        e->scratch_slot = -1;
+        e->holds_barrier = 0;
+        e->is_bind_track = 0;
+        e->is_sock_track = 0;
+        e->is_gptn_track = 1;
+        e->gptn_uaddr = a[2];
+        (void)ptrace(PTRACE_SYSCALL, tid, 0, 0);
         return;
     }
 
@@ -3705,7 +4205,7 @@ static void pt_handle_seccomp_stop(struct sandbox_policy *pol, struct pt_task_ta
         memcpy(e->saved_x, a, sizeof(e->saved_x));
         regs.regs[0] = (uint64_t)(long)AT_FDCWD;
         regs.regs[1] = slot_addr;
-        pt_enter_rewritten_syscall(tbl, e, tid, &regs, slot, holds_barrier, 0, -1, 0);
+        pt_enter_rewritten_syscall(tbl, e, tid, &regs, slot, holds_barrier, 0, -1, NULL);
         return;
     }
     case __NR_inotify_add_watch: {
@@ -3735,7 +4235,7 @@ static void pt_handle_seccomp_stop(struct sandbox_policy *pol, struct pt_task_ta
         }
         memcpy(e->saved_x, a, sizeof(e->saved_x));
         regs.regs[1] = slot_addr;
-        pt_enter_rewritten_syscall(tbl, e, tid, &regs, slot, 0, 0, -1, 0);
+        pt_enter_rewritten_syscall(tbl, e, tid, &regs, slot, 0, 0, -1, NULL);
         return;
     }
     case __NR_connect:
@@ -3756,7 +4256,11 @@ static void pt_handle_seccomp_stop(struct sandbox_policy *pol, struct pt_task_ta
         const char *op = (nr == __NR_bind) ? "bind" : (nr == __NR_sendto ? "sendto" : "connect");
         size_t out_len = alen;
         int is_bind_track = 0;
-        uint16_t bind_port = 0;
+        struct sup_bound_endpoint bind_ep;
+        memset(&bind_ep, 0, sizeof(bind_ep));
+        pid_t cur_tgid = e ? e->tgid : tid;
+        int socktype = pt_lookup_sock_type(tbl, cur_tgid, (int)a[0]);
+        if (socktype == 0 && nr == __NR_sendto) socktype = SOCK_DGRAM;
 
         if (pol->no_net && (dom == AF_INET || dom == AF_INET6)) {
             supervisor_log_block(pol, tid, op, "AF_INET/6 (--no-net)");
@@ -3765,16 +4269,12 @@ static void pt_handle_seccomp_stop(struct sandbox_policy *pol, struct pt_task_ta
         }
         if (dom == AF_INET || dom == AF_INET6) {
             if (nr == __NR_bind) {
-                is_bind_track = 1;
-                if (dom == AF_INET && alen >= sizeof(struct sockaddr_in)) {
-                    bind_port = ntohs(((const struct sockaddr_in *)&ss)->sin_port);
-                } else if (dom == AF_INET6 && alen >= sizeof(struct sockaddr_in6)) {
-                    bind_port = ntohs(((const struct sockaddr_in6 *)&ss)->sin6_port);
+                if (sup_parse_bound_endpoint(&ss, alen, socktype, &bind_ep)) {
+                    is_bind_track = 1;
                 }
             } else {
                 char lb_desc[64];
-                pid_t cur_tgid = e ? e->tgid : tid;
-                if (!sup_loopback_connect_allowed(pol, &ss, alen, lb_desc, sizeof(lb_desc)) &&
+                if (!sup_loopback_connect_allowed_ex(pol, socktype, &ss, alen, lb_desc, sizeof(lb_desc)) &&
                     !(nr == __NR_sendto && pt_is_published_udp_reply(pol, tbl, cur_tgid, (int)a[0], &ss, alen))) {
                     supervisor_log_block(pol, tid, op, lb_desc);
                     (void)pt_skip_syscall(tid, &regs, -EACCES);
@@ -3792,11 +4292,21 @@ static void pt_handle_seccomp_stop(struct sandbox_policy *pol, struct pt_task_ta
             char raw_u[sizeof(su->sun_path) + 1], canon[MAX_PATH];
             memcpy(raw_u, su->sun_path, plen);
             raw_u[plen] = '\0';
-            int crc = canonicalize_host_path(pol, -1, 0, tid, AT_FDCWD, raw_u, 0, canon, sizeof(canon));
+            // C-01: Follow final symlink on connect/sendto (NOT bind)!
+            int follow_u = (nr == __NR_bind) ? 0 : 1;
+            int crc = canonicalize_host_path(pol, -1, 0, tid, AT_FDCWD, raw_u, follow_u, canon, sizeof(canon));
             if (crc < 0 || sandbox_path_allowed(pol, tid, canon, 1) != 1) {
                 supervisor_log_block(pol, tid, op, crc == 0 ? canon : raw_u);
                 (void)pt_skip_syscall(tid, &regs, -EACCES);
                 break;
+            }
+            if (follow_u) {
+                struct stat ust;
+                if (lstat(canon, &ust) == 0 && S_ISLNK(ust.st_mode)) {
+                    supervisor_log_block(pol, tid, op, canon);
+                    (void)pt_skip_syscall(tid, &regs, -EACCES);
+                    break;
+                }
             }
             size_t cl = strlen(canon);
             if (cl >= sizeof(su->sun_path)) {
@@ -3833,7 +4343,7 @@ static void pt_handle_seccomp_stop(struct sandbox_policy *pol, struct pt_task_ta
             regs.regs[1] = slot_addr;
             regs.regs[2] = (uint64_t)out_len;
         }
-        pt_enter_rewritten_syscall(tbl, e, tid, &regs, slot, 0, is_bind_track, (int)a[0], bind_port);
+        pt_enter_rewritten_syscall(tbl, e, tid, &regs, slot, 0, is_bind_track, (int)a[0], is_bind_track ? &bind_ep : NULL);
         return;
     }
     case __NR_sendmsg:
@@ -3843,6 +4353,9 @@ static void pt_handle_seccomp_stop(struct sandbox_policy *pol, struct pt_task_ta
             unsigned int vlen = (unsigned int)a[2];
             if (vlen > 16) vlen = 16;
             int blocked_err = 0;
+            pid_t cur_tgid = e ? e->tgid : tid;
+            int socktype = pt_lookup_sock_type(tbl, cur_tgid, (int)a[0]);
+            if (socktype == 0) socktype = SOCK_DGRAM;
             for (unsigned int i = 0; i < vlen; i++) {
                 struct mmsghdr mm;
                 memset(&mm, 0, sizeof(mm));
@@ -3870,8 +4383,7 @@ static void pt_handle_seccomp_stop(struct sandbox_policy *pol, struct pt_task_ta
                 }
                 if (ss.ss_family == AF_INET || ss.ss_family == AF_INET6) {
                     char lb_desc[64];
-                    pid_t cur_tgid = e ? e->tgid : tid;
-                    if (!sup_loopback_connect_allowed(pol, &ss, mm.msg_hdr.msg_namelen, lb_desc, sizeof(lb_desc)) &&
+                    if (!sup_loopback_connect_allowed_ex(pol, socktype, &ss, mm.msg_hdr.msg_namelen, lb_desc, sizeof(lb_desc)) &&
                         !pt_is_published_udp_reply(pol, tbl, cur_tgid, (int)a[0], &ss, mm.msg_hdr.msg_namelen)) {
                         supervisor_log_block(pol, tid, "sendmmsg", lb_desc);
                         blocked_err = -EACCES;
@@ -3889,7 +4401,7 @@ static void pt_handle_seccomp_stop(struct sandbox_policy *pol, struct pt_task_ta
                     char raw_u[sizeof(su->sun_path) + 1], canon[MAX_PATH];
                     memcpy(raw_u, su->sun_path, plen);
                     raw_u[plen] = '\0';
-                    int crc = canonicalize_host_path(pol, -1, 0, tid, AT_FDCWD, raw_u, 0, canon, sizeof(canon));
+                    int crc = canonicalize_host_path(pol, -1, 0, tid, AT_FDCWD, raw_u, 1, canon, sizeof(canon));
                     if (crc < 0 || sandbox_path_allowed(pol, tid, canon, 1) != 1) {
                         supervisor_log_block(pol, tid, "sendmmsg", crc == 0 ? canon : raw_u);
                         blocked_err = -EACCES;
@@ -3904,18 +4416,23 @@ static void pt_handle_seccomp_stop(struct sandbox_policy *pol, struct pt_task_ta
         memset(&mh, 0, sizeof(mh));
         int mrc = read_guest_mem(-1, 0, tid, a[1], &mh, sizeof(mh));
         if (mrc < 0) { (void)pt_skip_syscall(tid, &regs, mrc); break; }
-        if (mh.msg_name && mh.msg_namelen > 0) {
+        struct sockaddr_storage ss;
+        memset(&ss, 0, sizeof(ss));
+        size_t out_len = 0;
+        int has_name = (mh.msg_name && mh.msg_namelen > 0);
+        if (has_name) {
             if (mh.msg_namelen < sizeof(sa_family_t) || mh.msg_namelen > sizeof(struct sockaddr_storage)) {
                 (void)pt_skip_syscall(tid, &regs, -EINVAL);
                 break;
             }
-            struct sockaddr_storage ss;
-            memset(&ss, 0, sizeof(ss));
             if (read_guest_mem(-1, 0, tid, (uint64_t)(uintptr_t)mh.msg_name, &ss, mh.msg_namelen) < 0) {
                 (void)pt_skip_syscall(tid, &regs, -EFAULT);
                 break;
             }
-            size_t out_len = mh.msg_namelen;
+            out_len = mh.msg_namelen;
+            pid_t cur_tgid = e ? e->tgid : tid;
+            int socktype = pt_lookup_sock_type(tbl, cur_tgid, (int)a[0]);
+            if (socktype == 0) socktype = SOCK_DGRAM;
             if (pol->no_net && (ss.ss_family == AF_INET || ss.ss_family == AF_INET6)) {
                 supervisor_log_block(pol, tid, "sendmsg", "AF_INET/6 (--no-net)");
                 (void)pt_skip_syscall(tid, &regs, -EACCES);
@@ -3923,8 +4440,7 @@ static void pt_handle_seccomp_stop(struct sandbox_policy *pol, struct pt_task_ta
             }
             if (ss.ss_family == AF_INET || ss.ss_family == AF_INET6) {
                 char lb_desc[64];
-                pid_t cur_tgid = e ? e->tgid : tid;
-                if (!sup_loopback_connect_allowed(pol, &ss, mh.msg_namelen, lb_desc, sizeof(lb_desc)) &&
+                if (!sup_loopback_connect_allowed_ex(pol, socktype, &ss, mh.msg_namelen, lb_desc, sizeof(lb_desc)) &&
                     !pt_is_published_udp_reply(pol, tbl, cur_tgid, (int)a[0], &ss, mh.msg_namelen)) {
                     supervisor_log_block(pol, tid, "sendmsg", lb_desc);
                     (void)pt_skip_syscall(tid, &regs, -EACCES);
@@ -3942,9 +4458,15 @@ static void pt_handle_seccomp_stop(struct sandbox_policy *pol, struct pt_task_ta
                 char raw_u[sizeof(su->sun_path) + 1], canon[MAX_PATH];
                 memcpy(raw_u, su->sun_path, plen);
                 raw_u[plen] = '\0';
-                int crc = canonicalize_host_path(pol, -1, 0, tid, AT_FDCWD, raw_u, 0, canon, sizeof(canon));
+                int crc = canonicalize_host_path(pol, -1, 0, tid, AT_FDCWD, raw_u, 1, canon, sizeof(canon));
                 if (crc < 0 || sandbox_path_allowed(pol, tid, canon, 1) != 1) {
                     supervisor_log_block(pol, tid, "sendmsg", crc == 0 ? canon : raw_u);
+                    (void)pt_skip_syscall(tid, &regs, -EACCES);
+                    break;
+                }
+                struct stat ust;
+                if (lstat(canon, &ust) == 0 && S_ISLNK(ust.st_mode)) {
+                    supervisor_log_block(pol, tid, "sendmsg", canon);
                     (void)pt_skip_syscall(tid, &regs, -EACCES);
                     break;
                 }
@@ -3959,14 +4481,17 @@ static void pt_handle_seccomp_stop(struct sandbox_policy *pol, struct pt_task_ta
                 (void)pt_skip_syscall(tid, &regs, -EACCES);
                 break;
             }
-            // Rewrite both msghdr + validated sockaddr into the PROT_READ scratch slot (zero TOCTOU!)
-            if (!e) { (void)pt_skip_syscall(tid, &regs, -EAGAIN); break; }
-            int slot = pt_alloc_slot(tbl);
-            if (slot < 0) {
-                pt_enqueue_slot_waiter(tbl, e);
-                return;
-            }
-            uint64_t slot_addr = pol->pt_scratch_lo + ((uint64_t)slot * PT_SCRATCH_SLOT_SZ);
+        }
+        // ALWAYS rewrite msghdr into the PROT_READ scratch slot (even when msg_name == NULL!)
+        // so a sibling thread CANNOT swap msg_name/msg_namelen before kernel entry (H-01 ptrace fix)!
+        if (!e) { (void)pt_skip_syscall(tid, &regs, -EAGAIN); break; }
+        int slot = pt_alloc_slot(tbl);
+        if (slot < 0) {
+            pt_enqueue_slot_waiter(tbl, e);
+            return;
+        }
+        uint64_t slot_addr = pol->pt_scratch_lo + ((uint64_t)slot * PT_SCRATCH_SLOT_SZ);
+        if (has_name) {
             uint64_t ss_addr = slot_addr + 256;
             mh.msg_name = (void *)(uintptr_t)ss_addr;
             mh.msg_namelen = (socklen_t)out_len;
@@ -3976,12 +4501,19 @@ static void pt_handle_seccomp_stop(struct sandbox_policy *pol, struct pt_task_ta
                 (void)pt_skip_syscall(tid, &regs, -EFAULT);
                 break;
             }
-            memcpy(e->saved_x, a, sizeof(e->saved_x));
-            regs.regs[1] = slot_addr;
-            pt_enter_rewritten_syscall(tbl, e, tid, &regs, slot, 0, 0, -1, 0);
-            return;
+        } else {
+            mh.msg_name = NULL;
+            mh.msg_namelen = 0;
+            if (pt_poke_mem(tid, slot_addr, &mh, sizeof(mh)) != 0) {
+                pt_free_slot(tbl, slot);
+                (void)pt_skip_syscall(tid, &regs, -EFAULT);
+                break;
+            }
         }
-        break;
+        memcpy(e->saved_x, a, sizeof(e->saved_x));
+        regs.regs[1] = slot_addr;
+        pt_enter_rewritten_syscall(tbl, e, tid, &regs, slot, 0, 0, -1, NULL);
+        return;
     }
     default: {
         struct sup_verdict uv;
@@ -4102,8 +4634,21 @@ static void sup_init_policy(struct sandbox_policy *pol, int no_net, int sandbox_
         }
         for (int i = 0; i < g_vstate->port_map_count; i++) {
             sup_add_port_unique(pol->allow_ports, &pol->allow_port_count, g_vstate->port_maps[i].host_port);
-            sup_add_port_unique(pol->allow_ports, &pol->allow_port_count, g_vstate->port_maps[i].guest_port);
             sup_add_port_unique(pol->published_ports, &pol->published_port_count, g_vstate->port_maps[i].host_port);
+        }
+    }
+    // C-04: Record ONLY the container's own attached /dev/pts/<N> from stdin/stdout/stderr!
+    for (int fd = 0; fd <= 2; fd++) {
+        char lp[32], tgt[64];
+        snprintf(lp, sizeof(lp), "/proc/self/fd/%d", fd);
+        ssize_t n = readlink(lp, tgt, sizeof(tgt) - 1);
+        if (n > 9 && strncmp(tgt, "/dev/pts/", 9) == 0) {
+            tgt[n] = '\0';
+            const char *p = tgt + 9;
+            if (*p >= '0' && *p <= '9') {
+                int ptn = atoi(p);
+                sup_add_own_pts(pol, ptn);
+            }
         }
     }
 }
@@ -4219,14 +4764,19 @@ int enter_sandbox_supervisor(int no_net, int sandbox_mode) {
 
     pid_t sup_pid = getpid();
     pol.sup_pid = sup_pid;
-    int sup_tty_fd = -1, sup_had_fg_tty = 0;
+    int sup_tty_fd = -1, sup_had_fg_tty = 0, sup_have_termios = 0;
     pid_t sup_orig_pgid = -1;
+    struct termios sup_orig_termios;
     if (isatty(0)) {
         int tfd = open("/dev/tty", O_RDWR | O_NOCTTY | O_CLOEXEC);
         if (tfd >= 0) {
             pid_t my_pg = getpgrp(), fg_pg = tcgetpgrp(tfd);
-            if (fg_pg > 0 && fg_pg == my_pg) { sup_tty_fd = tfd; sup_orig_pgid = my_pg; sup_had_fg_tty = 1; }
-            else close(tfd);
+            if (fg_pg > 0 && fg_pg == my_pg) {
+                sup_tty_fd = tfd;
+                sup_orig_pgid = my_pg;
+                sup_had_fg_tty = 1;
+                if (tcgetattr(tfd, &sup_orig_termios) == 0) sup_have_termios = 1;
+            } else close(tfd);
         }
     }
     // H1: Make supervisor a child subreaper so setsid()/setpgid() orphans reparent here and get killed on exit!
@@ -4317,6 +4867,7 @@ int enter_sandbox_supervisor(int no_net, int sandbox_mode) {
         sigemptyset(&fsa.sa_mask);
         sigaction(SIGTERM, &fsa, NULL);
         sigaction(SIGINT, &fsa, NULL);
+        sigaction(SIGHUP, &fsa, NULL);
     }
     if (sup_had_fg_tty && sup_tty_fd >= 0) {
         struct sigaction ign;
@@ -4360,7 +4911,11 @@ int enter_sandbox_supervisor(int no_net, int sandbox_mode) {
             (void)kill(cpid, SIGKILL);
             waitpid(cpid, &status, 0);
             sup_close_anchor_fds(&pol);
-            if (sup_had_fg_tty && sup_tty_fd >= 0) { (void)tcsetpgrp(sup_tty_fd, sup_orig_pgid); close(sup_tty_fd); }
+            if (sup_had_fg_tty && sup_tty_fd >= 0) {
+        if (sup_have_termios) (void)tcsetattr(sup_tty_fd, TCSANOW, &sup_orig_termios);
+        (void)tcsetpgrp(sup_tty_fd, sup_orig_pgid);
+        close(sup_tty_fd);
+    }
             _exit(125);
         }
         char ready = 'R';
@@ -4381,7 +4936,11 @@ int enter_sandbox_supervisor(int no_net, int sandbox_mode) {
             close(sp[0]);
             waitpid(cpid, &status, 0);
             sup_close_anchor_fds(&pol);
-            if (sup_had_fg_tty && sup_tty_fd >= 0) { (void)tcsetpgrp(sup_tty_fd, sup_orig_pgid); close(sup_tty_fd); }
+            if (sup_had_fg_tty && sup_tty_fd >= 0) {
+        if (sup_have_termios) (void)tcsetattr(sup_tty_fd, TCSANOW, &sup_orig_termios);
+        (void)tcsetpgrp(sup_tty_fd, sup_orig_pgid);
+        close(sup_tty_fd);
+    }
             _exit(WIFEXITED(status) ? WEXITSTATUS(status) : 125);
         }
         char ready = 'R';
@@ -4398,7 +4957,11 @@ int enter_sandbox_supervisor(int no_net, int sandbox_mode) {
     }
     sup_kill_all_descendants(&pol);
     sup_cleanup_ephemeral_sock_dir(&pol);
-    if (sup_had_fg_tty && sup_tty_fd >= 0) { (void)tcsetpgrp(sup_tty_fd, sup_orig_pgid); close(sup_tty_fd); }
+    if (sup_had_fg_tty && sup_tty_fd >= 0) {
+        if (sup_have_termios) (void)tcsetattr(sup_tty_fd, TCSANOW, &sup_orig_termios);
+        (void)tcsetpgrp(sup_tty_fd, sup_orig_pgid);
+        close(sup_tty_fd);
+    }
     if (WIFEXITED(status)) _exit(WEXITSTATUS(status));
     if (WIFSIGNALED(status)) _exit(128 + WTERMSIG(status));
     _exit(0);

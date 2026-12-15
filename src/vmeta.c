@@ -90,7 +90,14 @@ static int vmeta_open_backing_svc(int flags) {
     k_strlcpy(mpath, g_upper, sizeof(mpath));
     size_t pos = k_strlen(mpath);
     k_strlcpy(mpath + pos, "/.vroot_meta", sizeof(mpath) - pos);
-    return (int)svc4(__NR_openat, AT_FDCWD, (long)mpath, flags | O_CLOEXEC, 0600);
+    int fd = (int)svc4(__NR_openat, AT_FDCWD, (long)mpath, flags | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return fd;
+    struct stat st;
+    if (svc2(__NR_fstat, fd, (long)&st) != 0 || !S_ISREG(st.st_mode) || st.st_nlink != 1) {
+        svc1(__NR_close, fd);
+        return -EPERM;
+    }
+    return fd;
 }
 
 int vmeta_internal_fd(void) {
@@ -217,7 +224,7 @@ void vmeta_init(void) {
     if (g_upper_len == 0) return;
     char mpath[MAX_PATH];
     snprintf(mpath, sizeof(mpath), "%s/.vroot_meta", g_upper);
-    int fd = open(mpath, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    int fd = open(mpath, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) return;
 
     // H5.1: Serialize concurrent cold-start initialization across processes via flock()!
@@ -228,7 +235,12 @@ void vmeta_init(void) {
     size_t min_file = VMETA_SLOTS_OFF + init_slen;
     struct stat st;
     int fresh = 0;
-    if (fstat(fd, &st) != 0 || (size_t)st.st_size < min_file) {
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_nlink != 1) {
+        (void)flock(fd, LOCK_UN);
+        close(fd);
+        return;
+    }
+    if ((size_t)st.st_size < min_file) {
         if (ftruncate(fd, (off_t)min_file) != 0) {
             (void)flock(fd, LOCK_UN);
             close(fd);
@@ -305,11 +317,11 @@ void vmeta_init_ro(void) {
     if (g_upper_len == 0) return;
     char mpath[MAX_PATH];
     snprintf(mpath, sizeof(mpath), "%s/.vroot_meta", g_upper);
-    int fd = open(mpath, O_RDONLY | O_CLOEXEC);
+    int fd = open(mpath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) return;
     struct stat st;
     size_t hdr_len = g_page_size;
-    if (fstat(fd, &st) != 0 || (size_t)st.st_size < VMETA_SLOTS_OFF) {
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_nlink != 1 || (size_t)st.st_size < VMETA_SLOTS_OFF) {
         close(fd);
         return;
     }

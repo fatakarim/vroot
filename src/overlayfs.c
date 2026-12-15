@@ -102,10 +102,14 @@ void ovl_init_shm(void) {
     k_strlcpy(shm_path, g_upper, sizeof(shm_path));
     size_t l = k_strlen(shm_path);
     k_strlcpy(shm_path + l, "/.wh..wh..shm", sizeof(shm_path) - l);
-    int fd = open(shm_path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    int fd = open(shm_path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) return;
     struct stat st;
-    if (fstat(fd, &st) != 0 || (size_t)st.st_size < g_page_size) {
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_nlink != 1) {
+        close(fd);
+        return;
+    }
+    if ((size_t)st.st_size < g_page_size) {
         if (ftruncate(fd, (off_t)g_page_size) != 0) { close(fd); return; }
     }
     void *m = mmap(NULL, g_page_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
@@ -275,14 +279,24 @@ static int is_bind_mounted(const char *guest) {
     return 0;
 }
 
-int is_overlay_path(const char *guest) {
-    if (g_upper_len == 0 || !guest || guest[0] != '/') return 0;
+int is_rootfs_guest_path(const char *guest) {
+    if (!guest || guest[0] != '/') return 0;
     if (is_host_passthrough(guest)) return 0;
     if (k_strcmp(guest, "/dev/stdin") == 0 || k_strcmp(guest, "/dev/stdout") == 0 ||
-        k_strcmp(guest, "/dev/stderr") == 0 || k_strncmp(guest, "/dev/fd/", 8) == 0 ||
-        (k_strncmp(guest, "/dev/shm", 8) == 0 && (guest[8] == '\0' || guest[8] == '/'))) return 0;
+        k_strcmp(guest, "/dev/stderr") == 0 || k_strncmp(guest, "/dev/fd/", 8) == 0) return 0;
     if (is_bind_mounted(guest)) return 0;
     return 1;
+}
+
+int is_overlay_path(const char *guest) {
+    if (g_upper_len == 0) return 0;
+    if (guest && k_strncmp(guest, "/dev/shm", 8) == 0 && (guest[8] == '\0' || guest[8] == '/')) return 0;
+    return is_rootfs_guest_path(guest);
+}
+
+int is_vroot_internal_sidecar(const char *gpath) {
+    if (!gpath) return 0;
+    return (k_strcmp(gpath, "/.vroot_meta") == 0 || k_strcmp(gpath, "/.wh..wh..shm") == 0);
 }
 
 void ovl_join(const char *base, size_t blen, const char *guest, char *out, size_t osz) {
@@ -1165,52 +1179,48 @@ int resolve_path(int dirfd, const char *in_path, char *host_out, size_t host_sz,
     if (in_len >= MAX_PATH) return -ENAMETOOLONG;
     int trailing_slash = (in_len > 1 && in_path[in_len - 1] == '/');
 
+    // Strip leaked host rootfs/upper prefixes back into guest-relative paths so they ALWAYS
+    // go through full symlink/whiteout/bind normalization (closes C-07 / MAN-9 prefix bypasses).
     if (k_strncmp(in_path, g_rootfs, g_rootfs_len) == 0 &&
         (in_path[g_rootfs_len] == '/' || in_path[g_rootfs_len] == '\0')) {
-        // Never bypass ".." normalization when a guest passes a path prefixed with g_rootfs!
-        int has_dd = 0;
-        for (const char *p = in_path + g_rootfs_len; *p; p++) {
-            if (p[0] == '.' && p[1] == '.' && (p == in_path + g_rootfs_len || p[-1] == '/') &&
-                (p[2] == '\0' || p[2] == '/')) { has_dd = 1; break; }
-        }
-        if (!has_dd && g_upper_len == 0) {
-            if (in_len >= host_sz) return -ENAMETOOLONG;
-            k_memcpy(host_out, in_path, in_len + 1);
-            if (guest_out) host_to_guest(in_path, guest_out, guest_sz);
-            return 0;
-        }
         in_path = (in_path[g_rootfs_len] == '\0') ? "/" : (in_path + g_rootfs_len);
         in_len = k_strlen(in_path);
-    }
-    if (g_upper_len > 0 && k_strncmp(in_path, g_upper, g_upper_len) == 0 &&
-        (in_path[g_upper_len] == '/' || in_path[g_upper_len] == '\0')) {
-        int has_dd = 0;
-        for (const char *p = in_path + g_upper_len; *p; p++) {
-            if (p[0] == '.' && p[1] == '.' && (p == in_path + g_upper_len || p[-1] == '/') &&
-                (p[2] == '\0' || p[2] == '/')) { has_dd = 1; break; }
-        }
-        if (!has_dd) {
-            if (in_len >= host_sz) return -ENAMETOOLONG;
-            k_memcpy(host_out, in_path, in_len + 1);
-            if (guest_out) host_to_guest(in_path, guest_out, guest_sz);
-            return 0;
-        }
+        trailing_slash = (in_len > 1 && in_path[in_len - 1] == '/');
+    } else if (g_upper_len > 0 && k_strncmp(in_path, g_upper, g_upper_len) == 0 &&
+               (in_path[g_upper_len] == '/' || in_path[g_upper_len] == '\0')) {
         in_path = (in_path[g_upper_len] == '\0') ? "/" : (in_path + g_upper_len);
         in_len = k_strlen(in_path);
+        trailing_slash = (in_len > 1 && in_path[in_len - 1] == '/');
     }
 
+    // Fast-path host passthrough ONLY for already-normalized paths (zero "..", "/.", or "//")!
+    // Unnormalized forms like /dev/../etc/passwd, /dev/./kgsl-3d0, or /proc/./1/status MUST go
+    // through resolve_path_slow() so normalization, --gpu gates, and vproc isolation hold (C-07).
     if (in_path[0] == '/' && is_host_passthrough(in_path)) {
-        int gh = guest_to_host_checked(in_path, host_out, host_sz);
-        if (gh < 0) return gh;
-        if (guest_out) {
-            if (in_len >= guest_sz) return -ENAMETOOLONG;
-            k_memcpy(guest_out, in_path, in_len + 1);
+        int clean_pt = 1;
+        for (const char *p = in_path; *p; p++) {
+            if (p[0] == '/') {
+                if (p[1] == '/') { clean_pt = 0; break; }
+                if (p[1] == '.' && (p[2] == '\0' || p[2] == '/' ||
+                                    (p[2] == '.' && (p[3] == '\0' || p[3] == '/')))) {
+                    clean_pt = 0;
+                    break;
+                }
+            }
         }
-        if (trailing_slash) {
-            struct stat tst;
-            if (ovl_lstat_exists(host_out, &tst) && !S_ISDIR(tst.st_mode)) return -ENOTDIR;
+        if (clean_pt) {
+            int gh = guest_to_host_checked(in_path, host_out, host_sz);
+            if (gh < 0) return gh;
+            if (guest_out) {
+                if (in_len >= guest_sz) return -ENAMETOOLONG;
+                k_memcpy(guest_out, in_path, in_len + 1);
+            }
+            if (trailing_slash) {
+                struct stat tst;
+                if (ovl_lstat_exists(host_out, &tst) && !S_ISDIR(tst.st_mode)) return -ENOTDIR;
+            }
+            return 0;
         }
-        return 0;
     }
 
     // Rewrite clean /dev/shm[/...] -> /tmp[/...] early so OverlayFS CoW, bind mounts,

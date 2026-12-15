@@ -54,6 +54,18 @@ static inline long svc6(long nr, long a0, long a1, long a2, long a3, long a4, lo
 #ifndef O_PATH
 #define O_PATH 010000000
 #endif
+#ifndef __NR_rseq
+#define __NR_rseq 293
+#endif
+#ifndef __NR_io_uring_setup
+#define __NR_io_uring_setup 425
+#endif
+#ifndef __NR_close_range
+#define __NR_close_range 436
+#endif
+#ifndef __NR_openat2
+#define __NR_openat2 437
+#endif
 
 static inline long k_chdir_path(const char *host_path) {
     // Open O_RDONLY|O_DIRECTORY via openat (enforced by ADDFD in --sandbox; Linux 5.15 ADDFD
@@ -453,7 +465,9 @@ void ovl_mark_has_whiteouts(void);
 void ovl_pcache_reset(void);
 int is_host_passthrough(const char *guest_path);
 int host_to_guest(const char *host, char *guest, size_t gsz);
+int is_rootfs_guest_path(const char *guest);
 int is_overlay_path(const char *guest);
+int is_vroot_internal_sidecar(const char *gpath);
 void ovl_join(const char *base, size_t blen, const char *guest, char *out, size_t osz);
 int ovl_lstat_exists(const char *hpath, struct stat *st_out);
 int ovl_is_opaque_dir(const char *guest_dir);

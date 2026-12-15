@@ -75,7 +75,12 @@ int main(void) {
     pol.bind_count = 1;
     pol.root_child_pid = getpid();
     sup_add_port_unique(pol.allow_ports, &pol.allow_port_count, 8080);
-    sup_add_port_unique(pol.bound_ports, &pol.bound_port_count, 19000);
+    {
+        struct sup_bound_endpoint ep = { .port = 19000, .family = AF_INET, .socktype = SOCK_STREAM, .v4_ip = 0x7f000001U };
+        sup_add_bound_endpoint(&pol, &ep);
+        struct sup_bound_endpoint ep2 = { .port = 19001, .family = AF_INET, .socktype = SOCK_DGRAM, .v4_ip = 0x7f000002U };
+        sup_add_bound_endpoint(&pol, &ep2);
+    }
 
     char desc[64];
 
@@ -130,8 +135,20 @@ int main(void) {
             fprintf(stderr, "FAIL: allowlisted port 8080 blocked\n"); return 1;
         }
         ss = make_v4(0x7f000001U, 19000);
-        if (sup_loopback_connect_allowed(&pol, &ss, sizeof(struct sockaddr_in), desc, sizeof(desc)) != 1) {
-            fprintf(stderr, "FAIL: self-bound port 19000 blocked\n"); return 1;
+        if (sup_loopback_connect_allowed_ex(&pol, SOCK_STREAM, &ss, sizeof(struct sockaddr_in), desc, sizeof(desc)) != 1) {
+            fprintf(stderr, "FAIL: self-bound TCP 127.0.0.1:19000 blocked\n"); return 1;
+        }
+        // C-03: UDP bind on 127.0.0.2:19001 MUST NOT unlock TCP or 127.0.0.1:19001!
+        ss = make_v4(0x7f000001U, 19001);
+        if (sup_loopback_connect_allowed_ex(&pol, SOCK_STREAM, &ss, sizeof(struct sockaddr_in), desc, sizeof(desc)) != 0) {
+            fprintf(stderr, "FAIL: C-03 UDP 127.0.0.2:19001 leaked TCP 127.0.0.1:19001\n"); return 1;
+        }
+        ss = make_v4(0x7f000002U, 19001);
+        if (sup_loopback_connect_allowed_ex(&pol, SOCK_STREAM, &ss, sizeof(struct sockaddr_in), desc, sizeof(desc)) != 0) {
+            fprintf(stderr, "FAIL: C-03 UDP 127.0.0.2:19001 leaked TCP 127.0.0.2:19001\n"); return 1;
+        }
+        if (sup_loopback_connect_allowed_ex(&pol, SOCK_DGRAM, &ss, sizeof(struct sockaddr_in), desc, sizeof(desc)) != 1) {
+            fprintf(stderr, "FAIL: exact UDP 127.0.0.2:19001 blocked\n"); return 1;
         }
     }
 

@@ -52,7 +52,7 @@ static inline int vk_is_ro_guest(const char *gpath) {
         }
     }
     if (best_len > 0) return best_ro;
-    return (g_vstate->read_only && is_overlay_path(gpath));
+    return (g_vstate->read_only && is_rootfs_guest_path(gpath));
 }
 
 static __attribute__((noinline)) int vk_pids_prune_locked(void) {
@@ -1288,6 +1288,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         const char *raw_open_p = (const char *)a1;
         int rc = resolve_path((int)a0, raw_open_p, p1, sizeof(p1), gpath, sizeof(gpath), follow);
         if (rc < 0) { ret = rc; break; }
+        if (is_vroot_internal_sidecar(gpath)) { ret = -EACCES; break; }
         // POSIX: open("path/", O_CREAT) on a path with trailing slash must fail with -EISDIR!
         if ((a2 & O_CREAT) && raw_open_p) {
             size_t rl = k_strlen(raw_open_p);
@@ -1629,6 +1630,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         char gpath[MAX_PATH];
         int rc = resolve_path((int)a0, (const char *)a1, p1, sizeof(p1), gpath, sizeof(gpath), 0);
         if (rc < 0) { ret = rc; break; }
+        if (is_vroot_internal_sidecar(gpath)) { ret = -EACCES; break; }
         if (vk_is_ro_guest(gpath)) { ret = -EROFS; break; }
         if (g_upper_len > 0 && is_overlay_path(gpath)) {
             char up[MAX_PATH], lo[MAX_PATH];
@@ -1657,6 +1659,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         char gpath[MAX_PATH];
         int rc = resolve_path((int)a0, (const char *)a1, p1, sizeof(p1), gpath, sizeof(gpath), 0);
         if (rc < 0) { ret = rc; break; }
+        if (is_vroot_internal_sidecar(gpath)) { ret = -EACCES; break; }
         if (vk_is_ro_guest(gpath)) { ret = -EROFS; break; }
         // Also clean up any remapped AF_UNIX backing socket if present
         char usock[108];
@@ -1710,6 +1713,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         char gpath[MAX_PATH];
         int rc = resolve_path((int)a0, (const char *)a1, p1, sizeof(p1), gpath, sizeof(gpath), 0);
         if (rc < 0) { ret = rc; break; }
+        if (is_vroot_internal_sidecar(gpath)) { ret = -EACCES; break; }
         if (vk_is_ro_guest(gpath)) { ret = -EROFS; break; }
         if (g_upper_len > 0 && is_overlay_path(gpath)) {
             char up[MAX_PATH], lo[MAX_PATH];
@@ -1842,6 +1846,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         char gpath[MAX_PATH];
         int rc = resolve_path((int)a1, (const char *)a2, p1, sizeof(p1), gpath, sizeof(gpath), 0);
         if (rc < 0) { ret = rc; break; }
+        if (is_vroot_internal_sidecar(gpath)) { ret = -EACCES; break; }
         if (vk_is_ro_guest(gpath)) { ret = -EROFS; break; }
         if (g_upper_len > 0 && is_overlay_path(gpath)) {
             char up[MAX_PATH], lo[MAX_PATH];
@@ -1870,7 +1875,15 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         int rc2 = resolve_path((int)a2, (const char *)a3, p2, sizeof(p2), g2, sizeof(g2), 0);
         if (rc1 < 0) { ret = rc1; break; }
         if (rc2 < 0) { ret = rc2; break; }
-        if (vk_is_ro_guest(g2)) { ret = -EROFS; break; }
+        if (is_vroot_internal_sidecar(g1) || is_vroot_internal_sidecar(g2)) { ret = -EACCES; break; }
+        if (vk_is_ro_guest(g1) || vk_is_ro_guest(g2)) { ret = -EROFS; break; }
+        // C-02: Copy up lower overlay source before hardlinking so linkat() NEVER shares an inode
+        // with the read-only OCI base image!
+        if (g_upper_len > 0 && is_overlay_path(g1)) {
+            int crc = ovl_copy_up(g1, 0);
+            if (crc < 0) { ret = crc; break; }
+            ovl_join(g_upper, g_upper_len, g1, p1, sizeof(p1));
+        }
         if (g_upper_len > 0 && is_overlay_path(g2)) {
             char up2[MAX_PATH], lo2[MAX_PATH];
             ovl_join(g_upper, g_upper_len, g2, up2, sizeof(up2));
@@ -1914,6 +1927,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         int rc2 = resolve_path((int)a2, (const char *)a3, p2, sizeof(p2), g2, sizeof(g2), 0);
         if (rc1 < 0) { ret = rc1; break; }
         if (rc2 < 0) { ret = rc2; break; }
+        if (is_vroot_internal_sidecar(g1) || is_vroot_internal_sidecar(g2)) { ret = -EACCES; break; }
         if (vk_is_ro_guest(g1) || vk_is_ro_guest(g2)) { ret = -EROFS; break; }
         int is_exchange = (nr == __NR_renameat2 && (a4 & 2U /* RENAME_EXCHANGE */) != 0);
         if (g_upper_len > 0 && (is_overlay_path(g1) || is_overlay_path(g2))) {
@@ -2091,6 +2105,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         char gpath[MAX_PATH];
         int rc = resolve_path(AT_FDCWD, (const char *)a0, p1, sizeof(p1), gpath, sizeof(gpath), 1);
         if (rc < 0) { ret = rc; break; }
+        if (is_vroot_internal_sidecar(gpath)) { ret = -EACCES; break; }
         if (vk_is_ro_guest(gpath)) { ret = -EROFS; break; }
         if (g_upper_len > 0 && is_overlay_path(gpath)) {
             int cu = ovl_copy_up(gpath, (a1 == 0));
@@ -2291,22 +2306,32 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
                         break;
                     }
                     if (nr == __NR_bind) {
-                        // Remove stale backing socket if placeholder doesn't exist
+                        if (is_vroot_internal_sidecar(p2)) { ret = -EACCES; break; }
+                        if (vk_is_ro_guest(p2)) { ret = -EROFS; break; }
+                        // C-10: Never truncate/clobber an existing file or socket at guest bind path!
                         struct stat pst;
-                        if (svc4(__NR_newfstatat, AT_FDCWD, (long)p1, (long)&pst, AT_SYMLINK_NOFOLLOW) < 0) {
-                            svc3(__NR_unlinkat, AT_FDCWD, (long)nsu.sun_path, 0);
+                        int p_exists = (svc_no_eintr4(__NR_newfstatat, AT_FDCWD, (long)p1, (long)&pst, AT_SYMLINK_NOFOLLOW) == 0);
+                        if (p_exists && !(g_upper_len > 0 && is_overlay_path(p2) && ovl_is_hidden_lower(p2))) {
+                            ret = -EADDRINUSE;
+                            break;
                         }
+                        svc_no_eintr3(__NR_unlinkat, AT_FDCWD, (long)nsu.sun_path, 0);
                     }
                     ret = svc3(nr, a0, (long)&nsu, nlen);
                     if (nr == __NR_bind && ret == 0) {
-                        // Create 0-byte placeholder at guest path so stat (S_ISSOCK)/chmod/rename/unlink succeed!
+                        // Create 0-byte placeholder at guest path with O_EXCL so stat (S_ISSOCK)/chmod/rename/unlink succeed!
                         if (g_upper_len > 0 && is_overlay_path(p2)) {
                             ovl_join(g_upper, g_upper_len, p2, p1, sizeof(p1));
                             ovl_mkdir_parents(p1);
                             ovl_clear_whiteout(p2);
                         }
-                        int pfd = (int)svc4(__NR_openat, AT_FDCWD, (long)p1, O_CREAT | O_WRONLY | O_TRUNC, 0666);
-                        if (pfd >= 0) svc1(__NR_close, pfd);
+                        int pfd = (int)svc4(__NR_openat, AT_FDCWD, (long)p1, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0666);
+                        if (pfd < 0) {
+                            svc_no_eintr3(__NR_unlinkat, AT_FDCWD, (long)nsu.sun_path, 0);
+                            ret = (pfd == -EEXIST) ? -EADDRINUSE : pfd;
+                            break;
+                        }
+                        svc1(__NR_close, pfd);
                         vunix_mark_bound(nsu.sun_path);
                         ovl_bump_gen();
                     }
@@ -2569,15 +2594,16 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         e->cpid = (pid_t)svc1(__NR_getpid, 0);
         e->lpid = e->cpid;
 
-        // Create backing file via guest /tmp/.vshm-<id> (respects per-container /tmp bind mount!)
-        char gvpath[64], bpath[256], nb[32];
-        k_strlcpy(gvpath, "/tmp/.vshm-", sizeof(gvpath));
+        // C-02: Create backing file inside container's isolated g_sock_dir (vr-shm-<id>),
+        // never mutating lower OCI base rootfs or violating --read-only!
+        char bpath[256], nb[32];
         k_utoa((unsigned long)shmid, nb);
-        k_strlcpy(gvpath + k_strlen(gvpath), nb, sizeof(gvpath) - k_strlen(gvpath));
-        guest_to_host(gvpath, bpath, sizeof(bpath));
+        k_strlcpy(bpath, g_sock_dir, sizeof(bpath));
+        k_strlcpy(bpath + k_strlen(bpath), "/vr-shm-", sizeof(bpath) - k_strlen(bpath));
+        k_strlcpy(bpath + k_strlen(bpath), nb, sizeof(bpath) - k_strlen(bpath));
         k_strlcpy(e->backing_path, bpath, sizeof(e->backing_path));
 
-        int fd = (int)svc4(__NR_openat, AT_FDCWD, (long)bpath, O_RDWR | O_CREAT | O_TRUNC, 0600);
+        int fd = (int)svc4(__NR_openat, AT_FDCWD, (long)bpath, O_RDWR | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
         if (fd < 0) {
             e->in_use = 0;
             k_unlock_shield(&g_vstate->shm_lock, _sm_2470);
@@ -2839,6 +2865,7 @@ int install_vroot_seccomp(void) {
         __NR_sendto, __NR_recvfrom, __NR_sendmsg, __NR_recvmsg, __NR_sendmmsg, __NR_recvmmsg,
         __NR_shmget, __NR_shmat, __NR_shmdt, __NR_shmctl,
         __NR_prlimit64, __NR_prctl, __NR_seccomp,
+        __NR_rseq, __NR_io_uring_setup, __NR_close_range, __NR_openat2,
     };
     const size_t n_trapped = sizeof(trapped_syscalls) / sizeof(trapped_syscalls[0]);
 

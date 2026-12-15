@@ -86,9 +86,10 @@ static char *find_in_path(const char *cmd, char *buf, size_t bufsz) {
 
 static void close_inherited_host_fds(int keep_fd) {
     // Prevent stray non-CLOEXEC host FDs (e.g. parent eventpoll/pipes/sockets) from leaking
-    // into the container or --sandbox supervisor. Keep stdin/stdout/stderr and keep_fd (--restore).
-    DIR *dp = opendir("/proc/self/fd");
-    if (dp) {
+    // into the container or --sandbox supervisor. Stream in passes so >256 FDs are ALL closed (H-14).
+    for (int pass = 0; pass < 64; pass++) {
+        DIR *dp = opendir("/proc/self/fd");
+        if (!dp) break;
         int dfd = dirfd(dp);
         int to_close[256];
         int n = 0;
@@ -101,8 +102,9 @@ static void close_inherited_host_fds(int keep_fd) {
             }
         }
         closedir(dp);
+        if (n == 0) return;
         for (int i = 0; i < n; i++) close(to_close[i]);
-        return;
+        if (n < 256) return;
     }
     for (int fd = 3; fd < 1024; fd++) {
         if (fd != keep_fd) close(fd);
@@ -349,6 +351,11 @@ int main(int argc, char **argv) {
                 (void)chmod(iso_dir, 0700);
                 snprintf(g_sock_dir, sizeof(g_sock_dir), "%s", iso_dir);
             } else {
+                if (enable_sandbox) {
+                    fprintf(stderr, "[vroot --sandbox] Failed to create/verify isolated socket dir '%s'; refusing fail-open fallback to '%s'\n",
+                            iso_dir, base_tmp);
+                    return 1;
+                }
                 snprintf(g_sock_dir, sizeof(g_sock_dir), "%s", base_tmp);
                 g_sock_dir_ephemeral = 0;
             }
@@ -497,17 +504,31 @@ int main(int argc, char **argv) {
         sigaction(SIGBUS, &ssa, NULL);
     }
 
-    // Set initial working directory inside rootfs (never mutating read-only lower when --upper is set!)
+    // Set initial working directory inside rootfs (never mutating read-only lower/host when --read-only or --upper is set!)
     char host_wd[MAX_PATH], guest_wd[MAX_PATH];
-    if (resolve_path(AT_FDCWD, workdir, host_wd, sizeof(host_wd), guest_wd, sizeof(guest_wd), 1) == 0) {
+    if (resolve_path(AT_FDCWD, workdir, host_wd, sizeof(host_wd), guest_wd, sizeof(guest_wd), 1) == 0 &&
+        !is_host_passthrough(guest_wd)) {
         struct stat wst;
-        if (stat(host_wd, &wst) != 0) {
-            if (g_upper_len > 0 && is_overlay_path(guest_wd)) {
-                ovl_join(g_upper, g_upper_len, guest_wd, host_wd, sizeof(host_wd));
-                ovl_mkdir_parents(host_wd);
-                mkdir(host_wd, 0755);
-            } else {
-                mkdir(host_wd, 0755);
+        if (stat(host_wd, &wst) != 0 && !read_only) {
+            int wd_ro = 0;
+            int best_bl = 0;
+            for (int bi = 0; bi < bind_count; bi++) {
+                size_t bl = binds[bi].guest_len;
+                if (bl > (size_t)best_bl &&
+                    strncmp(guest_wd, binds[bi].guest_prefix, bl) == 0 &&
+                    (guest_wd[bl] == '\0' || guest_wd[bl] == '/')) {
+                    best_bl = (int)bl;
+                    wd_ro = binds[bi].read_only;
+                }
+            }
+            if (!wd_ro) {
+                if (g_upper_len > 0 && is_overlay_path(guest_wd)) {
+                    ovl_join(g_upper, g_upper_len, guest_wd, host_wd, sizeof(host_wd));
+                    ovl_mkdir_parents(host_wd);
+                    mkdir(host_wd, 0755);
+                } else if (best_bl > 0 || (g_upper_len == 0 && strncmp(host_wd, g_rootfs, g_rootfs_len) == 0)) {
+                    mkdir(host_wd, 0755);
+                }
             }
         }
         if (chdir(host_wd) != 0) (void)chdir(g_upper_len > 0 ? g_upper : g_rootfs);
