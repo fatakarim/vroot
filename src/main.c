@@ -86,9 +86,10 @@ static char *find_in_path(const char *cmd, char *buf, size_t bufsz) {
 
 static void close_inherited_host_fds(int keep_fd) {
     // Prevent stray non-CLOEXEC host FDs (e.g. parent eventpoll/pipes/sockets) from leaking
-    // into the container or --sandbox supervisor. Keep stdin/stdout/stderr and keep_fd (--restore).
-    DIR *dp = opendir("/proc/self/fd");
-    if (dp) {
+    // into the container or --sandbox supervisor. Stream in passes so >256 FDs are ALL closed (H-14).
+    for (int pass = 0; pass < 64; pass++) {
+        DIR *dp = opendir("/proc/self/fd");
+        if (!dp) break;
         int dfd = dirfd(dp);
         int to_close[256];
         int n = 0;
@@ -101,8 +102,9 @@ static void close_inherited_host_fds(int keep_fd) {
             }
         }
         closedir(dp);
+        if (n == 0) return;
         for (int i = 0; i < n; i++) close(to_close[i]);
-        return;
+        if (n < 256) return;
     }
     for (int fd = 3; fd < 1024; fd++) {
         if (fd != keep_fd) close(fd);
@@ -349,6 +351,11 @@ int main(int argc, char **argv) {
                 (void)chmod(iso_dir, 0700);
                 snprintf(g_sock_dir, sizeof(g_sock_dir), "%s", iso_dir);
             } else {
+                if (enable_sandbox) {
+                    fprintf(stderr, "[vroot --sandbox] Failed to create/verify isolated socket dir '%s'; refusing fail-open fallback to '%s'\n",
+                            iso_dir, base_tmp);
+                    return 1;
+                }
                 snprintf(g_sock_dir, sizeof(g_sock_dir), "%s", base_tmp);
                 g_sock_dir_ephemeral = 0;
             }
@@ -407,9 +414,9 @@ int main(int argc, char **argv) {
     vproc_dir_reset();
     // Decide --no-net execution mode:
     // - If user asked for --hardened (without explicit --sandbox), stay in Hardened Fast Mode.
-    // - If user passed --no-net alone: use full --sandbox on kernels >= 5.9, or gracefully fall back
-    //   to Hardened Fast Mode on kernels < 5.9 with an explicit one-line warning (never silently
-    //   downgrade when --sandbox / --sandbox-strict was explicitly requested!).
+    // - If user passed --no-net alone: use full --sandbox (USER_NOTIF on 5.9+ or SECCOMP_RET_TRACE
+    //   fallback on 4.14–5.8), or fall back to Hardened Fast Mode with an explicit one-line warning
+    //   when neither supervisor backend is available (never silently downgrade explicit --sandbox!).
     if (no_net && !explicit_sandbox && !hardened_fast) {
         if (sandbox_kernel_supported()) {
             enable_sandbox = 1;
@@ -417,7 +424,7 @@ int main(int argc, char **argv) {
             struct utsname u;
             const char *rel = (uname(&u) == 0) ? u.release : "unknown";
             fprintf(stderr,
-                    "[vroot --no-net] Host kernel %s lacks full --sandbox (requires 5.9+); "
+                    "[vroot --no-net] Host kernel %s lacks full --sandbox (requires 5.9+ USER_NOTIF or 4.14+ SECCOMP_RET_TRACE/ptrace); "
                     "activating Hardened Fast Mode (AF_INET/AF_INET6 + 62 syscalls blocked in kernel, NO filesystem isolation).\n",
                     rel);
             hardened_fast = 1;
@@ -497,23 +504,44 @@ int main(int argc, char **argv) {
         sigaction(SIGBUS, &ssa, NULL);
     }
 
-    // Set initial working directory inside rootfs (never mutating read-only lower when --upper is set!)
+    // Set initial working directory inside rootfs (never mutating read-only lower/host when --read-only or --upper is set!)
     char host_wd[MAX_PATH], guest_wd[MAX_PATH];
-    if (resolve_path(AT_FDCWD, workdir, host_wd, sizeof(host_wd), guest_wd, sizeof(guest_wd), 1) == 0) {
+    if (resolve_path(AT_FDCWD, workdir, host_wd, sizeof(host_wd), guest_wd, sizeof(guest_wd), 1) == 0 &&
+        !is_host_passthrough(guest_wd)) {
         struct stat wst;
-        if (stat(host_wd, &wst) != 0) {
-            if (g_upper_len > 0 && is_overlay_path(guest_wd)) {
-                ovl_join(g_upper, g_upper_len, guest_wd, host_wd, sizeof(host_wd));
-                ovl_mkdir_parents(host_wd);
-                mkdir(host_wd, 0755);
-            } else {
-                mkdir(host_wd, 0755);
+        if (stat(host_wd, &wst) != 0 && !read_only) {
+            int wd_ro = 0;
+            int best_bl = 0;
+            for (int bi = 0; bi < bind_count; bi++) {
+                size_t bl = binds[bi].guest_len;
+                if (bl > (size_t)best_bl &&
+                    strncmp(guest_wd, binds[bi].guest_prefix, bl) == 0 &&
+                    (guest_wd[bl] == '\0' || guest_wd[bl] == '/')) {
+                    best_bl = (int)bl;
+                    wd_ro = binds[bi].read_only;
+                }
+            }
+            if (!wd_ro) {
+                if (g_upper_len > 0 && is_overlay_path(guest_wd)) {
+                    ovl_join(g_upper, g_upper_len, guest_wd, host_wd, sizeof(host_wd));
+                    ovl_mkdir_parents(host_wd);
+                    mkdir(host_wd, 0755);
+                } else if (best_bl > 0 || (g_upper_len == 0 && strncmp(host_wd, g_rootfs, g_rootfs_len) == 0)) {
+                    mkdir(host_wd, 0755);
+                }
             }
         }
         if (chdir(host_wd) != 0) (void)chdir(g_upper_len > 0 ? g_upper : g_rootfs);
     } else {
         (void)chdir(g_upper_len > 0 ? g_upper : g_rootfs);
     }
+
+    // Close any inherited non-CLOEXEC host FDs >= 3 BEFORE snapshotting host VMAs so any transient
+    // opendir()/closedir() buffers are already freed, and snapshot BEFORE stage_execve() so the
+    // transient g_exec_stage_buf (munmap'd when guest starts) is NEVER poisoned into g_host_vmas[]!
+    close_inherited_host_fds(restore_arg ? g_restore_fd : -1);
+    vroot_rewriter_init();
+    vroot_snapshot_host_vmas();
 
     if (!restore_arg) {
         char resolved_cmd[MAX_PATH];
@@ -524,12 +552,6 @@ int main(int argc, char **argv) {
             return 1;
         }
     }
-
-    vroot_rewriter_init();
-    vroot_snapshot_host_vmas();
-
-    // Close any inherited non-CLOEXEC host FDs >= 3 before forking the supervisor or entering guest.
-    close_inherited_host_fds(restore_arg ? g_restore_fd : -1);
 
     // Normalize container default umask to POSIX/OCI standard 0022 BEFORE forking the
     // --sandbox supervisor (Termux host defaults to 0077, which otherwise causes supervisor

@@ -208,15 +208,15 @@ class SandboxStrictTests(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, msg=f"stderr={proc.stderr}")
         kv = self._parse_kv(proc.stdout)
-        # Explicit dangerous syscalls -> -EPERM (-1)
+        # Explicit dangerous syscalls -> -EPERM (-1) (including C-08 tkill!)
         self.assertEqual(kv["ptrace"], -1)
         self.assertEqual(kv["bpf"], -1)
         self.assertEqual(kv["pgetfd"], -1)
         self.assertEqual(kv["pvmr"], -1)
+        self.assertEqual(kv["tkill"], -1)
         # Fallback + unallowlisted syscalls -> -ENOSYS (-38)
         self.assertEqual(kv["clone3"], -38)
         self.assertEqual(kv["pidfd"], -38)
-        self.assertEqual(kv["tkill"], -38)
         if self.host_allows_high_nrs:
             self.assertEqual(kv["futexv"], -38)
             self.assertEqual(kv["cstat"], -38)
@@ -240,11 +240,11 @@ class SandboxStrictTests(unittest.TestCase):
         self.assertEqual(kv["bpf"], -1)
         self.assertEqual(kv["pgetfd"], -1)
         self.assertEqual(kv["pvmr"], -1)
+        self.assertEqual(kv["tkill"], -1)
         # clone3 still cleanly returns -ENOSYS
         self.assertEqual(kv["clone3"], -38)
         # Unallowlisted syscalls are logged to stderr with nr + name
         self.assertIn("[vroot-sandbox-audit] nr=434 (pidfd_open)", proc.stderr)
-        self.assertIn("[vroot-sandbox-audit] nr=130 (tkill)", proc.stderr)
         if self.host_audit_sees_mseal:
             self.assertIn("[vroot-sandbox-audit] nr=462 (mseal)", proc.stderr)
 

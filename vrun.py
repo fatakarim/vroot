@@ -21,6 +21,7 @@ import shlex
 import shutil
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -174,9 +175,26 @@ def parse_image_ref(ref: str):
     return repo, tag
 
 
+class _SafeAuthRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """M-10: Strip Authorization header when an HTTP redirect crosses origin or downgrades HTTPS->HTTP."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is not None:
+            old_p = urllib.parse.urlparse(req.full_url)
+            new_p = urllib.parse.urlparse(new_req.full_url)
+            if (old_p.scheme.lower() != new_p.scheme.lower() or
+                    old_p.netloc.lower() != new_p.netloc.lower()):
+                new_req.remove_header("Authorization")
+                new_req.unredirected_hdrs.pop("Authorization", None)
+        return new_req
+
+
+_SAFE_URL_OPENER = urllib.request.build_opener(_SafeAuthRedirectHandler)
+
+
 def http_bytes(url: str, headers=None) -> bytes:
     req = urllib.request.Request(url, headers=headers or {})
-    with urllib.request.urlopen(req, timeout=30) as resp:
+    with _SAFE_URL_OPENER.open(req, timeout=30) as resp:
         return resp.read()
 
 
@@ -243,11 +261,88 @@ def _sha256_file(path: Path) -> str:
 
 
 def _write_json_atomic(path: Path, data: dict):
-    """M9: Atomic JSON write (temp file + os.replace) so interrupted writes never corrupt state.json."""
+    """M9/M-10: Atomic JSON write (temp file + fsync + os.replace) so interrupted writes never corrupt state.json."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.parent / f".{path.name}.tmp.{os.getpid()}"
-    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    tmp = path.parent / f".{path.name}.tmp.{os.getpid()}.{threading.get_ident()}"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+        f.flush()
+        try:
+            os.fsync(f.fileno())
+        except OSError:
+            pass
     os.replace(tmp, path)
+
+
+def _safe_mkdir_confined(root: Path, rel_parts, mode: int = 0o755) -> Path:
+    """C-05/H-15: Create/verify directory inside root without following any symlinks."""
+    cur = root
+    if cur.is_symlink():
+        raise RuntimeError(f"Refusing to traverse symlinked root: {cur}")
+    cur.mkdir(parents=True, exist_ok=True)
+    for part in rel_parts:
+        if not part or part in (".", "..") or "/" in part or "\\" in part:
+            raise RuntimeError(f"Invalid path component: {part!r}")
+        cur = cur / part
+        if cur.is_symlink():
+            raise RuntimeError(f"Refusing to follow symlink inside guest-writable dir: {cur}")
+        if cur.exists() and not cur.is_dir():
+            raise RuntimeError(f"Expected directory but found non-directory: {cur}")
+        cur.mkdir(exist_ok=True)
+    if not _path_within(root, cur):
+        raise RuntimeError(f"Directory escapes container root: {cur}")
+    try:
+        fd = os.open(str(cur), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fchmod(fd, mode)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+    return cur
+
+
+def _safe_write_confined_text(root: Path, rel_parts, text: str, mode: int = 0o644):
+    """C-05: Write a regular file inside root with O_NOFOLLOW + S_ISREG + fchmod (zero symlink escape!)."""
+    if not rel_parts:
+        raise RuntimeError("Empty target path")
+    parent = _safe_mkdir_confined(root, rel_parts[:-1], 0o755)
+    leaf = rel_parts[-1]
+    if not leaf or leaf in (".", "..") or "/" in leaf:
+        raise RuntimeError(f"Invalid filename: {leaf!r}")
+    target = parent / leaf
+    if target.is_symlink():
+        target.unlink()
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW
+    fd = os.open(str(target), flags, mode)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise RuntimeError(f"Refusing to write non-regular/hardlinked file: {target}")
+        os.write(fd, text.encode("utf-8"))
+        try:
+            os.fchmod(fd, mode)
+        except OSError:
+            pass
+    finally:
+        os.close(fd)
+
+
+def _safe_host_exec_env(env: dict) -> dict:
+    """C-06: Strip host dynamic-linker & GPU injection variables before launching dynamically linked vroot/vwake."""
+    clean, _ = _sanitize_imported_env(env)
+    return clean
+
+
+def _pid_matches_vroot(pid: int) -> bool:
+    """M-10: Confirm PID belongs to a vroot/vwake process before sending group kill signals."""
+    if not pid or pid <= 1:
+        return False
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return False
+    return (b"vroot" in raw or b"vwake" in raw)
 
 
 def download_blob(repo: str, digest: str, auth_header: str, dest: Path, registry: str = DEFAULT_REGISTRY):
@@ -258,14 +353,14 @@ def download_blob(repo: str, digest: str, auth_header: str, dest: Path, registry
             return
         dest.unlink(missing_ok=True)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.with_suffix(".tmp")
+    tmp = dest.parent / f".{dest.name}.tmp.{os.getpid()}.{threading.get_ident()}"
     reg = _normalize_registry(registry)
     url = f"https://{reg}/v2/{repo}/blobs/{digest}"
     hdrs = {}
     if auth_header:
         hdrs["Authorization"] = auth_header if (" " in auth_header) else f"Bearer {auth_header}"
     req = urllib.request.Request(url, headers=hdrs)
-    with urllib.request.urlopen(req, timeout=120) as resp, open(tmp, "wb") as f:
+    with _SAFE_URL_OPENER.open(req, timeout=120) as resp, open(tmp, "wb") as f:
         shutil.copyfileobj(resp, f, length=256 * 1024)
     # Content-addressed integrity: the registry digest is the blob's identity —
     # a truncated or tampered layer must never reach the OCI store!
@@ -798,12 +893,12 @@ def _stop_one_container(cname: str, timeout: int = 10) -> bool:
         return False
     st = json.loads(sf.read_text())
     st["stopped_by_user"] = True
-    sf.write_text(json.dumps(st, indent=2))
+    _write_json_atomic(sf, st)
     pid = st.get("pid", 0)
     tree = _collect_container_pids(pid, cdir)
     if tree:
         pgid = None
-        if pid_alive(pid):
+        if pid_alive(pid) and _pid_matches_vroot(pid):
             try:
                 pgid = os.getpgid(pid)
             except OSError:
@@ -1087,7 +1182,40 @@ def copy_into_rootfs(src: Path, dst_rootfs: Path, dst_guest: str):
             target.unlink()
         elif target.exists() and not target.is_dir():
             target.unlink()
-        shutil.copytree(src, target, symlinks=True, dirs_exist_ok=True)
+        # H-15: Walk src and refuse to follow any pre-existing symlink inside target!
+        target.mkdir(parents=True, exist_ok=True)
+        for sroot, sdirs, sfiles in os.walk(src, topdown=True, followlinks=False):
+            rel = Path(sroot).relative_to(src)
+            cur_dst = target / rel
+            if cur_dst.is_symlink() or not _path_within(dst_rootfs, cur_dst):
+                raise RuntimeError(f"COPY destination traverses symlink outside rootfs: {cur_dst}")
+            cur_dst.mkdir(parents=True, exist_ok=True)
+            keep_sd = []
+            for d in sdirs:
+                sd = Path(sroot) / d
+                dd = cur_dst / d
+                if sd.is_symlink():
+                    if dd.is_dir() and not dd.is_symlink():
+                        shutil.rmtree(dd)
+                    elif dd.exists() or dd.is_symlink():
+                        dd.unlink()
+                    os.symlink(os.readlink(sd), dd)
+                else:
+                    if dd.is_symlink():
+                        dd.unlink()
+                    elif dd.exists() and not dd.is_dir():
+                        dd.unlink()
+                    dd.mkdir(exist_ok=True)
+                    keep_sd.append(d)
+            sdirs[:] = keep_sd
+            for fn in sfiles:
+                sf_p = Path(sroot) / fn
+                df_p = cur_dst / fn
+                if df_p.is_dir() and not df_p.is_symlink():
+                    shutil.rmtree(df_p)
+                elif df_p.exists() or df_p.is_symlink():
+                    df_p.unlink()
+                shutil.copy2(sf_p, df_p, follow_symlinks=False)
     else:
         if target.exists() or target.is_symlink():
             if target.is_dir() and not target.is_symlink():
@@ -1179,18 +1307,21 @@ def cmd_build(args):
                 wd_parts = _normalize_path_parts(wd, "WORKDIR")
                 wd = "/" + "/".join(wd_parts) if wd_parts else "/"
                 cur_cfg["WorkingDir"] = wd
-                _guest_host_path(cur_rootfs, wd, "WORKDIR").mkdir(parents=True, exist_ok=True)
+                _safe_mkdir_confined(cur_rootfs, wd_parts, 0o755)
 
             elif op == "ENV":
                 toks = shlex.split(arg)
+                raw_add = {}
                 if len(toks) >= 2 and "=" not in toks[0]:
                     k, v = toks[0], " ".join(toks[1:])
-                    cur_env[k] = v
+                    raw_add[k] = v
                 else:
                     for t in toks:
                         if "=" in t:
                             k, v = t.split("=", 1)
-                            cur_env[k] = v
+                            raw_add[k] = v
+                clean_add, _ = _sanitize_imported_env(raw_add)
+                cur_env.update(clean_add)
                 cur_cfg["Env"] = [f"{k}={v}" for k, v in cur_env.items()]
 
             elif op == "EXPOSE":
@@ -1221,13 +1352,8 @@ def cmd_build(args):
                     copy_into_rootfs(sp, cur_rootfs, dst_guest)
 
             elif op == "RUN":
-                (cur_rootfs / "etc" / "resolv.conf").write_text("nameserver 8.8.8.8\nnameserver 1.1.1.1\n")
-                (cur_rootfs / "etc" / "hosts").write_text("127.0.0.1 localhost vroot-build\n::1 localhost\n")
-                for _ef in (cur_rootfs / "etc" / "resolv.conf", cur_rootfs / "etc" / "hosts"):
-                    try:
-                        os.chmod(_ef, 0o644)
-                    except OSError:
-                        pass
+                _safe_write_confined_text(cur_rootfs, ["etc", "resolv.conf"], "nameserver 8.8.8.8\nnameserver 1.1.1.1\n", 0o644)
+                _safe_write_confined_text(cur_rootfs, ["etc", "hosts"], "127.0.0.1 localhost vroot-build\n::1 localhost\n", 0o644)
                 run_cmd = parse_json_or_shell(arg)
                 vcmd = [
                     str(VROOT_BIN),
@@ -1236,7 +1362,7 @@ def cmd_build(args):
                     "--inherit-env",
                     str(cur_rootfs),
                 ] + run_cmd
-                res = subprocess.run(vcmd, env=cur_env)
+                res = subprocess.run(vcmd, env=_safe_host_exec_env(cur_env))
                 if res.returncode != 0:
                     raise RuntimeError(f"RUN step failed with exit code {res.returncode}")
 
@@ -1253,7 +1379,7 @@ def cmd_build(args):
         img_dir.mkdir(parents=True, exist_ok=True)
         shutil.move(str(cur_rootfs), str(img_dir / "rootfs"))
         meta = {"ref": f"{repo}:{tag}", "config": cur_cfg, "built_locally": True}
-        (img_dir / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        _write_json_atomic(img_dir / "meta.json", meta)
         print(f"[vrun build] Successfully built {repo}:{tag}!")
     finally:
         shutil.rmtree(build_tmp, ignore_errors=True)
@@ -1530,7 +1656,7 @@ def cmd_x11(args):
         log_path = STORE_DIR / "xvnc.log"
         log_f = open(log_path, "wb")
         p = subprocess.Popen(
-            ["Xvnc", args.display, "-geometry", "1280x720", "-depth", "24",
+            ["Xvnc", args.display, "-localhost", "-geometry", "1280x720", "-depth", "24",
              "-SecurityTypes", "None", "-rfbport", str(5900 + int(disp_num))],
             stdin=subprocess.DEVNULL, stdout=log_f, stderr=subprocess.STDOUT,
             start_new_session=True,
@@ -1646,19 +1772,32 @@ def cmd_stack(args):
             if pid_alive(st.get("pid", 0)):
                 cmd_stop(argparse.Namespace(name=name))
 
+        raw_senv = {}
+        for kv in scfg.get("env") or []:
+            if isinstance(kv, str) and "=" in kv:
+                k, v = kv.split("=", 1)
+                raw_senv[k] = v
+        clean_senv, _ = _sanitize_imported_env(raw_senv)
         run_ns = argparse.Namespace(
             image=scfg["image"],
             name=name,
             ip=svc_ips[name],
             publish=scfg.get("ports") or [],
             volume=scfg.get("volumes") or [],
-            env=scfg.get("env") or [],
+            env=[f"{k}={v}" for k, v in clean_senv.items()],
             workdir=scfg.get("workdir"),
             entrypoint=scfg.get("entrypoint"),
             cmd=scfg.get("cmd") or [],
             detach=True,
             debug=args.debug,
             extra_hosts=extra_hosts,
+            sandbox=bool(scfg.get("sandbox", False)),
+            sandbox_strict=bool(scfg.get("sandbox_strict", False)),
+            sandbox_audit=bool(scfg.get("sandbox_audit", False)),
+            hardened=bool(scfg.get("hardened", False)),
+            no_net=bool(scfg.get("no_net", False)),
+            read_only=bool(scfg.get("read_only", False)),
+            pids_limit=int(scfg.get("pids_limit", 0) or 0),
         )
         cmd_run(run_ns)
     print(f"[vrun] Stack '{spec.get('name', sfile.stem)}' is UP ({len(services)} services)!")
@@ -1671,41 +1810,22 @@ def prepare_container_overlay(cname: str, image_rootfs: Path, vnet_ip: str, extr
     rw = cdir / "rw"
     binds = []
 
-    # 1. Per-container Copy-on-Write upperdir (only stores modified/created files + .wh.* whiteouts!)
-    etc_dir = upper / "etc"
-    etc_dir.mkdir(parents=True, exist_ok=True)
-    try:
-        os.chmod(etc_dir, 0o755)
-    except OSError:
-        pass
+    # 1. Per-container Copy-on-Write upperdir (C-05: NEVER follow symlinks in guest-writable upper/!)
+    upper.mkdir(parents=True, exist_ok=True)
     # If vroot-dns (vrootd) is active, use ONLY 127.0.0.1 (vroot-dns forwards external domains to 8.8.8.8/1.1.1.1!)
     dns_active = unix_sock_alive(BASE_DIR / "vroot.sock")
-    if dns_active:
-        (etc_dir / "resolv.conf").write_text("nameserver 127.0.0.1\n")
-    else:
-        (etc_dir / "resolv.conf").write_text("nameserver 8.8.8.8\nnameserver 1.1.1.1\n")
+    resolv_txt = "nameserver 127.0.0.1\n" if dns_active else "nameserver 8.8.8.8\nnameserver 1.1.1.1\n"
+    _safe_write_confined_text(upper, ["etc", "resolv.conf"], resolv_txt, 0o644)
     hosts_lines = ["127.0.0.1 localhost", f"{vnet_ip} {cname}", "::1 localhost"]
     for eh in extra_hosts or []:
         if eh not in hosts_lines:
             hosts_lines.append(eh)
-    (etc_dir / "hosts").write_text("\n".join(hosts_lines) + "\n")
-    for _ef in (etc_dir / "resolv.conf", etc_dir / "hosts"):
-        try:
-            os.chmod(_ef, 0o644)
-        except OSError:
-            pass
+    _safe_write_confined_text(upper, ["etc", "hosts"], "\n".join(hosts_lines) + "\n", 0o644)
 
     # 2. Ephemeral per-container /tmp & /run (keeps sockets, PID files, vshm out of upperdir delta!)
+    rw.mkdir(parents=True, exist_ok=True)
     for sub, gpath, mode in (("tmp", "/tmp", 0o1777), ("run", "/run", 0o755)):
-        d = rw / sub
-        d.mkdir(parents=True, exist_ok=True)
-        try:
-            os.chmod(d, mode)
-        except OSError:
-            try:
-                os.chmod(d, 0o755)
-            except OSError:
-                pass
+        d = _safe_mkdir_confined(rw, [sub], mode)
         binds.append(f"{d}:{gpath}")
 
     return upper, binds
@@ -1713,13 +1833,16 @@ def prepare_container_overlay(cname: str, image_rootfs: Path, vnet_ip: str, extr
 
 def apply_upper_to_rootfs(upper_dir: Path, target_rootfs: Path):
     """Apply an OverlayFS upperdir (including .wh.<name> whiteouts & .wh..wh..opq opaque dirs) onto a rootfs."""
+    target_rootfs = target_rootfs.resolve()
     for root, dirs, files in os.walk(upper_dir, topdown=True, followlinks=False):
         rel = Path(root).relative_to(upper_dir)
         dst_dir = target_rootfs / rel
+        if dst_dir.is_symlink() or not _path_within(target_rootfs, dst_dir):
+            raise RuntimeError(f"apply_upper_to_rootfs: dst_dir escapes rootfs: {dst_dir}")
 
         # 1. Opaque directory marker wipes lower contents first
         if ".wh..wh..opq" in files:
-            if dst_dir.exists() and dst_dir.is_dir():
+            if dst_dir.exists() and dst_dir.is_dir() and not dst_dir.is_symlink():
                 for child in list(dst_dir.iterdir()):
                     if child.is_dir() and not child.is_symlink():
                         shutil.rmtree(child, ignore_errors=True)
@@ -1727,12 +1850,17 @@ def apply_upper_to_rootfs(upper_dir: Path, target_rootfs: Path):
                         child.unlink(missing_ok=True)
         dst_dir.mkdir(parents=True, exist_ok=True)
 
-        # 2. Apply single-entry whiteouts (.wh.<name>)
+        # 2. Apply single-entry whiteouts (.wh.<name>) — H-15: reject ".", "..", "/", empty!
         for f in files:
-            if f == ".wh..wh..opq":
+            if f == ".wh..wh..opq" or f.startswith(".wh..wh."):
                 continue
             if f.startswith(".wh."):
-                victim = dst_dir / f[4:]
+                vname = f[4:]
+                if not vname or vname in (".", "..") or "/" in vname or "\\" in vname:
+                    continue
+                victim = dst_dir / vname
+                if not _path_within(target_rootfs, victim):
+                    raise RuntimeError(f"apply_upper_to_rootfs: whiteout escapes rootfs: {f!r}")
                 if victim.is_dir() and not victim.is_symlink():
                     shutil.rmtree(victim, ignore_errors=True)
                 elif victim.exists() or victim.is_symlink():
@@ -1922,13 +2050,16 @@ def cmd_snapshot(args):
         if (cdir / "rw").exists():
             safe_copytree(cdir / "rw", sdir / "rw")
 
-        # Save directory bind volumes unless --no-volumes
+        # Save writable directory bind volumes unless --no-volumes (M-10: skip :ro binds!)
         backed_vols = []
         if not args.no_volumes:
             for idx, vol in enumerate(st.get("user_volumes") or []):
                 if ":" not in vol:
                     continue
-                hp_raw, gp = vol.split(":", 1)
+                parts = vol.split(":")
+                if len(parts) >= 3 and parts[-1].lower() == "ro":
+                    continue
+                hp_raw, gp = parts[0], parts[1]
                 hp = Path(os.path.abspath(os.path.expanduser(hp_raw)))
                 if hp.is_dir() and not _is_special_file(hp):
                     vdest = sdir / "vols" / f"vol_{idx}"
@@ -1984,7 +2115,7 @@ def cmd_snapshot(args):
         snap_st.pop("vgpu_dir", None)
         if cname != meta.get("container"):
             snap_st["ip"] = alloc_vnet_ip(cname)
-        (cdir / "state.json").write_text(json.dumps(snap_st, indent=2))
+        _write_json_atomic(cdir / "state.json", snap_st)
 
         # Restore OverlayFS upper/ delta & rw/
         if (sdir / "upper").exists():
@@ -2000,6 +2131,11 @@ def cmd_snapshot(args):
         same_target = (cname == meta.get("container"))
         updated_user_vols = list(snap_st.get("user_volumes") or [])
         for vinfo in meta.get("volumes") or []:
+            vidx = vinfo.get("idx", -1)
+            if 0 <= vidx < len(updated_user_vols):
+                vparts = updated_user_vols[vidx].split(":")
+                if len(vparts) >= 3 and vparts[-1].lower() == "ro":
+                    continue
             vsrc = sdir / "vols" / f"vol_{vinfo['idx']}"
             if vsrc.exists():
                 if same_target:
@@ -2014,7 +2150,7 @@ def cmd_snapshot(args):
         if not same_target:
             snap_st["user_volumes"] = updated_user_vols
             snap_st["volumes"] = updated_user_vols
-            (cdir / "state.json").write_text(json.dumps(snap_st, indent=2))
+            _write_json_atomic(cdir / "state.json", snap_st)
 
         dt_ms = (time.monotonic() - t0) * 1000
         print(f"[vrun snapshot] Restored '{cname}' <- '{snap_id}' ({restored_vols} vol(s)) in {dt_ms:.1f} ms!")
@@ -2316,14 +2452,27 @@ def cmd_doctor():
                 psz_kb = int(kp.get("page_size", 4096)) // 1024
                 chk("ok" if core_ok else "fail", "Kernel Core/Fast Mode",
                     f"page={psz_kb}K seccomp={kp.get('trap',0)} memfd={kp.get('memfd',0)} statx={kp.get('statx',0)} faccessat2={kp.get('faccessat2',0)}")
-                sbx_ok = bool(kp.get("user_notif") and kp.get("pidfd_open") and kp.get("pidfd_getfd") and kp.get("addfd"))
-                sbx_detail = (
-                    f"USER_NOTIF+ADDFD(send={kp.get('addfd_send',0)})+pidfd_getfd ready"
-                    if sbx_ok else
-                    f"NONE — Fast Mode & Hardened Fast Mode (--hardened / --no-net) only "
-                    f"(no filesystem sandbox on kernel <5.9: unotif={kp.get('user_notif',0)} "
-                    f"pidfd_getfd={kp.get('pidfd_getfd',0)} addfd={kp.get('addfd',0)})"
-                )
+                unotif_ok = bool(kp.get("user_notif") and kp.get("pidfd_open") and kp.get("pidfd_getfd") and kp.get("addfd"))
+                ptrace_ok = bool(kp.get("ptrace_seccomp"))
+                if unotif_ok:
+                    sbx_ok = True
+                    sbx_detail = (
+                        f"USER_NOTIF+ADDFD(send={kp.get('addfd_send',0)})+pidfd_getfd ready "
+                        f"(SECCOMP_RET_TRACE fallback={kp.get('ptrace_seccomp',0)})"
+                    )
+                elif ptrace_ok:
+                    sbx_ok = True
+                    sbx_detail = (
+                        f"SECCOMP_RET_TRACE+PTRACE_SEIZE fallback ready (kernel <5.9; "
+                        f"unotif={kp.get('user_notif',0)} pidfd_getfd={kp.get('pidfd_getfd',0)} addfd={kp.get('addfd',0)})"
+                    )
+                else:
+                    sbx_ok = False
+                    sbx_detail = (
+                        f"NONE — Fast Mode & Hardened Fast Mode (--hardened / --no-net) only "
+                        f"(unotif={kp.get('user_notif',0)} pidfd_getfd={kp.get('pidfd_getfd',0)} "
+                        f"addfd={kp.get('addfd',0)} ptrace_seccomp=0)"
+                    )
                 chk("ok" if sbx_ok else "warn", "Kernel --sandbox", sbx_detail)
         except Exception as e:
             chk("warn", "Kernel capability probe", str(e))
@@ -2601,12 +2750,7 @@ def cmd_run(args):
         tmpdir = Path(os.environ.get("TMPDIR", "/data/data/com.termux/files/usr/tmp"))
         x11_dir = tmpdir / ".X11-unix"
         x11_dir.mkdir(parents=True, exist_ok=True)
-        rt_dir = CONTAINERS_DIR / cname / "rw" / "tmp" / "runtime-0"
-        rt_dir.mkdir(parents=True, exist_ok=True)
-        try:
-            os.chmod(rt_dir, 0o700)
-        except OSError:
-            pass
+        _safe_mkdir_confined(CONTAINERS_DIR / cname / "rw", ["tmp", "runtime-0"], 0o700)
         disp = os.environ.get("DISPLAY", ":0")
         env["DISPLAY"] = disp
         env.setdefault("QT_X11_NO_MITSHM", "1")
@@ -2774,6 +2918,13 @@ def cmd_checkpoint(args):
         print(f"vrun checkpoint: container '{cname}' not found", file=sys.stderr)
         sys.exit(1)
     st = json.loads(sf.read_text())
+    if st.get("sandbox") or st.get("sandbox_strict") or st.get("sandbox_audit"):
+        print(
+            f"vrun checkpoint: live checkpointing of --sandbox container '{cname}' is not supported "
+            "(the sandbox supervisor isolates the guest from host checkpoint paths; run without --sandbox or use --hardened).",
+            file=sys.stderr,
+        )
+        sys.exit(1)
     pid = st.get("pid", 0)
     if not pid_alive(pid):
         print(f"vrun checkpoint: container '{cname}' is not running (pid={pid})", file=sys.stderr)
@@ -2933,12 +3084,28 @@ def parse_ckpt_v5_layout(img_bytes: bytes):
     return img_bytes[:off], vmas, off
 
 
-def load_ckpt_page_map(ckdir: Path, page_size: int) -> dict:
-    """Resolve a full or chained delta checkpoint into {vaddr: page_bytes} at exact page_size granularity."""
-    mf = ckdir / "ckpt.json"
-    if not mf.exists():
-        raise FileNotFoundError(f"Missing ckpt.json in {ckdir}")
-    meta = json.loads(mf.read_text())
+MAX_DELTA_DECOMP_BYTES = 512 * 1024 * 1024  # 512 MiB cap against delta zip bombs (H-15)
+
+
+def _decompress_delta_bounded(raw_bytes: bytes) -> bytes:
+    dobj = zlib.decompressobj()
+    out = dobj.decompress(raw_bytes, MAX_DELTA_DECOMP_BYTES)
+    if dobj.unconsumed_tail:
+        raise ValueError(f"Delta checkpoint exceeds {MAX_DELTA_DECOMP_BYTES} byte decompression limit")
+    tail = dobj.flush(65536)
+    if len(out) + len(tail) > MAX_DELTA_DECOMP_BYTES:
+        raise ValueError(f"Delta checkpoint exceeds {MAX_DELTA_DECOMP_BYTES} byte decompression limit")
+    return out + tail
+
+
+def _load_ckpt_page_map_inner(ckdir: Path, page_size: int, visited: set) -> dict:
+    ck_real = ckdir.resolve()
+    if str(ck_real) in visited:
+        raise ValueError(f"Cycle detected in delta checkpoint chain at '{ckdir.name}'")
+    if len(visited) >= 32:
+        raise ValueError("Delta checkpoint chain depth exceeds limit (32)")
+    visited.add(str(ck_real))
+    meta = json.loads((ckdir / "ckpt.json").read_text())
     img_path = ckdir / "ckpt.img"
     delta_path = ckdir / "ckpt.delta"
     if img_path.exists():
@@ -2961,8 +3128,9 @@ def load_ckpt_page_map(ckdir: Path, page_size: int) -> dict:
         parent_id = meta.get("parent", "")
         if not parent_id:
             raise ValueError(f"Delta checkpoint '{ckdir.name}' missing parent reference")
-        pmap = load_ckpt_page_map(CHECKPOINTS_DIR / parent_id, page_size)
-        blob = zlib.decompress(delta_path.read_bytes())
+        validate_safe_name(parent_id, "parent checkpoint")
+        pmap = _load_ckpt_page_map_inner(CHECKPOINTS_DIR / parent_id, page_size, visited)
+        blob = _decompress_delta_bounded(delta_path.read_bytes())
         dmagic, dver, dpg, pfx_len, dirty_c, _tot_p, _full_sz = struct.unpack_from("<8s5IQ", blob, 0)
         if dmagic != DELTA_MAGIC or dver != 1:
             raise ValueError("Corrupt delta checkpoint header")
@@ -2976,6 +3144,10 @@ def load_ckpt_page_map(ckdir: Path, page_size: int) -> dict:
             pos += plen
         return pmap
     raise FileNotFoundError(f"Neither ckpt.img nor ckpt.delta found in {ckdir}")
+
+
+def load_ckpt_page_map(ckdir: Path, page_size: int) -> dict:
+    return _load_ckpt_page_map_inner(ckdir, page_size, set())
 
 
 def create_delta_ckpt(parent_dir: Path, child_img_path: Path, out_delta_path: Path) -> dict:
@@ -3025,12 +3197,15 @@ def materialize_delta_ckpt(ckdir: Path, out_img_path: Path):
     """Reconstruct a bit-exact Mini-CRIU v5 ckpt.img from a delta chain (verified by vroot's native CRC-32!)."""
     meta = json.loads((ckdir / "ckpt.json").read_text())
     delta_path = ckdir / "ckpt.delta"
-    blob = zlib.decompress(delta_path.read_bytes())
+    blob = _decompress_delta_bounded(delta_path.read_bytes())
     dmagic, dver, page_size, pfx_len, dirty_c, _tot_p, _full_sz = struct.unpack_from("<8s5IQ", blob, 0)
     if dmagic != DELTA_MAGIC or dver != 1:
         raise ValueError("Corrupt delta checkpoint header")
     prefix = blob[36:36 + pfx_len]
     parent_id = meta.get("parent", "")
+    if not parent_id:
+        raise ValueError(f"Delta checkpoint '{ckdir.name}' missing parent reference")
+    validate_safe_name(parent_id, "parent checkpoint")
     pmap = load_ckpt_page_map(CHECKPOINTS_DIR / parent_id, page_size)
     pos = 36 + pfx_len
     for _ in range(dirty_c):
@@ -3108,7 +3283,7 @@ _UNSAFE_IMPORTED_ENV = frozenset({
     "VK_ICD_FILENAMES", "VK_DRIVER_FILES", "VK_LAYER_PATH", "VK_INSTANCE_LAYERS",
     "VGPU_SOCK", "VGPU_TOKEN_FILE", "VGPU_MAX_VRAM_MB", "VGPU_MAX_FENCE_MS",
 })
-_UNSAFE_IMPORTED_ENV_PREFIXES = ("LD_", "VK_", "VGPU_")
+_UNSAFE_IMPORTED_ENV_PREFIXES = ("LD_", "VK_", "VGPU_", "VROOT_VGPU_")
 
 
 def _sanitize_imported_env(env):
@@ -3456,11 +3631,21 @@ def cmd_restore(args):
         "--pid1",
         "--inherit-env",
     ]
-    use_sandbox = bool(getattr(args, "sandbox", False) or orig_st.get("sandbox", False))
+    use_sandbox_strict = bool(getattr(args, "sandbox_strict", False) or orig_st.get("sandbox_strict", False))
+    use_sandbox_audit = bool(getattr(args, "sandbox_audit", False) or orig_st.get("sandbox_audit", False))
+    use_hardened = bool(getattr(args, "hardened", False) or orig_st.get("hardened", False))
+    use_sandbox = bool(getattr(args, "sandbox", False) or orig_st.get("sandbox", False) or use_sandbox_strict or use_sandbox_audit)
     use_no_net = bool(getattr(args, "no_net", False) or orig_st.get("no_net", False))
     use_gpu_raw = bool(getattr(args, "gpu", False) or orig_st.get("gpu_raw_kgsl", False))
-    if use_sandbox:
+    # H-15: Preserve exact sandbox strictness (never silently downgrade --sandbox-strict -> --sandbox!)
+    if use_sandbox_strict:
+        vroot_cmd.append("--sandbox-strict")
+    elif use_sandbox_audit:
+        vroot_cmd.append("--sandbox-audit")
+    elif use_sandbox:
         vroot_cmd.append("--sandbox")
+    elif use_hardened:
+        vroot_cmd.append("--hardened")
     if use_no_net:
         vroot_cmd.append("--no-net")
     if getattr(args, "read_only", False) or orig_st.get("read_only", False):
@@ -3493,7 +3678,8 @@ def cmd_restore(args):
         "USER": "root",
         "TERM": "xterm-256color",
     }
-    env = orig_st.get("env") if isinstance(orig_st.get("env"), dict) else dict(_default_env)
+    raw_env = orig_st.get("env") if isinstance(orig_st.get("env"), dict) else dict(_default_env)
+    env = _safe_host_exec_env(raw_env)
 
     if args.detach:
         log_path = cdir / "container.log"
@@ -3559,14 +3745,19 @@ def cmd_restore(args):
             "volumes": binds,
             "ckpt_ctl": str(ckpt_ctl),
             "sandbox": bool(use_sandbox or use_no_net),
+            "sandbox_strict": use_sandbox_strict,
+            "sandbox_audit": use_sandbox_audit,
+            "hardened": use_hardened,
             "no_net": use_no_net,
+            "read_only": bool(getattr(args, "read_only", False) or orig_st.get("read_only", False)),
+            "pids_limit": pl,
             "gpu": use_gpu_raw,
             "gpu_raw_kgsl": use_gpu_raw,
             "stopped_by_user": False,
             "restored_from": ckpt_id,
             "started_at": time.time(),
         })
-        (cdir / "state.json").write_text(json.dumps(new_st, indent=2))
+        _write_json_atomic(cdir / "state.json", new_st)
         if temp_ckpt:
             shutil.rmtree(ckdir, ignore_errors=True)
         dt_ms = (time.monotonic() - t0) * 1000
@@ -3875,14 +4066,18 @@ def cmd_wake(args):
             "USER": "root",
             "TERM": "xterm-256color",
         }
+        raw_cfg_env = {}
         for kv in cfg.get("Env") or []:
             if "=" in kv:
                 k, v = kv.split("=", 1)
-                env[k] = v
+                raw_cfg_env[k] = v
+        clean_cfg_env, _ = _sanitize_imported_env(raw_cfg_env)
+        env.update(clean_cfg_env)
         for kv in getattr(args, "env", None) or []:
             if "=" in kv:
                 k, v = kv.split("=", 1)
                 env[k] = v
+        env = _safe_host_exec_env(env)
         user_cmd = ([args.checkpoint] if args.checkpoint else []) + list(getattr(args, "cmd", None) or [])
         if user_cmd and user_cmd[0] == "--":
             user_cmd = user_cmd[1:]
@@ -4015,8 +4210,13 @@ def cmd_wake(args):
                 binds.append(f"{os.path.abspath(os.path.expanduser(hp))}:{gp}")
         vnet_ip = orig_st.get("ip") or alloc_vnet_ip(cname)
         ckpt_ctl = cdir / "ckpt.ctl"
-        eff_sandbox = bool(use_sandbox or orig_st.get("sandbox", False))
+        eff_sandbox_strict = bool(getattr(args, "sandbox_strict", False) or orig_st.get("sandbox_strict", False))
+        eff_sandbox_audit = bool(getattr(args, "sandbox_audit", False) or orig_st.get("sandbox_audit", False))
+        eff_hardened = bool(getattr(args, "hardened", False) or orig_st.get("hardened", False))
+        eff_sandbox = bool(use_sandbox or orig_st.get("sandbox", False) or eff_sandbox_strict or eff_sandbox_audit)
         eff_no_net = bool(orig_st.get("no_net", False))
+        eff_read_only = bool(getattr(args, "read_only", False) or orig_st.get("read_only", False))
+        eff_pids_limit = int(getattr(args, "pids_limit", 0) or orig_st.get("pids_limit") or 0)
         eff_gpu_raw = bool(getattr(args, "gpu", False) or orig_st.get("gpu_raw_kgsl", False))
         vroot_cmd = [
             str(VROOT_BIN),
@@ -4028,10 +4228,20 @@ def cmd_wake(args):
             "--pid1",
             "--inherit-env",
         ]
-        if eff_sandbox:
+        if eff_sandbox_strict:
+            vroot_cmd.append("--sandbox-strict")
+        elif eff_sandbox_audit:
+            vroot_cmd.append("--sandbox-audit")
+        elif eff_sandbox:
             vroot_cmd.append("--sandbox")
+        elif eff_hardened:
+            vroot_cmd.append("--hardened")
         if eff_no_net:
             vroot_cmd.append("--no-net")
+        if eff_read_only:
+            vroot_cmd.append("--read-only")
+        if eff_pids_limit > 0:
+            vroot_cmd.extend(["--pids-limit", str(eff_pids_limit)])
         for lp in (getattr(args, "allow_loopback", None) or orig_st.get("allow_loopback") or []):
             vroot_cmd.extend(["--allow-loopback", str(lp)])
         if eff_gpu_raw:
@@ -4054,7 +4264,8 @@ def cmd_wake(args):
             "USER": "root",
             "TERM": "xterm-256color",
         }
-        env = orig_st.get("env") if isinstance(orig_st.get("env"), dict) else dict(_def_wenv)
+        raw_wenv = orig_st.get("env") if isinstance(orig_st.get("env"), dict) else dict(_def_wenv)
+        env = _safe_host_exec_env(raw_wenv)
         vwake_argv = [
             str(VWAKE_BIN),
             "--host", args.host,

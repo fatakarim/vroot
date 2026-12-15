@@ -40,6 +40,8 @@
 
 extern char **environ;
 extern long real_svc6(long nr, long a0, long a1, long a2, long a3, long a4, long a5);
+long real_svc_clone_thread(long flags, long stack, long ptid, long tls, long ctid,
+                           const uint64_t *regs32, volatile int *done);
 extern char real_svc_start[];
 extern char real_svc_end[];
 extern void jump_to_guest(uintptr_t entry, uintptr_t guest_sp) __attribute__((noreturn));
@@ -53,6 +55,18 @@ static inline long svc6(long nr, long a0, long a1, long a2, long a3, long a4, lo
 
 #ifndef O_PATH
 #define O_PATH 010000000
+#endif
+#ifndef __NR_rseq
+#define __NR_rseq 293
+#endif
+#ifndef __NR_io_uring_setup
+#define __NR_io_uring_setup 425
+#endif
+#ifndef __NR_close_range
+#define __NR_close_range 436
+#endif
+#ifndef __NR_openat2
+#define __NR_openat2 437
 #endif
 
 static inline long k_chdir_path(const char *host_path) {
@@ -194,6 +208,15 @@ static inline void k_hex64(uint64_t v, char *buf) {
     buf[18] = '\0';
 }
 
+#ifndef __NR_renameat2
+#define __NR_renameat2 276
+#endif
+#ifndef __NR_statx
+#define __NR_statx 291
+#endif
+#ifndef __NR_faccessat2
+#define __NR_faccessat2 439
+#endif
 #ifndef __NR_fchmodat2
 #define __NR_fchmodat2 452
 #endif
@@ -241,6 +264,8 @@ struct bind_mount {
     int read_only;
 };
 
+#define MAX_VSHM_PIDS 64
+
 struct vshm_entry {
     int in_use;
     int id;
@@ -250,6 +275,8 @@ struct vshm_entry {
     int rmid;
     pid_t cpid;
     pid_t lpid;
+    pid_t attach_pids[MAX_VSHM_PIDS];
+    int attach_pid_count;
     char backing_path[MAX_PATH];
 };
 
@@ -290,6 +317,7 @@ struct vkernel_state {
     struct bind_mount binds[MAX_BIND_MOUNTS];
     uint32_t vnet_ip;
     volatile int shm_lock __attribute__((aligned(64)));
+    char _pad_shm[60];
     int next_shmid;
     struct vshm_entry shms[MAX_VSHM];
     struct ovl_shm_state direct_ovl_shm;
@@ -302,14 +330,18 @@ struct vkernel_state {
     int read_only;
     int pids_limit;
     volatile int pids_lock __attribute__((aligned(64)));
+    char _pad_pids[60];
     int tracked_pid_count;
     pid_t tracked_pids[MAX_TRACKED_PIDS];
     volatile int cmd_lock __attribute__((aligned(64)));
+    char _pad_cmd[60];
     struct vproc_cmd_entry vproc_cmds[MAX_VPROC_CMDS];
     volatile int unix_lock __attribute__((aligned(64)));
+    char _pad_unix[60];
     int unix_map_next;
     struct vunix_map vunix_maps[MAX_VUNIX_MAPS];
     volatile int vnet_lock __attribute__((aligned(64)));
+    char _pad_vnet[60];
     int vnet_bound_next;
     struct vnet_bound_entry vnet_bound[MAX_VNET_BOUND_PORTS];
 };
@@ -351,6 +383,50 @@ struct guest_map {
 
 // --- Shared Globals (defined in src/main.c) ---
 extern struct vkernel_state *g_vstate;
+
+// Supervisor-only (-sandbox / RET_TRACE) -EINTR retry allowlist for POSIX syscalls that
+// never return EINTR natively but can be interrupted in kernel wait_for_completion_interruptible()
+// during SECCOMP_RET_USER_NOTIF when a non-SA_RESTART signal arrives.
+// Strictly excludes interruptible syscalls: openat, connect, send*, recv*, ioctl, flock, fcntl.
+static inline int vk_eintr_retry_allowed(long nr) {
+    switch (nr) {
+    case __NR_kill:
+    case __NR_tgkill:
+    case __NR_newfstatat:
+    case __NR_statx:
+    case __NR_faccessat:
+    case __NR_faccessat2:
+    case __NR_readlinkat:
+    case __NR_statfs:
+    case __NR_mkdirat:
+    case __NR_unlinkat:
+    case __NR_renameat:
+    case __NR_renameat2:
+    case __NR_symlinkat:
+    case __NR_linkat:
+    case __NR_fchmodat:
+    case __NR_fchmodat2:
+    case __NR_fchownat:
+    case __NR_utimensat:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static inline long svc_no_eintr6(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
+    long r = real_svc6(nr, a0, a1, a2, a3, a4, a5);
+    if (__builtin_expect(r == -EINTR, 0) && g_vstate && g_vstate->sandbox && vk_eintr_retry_allowed(nr)) {
+        do {
+            r = real_svc6(nr, a0, a1, a2, a3, a4, a5);
+        } while (r == -EINTR);
+    }
+    return r;
+}
+static inline long svc_no_eintr2(long nr, long a0, long a1) { return svc_no_eintr6(nr, a0, a1, 0, 0, 0, 0); }
+static inline long svc_no_eintr3(long nr, long a0, long a1, long a2) { return svc_no_eintr6(nr, a0, a1, a2, 0, 0, 0); }
+static inline long svc_no_eintr4(long nr, long a0, long a1, long a2, long a3) { return svc_no_eintr6(nr, a0, a1, a2, a3, 0, 0); }
+static inline long svc_no_eintr5(long nr, long a0, long a1, long a2, long a3, long a4) { return svc_no_eintr6(nr, a0, a1, a2, a3, a4, 0); }
 extern struct ovl_shm_state *g_ovl_shm;
 extern struct vshm_attach g_shm_attaches[MAX_VSHM_ATTACH];
 extern volatile int g_shm_att_lock;
@@ -400,7 +476,9 @@ void ovl_mark_has_whiteouts(void);
 void ovl_pcache_reset(void);
 int is_host_passthrough(const char *guest_path);
 int host_to_guest(const char *host, char *guest, size_t gsz);
+int is_rootfs_guest_path(const char *guest);
 int is_overlay_path(const char *guest);
+int is_vroot_internal_sidecar(const char *gpath);
 void ovl_join(const char *base, size_t blen, const char *guest, char *out, size_t osz);
 int ovl_lstat_exists(const char *hpath, struct stat *st_out);
 int ovl_is_opaque_dir(const char *guest_dir);
@@ -420,7 +498,8 @@ void ovl_mark_opaque(const char *guest_dir);
 int ovl_parent_exists(const char *guest);
 int ovl_dir_is_empty(const char *guest_dir);
 void ovl_rm_whiteouts_in_dir(const char *up_dir);
-void ovl_copy_up_tree(const char *guest, int depth);
+int ovl_copy_up_tree(const char *guest, int depth);
+void ovl_atfork_reset_child(void);
 void guest_to_host(const char *guest, char *host, size_t hsz);
 int get_dirfd_guest_path(int dirfd, char *guest_dir, size_t gsz);
 int resolve_path(int dirfd, const char *in_path, char *host_out, size_t host_sz,
@@ -430,6 +509,7 @@ void remap_unix_path(const char *guest_path, char *out, size_t outsz);
 // --- src/vproc.c ---
 void vproc_dir_reset(void);
 void vproc_dir_track(int fd);
+void vproc_dir_dup_slot(int oldfd, int newfd);
 void vproc_dir_close(int fd);
 int vproc_dir_is_tracked(int fd);
 int vproc_pid_in_container(long pid);
@@ -460,8 +540,14 @@ void vroot_sigsys_handler(int sig, siginfo_t *info, void *uctx);
 void vroot_sigsys_handler_c(int sig, siginfo_t *info, void *uctx);
 int install_vroot_seccomp(void);
 void vkernel_on_exec_devfull(void);
+void vkernel_detach_shm_on_exec(void);
 void vkernel_install_vseccomp_trap(void);
 void vroot_ckpt_reset_on_exec(void);
+int vroot_vma_overlaps_protected(uintptr_t start, uintptr_t end);
+void vmeta_reset_local_lock(void);
+void vseccomp_reset_lock(void);
+void vroot_rewriter_reset_lock(void);
+void vroot_exec_stage_reset_lock(void);
 
 // --- src/vmeta.c (Dynamic Auto-Growing Persistent Virtual Ownership & Mode Sidecar) ---
 #define VMETA_HAS_UID  1U
@@ -493,7 +579,8 @@ int vseccomp_check(long nr, long a0, long a1, long a2, long a3, long a4, long a5
 
 // --- src/rewriter.c (ARM64 Dynamic Binary Syscall Rewriting / Zero-SIGSYS) ---
 #define RW_VK_STACK_SLOTS     64
-#define RW_VK_STACK_SZ        131072U
+#define RW_VK_STACK_USABLE    262144U
+#define RW_VK_STACK_SZ        262144U
 #define RW_CLASS_FALLBACK     0
 #define RW_CLASS_FAST         1
 #define RW_CLASS_LEAF         2
@@ -503,8 +590,11 @@ int vseccomp_check(long nr, long a0, long a1, long a2, long a3, long a4, long a5
 extern uint8_t g_syscall_class[512];
 extern uint8_t g_vk_stack_used[64];
 extern uintptr_t g_vk_stack_arena;
+extern size_t g_vk_stack_stride;
 extern uintptr_t g_self_lo;
 extern uintptr_t g_self_hi;
+extern uintptr_t g_pt_scratch_lo;
+extern uintptr_t g_pt_scratch_hi;
 extern volatile uint64_t g_rw_patched_sites;
 extern volatile uint64_t g_rw_fast_hits;
 
@@ -518,8 +608,14 @@ void vroot_rewriter_on_guest_seccomp(void);
 void vroot_rewriter_reset_on_exec(void);
 size_t vroot_rewrite_region_prot(uintptr_t start, size_t len, int restore_prot);
 size_t vroot_rewrite_region(uintptr_t start, size_t len);
+struct rw_dispatch_ctx {
+    int need_fallback;
+    int _pad;
+    uintptr_t stub_ret;
+};
+
 long vroot_rewriter_dispatch(long nr, long a0, long a1, long a2, long a3, long a4, long a5,
-                             int *need_fallback);
+                             struct rw_dispatch_ctx *ctx);
 int vroot_rw_island_count(void);
 uintptr_t vroot_rw_island_base(int idx);
 uint32_t vroot_rw_island_size(void);

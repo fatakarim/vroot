@@ -28,8 +28,14 @@ char g_current_cmdline[4096] = "/bin/sh";
 size_t g_current_cmdline_len = 8;
 void vproc_record_cmdline(char *const argv[], int argc) { (void)argv; (void)argc; }
 void vkernel_on_exec_devfull(void) {}
+void vkernel_detach_shm_on_exec(void) {}
+void vmeta_reset_local_lock(void) {}
+void vseccomp_reset_lock(void) {}
+int vroot_vma_overlaps_protected(uintptr_t start, uintptr_t end) { (void)start; (void)end; return 0; }
 uint8_t *g_loader_stack_mem = NULL;
 uint8_t *g_altstack_mem = NULL;
+uintptr_t g_pt_scratch_lo = 0;
+uintptr_t g_pt_scratch_hi = 0;
 char g_exec_host_path[MAX_PATH] = "";
 char g_exec_guest_path[MAX_PATH] = "";
 void *g_exec_stage_buf = NULL;
@@ -66,6 +72,11 @@ int resolve_path(int dirfd, const char *path, char *host_out, size_t hsz,
 void guest_to_host(const char *guest, char *out, size_t out_sz) {
     (void)guest;
     if (out && out_sz > 0) out[0] = '\0';
+}
+int host_to_guest(const char *host, char *out, size_t out_sz) {
+    (void)host;
+    if (out && out_sz > 0) out[0] = '\0';
+    return 0;
 }
 
 #include "../src/elf_loader.c"

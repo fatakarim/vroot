@@ -84,14 +84,22 @@ static volatile int g_guest_bpf_count = 0;
 static struct guest_bpf_prog g_guest_bpf_chain[MAX_GUEST_BPF_FILTERS];
 static struct guest_sigaction g_guest_sigsys_act;
 
+void vseccomp_reset_lock(void) {
+    g_guest_bpf_lock = 0;
+}
+
 long vseccomp_rt_sigaction(const void *act, void *oldact, size_t sigsetsize) {
     if (sigsetsize != 8) return -EINVAL;
+    // C-14: Copy guest structs outside g_guest_bpf_lock so invalid guest pointers never fault under lock!
+    struct guest_sigaction new_sa, old_sa;
+    if (act) k_memcpy(&new_sa, act, sizeof(new_sa));
     uint64_t sm = k_async_sig_shield_enter();
     k_lock(&g_guest_bpf_lock);
-    if (oldact) k_memcpy(oldact, &g_guest_sigsys_act, sizeof(g_guest_sigsys_act));
-    if (act) k_memcpy(&g_guest_sigsys_act, act, sizeof(g_guest_sigsys_act));
+    old_sa = g_guest_sigsys_act;
+    if (act) g_guest_sigsys_act = new_sa;
     k_unlock(&g_guest_bpf_lock);
     k_async_sig_shield_exit(sm);
+    if (oldact) k_memcpy(oldact, &old_sa, sizeof(old_sa));
     return 0;
 }
 
@@ -469,10 +477,22 @@ int vseccomp_check(long nr, long a0, long a1, long a2, long a3, long a4, long a5
                 ucp = &uc_local;
             }
             uint64_t old_sigmask = 0;
-            uint64_t blk_mask = ga.mask;
-            if (!(ga.flags & SA_NODEFER)) blk_mask |= (1ULL << (SIGSYS - 1));
-            blk_mask &= ~((1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)));
-            int masked_ok = (svc4(__NR_rt_sigprocmask, SIG_BLOCK, (long)&blk_mask, (long)&old_sigmask, 8) == 0);
+            uint64_t guest_mask = ga.mask;
+            if (uc) {
+                uint64_t um = 0;
+                k_memcpy(&um, &uc->uc_sigmask, 8);
+                guest_mask |= um;
+            } else {
+                (void)svc4(__NR_rt_sigprocmask, SIG_BLOCK, 0, (long)&old_sigmask, 8);
+                guest_mask |= old_sigmask;
+            }
+            // C-13: Explicitly UNBLOCK SIGSYS (and vroot internal signals) via SIG_SETMASK
+            // because when invoked from vroot_sigsys_handler (--no-rewrite), kernel has SIGSYS
+            // masked and any vroot-trapped syscall inside the guest SIGSYS handler would self-kill!
+            guest_mask &= ~((1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)) |
+                            (1ULL << (SIGSYS - 1)) | (1ULL << (VROOT_CKPT_SIG - 1)) |
+                            (1ULL << (VROOT_KILL_THREAD_SIG - 1)));
+            int masked_ok = (svc4(__NR_rt_sigprocmask, SIG_SETMASK, (long)&guest_mask, (long)&old_sigmask, 8) == 0);
             if (ga.flags & SA_SIGINFO) {
                 void (*fn)(int, siginfo_t *, void *) = (void (*)(int, siginfo_t *, void *))ga.handler;
                 fn(SIGSYS, &si, ucp);

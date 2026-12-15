@@ -366,8 +366,10 @@ static int icd_rpc_finish_reply(int fd, uint32_t op, void *resp, uint32_t resp_c
     if (status_out) *status_out = rh.status;
     if (resp_len_out) *resp_len_out = rh.payload_len;
     if (rh.payload_len > 0) {
-        uint32_t to_read = (rh.payload_len <= resp_cap) ? rh.payload_len : resp_cap;
-        if (to_read > 0 && resp) {
+        uint32_t to_read = (resp && resp_cap > 0)
+                           ? ((rh.payload_len <= resp_cap) ? rh.payload_len : resp_cap)
+                           : 0;
+        if (to_read > 0) {
             if (icd_read_exact(fd, resp, to_read) != 0) return -1;
         }
         uint32_t drain = rh.payload_len - to_read;
@@ -1287,7 +1289,15 @@ static int32_t vroot_vkCreateDevice(struct vroot_vk_phys_dev *pd, const struct v
 
     size_t sz = (sizeof(struct vroot_vk_device) + 65535UL) & ~65535UL;
     long m = vk_svc6(SYS_mmap, 0, (long)sz, PROT_RW_VAL, MAP_PRIV_ANON, -1, 0);
-    if (m < 0 && m > -4096) return VGPU_VK_ERROR_OUT_OF_HOST_MEMORY;
+    if (m < 0 && m > -4096) {
+        struct vgpu_vk_id_req dq = { .id = r.device_id };
+        uint32_t drlen = 0; int32_t dst = 0;
+        icd_lock(&inst->lock);
+        (void)icd_rpc_call(inst->sock_fd, VGPU_VK_OP_DESTROY_DEVICE, &dq, sizeof(dq),
+                           NULL, 0, &drlen, &dst);
+        icd_unlock(&inst->lock);
+        return VGPU_VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
     struct vroot_vk_device *d = (struct vroot_vk_device *)(uintptr_t)m;
     icd_memset(d, 0, sizeof(*d));
     d->loader_magic = VGPU_ICD_LOADER_MAGIC;
@@ -1321,6 +1331,15 @@ static void vroot_vkDestroyDevice(struct vroot_vk_device *dev, const void *al) {
     struct vroot_vk_mem_slab *s = dev->mem_slabs;
     while (s) {
         struct vroot_vk_mem_slab *nxt = s->next;
+        for (uint32_t i = 0; i < VROOT_MEM_SLAB_CAP; i++) {
+            if (s->used[i]) {
+                struct vroot_vk_memory *m = &s->slots[i];
+                if (m->base_ptr && m->mapped_size > 0) {
+                    vk_svc2(SYS_munmap, (long)(uintptr_t)m->base_ptr, (long)m->mapped_size);
+                }
+                if (m->fd >= 0) vk_svc1(SYS_close, m->fd);
+            }
+        }
         vk_svc2(SYS_munmap, (long)(uintptr_t)s, (long)VROOT_MEM_SLAB_BYTES);
         s = nxt;
     }
@@ -2138,7 +2157,7 @@ static void vroot_vkUpdateDescriptorSets(struct vroot_vk_device *dev,
     uint32_t nf = 0;
     for (uint32_t i = 0; i < writeCount; i++) {
         if (!pWrites[i].pBufferInfo) continue;
-        for (uint32_t j = 0; j < pWrites[i].descriptorCount && nf < 128U; j++) {
+        for (uint32_t j = 0; j < pWrites[i].descriptorCount; j++) {
             flat[nf].dst_set_id = pWrites[i].dstSet;
             flat[nf].buffer_id = pWrites[i].pBufferInfo[j].buffer;
             flat[nf].offset = pWrites[i].pBufferInfo[j].offset;
@@ -2148,6 +2167,17 @@ static void vroot_vkUpdateDescriptorSets(struct vroot_vk_device *dev,
             flat[nf].descriptor_type = pWrites[i].descriptorType;
             flat[nf]._pad = 0;
             nf++;
+            if (nf == 128U) {
+                struct vgpu_vk_update_desc_sets_req q = { .device_id = dev->host_id, .write_count = nf, ._pad = 0 };
+                uint32_t rlen = 0; int32_t st = 0;
+                icd_lock(&dev->inst->lock);
+                (void)icd_rpc_call_parts(dev->inst->sock_fd, VGPU_VK_OP_UPDATE_DESC_SETS,
+                                         &q, (uint32_t)sizeof(q),
+                                         flat, nf * (uint32_t)sizeof(struct vgpu_vk_write_desc_buf),
+                                         NULL, 0, NULL, 0, &rlen, &st);
+                icd_unlock(&dev->inst->lock);
+                nf = 0;
+            }
         }
     }
     if (nf == 0) return;
@@ -2521,6 +2551,7 @@ static int32_t vroot_vkQueueSubmit(struct vroot_vk_queue *queue, uint32_t submit
     for (uint32_t s = 0; s < submitCount && pSubmits; s++) {
         for (uint32_t c = 0; c < pSubmits[s].commandBufferCount && pSubmits[s].pCommandBuffers; c++) {
             struct vroot_vk_cmdbuf *cb = pSubmits[s].pCommandBuffers[c];
+            if (cb && cb->oom) return VGPU_VK_ERROR_OUT_OF_HOST_MEMORY;
             if (cb && cb->used > 0) total_stream += cb->used;
         }
     }
@@ -2823,13 +2854,15 @@ static int32_t vroot_vkQueueSubmit2(struct vroot_vk_queue *queue, uint32_t submi
         uint32_t cbc = *(const uint32_t *)(e + 32);
         const uint8_t *cbi = *(const uint8_t *const *)(e + 40);
         // VkCommandBufferSubmitInfo: sType(4)+pad(4)+pNext(8)+commandBuffer(8)+deviceMask(4)+pad(4) = 32 bytes
-        for (uint32_t c = 0; c < cbc && cbi && ncb < 64U; c++) {
+        for (uint32_t c = 0; c < cbc && cbi; c++) {
+            if (ncb >= 64U) return VGPU_VK_ERROR_OUT_OF_HOST_MEMORY;
             cbs[ncb++] = *(struct vroot_vk_cmdbuf *const *)(cbi + (size_t)c * 32 + 16);
         }
         uint32_t ssc = *(const uint32_t *)(e + 48);
         const uint8_t *ssi = *(const uint8_t *const *)(e + 56);
         // VkSemaphoreSubmitInfo: sType(4)+pad(4)+pNext(8)+semaphore(8)+value(8)+stageMask(8)+deviceIndex(4)+pad(4) = 48 bytes
-        for (uint32_t k = 0; k < ssc && ssi && nsig < 64U; k++) {
+        for (uint32_t k = 0; k < ssc && ssi; k++) {
+            if (nsig >= 64U) return VGPU_VK_ERROR_OUT_OF_HOST_MEMORY;
             sig_sems[nsig] = *(const uint64_t *)(ssi + (size_t)k * 48 + 16);
             sig_vals[nsig] = *(const uint64_t *)(ssi + (size_t)k * 48 + 24);
             nsig++;

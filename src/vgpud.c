@@ -593,52 +593,60 @@ static int run_3buf_compute(const uint32_t *spv, size_t spv_words,
                             const void *pc_data, uint32_t pc_sz,
                             uint32_t gx, uint32_t gy, uint32_t gz,
                             double *gpu_ms_out) {
+    int ret = -1;
     VkBuffer bufs[3] = {0};
     VkDeviceMemory mems[3] = {0};
+    VkShaderModule sm = 0;
+    VkDescriptorSetLayout dsl = 0;
+    VkPipelineLayout pl = 0;
+    VkPipeline pipe = 0;
+    VkDescriptorPool dp = 0;
+    VkCommandBuffer cb = NULL;
+    VkFence fence = 0;
     size_t szs[3] = { szA, szB, szC };
     for (int i = 0; i < 3; i++) {
-        if (create_host_buffer(szs[i], &bufs[i], &mems[i]) != 0) return -1;
+        if (create_host_buffer(szs[i], &bufs[i], &mems[i]) != 0) { ret = -1; goto cleanup; }
     }
     void *p = NULL;
-    vk.MapMemory(g_dev, mems[0], 0, szA, 0, &p); memcpy(p, inA, szA); vk.UnmapMemory(g_dev, mems[0]);
-    vk.MapMemory(g_dev, mems[1], 0, szB, 0, &p); memcpy(p, inB, szB); vk.UnmapMemory(g_dev, mems[1]);
+    if (vk.MapMemory(g_dev, mems[0], 0, szA, 0, &p) != 0 || !p) { ret = -1; goto cleanup; }
+    memcpy(p, inA, szA);
+    vk.UnmapMemory(g_dev, mems[0]);
+    p = NULL;
+    if (vk.MapMemory(g_dev, mems[1], 0, szB, 0, &p) != 0 || !p) { ret = -1; goto cleanup; }
+    memcpy(p, inB, szB);
+    vk.UnmapMemory(g_dev, mems[1]);
 
-    VkShaderModule sm = 0;
     VkShaderModuleCreateInfo smci = { .sType = 16, .codeSize = spv_words * 4, .pCode = spv };
-    if (vk.CreateShaderModule(g_dev, &smci, NULL, &sm) != 0) return -2;
+    if (vk.CreateShaderModule(g_dev, &smci, NULL, &sm) != 0) { ret = -2; goto cleanup; }
 
     VkDescriptorSetLayoutBinding bds[3];
     for (uint32_t i = 0; i < 3; i++) {
         bds[i] = (VkDescriptorSetLayoutBinding){ .binding = i, .descriptorType = 7 /* STORAGE_BUFFER */, .descriptorCount = 1, .stageFlags = 0x20 /* COMPUTE */ };
     }
-    VkDescriptorSetLayout dsl = 0;
     VkDescriptorSetLayoutCreateInfo dslci = { .sType = 32, .bindingCount = 3, .pBindings = bds };
-    vk.CreateDescriptorSetLayout(g_dev, &dslci, NULL, &dsl);
+    if (vk.CreateDescriptorSetLayout(g_dev, &dslci, NULL, &dsl) != 0) { ret = -2; goto cleanup; }
 
     VkPushConstantRange pcr = { .stageFlags = 0x20, .offset = 0, .size = pc_sz };
-    VkPipelineLayout pl = 0;
     VkPipelineLayoutCreateInfo plci = {
         .sType = 30, .setLayoutCount = 1, .pSetLayouts = &dsl,
         .pushConstantRangeCount = pc_sz ? 1 : 0, .pPushConstantRanges = pc_sz ? &pcr : NULL,
     };
-    vk.CreatePipelineLayout(g_dev, &plci, NULL, &pl);
+    if (vk.CreatePipelineLayout(g_dev, &plci, NULL, &pl) != 0) { ret = -2; goto cleanup; }
 
-    VkPipeline pipe = 0;
     VkComputePipelineCreateInfo cpci = {
         .sType = 29,
         .stage = { .sType = 18, .stage = 0x20, .module = sm, .pName = "main" },
         .layout = pl, .basePipelineIndex = -1,
     };
-    if (vk.CreateComputePipelines(g_dev, 0, 1, &cpci, NULL, &pipe) != 0) return -3;
+    if (vk.CreateComputePipelines(g_dev, 0, 1, &cpci, NULL, &pipe) != 0) { ret = -3; goto cleanup; }
 
     VkDescriptorPoolSize dps = { .type = 7, .descriptorCount = 3 };
-    VkDescriptorPool dp = 0;
     VkDescriptorPoolCreateInfo dpci = { .sType = 33, .maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &dps };
-    vk.CreateDescriptorPool(g_dev, &dpci, NULL, &dp);
+    if (vk.CreateDescriptorPool(g_dev, &dpci, NULL, &dp) != 0) { ret = -3; goto cleanup; }
 
     VkDescriptorSet ds = 0;
     VkDescriptorSetAllocateInfo dsai = { .sType = 34, .descriptorPool = dp, .descriptorSetCount = 1, .pSetLayouts = &dsl };
-    vk.AllocateDescriptorSets(g_dev, &dsai, &ds);
+    if (vk.AllocateDescriptorSets(g_dev, &dsai, &ds) != 0) { ret = -3; goto cleanup; }
 
     VkDescriptorBufferInfo dbis[3];
     VkWriteDescriptorSet wds[3];
@@ -651,44 +659,52 @@ static int run_3buf_compute(const uint32_t *spv, size_t spv_words,
     }
     vk.UpdateDescriptorSets(g_dev, 3, wds, 0, NULL);
 
-    VkCommandBuffer cb = NULL;
     VkCommandBufferAllocateInfo cbai = { .sType = 40, .commandPool = g_cmdpool, .level = 0, .commandBufferCount = 1 };
-    vk.AllocateCommandBuffers(g_dev, &cbai, &cb);
+    if (vk.AllocateCommandBuffers(g_dev, &cbai, &cb) != 0 || !cb) { ret = -4; goto cleanup; }
     VkCommandBufferBeginInfo cbbi = { .sType = 42, .flags = 1 /* ONE_TIME_SUBMIT */ };
-    vk.BeginCommandBuffer(cb, &cbbi);
+    if (vk.BeginCommandBuffer(cb, &cbbi) != 0) { ret = -4; goto cleanup; }
     vk.CmdBindPipeline(cb, 1 /* COMPUTE */, pipe);
     vk.CmdBindDescriptorSets(cb, 1, pl, 0, 1, &ds, 0, NULL);
     if (pc_sz) vk.CmdPushConstants(cb, pl, 0x20, 0, pc_sz, pc_data);
     vk.CmdDispatch(cb, gx, gy, gz);
-    vk.EndCommandBuffer(cb);
+    if (vk.EndCommandBuffer(cb) != 0) { ret = -4; goto cleanup; }
 
-    VkFence fence = 0;
     VkFenceCreateInfo fci = { .sType = 8 };
-    vk.CreateFence(g_dev, &fci, NULL, &fence);
+    if (vk.CreateFence(g_dev, &fci, NULL, &fence) != 0) { ret = -4; goto cleanup; }
 
     VkSubmitInfo si = { .sType = 4, .commandBufferCount = 1, .pCommandBuffers = &cb };
     double t0 = now_ms();
     VkResult sr = vk.QueueSubmit(g_queue, 1, &si, fence);
-    if (sr == 0) vk.WaitForFences(g_dev, 1, &fence, 1, 10000000000ULL);
+    if (sr == 0) sr = vk.WaitForFences(g_dev, 1, &fence, 1, 10000000000ULL);
     double t1 = now_ms();
     if (gpu_ms_out) *gpu_ms_out = t1 - t0;
 
     if (sr == 0) {
-        vk.MapMemory(g_dev, mems[2], 0, szC, 0, &p); memcpy(outC, p, szC); vk.UnmapMemory(g_dev, mems[2]);
+        p = NULL;
+        if (vk.MapMemory(g_dev, mems[2], 0, szC, 0, &p) == 0 && p) {
+            memcpy(outC, p, szC);
+            vk.UnmapMemory(g_dev, mems[2]);
+            ret = 0;
+        } else {
+            ret = -4;
+        }
+    } else {
+        ret = -4;
     }
 
-    vk.DestroyFence(g_dev, fence, NULL);
-    vk.FreeCommandBuffers(g_dev, g_cmdpool, 1, &cb);
-    vk.DestroyDescriptorPool(g_dev, dp, NULL);
-    vk.DestroyPipeline(g_dev, pipe, NULL);
-    vk.DestroyPipelineLayout(g_dev, pl, NULL);
-    vk.DestroyDescriptorSetLayout(g_dev, dsl, NULL);
-    vk.DestroyShaderModule(g_dev, sm, NULL);
+cleanup:
+    if (fence) vk.DestroyFence(g_dev, fence, NULL);
+    if (cb) vk.FreeCommandBuffers(g_dev, g_cmdpool, 1, &cb);
+    if (dp) vk.DestroyDescriptorPool(g_dev, dp, NULL);
+    if (pipe) vk.DestroyPipeline(g_dev, pipe, NULL);
+    if (pl) vk.DestroyPipelineLayout(g_dev, pl, NULL);
+    if (dsl) vk.DestroyDescriptorSetLayout(g_dev, dsl, NULL);
+    if (sm) vk.DestroyShaderModule(g_dev, sm, NULL);
     for (int i = 0; i < 3; i++) {
-        vk.DestroyBuffer(g_dev, bufs[i], NULL);
-        vk.FreeMemory(g_dev, mems[i], NULL);
+        if (bufs[i]) vk.DestroyBuffer(g_dev, bufs[i], NULL);
+        if (mems[i]) vk.FreeMemory(g_dev, mems[i], NULL);
     }
-    return sr == 0 ? 0 : -4;
+    return ret;
 }
 
 static size_t align4k(size_t n) { return (n + 4095U) & ~(size_t)4095U; }
@@ -885,6 +901,15 @@ static int run_3buf_shared_fd(const uint32_t *spv, size_t spv_words,
         if (used_dmabuf_out) *used_dmabuf_out = 1;
         return 0;
     }
+    // C-15: Require F_SEAL_SHRINK on guest-supplied shm_fd before mmap so guest cannot ftruncate -> SIGBUS!
+#ifndef F_GET_SEALS
+#define F_GET_SEALS 1034
+#endif
+#ifndef F_SEAL_SHRINK
+#define F_SEAL_SHRINK 0x0002
+#endif
+    int seals = fcntl(shm_fd, F_GET_SEALS);
+    if (seals < 0 || !(seals & F_SEAL_SHRINK)) return -2;
     // Fallback for plain memfd (still zero Unix-socket copy!)
     uint8_t *base = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_SHARED, shm_fd, 0);
     if (base == MAP_FAILED) return -2;
@@ -1148,6 +1173,7 @@ static int read_exact(int fd, void *buf, size_t n) {
     size_t got = 0;
     while (got < n) {
         ssize_t r = read(fd, p + got, n - got);
+        if (r < 0 && errno == EINTR) continue;
         if (r <= 0) return -1;
         got += (size_t)r;
     }
@@ -1159,6 +1185,7 @@ static int write_exact(int fd, const void *buf, size_t n) {
     size_t sent = 0;
     while (sent < n) {
         ssize_t w = write(fd, p + sent, n - sent);
+        if (w < 0 && errno == EINTR) continue;
         if (w <= 0) return -1;
         sent += (size_t)w;
     }
@@ -1196,7 +1223,11 @@ static int send_fd_with_resp(int sock, const struct vgpu_resp *resp, int fd) {
         cm->cmsg_len = CMSG_LEN(sizeof(int));
         memcpy(CMSG_DATA(cm), &fd, sizeof(int));
     }
-    return sendmsg(sock, &msg, 0) == (ssize_t)sizeof(*resp) ? 0 : -1;
+    ssize_t n;
+    do {
+        n = sendmsg(sock, &msg, MSG_NOSIGNAL);
+    } while (n < 0 && errno == EINTR);
+    return n == (ssize_t)sizeof(*resp) ? 0 : -1;
 }
 
 static int recv_req_opt_fd(int sock, struct vgpu_req *req, int *fd_out) {
@@ -1210,7 +1241,10 @@ static int recv_req_opt_fd(int sock, struct vgpu_req *req, int *fd_out) {
     msg.msg_iovlen = 1;
     msg.msg_control = cbuf;
     msg.msg_controllen = sizeof(cbuf);
-    ssize_t n = recvmsg(sock, &msg, MSG_CMSG_CLOEXEC);
+    ssize_t n;
+    do {
+        n = recvmsg(sock, &msg, MSG_CMSG_CLOEXEC);
+    } while (n < 0 && errno == EINTR);
     if (n <= 0) return -1;
     size_t got = (size_t)n;
     if (got < sizeof(*req) && read_exact(sock, ((uint8_t *)req) + got, sizeof(*req) - got) != 0) return -1;
@@ -1273,7 +1307,10 @@ static int vgpu_create_shm_fd(size_t size) {
 #define F_SEAL_SHRINK 0x0002
 #define F_SEAL_GROW   0x0004
 #endif
-        (void)fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL);
+        if (fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL) != 0) {
+            close(fd);
+            return -1;
+        }
     }
     return fd;
 }
@@ -1946,12 +1983,53 @@ static uint32_t vgpu_vk_map_guest_qfam(uint32_t guest_idx) {
 }
 
 static void vgpu_handle_vk_session(int cfd, const struct vgpu_vk_hdr *first_hdr) {
+    if (first_hdr->magic != VGPU_VK_MAGIC || first_hdr->payload_len > VGPU_VK_MAX_PAYLOAD) return;
+
+    struct vgpu_vk_hdr hdr = *first_hdr;
+    int pre_authed = 0;
+
+    // C-15: Authenticate HELLO on the stack BEFORE allocating the ~3.33 MB vgpu_vk_session
+    // so unauthenticated clients cannot trigger OOM DoS!
+    if (g_require_auth) {
+        if (hdr.opcode != VGPU_VK_OP_HELLO ||
+            hdr.payload_len < sizeof(struct vgpu_vk_hello_auth_req) ||
+            hdr.payload_len > 4096U) {
+            (void)vgpu_vk_send(cfd, hdr.opcode, VGPU_VK_ERROR_INITIALIZATION_FAILED, NULL, 0);
+            return;
+        }
+        uint8_t abuf[4096];
+        if (read_exact(cfd, abuf, hdr.payload_len) != 0) return;
+        struct vgpu_vk_hello_auth_req aq;
+        memcpy(&aq, abuf, sizeof(aq));
+        if ((aq.client_flags & VGPU_HELLO_FLAG_HAS_TOKEN) == 0 ||
+            !ct_memeq32(aq.auth_token, g_auth_token)) {
+            (void)vgpu_vk_send(cfd, hdr.opcode, VGPU_VK_ERROR_INITIALIZATION_FAILED, NULL, 0);
+            return;
+        }
+        struct vgpu_vk_hello_resp r;
+        memset(&r, 0, sizeof(r));
+        r.proto_ver = VGPU_VK_PROTO_VER;
+        r.host_api_version = g_api_ver;
+        r.caps_flags = ((g_has_dmabuf_ext && g_has_dma_heap) ? 1U : 0U) |
+                       (vk.GetPhysicalDeviceProperties2 ? 2U : 0U) |
+                       (vk.GetPhysicalDeviceFeatures2 ? 4U : 0U);
+        if (vgpu_vk_send(cfd, hdr.opcode, VGPU_VK_SUCCESS, &r, sizeof(r)) != 0) return;
+        pre_authed = 1;
+        // Clear pre-auth 10s receive timeout now that the peer is authenticated!
+        struct timeval tv0 = { .tv_sec = 0, .tv_usec = 0 };
+        (void)setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv0, sizeof(tv0));
+        if (read_exact(cfd, &hdr, sizeof(hdr)) != 0) return;
+    } else {
+        struct timeval tv0 = { .tv_sec = 0, .tv_usec = 0 };
+        (void)setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv0, sizeof(tv0));
+    }
+
     struct vgpu_vk_session *sess = calloc(1, sizeof(*sess));
     if (!sess) return;
     sess->next_id = 1;
+    sess->authenticated = pre_authed;
     for (int i = 0; i < VGPU_SESS_MAX_MEMS; i++) sess->mems[i].shm_fd = -1;
 
-    struct vgpu_vk_hdr hdr = *first_hdr;
     uint64_t next_inst_id = 1;
     uint8_t *pbuf = NULL;
     size_t pbuf_cap = 0;
@@ -2314,6 +2392,19 @@ static void vgpu_handle_vk_session(int cfd, const struct vgpu_vk_hdr *first_hdr)
                 struct vgpu_sess_buf *b = sess_find_buf(sess, q.device_id, q.handle_id);
                 if (d && d->dev && b) {
                     sess_wait_idle_if_pending(sess, d);
+                    // C-15: Mark any descriptor set bindings referencing this buffer as stale
+                    // so subsequent CmdBindDescriptorSets cannot trigger host Vulkan driver UAF!
+                    uint64_t dead_bid = b->id;
+                    for (int si = 0; si < VGPU_SESS_MAX_DESC_SETS; si++) {
+                        if (sess->desc_sets[si].in_use && sess->desc_sets[si].dev_id == d->id) {
+                            struct vgpu_sess_ds_meta *dm = &sess->ds_meta[si];
+                            for (uint32_t bj = 0; bj < dm->count; bj++) {
+                                if (dm->ents[bj].buf_id == dead_bid) {
+                                    dm->ents[bj].buf_id = UINT64_MAX;
+                                }
+                            }
+                        }
+                    }
                     if (b->buf) vk.DestroyBuffer(d->dev, b->buf, NULL);
                     memset(b, 0, sizeof(*b));
                 }
@@ -2927,7 +3018,7 @@ static void vgpu_handle_vk_session(int cfd, const struct vgpu_vk_hdr *first_hdr)
             struct vgpu_vk_create_desc_pool_req q;
             memcpy(&q, pbuf, sizeof(q));
             struct vgpu_sess_dev *d = sess_find_dev(sess, q.device_id);
-            if (!d || !d->dev || q.pool_size_count > 32U ||
+            if (!d || !d->dev || q.max_sets == 0 || q.max_sets > 4096U || q.pool_size_count > 32U ||
                 sizeof(q) + (size_t)q.pool_size_count * sizeof(struct vgpu_vk_desc_pool_size) > hdr.payload_len) {
                 s_rc = vgpu_vk_send(cfd, hdr.opcode, VGPU_VK_ERROR_INITIALIZATION_FAILED, NULL, 0);
                 break;
@@ -2939,10 +3030,16 @@ static void vgpu_handle_vk_session(int cfd, const struct vgpu_vk_hdr *first_hdr)
             }
             VkDescriptorPoolSize ps[32];
             const uint8_t *cur = pbuf + sizeof(q);
+            int bad_pool = 0;
             for (uint32_t i = 0; i < q.pool_size_count; i++) {
                 struct vgpu_vk_desc_pool_size gp;
                 memcpy(&gp, cur + (size_t)i * sizeof(gp), sizeof(gp));
+                if (gp.descriptor_count == 0 || gp.descriptor_count > 16384U) { bad_pool = 1; break; }
                 ps[i] = (VkDescriptorPoolSize){ .type = gp.type, .descriptorCount = gp.descriptor_count };
+            }
+            if (bad_pool) {
+                s_rc = vgpu_vk_send(cfd, hdr.opcode, VGPU_VK_ERROR_INITIALIZATION_FAILED, NULL, 0);
+                break;
             }
             VkDescriptorPoolCreateInfo ci = {
                 .sType = 33, .pNext = NULL, .flags = q.flags,
@@ -3108,6 +3205,12 @@ static void vgpu_handle_vk_session(int cfd, const struct vgpu_vk_hdr *first_hdr)
                 struct vgpu_sess_obj *so = sess_find_obj(sess->desc_sets, VGPU_SESS_MAX_DESC_SETS, d->id, gw.dst_set_id);
                 struct vgpu_sess_buf *bo = sess_find_buf(sess, d->id, gw.buffer_id);
                 if (!so || !bo) continue;
+                // C-15: Only allow buffer descriptor types (UNIFORM/STORAGE_BUFFER[_DYNAMIC])
+                // because pImageInfo & pTexelBufferView are NULL — prevents host driver NULL deref!
+                if (gw.descriptor_type != 6U && gw.descriptor_type != 7U &&
+                    gw.descriptor_type != 8U && gw.descriptor_type != 9U) {
+                    continue;
+                }
                 // H3.2: Validate descriptor buffer offset & range against buffer size!
                 if (gw.offset > bo->size) continue;
                 if (gw.range != UINT64_MAX && (gw.range == 0 || gw.range > bo->size - gw.offset)) continue;
@@ -3291,6 +3394,15 @@ static void vgpu_handle_vk_session(int cfd, const struct vgpu_vk_hdr *first_hdr)
                     s_rc = vgpu_vk_send(cfd, hdr.opcode, VGPU_VK_ERROR_DEVICE_LOST, NULL, 0);
                     break;
                 }
+                // M-09: Reject submitting a fence that is already in-flight on this device!
+                int fence_busy = 0;
+                for (uint32_t pi = 0; pi < d->pending_cb_count; pi++) {
+                    if (d->pending_fence_ids[pi] == q.fence_id) { fence_busy = 1; break; }
+                }
+                if (fence_busy) {
+                    s_rc = vgpu_vk_send(cfd, hdr.opcode, VGPU_VK_ERROR_DEVICE_LOST, NULL, 0);
+                    break;
+                }
                 hfence = fo->handle;
             }
             if (q.stream_bytes == 0) {
@@ -3376,6 +3488,10 @@ static void vgpu_handle_vk_session(int cfd, const struct vgpu_vk_hdr *first_hdr)
                             const struct vgpu_sess_ds_meta *dm = &sess->ds_meta[sidx];
                             if (dm->overflow) cb_overflow = 1;
                             for (uint32_t j = 0; j < dm->count; j++) {
+                                if (dm->ents[j].buf_id == UINT64_MAX) {
+                                    replay_ok = 0;
+                                    break;
+                                }
                                 struct vgpu_sess_buf *bo = sess_find_buf(sess, d->id, dm->ents[j].buf_id);
                                 if (bo && bo->mem_id) {
                                     if (c.dyn_offset_count > 0) {
@@ -3402,7 +3518,7 @@ static void vgpu_handle_vk_session(int cfd, const struct vgpu_vk_hdr *first_hdr)
                     struct vgpu_cmd_push_constants c;
                     memcpy(&c, pkt, sizeof(c));
                     if (c.size == 0 || (c.offset & 3U) != 0 || (c.size & 3U) != 0 ||
-                        c.size > 4096U || c.offset > 4096U - c.size ||
+                        c.size > 256U || c.offset > 256U - c.size ||
                         sizeof(c) + (size_t)c.size > ch.byte_size) { replay_ok = 0; break; }
                     struct vgpu_sess_obj *lo = sess_find_obj(sess->pipe_layouts, VGPU_SESS_MAX_PIPE_LAY, d->id, c.layout_id);
                     if (!lo) { replay_ok = 0; break; }
@@ -3413,6 +3529,11 @@ static void vgpu_handle_vk_session(int cfd, const struct vgpu_vk_hdr *first_hdr)
                     if (ch.byte_size < sizeof(struct vgpu_cmd_dispatch)) { replay_ok = 0; break; }
                     struct vgpu_cmd_dispatch c;
                     memcpy(&c, pkt, sizeof(c));
+                    // C-15: Bound compute dispatch workgroup counts to spec-safe limits!
+                    if (c.group_x > 65535U || c.group_y > 65535U || c.group_z > 65535U) {
+                        replay_ok = 0;
+                        break;
+                    }
                     vk.CmdDispatch(hcb, c.group_x, c.group_y, c.group_z);
                     break;
                 }
@@ -3441,7 +3562,11 @@ static void vgpu_handle_vk_session(int cfd, const struct vgpu_vk_hdr *first_hdr)
                         memcpy(&gb, cur, sizeof(gb));
                         cur += sizeof(gb);
                         struct vgpu_sess_buf *bo = sess_find_buf(sess, d->id, gb.buffer_id);
-                        if (!bo) continue;
+                        if (!bo || gb.offset > bo->size ||
+                            (gb.size != UINT64_MAX && (gb.size == 0 || gb.size > bo->size - gb.offset))) {
+                            replay_ok = 0;
+                            break;
+                        }
                         bb[nb++] = (VkBufferMemoryBarrier){
                             .sType = 44, .pNext = NULL,
                             .srcAccessMask = gb.src_access_mask, .dstAccessMask = gb.dst_access_mask,
@@ -3450,6 +3575,7 @@ static void vgpu_handle_vk_session(int cfd, const struct vgpu_vk_hdr *first_hdr)
                             .buffer = bo->buf, .offset = gb.offset, .size = gb.size,
                         };
                     }
+                    if (!replay_ok) break;
                     vk.CmdPipelineBarrier(hcb, c.src_stage_mask, c.dst_stage_mask, c.dep_flags,
                                           c.mem_barrier_count, c.mem_barrier_count ? mb : NULL,
                                           nb, nb ? bb : NULL, 0, NULL);
@@ -3540,6 +3666,7 @@ static void vgpu_handle_vk_session(int cfd, const struct vgpu_vk_hdr *first_hdr)
                 off += ch.byte_size;
             }
 
+            if (off != q.stream_bytes) replay_ok = 0;
             if (!replay_ok || vk.EndCommandBuffer(hcb) != 0) {
                 vk.FreeCommandBuffers(d->dev, d->replay_pool, 1, &hcb);
                 s_rc = vgpu_vk_send(cfd, hdr.opcode, VGPU_VK_ERROR_DEVICE_LOST, NULL, 0);
@@ -3745,7 +3872,13 @@ static void handle_v1_client(int cfd, const struct vgpu_req *reqp, int rx_fd) {
     }
 }
 
+#define VGPU_MAX_CLIENTS 64
+static volatile int g_active_clients = 0;
+
 static void handle_client(int cfd) {
+    // C-15: Bound pre-auth read wait to 10s so slowloris peers cannot exhaust worker slots!
+    struct timeval tv = { .tv_sec = 10, .tv_usec = 0 };
+    (void)setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     struct vgpu_req req;
     int rx_fd = -1;
     if (recv_req_opt_fd(cfd, &req, &rx_fd) != 0) {
@@ -3772,6 +3905,7 @@ static void *client_thread_fn(void *arg) {
     int cfd = (int)(intptr_t)arg;
     handle_client(cfd);
     close(cfd);
+    __atomic_sub_fetch(&g_active_clients, 1, __ATOMIC_RELEASE);
     return NULL;
 }
 
@@ -4016,12 +4150,18 @@ int main(int argc, char **argv) {
             if (errno == EINTR) continue;
             break;
         }
+        // C-15: Enforce concurrent client cap so an unauthenticated flood cannot spawn unbounded threads!
+        if (__atomic_add_fetch(&g_active_clients, 1, __ATOMIC_ACQ_REL) > VGPU_MAX_CLIENTS) {
+            __atomic_sub_fetch(&g_active_clients, 1, __ATOMIC_RELEASE);
+            close(cfd);
+            continue;
+        }
         pthread_t th;
         pthread_attr_t attr;
         pthread_attr_init(&attr);
         pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
         if (pthread_create(&th, &attr, client_thread_fn, (void *)(intptr_t)cfd) != 0) {
-            handle_client(cfd);
+            __atomic_sub_fetch(&g_active_clients, 1, __ATOMIC_RELEASE);
             close(cfd);
         }
         pthread_attr_destroy(&attr);

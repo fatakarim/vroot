@@ -143,9 +143,13 @@ static int probe_backend_http(uint16_t backend_port, const char *health_path, in
         ssize_t nw = send(fd, req + sent, (size_t)rlen - sent, MSG_NOSIGNAL);
         if (nw > 0) {
             sent += (size_t)nw;
+        } else if (nw < 0 && errno == EINTR) {
+            continue;
         } else if (nw < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
             struct pollfd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
-            if (poll(&pfd, 1, timeout_ms) <= 0) { close(fd); return 0; }
+            int pr = poll(&pfd, 1, timeout_ms);
+            if (pr < 0 && errno == EINTR) continue;
+            if (pr <= 0) { close(fd); return 0; }
         } else {
             close(fd);
             return 0;
@@ -158,12 +162,16 @@ static int probe_backend_http(uint16_t backend_port, const char *health_path, in
         struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
         int rem = (int)(dl - mono_ms());
         if (rem <= 0) break;
-        if (poll(&pfd, 1, rem) <= 0) break;
+        int pr = poll(&pfd, 1, rem);
+        if (pr < 0 && errno == EINTR) continue;
+        if (pr <= 0) break;
         ssize_t nr = recv(fd, resp + got, sizeof(resp) - 1 - got, 0);
         if (nr > 0) {
             got += (size_t)nr;
             resp[got] = '\0';
             if (strchr(resp, '\n') != NULL) break;
+        } else if (nr < 0 && errno == EINTR) {
+            continue;
         } else {
             break;
         }
@@ -303,11 +311,11 @@ static void conn_update_epoll(int epfd, int idx) {
     struct wake_conn *c = &g_conns[idx];
     if (c->cli_fd >= 0) {
         struct epoll_event ev;
-        // H4.2: Never keep EPOLLRDHUP armed after cli_eof (prevents level-triggered 100% CPU spin!)
+        // M-02: Only arm EPOLLRDHUP together with EPOLLIN when buffer has room;
+        // otherwise a peer FIN while buffer is full causes a 100% CPU level-triggered spin!
         ev.events = 0;
-        if (!c->cli_eof) {
-            ev.events |= EPOLLRDHUP;
-            if (c->c2b_len < BUF_SZ) ev.events |= EPOLLIN;
+        if (!c->cli_eof && c->c2b_len < BUF_SZ) {
+            ev.events |= EPOLLIN | EPOLLRDHUP;
         }
         if (c->b2c_len > c->b2c_off) ev.events |= EPOLLOUT;
         ev.data.u64 = ((uint64_t)idx << 1) | 0ULL;
@@ -319,9 +327,8 @@ static void conn_update_epoll(int epfd, int idx) {
         if (c->be_connecting) {
             ev.events |= EPOLLOUT | EPOLLRDHUP;
         } else {
-            if (!c->be_eof) {
-                ev.events |= EPOLLRDHUP;
-                if (c->b2c_len < BUF_SZ) ev.events |= EPOLLIN;
+            if (!c->be_eof && c->b2c_len < BUF_SZ) {
+                ev.events |= EPOLLIN | EPOLLRDHUP;
             }
             if (c->c2b_len > c->c2b_off) ev.events |= EPOLLOUT;
         }
@@ -347,11 +354,14 @@ static void conn_close(int epfd, int idx) {
     if (g_active_conns > 0) g_active_conns--;
 }
 
-static int flush_buf(int dst_fd, uint8_t *buf, size_t *off, size_t *len) {
+static int flush_buf(int dst_fd, uint8_t *buf, size_t *off, size_t *len, int *made_progress) {
     while (*off < *len) {
         ssize_t nw = send(dst_fd, buf + *off, *len - *off, MSG_NOSIGNAL);
         if (nw > 0) {
             *off += (size_t)nw;
+            if (made_progress) *made_progress = 1;
+        } else if (nw < 0 && errno == EINTR) {
+            continue;
         } else if (nw < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
             break;
         } else {
@@ -369,6 +379,8 @@ static void handle_conn_event(int epfd, int idx, int is_be, uint32_t events) {
     struct wake_conn *c = &g_conns[idx];
     if (!c->active) return;
 
+    int made_progress = 0;
+
     // M8: Check async connect completion BEFORE EPOLLERR so refused backends send clean HTTP 502!
     if (is_be && c->be_connecting && (events & (EPOLLOUT | EPOLLERR | EPOLLHUP))) {
         int so_err = 0;
@@ -379,23 +391,27 @@ static void handle_conn_event(int epfd, int idx, int is_be, uint32_t events) {
             return;
         }
         c->be_connecting = 0;
-        c->last_io_ms = mono_ms();
+        made_progress = 1;
     }
 
     if (events & EPOLLERR) {
         conn_close(epfd, idx);
         return;
     }
-    c->last_io_ms = mono_ms();
 
     if (!is_be) {
         // Client readable -> c2b
         if ((events & (EPOLLIN | EPOLLHUP | EPOLLRDHUP)) && !c->cli_eof && c->c2b_len < BUF_SZ) {
-            ssize_t nr = recv(c->cli_fd, c->c2b + c->c2b_len, BUF_SZ - c->c2b_len, 0);
+            ssize_t nr;
+            do {
+                nr = recv(c->cli_fd, c->c2b + c->c2b_len, BUF_SZ - c->c2b_len, 0);
+            } while (nr < 0 && errno == EINTR);
             if (nr > 0) {
                 c->c2b_len += (size_t)nr;
+                made_progress = 1;
             } else if (nr == 0) {
                 c->cli_eof = 1;
+                made_progress = 1;
             } else if (errno != EAGAIN && errno != EWOULDBLOCK) {
                 conn_close(epfd, idx);
                 return;
@@ -403,14 +419,14 @@ static void handle_conn_event(int epfd, int idx, int is_be, uint32_t events) {
         }
         // Flush b2c -> client
         if (c->b2c_len > c->b2c_off) {
-            if (flush_buf(c->cli_fd, c->b2c, &c->b2c_off, &c->b2c_len) < 0) {
+            if (flush_buf(c->cli_fd, c->b2c, &c->b2c_off, &c->b2c_len, &made_progress) < 0) {
                 conn_close(epfd, idx);
                 return;
             }
         }
         // Also immediately try flushing c2b -> backend if connected
         if (!c->be_connecting && c->c2b_len > c->c2b_off) {
-            if (flush_buf(c->be_fd, c->c2b, &c->c2b_off, &c->c2b_len) < 0) {
+            if (flush_buf(c->be_fd, c->c2b, &c->c2b_off, &c->c2b_len, &made_progress) < 0) {
                 conn_close(epfd, idx);
                 return;
             }
@@ -418,11 +434,16 @@ static void handle_conn_event(int epfd, int idx, int is_be, uint32_t events) {
     } else {
         // Backend readable -> b2c
         if ((events & (EPOLLIN | EPOLLHUP | EPOLLRDHUP)) && !c->be_eof && c->b2c_len < BUF_SZ) {
-            ssize_t nr = recv(c->be_fd, c->b2c + c->b2c_len, BUF_SZ - c->b2c_len, 0);
+            ssize_t nr;
+            do {
+                nr = recv(c->be_fd, c->b2c + c->b2c_len, BUF_SZ - c->b2c_len, 0);
+            } while (nr < 0 && errno == EINTR);
             if (nr > 0) {
                 c->b2c_len += (size_t)nr;
+                made_progress = 1;
             } else if (nr == 0) {
                 c->be_eof = 1;
+                made_progress = 1;
             } else if (errno != EAGAIN && errno != EWOULDBLOCK) {
                 conn_close(epfd, idx);
                 return;
@@ -430,19 +451,20 @@ static void handle_conn_event(int epfd, int idx, int is_be, uint32_t events) {
         }
         // Flush c2b -> backend
         if (!c->be_connecting && c->c2b_len > c->c2b_off) {
-            if (flush_buf(c->be_fd, c->c2b, &c->c2b_off, &c->c2b_len) < 0) {
+            if (flush_buf(c->be_fd, c->c2b, &c->c2b_off, &c->c2b_len, &made_progress) < 0) {
                 conn_close(epfd, idx);
                 return;
             }
         }
         // Immediately try flushing b2c -> client
         if (c->b2c_len > c->b2c_off) {
-            if (flush_buf(c->cli_fd, c->b2c, &c->b2c_off, &c->b2c_len) < 0) {
+            if (flush_buf(c->cli_fd, c->b2c, &c->b2c_off, &c->b2c_len, &made_progress) < 0) {
                 conn_close(epfd, idx);
                 return;
             }
         }
     }
+    if (made_progress) c->last_io_ms = mono_ms();
 
     if (c->cli_eof && c->c2b_len == c->c2b_off && !c->be_connecting) {
         (void)shutdown(c->be_fd, SHUT_WR);
@@ -610,6 +632,7 @@ int main(int argc, char **argv) {
                 for (;;) {
                     int cli_fd = accept(srv_fd, NULL, NULL);
                     if (cli_fd < 0) {
+                        if (errno == EINTR) continue;
                         if (errno == EAGAIN || errno == EWOULDBLOCK) break;
                         break;
                     }
