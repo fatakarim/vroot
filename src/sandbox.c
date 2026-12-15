@@ -1296,7 +1296,9 @@ static int sandbox_path_allowed(const struct sandbox_policy *pol, pid_t req_pid,
             strcmp(canon, "/proc/loadavg") == 0 || strcmp(canon, "/proc/filesystems") == 0 ||
             strcmp(canon, "/proc/mounts") == 0 ||
             (!pol->no_net && strncmp(canon, "/proc/net/", 10) == 0) ||
-            strncmp(canon, "/proc/sys/", 10) == 0 || strncmp(canon, "/sys/devices/system/cpu", 23) == 0) {
+            (strncmp(canon, "/proc/sys/", 10) == 0 &&
+             !(pol->no_net && strncmp(canon, "/proc/sys/net/", 14) == 0)) ||
+            strncmp(canon, "/sys/devices/system/cpu", 23) == 0) {
             return 1;
         }
         // /proc/<pid>/... allowed ONLY if <pid> belongs to this sandbox (never /root, /mem, /map_files
@@ -1313,7 +1315,10 @@ static int sandbox_path_allowed(const struct sandbox_policy *pol, pid_t req_pid,
                     }
                     if (strcmp(sub, "/root") == 0 || strncmp(sub, "/root/", 6) == 0 ||
                         strcmp(sub, "/mem") == 0 || strncmp(sub, "/mem/", 5) == 0 ||
-                        strcmp(sub, "/map_files") == 0 || strncmp(sub, "/map_files/", 11) == 0) {
+                        strcmp(sub, "/map_files") == 0 || strncmp(sub, "/map_files/", 11) == 0 ||
+                        strcmp(sub, "/pagemap") == 0 || strcmp(sub, "/smaps") == 0 ||
+                        strcmp(sub, "/smaps_rollup") == 0 || strcmp(sub, "/numa_maps") == 0 ||
+                        (pol->no_net && (strcmp(sub, "/net") == 0 || strncmp(sub, "/net/", 5) == 0))) {
                         return 0;
                     }
                 }

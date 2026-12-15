@@ -210,6 +210,26 @@ int probe_main(long argc, char **argv) {
     if (streq(mode, "scratch_tamper")) {
         uint64_t cands[16];
         int nc = find_scratch_candidates(cands, 16);
+        /* Anti-recon check: guest /proc/self/maps hides the 64 KiB scratch VMA (nc == 0),
+           so ask host test oracle via stdin for candidate 64 KiB r--p addresses to verify cBPF enforcement too! */
+        int hidden_in_maps = (nc == 0) ? 1 : 0;
+        if (nc == 0) {
+            put_str("READY "); put_i64(sc6(172 /* getpid */, 0, 0, 0, 0, 0, 0)); put_str("\n");
+            char ibuf[512];
+            long nr = sc6(NR_read, 0, (long)ibuf, (long)(sizeof(ibuf) - 1), 0, 0, 0);
+            if (nr > 0) {
+                ibuf[nr] = '\0';
+                const char *q = ibuf;
+                while (*q && nc < 16) {
+                    while (*q == ' ' || *q == '\n' || *q == '\r') q++;
+                    if (!*q) break;
+                    const char *nq = q;
+                    uint64_t addr = parse_hex(q, &nq);
+                    if (nq > q && addr != 0) cands[nc++] = addr;
+                    q = (nq > q) ? nq : (q + 1);
+                }
+            }
+        }
         uint64_t slo = 0;
         for (int i = 0; i < nc; i++) {
             long r = sc6(NR_mprotect, (long)cands[i], 4096, PROT_READ | PROT_WRITE, 0, 0, 0);
@@ -237,6 +257,7 @@ int probe_main(long argc, char **argv) {
         long gm = sc6(NR_mmap, 0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         long gmp = (gm > 0) ? sc6(NR_mprotect, gm, 4096, PROT_READ, 0, 0, 0) : -1;
         long gun = (gm > 0) ? sc6(NR_munmap, gm, 4096, 0, 0, 0, 0) : -1;
+        put_str("hidden="); put_i64(hidden_in_maps); put_str(" ");
 
         put_str("slo="); put_hex(slo);
         put_str(" mp1="); put_i64(r_mp1);
@@ -501,16 +522,45 @@ class TestPtraceSandboxPhase2(unittest.TestCase):
 
     def test_ptrace_scratch_tamper_rejected(self):
         """mprotect/munmap/mremap/mmap(MAP_FIXED) overlapping 64 KiB PROT_READ scratch return -EPERM and /proc/self/mem returns -EACCES."""
-        r = self._run_ptrace_probe("scratch_tamper")
-        self.assertEqual(r.returncode, 0, f"rc={r.returncode} out={r.stdout!r} err={r.stderr!r}")
-        self.assertIn("mp1=-1", r.stdout)
-        self.assertIn("mp2=-1", r.stdout)
-        self.assertIn("unm=-1", r.stdout)
-        self.assertIn("mrm=-1", r.stdout)
-        self.assertIn("fix=-1", r.stdout)
-        self.assertIn("fix2=-1", r.stdout)
-        self.assertIn("pmem=-13", r.stdout)
-        self.assertIn("normal=1", r.stdout)
+        upper = self.td / "upper_scratch_tamper"
+        if upper.exists():
+            shutil.rmtree(upper)
+        upper.mkdir()
+        env = os.environ.copy()
+        env["VROOT_SANDBOX_BACKEND"] = "ptrace"
+        cmd = [str(VROOT_BIN), "--upper", str(upper), "--sandbox-strict", str(self.rootfs), "/probe", "scratch_tamper"]
+        proc = subprocess.Popen(cmd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            first = proc.stdout.readline()
+            cands = []
+            if first.startswith("READY "):
+                gpid = int(first.split()[1])
+                with open(f"/proc/{gpid}/maps", "r") as mf:
+                    for line in mf:
+                        parts = line.split()
+                        if len(parts) == 5 and parts[1] == "r--p":
+                            lo_s, hi_s = parts[0].split("-")
+                            if int(hi_s, 16) - int(lo_s, 16) == 65536:
+                                cands.append(lo_s)
+                out, err = proc.communicate(" ".join(cands) + "\n", timeout=20)
+                out = first + out
+            else:
+                out_rest, err = proc.communicate(timeout=20)
+                out = first + out_rest
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        self.assertEqual(proc.returncode, 0, f"rc={proc.returncode} out={out!r} err={err!r}")
+        self.assertIn("hidden=1", out)
+        self.assertIn("mp1=-1", out)
+        self.assertIn("mp2=-1", out)
+        self.assertIn("unm=-1", out)
+        self.assertIn("mrm=-1", out)
+        self.assertIn("fix=-1", out)
+        self.assertIn("fix2=-1", out)
+        self.assertIn("pmem=-13", out)
+        self.assertIn("normal=1", out)
 
     def test_ptrace_abi_x1_x5_preserved_openat_and_connect(self):
         """AArch64 x1..x5 registers are preserved verbatim across rewritten openat() and connect()."""

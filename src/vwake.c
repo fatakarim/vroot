@@ -35,12 +35,15 @@
 
 struct wake_conn {
     int active;
+    int waiting_wake;
     int cli_fd;
     int be_fd;
     int be_connecting;
     int cli_eof;
     int be_eof;
+    uint64_t created_ms;
     uint64_t last_io_ms;
+    uint64_t bytes_rx;
     uint8_t c2b[BUF_SZ];
     size_t c2b_off;
     size_t c2b_len;
@@ -214,85 +217,36 @@ static void sleep_child(pid_t *child_pid, const char *cname, const char *reason)
     fflush(stdout);
 }
 
-static int ensure_child_awake(pid_t *child_pid, char *const *cmd_argv, const char *log_path,
-                              uint16_t backend_port, const char *health_path,
-                              uint64_t ready_timeout_ms,
-                              const char *cname, unsigned int *wakes_count) {
-    if (*child_pid > 0) {
-        int st = 0;
-        pid_t w = waitpid(*child_pid, &st, WNOHANG);
-        if (w == 0 && kill(*child_pid, 0) == 0) {
-            return 0;
-        }
-        *child_pid = -1;
-    }
-
-    uint64_t t0 = mono_ms();
-    for (int attempt = 0; attempt < 8 && !g_stop; attempt++) {
-        pid_t pid = fork();
-        if (pid < 0) {
-            perror("[vwake] fork");
-            return -1;
-        }
-        if (pid == 0) {
-            (void)setsid();
-            signal(SIGINT, SIG_DFL);
-            signal(SIGTERM, SIG_DFL);
-            signal(SIGPIPE, SIG_DFL);
-            int null_fd = open("/dev/null", O_RDONLY);
-            if (null_fd >= 0) {
-                dup2(null_fd, STDIN_FILENO);
-                if (null_fd > 2) close(null_fd);
-            }
-            int out_fd = -1;
-            if (log_path && log_path[0]) {
-                out_fd = open(log_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
-            }
-            if (out_fd < 0) out_fd = open("/dev/null", O_WRONLY);
-            if (out_fd >= 0) {
-                dup2(out_fd, STDOUT_FILENO);
-                dup2(out_fd, STDERR_FILENO);
-                if (out_fd > 2) close(out_fd);
-            }
-            execvp(cmd_argv[0], cmd_argv);
-            _exit(127);
-        }
-
-        *child_pid = pid;
-        uint64_t deadline = mono_ms() + ready_timeout_ms;
-        int retry_aslr = 0;
-        while (mono_ms() < deadline && !g_stop) {
-            int st = 0;
-            pid_t w = waitpid(pid, &st, WNOHANG);
-            if (w == pid) {
-                *child_pid = -1;
-                if (WIFEXITED(st) && WEXITSTATUS(st) == EX_TEMPFAIL) {
-                    retry_aslr = 1;
-                    break;
-                }
-                fprintf(stderr, "[vwake] child exited prematurely (status=%d)\n",
-                        WIFEXITED(st) ? WEXITSTATUS(st) : -WTERMSIG(st));
-                return -1;
-            }
-            int ready = (health_path && health_path[0])
-                            ? probe_backend_http(backend_port, health_path, 150)
-                            : probe_backend_tcp(backend_port, 15);
-            if (ready) {
-                (*wakes_count)++;
-                fprintf(stdout, "[vwake] COLD WAKE '%s' from 0 B RAM in %.1f ms (pid=%d, wakes=%u)\n",
-                        cname, (double)(mono_ms() - t0), (int)pid, *wakes_count);
-                fflush(stdout);
-                return 0;
-            }
-            usleep((health_path && health_path[0]) ? 25000 : 5000);
-        }
-        if (retry_aslr) continue;
-        sleep_child(child_pid, cname, "wake-timeout");
-        fprintf(stderr, "[vwake] backend 127.0.0.1:%u did not accept within %llu ms\n",
-                (unsigned)backend_port, (unsigned long long)ready_timeout_ms);
+static pid_t spawn_child_once(char *const *cmd_argv, const char *log_path) {
+    pid_t pid = fork();
+    if (pid < 0) {
+        perror("[vwake] fork");
         return -1;
     }
-    return -1;
+    if (pid == 0) {
+        (void)setsid();
+        signal(SIGINT, SIG_DFL);
+        signal(SIGTERM, SIG_DFL);
+        signal(SIGPIPE, SIG_DFL);
+        int null_fd = open("/dev/null", O_RDONLY);
+        if (null_fd >= 0) {
+            dup2(null_fd, STDIN_FILENO);
+            if (null_fd > 2) close(null_fd);
+        }
+        int out_fd = -1;
+        if (log_path && log_path[0]) {
+            out_fd = open(log_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
+        }
+        if (out_fd < 0) out_fd = open("/dev/null", O_WRONLY);
+        if (out_fd >= 0) {
+            dup2(out_fd, STDOUT_FILENO);
+            dup2(out_fd, STDERR_FILENO);
+            if (out_fd > 2) close(out_fd);
+        }
+        execvp(cmd_argv[0], cmd_argv);
+        _exit(127);
+    }
+    return pid;
 }
 
 static void send_502(int cli_fd, const char *msg) {
@@ -408,6 +362,7 @@ static void handle_conn_event(int epfd, int idx, int is_be, uint32_t events) {
             } while (nr < 0 && errno == EINTR);
             if (nr > 0) {
                 c->c2b_len += (size_t)nr;
+                c->bytes_rx += (uint64_t)nr;
                 made_progress = 1;
             } else if (nr == 0) {
                 c->cli_eof = 1;
@@ -417,6 +372,16 @@ static void handle_conn_event(int epfd, int idx, int is_be, uint32_t events) {
                 return;
             }
         }
+        if (c->waiting_wake) {
+            if (made_progress) c->last_io_ms = mono_ms();
+            if (c->cli_eof && c->c2b_len == 0) {
+                // Silent port-scanner disconnected before container finished waking
+                conn_close(epfd, idx);
+                return;
+            }
+            conn_update_epoll(epfd, idx);
+            return;
+        }
         // Flush b2c -> client
         if (c->b2c_len > c->b2c_off) {
             if (flush_buf(c->cli_fd, c->b2c, &c->b2c_off, &c->b2c_len, &made_progress) < 0) {
@@ -425,7 +390,7 @@ static void handle_conn_event(int epfd, int idx, int is_be, uint32_t events) {
             }
         }
         // Also immediately try flushing c2b -> backend if connected
-        if (!c->be_connecting && c->c2b_len > c->c2b_off) {
+        if (c->be_fd >= 0 && !c->be_connecting && c->c2b_len > c->c2b_off) {
             if (flush_buf(c->be_fd, c->c2b, &c->c2b_off, &c->c2b_len, &made_progress) < 0) {
                 conn_close(epfd, idx);
                 return;
@@ -466,7 +431,7 @@ static void handle_conn_event(int epfd, int idx, int is_be, uint32_t events) {
     }
     if (made_progress) c->last_io_ms = mono_ms();
 
-    if (c->cli_eof && c->c2b_len == c->c2b_off && !c->be_connecting) {
+    if (c->cli_eof && c->c2b_len == c->c2b_off && c->be_fd >= 0 && !c->be_connecting) {
         (void)shutdown(c->be_fd, SHUT_WR);
     }
     if (c->be_eof && c->b2c_len == c->b2c_off) {
@@ -610,6 +575,11 @@ int main(int argc, char **argv) {
     uint64_t idle_ms = (idle_sec > 0.0) ? (uint64_t)(idle_sec * 1000.0) : 0ULL;
     uint64_t ready_ms = (ready_timeout_sec > 0.5) ? (uint64_t)(ready_timeout_sec * 1000.0) : 5000ULL;
     pid_t child_pid = -1;
+    int waking = 0;
+    int wake_attempt = 0;
+    uint64_t wake_started_ms = 0;
+    uint64_t wake_deadline_ms = 0;
+    uint64_t wake_next_probe_ms = 0;
     uint64_t last_activity_ms = mono_ms();
     unsigned int wakes = 0;
 
@@ -621,7 +591,7 @@ int main(int argc, char **argv) {
 
     struct epoll_event evs[64];
     while (!g_stop) {
-        int nfds = epoll_wait(epfd, evs, 64, 200);
+        int nfds = epoll_wait(epfd, evs, 64, waking ? 25 : 200);
         uint64_t now = mono_ms();
         if (nfds < 0) {
             if (errno == EINTR) continue;
@@ -647,16 +617,53 @@ int main(int argc, char **argv) {
                         close(cli_fd);
                         continue;
                     }
-                    if (ensure_child_awake(&child_pid, cmd_argv, log_path, (uint16_t)backend_port,
-                                           health_path, ready_ms, cname, &wakes) != 0) {
-                        send_502(cli_fd, "vwake: failed to wake container backend\n");
-                        close(cli_fd);
+
+                    // Check if existing child died between connections
+                    if (child_pid > 0 && !waking) {
+                        int st = 0;
+                        pid_t w = waitpid(child_pid, &st, WNOHANG);
+                        if (w == child_pid || kill(child_pid, 0) != 0) child_pid = -1;
+                    }
+
+                    struct wake_conn *c = &g_conns[slot];
+                    memset(c, 0, sizeof(*c));
+                    c->active = 1;
+                    c->cli_fd = cli_fd;
+                    c->be_fd = -1;
+                    c->created_ms = mono_ms();
+                    c->last_io_ms = c->created_ms;
+                    g_active_conns++;
+
+                    if (child_pid <= 0 || waking) {
+                        // Non-blocking async cold-wake: buffer client without stalling epoll loop!
+                        c->waiting_wake = 1;
+                        struct epoll_event cev;
+                        cev.events = EPOLLIN | EPOLLRDHUP;
+                        cev.data.u64 = ((uint64_t)slot << 1) | 0ULL;
+                        if (epoll_ctl(epfd, EPOLL_CTL_ADD, cli_fd, &cev) != 0) {
+                            conn_close(epfd, slot);
+                            continue;
+                        }
+                        if (!waking) {
+                            child_pid = spawn_child_once(cmd_argv, log_path);
+                            if (child_pid < 0) {
+                                send_502(cli_fd, "vwake: failed to spawn container backend\n");
+                                conn_close(epfd, slot);
+                                continue;
+                            }
+                            waking = 1;
+                            wake_attempt = 0;
+                            wake_started_ms = mono_ms();
+                            wake_deadline_ms = wake_started_ms + ready_ms;
+                            wake_next_probe_ms = wake_started_ms;
+                        }
                         continue;
                     }
+
                     int be_fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
                     if (be_fd < 0) {
                         send_502(cli_fd, "vwake: backend socket error\n");
-                        close(cli_fd);
+                        conn_close(epfd, slot);
                         continue;
                     }
                     set_nonblock_cloexec(be_fd);
@@ -673,18 +680,12 @@ int main(int argc, char **argv) {
                         } else {
                             send_502(cli_fd, "vwake: backend connect refused\n");
                             close(be_fd);
-                            close(cli_fd);
+                            conn_close(epfd, slot);
                             continue;
                         }
                     }
-                    struct wake_conn *c = &g_conns[slot];
-                    memset(c, 0, sizeof(*c));
-                    c->active = 1;
-                    c->cli_fd = cli_fd;
                     c->be_fd = be_fd;
                     c->be_connecting = connecting;
-                    c->last_io_ms = mono_ms();
-                    g_active_conns++;
 
                     struct epoll_event cev, bev;
                     cev.events = EPOLLIN | EPOLLRDHUP;
@@ -706,24 +707,131 @@ int main(int argc, char **argv) {
             }
         }
 
+        // Non-blocking async cold-wake progression tick
+        now = mono_ms();
+        if (waking) {
+            int wake_failed = 0;
+            int wake_ready = 0;
+            if (child_pid > 0) {
+                int wst = 0;
+                pid_t w = waitpid(child_pid, &wst, WNOHANG);
+                if (w == child_pid) {
+                    child_pid = -1;
+                    if (WIFEXITED(wst) && WEXITSTATUS(wst) == EX_TEMPFAIL && wake_attempt < 7) {
+                        wake_attempt++;
+                        child_pid = spawn_child_once(cmd_argv, log_path);
+                        if (child_pid < 0) wake_failed = 1;
+                        else {
+                            wake_deadline_ms = now + ready_ms;
+                            wake_next_probe_ms = now;
+                        }
+                    } else {
+                        fprintf(stderr, "[vwake] child exited prematurely (status=%d)\n",
+                                WIFEXITED(wst) ? WEXITSTATUS(wst) : -WTERMSIG(wst));
+                        wake_failed = 1;
+                    }
+                }
+            } else {
+                wake_failed = 1;
+            }
+
+            if (!wake_failed && now >= wake_next_probe_ms) {
+                wake_ready = (health_path && health_path[0])
+                                 ? probe_backend_http((uint16_t)backend_port, health_path, 80)
+                                 : probe_backend_tcp((uint16_t)backend_port, 15);
+                wake_next_probe_ms = mono_ms() + ((health_path && health_path[0]) ? 25ULL : 10ULL);
+            }
+
+            if (wake_ready) {
+                waking = 0;
+                wakes++;
+                last_activity_ms = mono_ms();
+                fprintf(stdout, "[vwake] COLD WAKE '%s' from 0 B RAM in %.1f ms (pid=%d, wakes=%u)\n",
+                        cname, (double)(last_activity_ms - wake_started_ms), (int)child_pid, wakes);
+                fflush(stdout);
+                for (int s = 0; s < MAX_CONNS; s++) {
+                    struct wake_conn *c = &g_conns[s];
+                    if (!c->active || !c->waiting_wake) continue;
+                    c->waiting_wake = 0;
+                    int be_fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+                    if (be_fd < 0) {
+                        send_502(c->cli_fd, "vwake: backend socket error\n");
+                        conn_close(epfd, s);
+                        continue;
+                    }
+                    set_nonblock_cloexec(be_fd);
+                    struct sockaddr_in baddr;
+                    memset(&baddr, 0, sizeof(baddr));
+                    baddr.sin_family = AF_INET;
+                    baddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                    baddr.sin_port = htons((uint16_t)backend_port);
+                    int crc = connect(be_fd, (struct sockaddr *)&baddr, sizeof(baddr));
+                    int connecting = 0;
+                    if (crc < 0) {
+                        if (errno == EINPROGRESS) connecting = 1;
+                        else {
+                            send_502(c->cli_fd, "vwake: backend connect refused\n");
+                            close(be_fd);
+                            conn_close(epfd, s);
+                            continue;
+                        }
+                    }
+                    c->be_fd = be_fd;
+                    c->be_connecting = connecting;
+                    c->last_io_ms = last_activity_ms;
+                    struct epoll_event bev;
+                    bev.events = (connecting ? EPOLLOUT : (EPOLLIN | (c->c2b_len > c->c2b_off ? EPOLLOUT : 0))) | EPOLLRDHUP;
+                    bev.data.u64 = ((uint64_t)s << 1) | 1ULL;
+                    if (epoll_ctl(epfd, EPOLL_CTL_ADD, be_fd, &bev) != 0) {
+                        conn_close(epfd, s);
+                        continue;
+                    }
+                    if (!connecting && c->c2b_len > c->c2b_off) {
+                        int prog = 0;
+                        if (flush_buf(be_fd, c->c2b, &c->c2b_off, &c->c2b_len, &prog) < 0) {
+                            conn_close(epfd, s);
+                            continue;
+                        }
+                        if (c->cli_eof && c->c2b_len == c->c2b_off) (void)shutdown(be_fd, SHUT_WR);
+                    }
+                    conn_update_epoll(epfd, s);
+                }
+            } else if (wake_failed || now >= wake_deadline_ms) {
+                if (!wake_failed) {
+                    sleep_child(&child_pid, cname, "wake-timeout");
+                    fprintf(stderr, "[vwake] backend 127.0.0.1:%u did not accept within %llu ms\n",
+                            (unsigned)backend_port, (unsigned long long)ready_ms);
+                }
+                waking = 0;
+                for (int s = 0; s < MAX_CONNS; s++) {
+                    if (g_conns[s].active && g_conns[s].waiting_wake) {
+                        send_502(g_conns[s].cli_fd, "vwake: failed to wake container backend\n");
+                        conn_close(epfd, s);
+                    }
+                }
+            }
+        }
+
         // Reap any dead child proactively
-        if (child_pid > 0) {
+        if (child_pid > 0 && !waking) {
             int wst = 0;
             pid_t w = waitpid(child_pid, &wst, WNOHANG);
             if (w == child_pid) child_pid = -1;
         }
 
-        // H4.2: Evict stalled/idle connections so slowloris sockets cannot block scale-to-zero forever!
+        // H4.2 + Anti-Scan: Evict silent zero-byte scanners after 5s and stalled sockets after conn_idle_ms!
         uint64_t conn_idle_ms = (idle_ms > 0) ? (idle_ms < 5000ULL ? 5000ULL : idle_ms) : 300000ULL;
         for (int s = 0; s < MAX_CONNS; s++) {
-            if (g_conns[s].active && now >= g_conns[s].last_io_ms &&
-                (now - g_conns[s].last_io_ms) >= conn_idle_ms) {
+            struct wake_conn *c = &g_conns[s];
+            if (!c->active || c->waiting_wake) continue;
+            if ((c->bytes_rx == 0 && now >= c->created_ms && (now - c->created_ms) >= 5000ULL) ||
+                (now >= c->last_io_ms && (now - c->last_io_ms) >= conn_idle_ms)) {
                 conn_close(epfd, s);
             }
         }
 
         // Idle scale-to-zero check
-        if (child_pid > 0 && g_active_conns == 0 && idle_ms > 0 &&
+        if (child_pid > 0 && !waking && g_active_conns == 0 && idle_ms > 0 &&
             (now >= last_activity_ms) && (now - last_activity_ms >= idle_ms)) {
             char rbuf[48];
             snprintf(rbuf, sizeof(rbuf), "%.1fs idle", idle_sec);
