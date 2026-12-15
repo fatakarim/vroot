@@ -47,18 +47,6 @@ real_svc_ckpt_start:
     ret
 real_svc_ckpt_end:
 
-// long real_svc_clone_thread(long flags, long stack, long ptid, long tls, long ctid,
-//                            const uint64_t *regs32, volatile int *done)
-// C-13: Safely executes CLONE_THREAD from SIGSYS handler when guest seccomp traps clone().
-.balign 16
-.global real_svc_clone_thread
-real_svc_clone_thread:
-    stp x19, x20, [sp, #-32]!
-    stp x29, x30, [sp, #16]
-    mov x19, x5
-    mov x20, x6
-    mov x8, #220
-    svc #0
 // long real_svc_maps6(long nr, long a0, long a1, long a2, long a3, long a4, long a5)
 // Dedicated internal syscall site for opening /proc/<pid>/maps from vroot internals ONLY.
 real_svc_maps6:
@@ -73,7 +61,20 @@ real_svc_maps_start:
     svc  #0
     ret
 real_svc_maps_end:
-real_svc_end:
+
+// long real_svc_clone_thread(long flags, long stack, long ptid, long tls, long ctid,
+//                            struct clone_thr_ctx *ctx)
+// Executes CLONE_THREAD from SIGSYS handler with Virtual TID Table registration,
+// CLONE_PARENT_SETTID/CLONE_CHILD_SETTID vtid writes, and exact guest uc_sigmask restore.
+.balign 16
+.global real_svc_clone_thread
+real_svc_clone_thread:
+    stp x19, x20, [sp, #-32]!
+    stp x29, x30, [sp, #16]
+    mov x19, x5                 // x19 = ctx
+    ldr x20, [x19, #280]        // x20 = ctx->done
+    mov x8, #220                // __NR_clone
+    svc #0
     cbz x0, .L_clone_thr_child
     cmp x0, #0
     b.lt .L_clone_thr_parent_ret
@@ -87,6 +88,31 @@ real_svc_end:
     ldp x19, x20, [sp], #32
     ret
 .L_clone_thr_child:
+    // 1) Record child's real kernel host_tid into g_vtid_table[slot].host_tid
+    mov x8, #178                // __NR_gettid
+    svc #0
+    ldr x9, [x19, #256]         // ctx->slot_host_tid
+    cbz x9, .L_clone_no_slot
+    stlr w0, [x9]
+.L_clone_no_slot:
+    // 2) Write virtual TID into *ptid (CLONE_PARENT_SETTID) and *ctid (CLONE_CHILD_SETTID)
+    ldr w10, [x19, #296]        // ctx->vtid
+    ldr x9,  [x19, #264]        // ctx->ptid
+    cbz x9, .L_clone_no_ptid
+    str w10, [x9]
+.L_clone_no_ptid:
+    ldr x9,  [x19, #272]        // ctx->ctid
+    cbz x9, .L_clone_no_ctid
+    str w10, [x9]
+.L_clone_no_ctid:
+    // 3) Restore parent guest's uc->uc_sigmask (unblocking SIGSYS & VROOT_CKPT_SIG!)
+    mov x0, #2                  // SIG_SETMASK
+    add x1, x19, #288           // &ctx->child_sigmask
+    mov x2, #0
+    mov x3, #8
+    mov x8, #135                // __NR_rt_sigprocmask
+    svc #0
+real_svc_end:
     ldr x16, [x19, #248]        // regs32[31] = guest pc
     ldp x9,  x10, [x19, #152]   // guest x19, x20
     stp x9,  x10, [sp, #-32]!

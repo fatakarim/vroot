@@ -135,6 +135,11 @@ void vroot_rewriter_init(void) {
     // so they run via kernel-masked SIGSYS with 100% untouched sp/ucontext.
     static const uint32_t fast_syscalls[] = {
         __NR_getppid, __NR_getpgid, __NR_setpgid, __NR_getsid, __NR_kill, __NR_tgkill,
+        __NR_gettid, __NR_set_tid_address, __NR_tkill, __NR_rt_tgsigqueueinfo,
+        __NR_sched_getaffinity, __NR_sched_setaffinity,
+        __NR_sched_getparam, __NR_sched_setparam,
+        __NR_sched_getscheduler, __NR_sched_setscheduler,
+        __NR_getpriority, __NR_setpriority,
         __NR_getresuid, __NR_getresgid,
         __NR_setuid, __NR_setgid, __NR_setreuid, __NR_setregid,
         __NR_setresuid, __NR_setresgid, __NR_setfsuid, __NR_setfsgid,
@@ -157,10 +162,7 @@ void vroot_rewriter_init(void) {
         if (fast_syscalls[i] < 512) g_syscall_class[fast_syscalls[i]] = RW_CLASS_FAST;
     }
 
-    int need_dir_traps = (g_upper_len > 0) || (g_vstate && g_vstate->init_pid > 0);
-    if (need_dir_traps) {
-        g_syscall_class[__NR_close] = RW_CLASS_FAST;
-    }
+    g_syscall_class[__NR_close] = RW_CLASS_FAST;
     if (g_upper_len > 0) {
         g_syscall_class[__NR_lseek] = RW_CLASS_FAST;
         g_syscall_class[__NR_dup] = RW_CLASS_FAST;

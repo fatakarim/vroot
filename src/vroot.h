@@ -39,9 +39,20 @@
 #include <unistd.h>
 
 extern char **environ;
+struct clone_thr_ctx {
+    uint64_t regs32[32];             // offset 0..255 (regs[0..30], pc at [31]=248)
+    volatile int32_t *slot_host_tid; // offset 256: child writes real gettid() here (stlr)
+    int32_t *ptid;                   // offset 264: if CLONE_PARENT_SETTID, child writes vtid here
+    int32_t *ctid;                   // offset 272: if CLONE_CHILD_SETTID, child writes vtid here
+    volatile int32_t *done;          // offset 280: child stores 1 (stlr) when ready
+    uint64_t child_sigmask;          // offset 288: guest sigmask restored via rt_sigprocmask before br x16
+    int32_t  vtid;                   // offset 296: allocated virtual TID
+    int32_t  _pad;                   // offset 300
+};
+
 extern long real_svc6(long nr, long a0, long a1, long a2, long a3, long a4, long a5);
 long real_svc_clone_thread(long flags, long stack, long ptid, long tls, long ctid,
-                           const uint64_t *regs32, volatile int *done);
+                           struct clone_thr_ctx *ctx);
 extern char real_svc_start[];
 extern char real_svc_end[];
 extern long real_svc_ckpt6(long nr, long a0, long a1, long a2, long a3, long a4, long a5);
@@ -354,6 +365,21 @@ static inline void k_hex64(uint64_t v, char *buf) {
     buf[18] = '\0';
 }
 
+#ifndef __NR_tkill
+#define __NR_tkill 130
+#endif
+#ifndef __NR_rt_tgsigqueueinfo
+#define __NR_rt_tgsigqueueinfo 240
+#endif
+#ifndef CLONE_PARENT_SETTID
+#define CLONE_PARENT_SETTID 0x00100000
+#endif
+#ifndef CLONE_CHILD_CLEARTID
+#define CLONE_CHILD_CLEARTID 0x00200000
+#endif
+#ifndef CLONE_CHILD_SETTID
+#define CLONE_CHILD_SETTID 0x01000000
+#endif
 #ifndef __NR_renameat2
 #define __NR_renameat2 276
 #endif
@@ -384,6 +410,7 @@ static inline void k_hex64(uint64_t v, char *buf) {
 #define MAX_PORT_MAPS 32
 #define MAX_LOOPBACK_PORTS 64
 #define MAX_TRACKED_PIDS 512
+#define MAX_VTIDS 256
 #define MAX_BIND_MOUNTS 16
 #define MAX_VSHM 32
 #define MAX_VSHM_ATTACH 64
@@ -673,8 +700,11 @@ int resolve_path(int dirfd, const char *in_path, char *host_out, size_t host_sz,
 void remap_unix_path(const char *guest_path, char *out, size_t outsz);
 
 // --- src/vproc.c ---
+#define VPROC_DIR_ROOT 1
+#define VPROC_DIR_TASK 2
 void vproc_dir_reset(void);
 void vproc_dir_track(int fd);
+void vproc_dir_track_kind(int fd, int kind);
 void vproc_dir_dup_slot(int oldfd, int newfd);
 void vproc_dir_close(int fd);
 int vproc_dir_is_tracked(int fd);
@@ -684,6 +714,22 @@ long vproc_getdents64(int fd, void *user_buf, size_t user_sz);
 int vproc_try_open_virtual(const char *guest_path, const char *host_path, long open_flags);
 int vproc_is_maps_path(const char *path);
 void vproc_record_cmdline(char *const argv[], int argc);
+
+// --- src/vtid.c ---
+void vtid_reset_on_fork_or_exec(void);
+int32_t vtid_main_vtid(void);
+int32_t vtid_main_host_tid(void);
+int32_t vtid_current(void);
+int32_t vtid_to_host(int32_t vtid);
+int vtid_lookup_own_host(int32_t vtid, int32_t *host_out);
+int32_t vtid_from_host(int32_t host_tid);
+int vtid_reserve_slot(uint64_t clear_child_tid, int32_t *vtid_out, volatile int32_t **host_tid_ptr_out);
+void vtid_commit_or_abort_slot(int slot, int32_t host_tid);
+void vtid_set_clear_child_tid(uint64_t ctid_addr);
+int vtid_lookup_by_host_for_ckpt(int32_t host_tid, int32_t *vtid_out, uint64_t *ctid_out);
+void vtid_restore_begin(int32_t main_vtid, int32_t main_host_tid, uint64_t main_ctid, int32_t max_vtid);
+void vtid_restore_worker(int32_t vtid, int32_t host_tid, uint64_t ctid);
+int vtid_snapshot_live_vtids(int32_t *out_vtids, int max_out);
 
 // --- src/sandbox.c ---
 #define SANDBOX_MODE_DEFAULT 0

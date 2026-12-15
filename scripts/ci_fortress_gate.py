@@ -77,6 +77,7 @@ def gate_2_stack_frames() -> None:
     budgets = {
         "src/vmeta.c": 8192,
         "src/vseccomp.c": 8192,
+        "src/vtid.c": 8192,
         "src/rewriter.c": 8192,
         "src/checkpoint.c": 8192,
         "src/vproc.c": 12288,

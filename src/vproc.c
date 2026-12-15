@@ -13,25 +13,46 @@
 // and /proc/sys/kernel/hostname via memfd_create() (zero read() syscall overhead!).
 
 #define MAX_VPROC_FDS 64
-static int g_vproc_fds[MAX_VPROC_FDS];
+struct vproc_dir_slot {
+    int fd;
+    int kind;       // VPROC_DIR_ROOT (1) or VPROC_DIR_TASK (2)
+    int task_pos;   // cursor into synthetic /proc/self/task listing (0=".", 1="..", 2+=vtids)
+    int task_cnt;   // -1 = not snapshotted yet, >=0 = count in task_vtids[]
+    int32_t task_vtids[MAX_VTIDS];
+};
+static struct vproc_dir_slot g_vproc_slots[MAX_VPROC_FDS];
 static volatile int g_vproc_active = 0;
 static volatile int g_vproc_lock = 0;
 
 void vproc_dir_reset(void) {
     g_vproc_lock = 0;
     __atomic_store_n(&g_vproc_active, 0, __ATOMIC_RELEASE);
-    for (int i = 0; i < MAX_VPROC_FDS; i++) g_vproc_fds[i] = -1;
+    for (int i = 0; i < MAX_VPROC_FDS; i++) {
+        g_vproc_slots[i].fd = -1;
+        g_vproc_slots[i].kind = 0;
+        g_vproc_slots[i].task_pos = 0;
+        g_vproc_slots[i].task_cnt = -1;
+    }
 }
 
-void vproc_dir_track(int fd) {
+void vproc_dir_track_kind(int fd, int kind) {
     if (fd < 0) return;
     uint64_t _sm_28; k_lock_shield(&g_vproc_lock, &_sm_28);
     for (int i = 0; i < MAX_VPROC_FDS; i++) {
-        if (g_vproc_fds[i] == fd) { k_unlock_shield(&g_vproc_lock, _sm_28); return; }
+        if (g_vproc_slots[i].fd == fd) {
+            g_vproc_slots[i].kind = kind;
+            g_vproc_slots[i].task_pos = 0;
+            g_vproc_slots[i].task_cnt = -1;
+            k_unlock_shield(&g_vproc_lock, _sm_28);
+            return;
+        }
     }
     for (int i = 0; i < MAX_VPROC_FDS; i++) {
-        if (g_vproc_fds[i] < 0) {
-            g_vproc_fds[i] = fd;
+        if (g_vproc_slots[i].fd < 0) {
+            g_vproc_slots[i].fd = fd;
+            g_vproc_slots[i].kind = kind;
+            g_vproc_slots[i].task_pos = 0;
+            g_vproc_slots[i].task_cnt = -1;
             __atomic_add_fetch(&g_vproc_active, 1, __ATOMIC_RELEASE);
             break;
         }
@@ -39,23 +60,36 @@ void vproc_dir_track(int fd) {
     k_unlock_shield(&g_vproc_lock, _sm_28);
 }
 
+void vproc_dir_track(int fd) {
+    vproc_dir_track_kind(fd, VPROC_DIR_ROOT);
+}
+
 void vproc_dir_dup_slot(int oldfd, int newfd) {
     if (oldfd < 0 || newfd < 0 || oldfd == newfd) return;
     if (__atomic_load_n(&g_vproc_active, __ATOMIC_ACQUIRE) <= 0) return;
     uint64_t _sm_d; k_lock_shield(&g_vproc_lock, &_sm_d);
-    int tracked = 0;
+    int tracked_kind = 0;
     for (int i = 0; i < MAX_VPROC_FDS; i++) {
-        if (g_vproc_fds[i] == oldfd) { tracked = 1; break; }
+        if (g_vproc_slots[i].fd == oldfd) { tracked_kind = g_vproc_slots[i].kind; break; }
     }
-    if (tracked) {
+    if (tracked_kind) {
         int already = 0;
         for (int i = 0; i < MAX_VPROC_FDS; i++) {
-            if (g_vproc_fds[i] == newfd) { already = 1; break; }
+            if (g_vproc_slots[i].fd == newfd) {
+                g_vproc_slots[i].kind = tracked_kind;
+                g_vproc_slots[i].task_pos = 0;
+                g_vproc_slots[i].task_cnt = -1;
+                already = 1;
+                break;
+            }
         }
         if (!already) {
             for (int i = 0; i < MAX_VPROC_FDS; i++) {
-                if (g_vproc_fds[i] < 0) {
-                    g_vproc_fds[i] = newfd;
+                if (g_vproc_slots[i].fd < 0) {
+                    g_vproc_slots[i].fd = newfd;
+                    g_vproc_slots[i].kind = tracked_kind;
+                    g_vproc_slots[i].task_pos = 0;
+                    g_vproc_slots[i].task_cnt = -1;
                     __atomic_add_fetch(&g_vproc_active, 1, __ATOMIC_RELEASE);
                     break;
                 }
@@ -63,8 +97,9 @@ void vproc_dir_dup_slot(int oldfd, int newfd) {
         }
     } else {
         for (int i = 0; i < MAX_VPROC_FDS; i++) {
-            if (g_vproc_fds[i] == newfd) {
-                g_vproc_fds[i] = -1;
+            if (g_vproc_slots[i].fd == newfd) {
+                g_vproc_slots[i].fd = -1;
+                g_vproc_slots[i].kind = 0;
                 __atomic_sub_fetch(&g_vproc_active, 1, __ATOMIC_RELEASE);
                 break;
             }
@@ -77,8 +112,9 @@ void vproc_dir_close(int fd) {
     if (__atomic_load_n(&g_vproc_active, __ATOMIC_ACQUIRE) <= 0) return;
     uint64_t _sm_44; k_lock_shield(&g_vproc_lock, &_sm_44);
     for (int i = 0; i < MAX_VPROC_FDS; i++) {
-        if (g_vproc_fds[i] == fd) {
-            g_vproc_fds[i] = -1;
+        if (g_vproc_slots[i].fd == fd) {
+            g_vproc_slots[i].fd = -1;
+            g_vproc_slots[i].kind = 0;
             if (__atomic_load_n(&g_vproc_active, __ATOMIC_RELAXED) > 0) {
                 __atomic_sub_fetch(&g_vproc_active, 1, __ATOMIC_RELEASE);
             }
@@ -93,7 +129,7 @@ int vproc_dir_is_tracked(int fd) {
     int found = 0;
     uint64_t _sm_58; k_lock_shield(&g_vproc_lock, &_sm_58);
     for (int i = 0; i < MAX_VPROC_FDS; i++) {
-        if (g_vproc_fds[i] == fd) { found = 1; break; }
+        if (g_vproc_slots[i].fd == fd) { found = 1; break; }
     }
     k_unlock_shield(&g_vproc_lock, _sm_58);
     return found;
@@ -187,7 +223,70 @@ int vproc_check_guest_path(const char *guest_path) {
     return 0;
 }
 
+static __attribute__((noinline)) long vproc_getdents64_task(int fd, void *user_buf, size_t user_sz) {
+    int32_t snap[MAX_VTIDS];
+    int need_snap = 0;
+    uint64_t _sm_t; k_lock_shield(&g_vproc_lock, &_sm_t);
+    int idx = -1;
+    for (int i = 0; i < MAX_VPROC_FDS; i++) {
+        if (g_vproc_slots[i].fd == fd && g_vproc_slots[i].kind == VPROC_DIR_TASK) {
+            idx = i;
+            need_snap = (g_vproc_slots[i].task_cnt < 0);
+            break;
+        }
+    }
+    k_unlock_shield(&g_vproc_lock, _sm_t);
+    if (idx < 0) return svc3(__NR_getdents64, fd, (long)user_buf, (long)user_sz);
+
+    int scnt = 0;
+    if (need_snap) {
+        scnt = vtid_snapshot_live_vtids(snap, MAX_VTIDS);
+        if (scnt < 0) return svc3(__NR_getdents64, fd, (long)user_buf, (long)user_sz);
+    }
+
+    size_t out_pos = 0;
+    k_lock_shield(&g_vproc_lock, &_sm_t);
+    if (g_vproc_slots[idx].fd == fd && g_vproc_slots[idx].kind == VPROC_DIR_TASK) {
+        if (need_snap && g_vproc_slots[idx].task_cnt < 0) {
+            for (int k = 0; k < scnt; k++) g_vproc_slots[idx].task_vtids[k] = snap[k];
+            g_vproc_slots[idx].task_cnt = scnt;
+            g_vproc_slots[idx].task_pos = 0;
+        }
+        int total = 2 + g_vproc_slots[idx].task_cnt;
+        while (g_vproc_slots[idx].task_pos < total) {
+            char name[32];
+            int pos = g_vproc_slots[idx].task_pos;
+            if (pos == 0) { name[0] = '.'; name[1] = '\0'; }
+            else if (pos == 1) { name[0] = '.'; name[1] = '.'; name[2] = '\0'; }
+            else { k_utoa((unsigned long)(unsigned int)g_vproc_slots[idx].task_vtids[pos - 2], name); }
+            size_t nlen = k_strlen(name);
+            size_t reclen = (19U + nlen + 1U + 7U) & ~7U;
+            if (out_pos + reclen > user_sz) break;
+            struct v_dirent64 *dst = (struct v_dirent64 *)((uint8_t *)user_buf + out_pos);
+            k_memset(dst, 0, reclen);
+            dst->d_ino = (pos < 2) ? (uint64_t)(pos + 1) : (uint64_t)(unsigned int)g_vproc_slots[idx].task_vtids[pos - 2];
+            dst->d_off = (int64_t)(pos + 1);
+            dst->d_reclen = (uint16_t)reclen;
+            dst->d_type = 4; // DT_DIR
+            k_memcpy(dst->d_name, name, nlen + 1);
+            out_pos += reclen;
+            g_vproc_slots[idx].task_pos++;
+        }
+    }
+    k_unlock_shield(&g_vproc_lock, _sm_t);
+    return (long)out_pos;
+}
+
 long vproc_getdents64(int fd, void *user_buf, size_t user_sz) {
+    int kind = 0;
+    uint64_t _sm_k; k_lock_shield(&g_vproc_lock, &_sm_k);
+    for (int i = 0; i < MAX_VPROC_FDS; i++) {
+        if (g_vproc_slots[i].fd == fd) { kind = g_vproc_slots[i].kind; break; }
+    }
+    k_unlock_shield(&g_vproc_lock, _sm_k);
+    if (kind == VPROC_DIR_TASK) {
+        return vproc_getdents64_task(fd, user_buf, user_sz);
+    }
     if (!g_vstate || g_vstate->init_pid <= 0) {
         return svc3(__NR_getdents64, fd, (long)user_buf, (long)user_sz);
     }
@@ -429,7 +528,7 @@ static int vproc_synth_stat(const char *host_path, long open_flags) {
     if (n <= 0) return -1;
     raw[n] = '\0';
 
-    long init_pid = (long)g_vstate->init_pid;
+    long init_pid = (g_vstate && g_vstate->init_pid > 0) ? (long)g_vstate->init_pid : -1;
     const char *p = raw;
     long pid = parse_signed_long(&p);
     long rp = -1;
@@ -443,10 +542,17 @@ static int vproc_synth_stat(const char *host_path, long open_flags) {
     long pgrp = parse_signed_long(&rest);
     long sess = parse_signed_long(&rest);
 
-    long vpid  = (pid == init_pid) ? 1 : pid;
-    long vppid = (pid == init_pid) ? 0 : ((ppid == init_pid) ? 1 : (vproc_pid_in_container(ppid) ? ppid : 0));
-    long vpgrp = (pgrp == init_pid) ? 1 : pgrp;
-    long vsess = (sess == init_pid) ? 1 : sess;
+    int is_task = 0;
+    for (const char *q = host_path; q && *q; q++) {
+        if (k_strncmp(q, "/task/", 6) == 0) { is_task = 1; break; }
+    }
+    long vpid = is_task ? (long)vtid_from_host((int32_t)pid)
+                        : ((init_pid > 0 && pid == init_pid) ? 1 : pid);
+    long vppid = (init_pid > 0)
+                     ? ((pid == init_pid) ? 0 : ((ppid == init_pid) ? 1 : (vproc_pid_in_container(ppid) ? ppid : 0)))
+                     : ppid;
+    long vpgrp = (init_pid > 0 && pgrp == init_pid) ? 1 : pgrp;
+    long vsess = (init_pid > 0 && sess == init_pid) ? 1 : sess;
 
     char out[1200];
     size_t opos = 0;
@@ -481,7 +587,11 @@ static int vproc_synth_status(const char *host_path, long open_flags) {
     if (n <= 0) return -1;
     raw[n] = '\0';
 
-    long init_pid = (long)g_vstate->init_pid;
+    long init_pid = (g_vstate && g_vstate->init_pid > 0) ? (long)g_vstate->init_pid : -1;
+    int is_task = 0;
+    for (const char *q = host_path; q && *q; q++) {
+        if (k_strncmp(q, "/task/", 6) == 0) { is_task = 1; break; }
+    }
     long real_pid = 0;
     // First pass: find real Pid
     const char *scan = raw;
@@ -507,7 +617,12 @@ static int vproc_synth_status(const char *host_path, long open_flags) {
             size_t kl = (line[0] == 'P') ? 5 : 6;
             const char *vp = line + kl;
             long val = parse_signed_long(&vp);
-            long nval = (val == init_pid) ? 1 : val;
+            long nval;
+            if (line[0] == 'P' && is_task) {
+                nval = (long)vtid_from_host((int32_t)val);
+            } else {
+                nval = (init_pid > 0 && val == init_pid) ? 1 : val;
+            }
             for (size_t k = 0; k < kl && opos + 1 < sizeof(out); k++) out[opos++] = line[k];
             out[opos] = '\0';
             buf_append_long(out, sizeof(out), &opos, nval);
@@ -515,7 +630,9 @@ static int vproc_synth_status(const char *host_path, long open_flags) {
         } else if (k_strncmp(line, "PPid:\t", 6) == 0) {
             const char *vp = line + 6;
             long val = parse_signed_long(&vp);
-            long nval = (real_pid == init_pid) ? 0 : ((val == init_pid) ? 1 : (vproc_pid_in_container(val) ? val : 0));
+            long nval = (init_pid > 0)
+                            ? ((real_pid == init_pid) ? 0 : ((val == init_pid) ? 1 : (vproc_pid_in_container(val) ? val : 0)))
+                            : val;
             buf_append_str(out, sizeof(out), &opos, "PPid:\t");
             buf_append_long(out, sizeof(out), &opos, nval);
             buf_append_str(out, sizeof(out), &opos, "\n");
@@ -858,6 +975,33 @@ int vproc_try_open_virtual(const char *guest_path, const char *host_path, long o
                 if (qpid == 1 && g_vstate && g_vstate->init_pid > 0) qpid = (long)g_vstate->init_pid;
                 int cfd = vproc_synth_cmdline(qpid, open_flags);
                 if (cfd >= 0) return cfd;
+            }
+        }
+    }
+
+    // Virtualize /proc/{self,thread-self,<pid>}/task/<vtid>/(stat|status) even when --pid1 is off!
+    if (k_strncmp(guest_path, "/proc/", 6) == 0 && host_path) {
+        const char *p = guest_path + 6;
+        const char *slash = NULL;
+        for (size_t i = 0; p[i]; i++) {
+            if (p[i] == '/') { slash = p + i; break; }
+        }
+        if (slash && vproc_is_pid_or_self_segment(p, (size_t)(slash - p)) &&
+            k_strncmp(slash, "/task/", 6) == 0) {
+            const char *tp = slash + 6;
+            const char *tsl = NULL;
+            for (size_t i = 0; tp[i]; i++) {
+                if (tp[i] == '/') { tsl = tp + i; break; }
+            }
+            if (tsl && tsl > tp) {
+                int ok_tid = 1;
+                for (const char *q = tp; q < tsl; q++) {
+                    if (*q < '0' || *q > '9') { ok_tid = 0; break; }
+                }
+                if (ok_tid) {
+                    if (k_strcmp(tsl, "/stat") == 0) return vproc_synth_stat(host_path, open_flags);
+                    if (k_strcmp(tsl, "/status") == 0) return vproc_synth_status(host_path, open_flags);
+                }
             }
         }
     }

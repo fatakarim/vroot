@@ -35,6 +35,10 @@ int vroot_vma_overlaps_protected(uintptr_t start, uintptr_t end) {
     // Simulate protected vroot/host range [0x5500000000, 0x5500200000)
     return (start < 0x5500200000ULL && end > 0x5500000000ULL) ? 1 : 0;
 }
+int32_t vtid_from_host(int32_t host_tid) { return host_tid; }
+int vtid_snapshot_live_vtids(int32_t *out_vtids, int max_out) {
+    (void)out_vtids; (void)max_out; return 0;
+}
 int host_to_guest(const char *host, char *out, size_t out_sz) {
     if (!host || !out || out_sz == 0) return 0;
     if (strncmp(host, g_rootfs, g_rootfs_len) == 0 && (host[g_rootfs_len] == '/' || host[g_rootfs_len] == '\0')) {

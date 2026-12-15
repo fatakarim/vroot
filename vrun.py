@@ -3969,6 +3969,7 @@ CKPT_V6_SIGACT_SZ = 40
 CKPT_V6_TIMERFD_SZ = 40
 CKPT_V6_MEMFD_FMT = "<QQQII"
 CKPT_V6_MEMFD_SZ = struct.calcsize(CKPT_V6_MEMFD_FMT)  # 32
+CKPT_V6_VTID_SZ = 16
 DELTA_MAGIC = b"VRDELTA1"
 
 
@@ -3981,11 +3982,11 @@ def parse_ckpt_v5_layout(img_bytes: bytes):
     if magic != 0x3154504B435256 or ver not in (5, 6):
         raise ValueError(f"unsupported checkpoint version={ver} (expected v5 or v6)")
     off = CKPT_V5_HDR_SZ
-    sigact_c = timerfd_c = memfd_c = 0
+    sigact_c = timerfd_c = memfd_c = vtid_c = 0
     if ver == 6:
         if len(img_bytes) < off + CKPT_V6_EXT_SZ:
             raise ValueError("checkpoint image shorter than v6 extension header")
-        sigact_c, timerfd_c, memfd_c, _res = struct.unpack_from(CKPT_V6_EXT_FMT, img_bytes, off)
+        sigact_c, timerfd_c, memfd_c, vtid_c = struct.unpack_from(CKPT_V6_EXT_FMT, img_bytes, off)
         off += CKPT_V6_EXT_SZ
     off += thr_c * CKPT_V5_THREAD_SZ
     pipe_payload_total = 0
@@ -4009,6 +4010,7 @@ def parse_ckpt_v5_layout(img_bytes: bytes):
             _mdev, _mino, _msz, mbytes, _ism = struct.unpack_from(CKPT_V6_MEMFD_FMT, img_bytes, off)
             memfd_payload_total += mbytes
             off += CKPT_V6_MEMFD_SZ
+        off += vtid_c * CKPT_V6_VTID_SZ
     off += pipe_payload_total + memfd_payload_total
     return img_bytes[:off], vmas, off
 

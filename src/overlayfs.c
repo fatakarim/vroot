@@ -1085,19 +1085,70 @@ static int guest_to_host_checked_depth(const char *guest, char *host, size_t hsz
         k_strlcpy(host + 14, guest + 8, hsz - 14);
         return 0;
     }
-    // Remap /proc/1/... to real init_pid when Virtual PID 1 is active!
-    if (g_vstate && g_vstate->init_pid > 0 &&
-        (k_strcmp(guest, "/proc/1") == 0 || k_strncmp(guest, "/proc/1/", 8) == 0)) {
-        char pidbuf[32];
-        k_utoa((unsigned long)g_vstate->init_pid, pidbuf);
-        size_t need = 6 + k_strlen(pidbuf) + k_strlen(guest + 7);
-        if (need >= hsz) return -ENAMETOOLONG;
-        k_strlcpy(host, "/proc/", hsz);
-        size_t pos = k_strlen(host);
-        k_strlcpy(host + pos, pidbuf, hsz - pos);
-        pos = k_strlen(host);
-        k_strlcpy(host + pos, guest + 7, hsz - pos);
-        return 0;
+    // Remap /proc/1/... to real init_pid when Virtual PID 1 is active, and translate
+    // /proc/{self,thread-self,<my_vpid>}/task/<vtid>[/...] -> /proc/.../task/<host_tid>[/...]!
+    if (k_strncmp(guest, "/proc/", 6) == 0) {
+        const char *p = guest + 6;
+        const char *sl = NULL;
+        for (size_t i = 0; p[i]; i++) {
+            if (p[i] == '/') { sl = p + i; break; }
+        }
+        int is_pid1 = (g_vstate && g_vstate->init_pid > 0 &&
+                       ((sl == NULL && k_strcmp(p, "1") == 0) ||
+                        (sl != NULL && (sl - p) == 1 && p[0] == '1')));
+        int is_self_proc = 0;
+        if (sl) {
+            size_t plen = (size_t)(sl - p);
+            if ((plen == 4 && k_strncmp(p, "self", 4) == 0) ||
+                (plen == 11 && k_strncmp(p, "thread-self", 11) == 0)) {
+                is_self_proc = 1;
+            } else if (plen > 0) {
+                int alld = 1;
+                for (size_t i = 0; i < plen; i++) {
+                    if (p[i] < '0' || p[i] > '9') { alld = 0; break; }
+                }
+                if (alld) {
+                    int32_t qpid = (int32_t)k_atou(p);
+                    if (qpid == vtid_main_vtid() || qpid == vtid_main_host_tid()) {
+                        is_self_proc = 1;
+                    }
+                }
+            }
+        }
+        if (is_self_proc && sl && k_strncmp(sl, "/task/", 6) == 0) {
+            const char *tp = sl + 6;
+            if (tp[0] >= '0' && tp[0] <= '9') {
+                const char *tend = tp;
+                while (*tend >= '0' && *tend <= '9') tend++;
+                if (*tend == '\0' || *tend == '/') {
+                    int32_t qtid = (int32_t)k_atou(tp);
+                    int32_t htid = vtid_to_host(qtid);
+                    char tbuf[32];
+                    k_utoa((unsigned long)(unsigned int)htid, tbuf);
+                    const char *prefix = "/proc/self/task/";
+                    size_t need = k_strlen(prefix) + k_strlen(tbuf) + k_strlen(tend);
+                    if (need >= hsz) return -ENAMETOOLONG;
+                    k_strlcpy(host, prefix, hsz);
+                    size_t pos = k_strlen(host);
+                    k_strlcpy(host + pos, tbuf, hsz - pos);
+                    pos = k_strlen(host);
+                    k_strlcpy(host + pos, tend, hsz - pos);
+                    return 0;
+                }
+            }
+        }
+        if (is_pid1) {
+            char pidbuf[32];
+            k_utoa((unsigned long)g_vstate->init_pid, pidbuf);
+            size_t need = 6 + k_strlen(pidbuf) + k_strlen(guest + 7);
+            if (need >= hsz) return -ENAMETOOLONG;
+            k_strlcpy(host, "/proc/", hsz);
+            size_t pos = k_strlen(host);
+            k_strlcpy(host + pos, pidbuf, hsz - pos);
+            pos = k_strlen(host);
+            k_strlcpy(host + pos, guest + 7, hsz - pos);
+            return 0;
+        }
     }
     if (is_host_passthrough(guest)) {
         if (k_strlen(guest) >= hsz) return -ENAMETOOLONG;

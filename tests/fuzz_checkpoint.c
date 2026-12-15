@@ -90,6 +90,17 @@ int vkernel_is_devfull_fd(int fd) { (void)fd; return 0; }
 long vkernel_open_virtual_devfull(long flags) { (void)flags; return -ENOENT; }
 void vkernel_mark_devfull_fd(int fd) { (void)fd; }
 void vkernel_clear_devfull_fd(int fd) { (void)fd; }
+int vtid_lookup_by_host_for_ckpt(int32_t host_tid, int32_t *vtid_out, uint64_t *ctid_out) {
+    if (vtid_out) *vtid_out = host_tid;
+    if (ctid_out) *ctid_out = 0;
+    return 0;
+}
+void vtid_restore_begin(int32_t main_vtid, int32_t main_host_tid, uint64_t main_ctid, int32_t max_vtid) {
+    (void)main_vtid; (void)main_host_tid; (void)main_ctid; (void)max_vtid;
+}
+void vtid_restore_worker(int32_t vtid, int32_t host_tid, uint64_t ctid) {
+    (void)vtid; (void)host_tid; (void)ctid;
+}
 int resolve_path(int dirfd, const char *path, char *host_out, size_t hsz,
                  char *guest_out, size_t gsz, int follow_last) {
     (void)dirfd; (void)path; (void)host_out; (void)hsz; (void)guest_out; (void)gsz; (void)follow_last;

@@ -770,6 +770,7 @@ void __attribute__((noreturn)) in_process_execve_trampoline(void) {
     ovl_pcache_reset();
     vproc_dir_reset();
     vroot_ckpt_reset_on_exec();
+    vtid_reset_on_fork_or_exec();
     __atomic_store_n(&g_ovl_dir_active, 0, __ATOMIC_RELEASE);
     for (int i = 0; i < MAX_OVL_DIRS; i++) {
         __atomic_store_n(&g_ovl_dirs[i].seen_ext_hi, 0, __ATOMIC_RELEASE);

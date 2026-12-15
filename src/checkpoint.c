@@ -274,7 +274,13 @@ struct ckpt_v6_ext {
     uint32_t sigact_count;
     uint32_t timerfd_count;
     uint32_t memfd_count;
-    uint32_t _reserved;
+    uint32_t vtid_count; // Lab Exp #1: per-thread (vtid, is_main, clear_child_tid) table (0 in pre-Exp1 v6 images)
+};
+
+struct ckpt_vtid_desc {
+    int32_t  vtid;
+    uint32_t is_main;
+    uint64_t clear_child_tid;
 };
 
 struct ckpt_k_sigaction {
@@ -394,6 +400,8 @@ static struct ckpt_thread_desc g_ckpt_threads[MAX_CKPT_THREADS];
 
 static struct ckpt_header g_restore_hdr;
 static struct ckpt_thread_desc g_restore_threads[MAX_CKPT_THREADS];
+static struct ckpt_vtid_desc g_restore_vtids[MAX_CKPT_THREADS];
+static uint32_t g_restore_vtid_count = 0;
 static uint8_t __attribute__((aligned(16))) g_restore_stacks[MAX_CKPT_THREADS][RESTORE_TSTACK_SZ];
 static volatile int32_t g_restore_slot_armed[MAX_CKPT_THREADS];
 static volatile int32_t g_restore_pending = 0;
@@ -2248,11 +2256,20 @@ static __attribute__((noinline)) void perform_live_checkpoint_coord(ucontext_t *
         pipes[p].data_bytes = (uint32_t)avail;
     }
 
-    // 6. Populate checkpoint header + v6 extension header
+    // 6. Populate checkpoint header + v6 extension header + Lab Exp #1 vtid table
     static struct ckpt_header hdr;
     static struct ckpt_v6_ext v6_ext;
+    static struct ckpt_vtid_desc vtids[MAX_CKPT_THREADS];
     k_memset(&hdr, 0, sizeof(hdr));
     k_memset(&v6_ext, 0, sizeof(v6_ext));
+    for (uint32_t t = 0; t < thread_cnt; t++) {
+        int32_t vt = 0;
+        uint64_t ctid = 0;
+        (void)vtid_lookup_by_host_for_ckpt((int32_t)g_ckpt_threads[t].orig_tid, &vt, &ctid);
+        vtids[t].vtid = vt;
+        vtids[t].is_main = g_ckpt_threads[t].is_main;
+        vtids[t].clear_child_tid = ctid;
+    }
     hdr.magic = VROOT_CKPT_MAGIC;
     hdr.version = VROOT_CKPT_VERSION;
     hdr.thread_count = thread_cnt;
@@ -2265,6 +2282,7 @@ static __attribute__((noinline)) void perform_live_checkpoint_coord(ucontext_t *
     v6_ext.sigact_count = sigact_cnt;
     v6_ext.timerfd_count = timerfd_cnt;
     v6_ext.memfd_count = memfd_cnt;
+    v6_ext.vtid_count = thread_cnt;
 
     hdr.virt_uid = __atomic_load_n(&g_virt_uid, __ATOMIC_RELAXED);
     hdr.virt_euid = __atomic_load_n(&g_virt_euid, __ATOMIC_RELAXED);
@@ -2296,6 +2314,7 @@ static __attribute__((noinline)) void perform_live_checkpoint_coord(ucontext_t *
     if (ok && sigact_cnt > 0 && write_all_svc(out_fd, sigacts, sigact_cnt * sizeof(sigacts[0])) < 0) ok = 0;
     if (ok && timerfd_cnt > 0 && write_all_svc(out_fd, timers, timerfd_cnt * sizeof(timers[0])) < 0) ok = 0;
     if (ok && memfd_cnt > 0 && write_all_svc(out_fd, memfds, memfd_cnt * sizeof(memfds[0])) < 0) ok = 0;
+    if (ok && v6_ext.vtid_count > 0 && write_all_svc(out_fd, vtids, (size_t)v6_ext.vtid_count * sizeof(vtids[0])) < 0) ok = 0;
 
     // Peek & serialize in-flight anonymous pipe bytes non-destructively via tee(2)
     // (100% lossless even for half-closed pipes under --leave-running / atomic rollback!)
@@ -2494,7 +2513,15 @@ void vroot_ckpt_signal_handler(int sig, siginfo_t *info, void *uctx) {
 }
 
 static void __attribute__((noreturn, used)) restore_sibling_entry(int slot) {
-    (void)slot;
+    // Lab Exp #1: Register this newly cloned worker's vtid -> new_host_tid and re-arm its
+    // kernel CLONE_CHILD_CLEARTID address BEFORE rt_sigreturn so pthread_join() never hangs!
+    if (slot > 0 && (uint32_t)slot < g_restore_vtid_count) {
+        int32_t new_htid = (int32_t)svc1(__NR_gettid, 0);
+        vtid_restore_worker(g_restore_vtids[slot].vtid, new_htid, g_restore_vtids[slot].clear_child_tid);
+        if (g_restore_vtids[slot].clear_child_tid != 0) {
+            (void)svc1(__NR_set_tid_address, (long)g_restore_vtids[slot].clear_child_tid);
+        }
+    }
     uint64_t unblock = (1ULL << (VROOT_CKPT_SIG - 1)) | (1ULL << (SIGSYS - 1));
     svc4(__NR_rt_sigprocmask, SIG_UNBLOCK, (long)&unblock, 0, 8);
     long pid = svc1(__NR_getpid, 0);
@@ -2568,7 +2595,8 @@ static int ckpt_validate_v6_ext(const struct ckpt_v6_ext *ext) {
     if (!ext) return -1;
     if (ext->sigact_count > MAX_CKPT_SIGACTIONS ||
         ext->timerfd_count > MAX_CKPT_TIMERS ||
-        ext->memfd_count > MAX_CKPT_MEMFDS) {
+        ext->memfd_count > MAX_CKPT_MEMFDS ||
+        ext->vtid_count > MAX_CKPT_THREADS) {
         return -1;
     }
     return 0;
@@ -2895,6 +2923,10 @@ static int ckpt_validate_image_buf(const uint8_t *buf, size_t len, uint64_t expe
     if (mfsz) k_memcpy(memfds, buf + off, mfsz);
     off += mfsz;
 
+    size_t vtsz = (size_t)v6_ext.vtid_count * sizeof(struct ckpt_vtid_desc);
+    if (len - off < vtsz) { if (err_out) *err_out = "truncated vtid table"; return -1; }
+    off += vtsz;
+
     if (ckpt_validate_tables(&hdr, &v6_ext, expected_isl_sz, page_size,
                              pipes, socks, epolls, fds, vmas, sigacts, timers, memfds, err_out) != 0) {
         return -1;
@@ -3102,6 +3134,31 @@ static void __attribute__((noreturn)) restore_on_loader_stack(void) {
         if (read_all_svc(fd, memfds, mfsz) != (long)mfsz) {
             k_write_str(2, "vroot-restore: truncated memfd table\n");
             svc1(__NR_exit_group, 125);
+        }
+    }
+    g_restore_vtid_count = v6_ext.vtid_count;
+    if (v6_ext.vtid_count > 0) {
+        size_t vtsz = (size_t)v6_ext.vtid_count * sizeof(g_restore_vtids[0]);
+        if (read_all_svc(fd, g_restore_vtids, vtsz) != (long)vtsz) {
+            k_write_str(2, "vroot-restore: truncated vtid table\n");
+            svc1(__NR_close, fd);
+            svc1(__NR_exit_group, 125);
+        }
+    }
+    // Ensure slot 0 is ALWAYS the original process main thread (in case VROOT_CKPT_SIG was
+    // delivered to a worker thread during dump) so the OS main thread restores main!
+    for (uint32_t t = 1; t < g_restore_hdr.thread_count; t++) {
+        if (g_restore_threads[t].is_main && !g_restore_threads[0].is_main) {
+            static struct ckpt_thread_desc tmp_thr;
+            tmp_thr = g_restore_threads[0];
+            g_restore_threads[0] = g_restore_threads[t];
+            g_restore_threads[t] = tmp_thr;
+            if (t < g_restore_vtid_count) {
+                struct ckpt_vtid_desc tmp_vt = g_restore_vtids[0];
+                g_restore_vtids[0] = g_restore_vtids[t];
+                g_restore_vtids[t] = tmp_vt;
+            }
+            break;
         }
     }
 
@@ -3721,8 +3778,22 @@ static void __attribute__((noreturn)) restore_on_loader_stack(void) {
         }
     }
 
-    // 5. Unblock VROOT_CKPT_SIG, spawn sibling threads onto dedicated static stacks,
+    // 5. Initialize Virtual TID Table for restored main thread + re-arm main clear_child_tid,
+    // unblock VROOT_CKPT_SIG, spawn sibling threads onto dedicated static stacks (each sibling
+    // registers its vtid -> new_host_tid and calls set_tid_address() before signaling ready!),
     // wait until all siblings are armed, and fire atomic EL1 rt_sigreturn resurrection!
+    if (g_restore_vtid_count > 0) {
+        int32_t max_vt = 100000;
+        for (uint32_t t = 0; t < g_restore_vtid_count; t++) {
+            if (g_restore_vtids[t].vtid > max_vt) max_vt = g_restore_vtids[t].vtid;
+        }
+        int32_t main_htid = (int32_t)svc1(__NR_gettid, 0);
+        vtid_restore_begin(g_restore_vtids[0].vtid, main_htid, g_restore_vtids[0].clear_child_tid, max_vt);
+        if (g_restore_vtids[0].clear_child_tid != 0) {
+            (void)svc1(__NR_set_tid_address, (long)g_restore_vtids[0].clear_child_tid);
+        }
+    }
+
     uint64_t unblock = (1ULL << (VROOT_CKPT_SIG - 1)) | (1ULL << (SIGSYS - 1));
     svc4(__NR_rt_sigprocmask, SIG_UNBLOCK, (long)&unblock, 0, 8);
 

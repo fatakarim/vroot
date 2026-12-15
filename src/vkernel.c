@@ -1203,13 +1203,46 @@ static __attribute__((noinline)) int vk_ops_proc_sig(
         ret = svc_no_eintr2(__NR_kill, target, a1);
         break;
     }
+    case __NR_gettid:
+        ret = (long)vtid_current();
+        break;
+    case __NR_set_tid_address:
+        (void)svc1(__NR_set_tid_address, a0);
+        vtid_set_clear_child_tid((uint64_t)a0);
+        ret = (long)vtid_current();
+        break;
     case __NR_tgkill: {
         long tgid = a0, tid = a1;
-        if (g_vstate && g_vstate->init_pid > 0) {
-            if (tgid == 1) tgid = (long)g_vstate->init_pid;
-            if (tid == 1) tid = (long)g_vstate->init_pid;
+        if (g_vstate && g_vstate->init_pid > 0 && tgid == 1) {
+            tgid = (long)g_vstate->init_pid;
+        } else if (tgid > 0 && tgid == (long)vtid_main_vtid()) {
+            tgid = (long)vtid_main_host_tid();
         }
+        tid = (long)vtid_to_host((int32_t)tid);
         ret = svc_no_eintr3(__NR_tgkill, tgid, tid, a2);
+        break;
+    }
+    case __NR_tkill: {
+        // Promote verified in-process tkill(vtid, sig) (e.g. musl pthread_kill) to
+        // tgkill(my_real_pid, host_tid, sig) — strictly safer (pins tgid) and works under
+        // --sandbox-strict while foreign/raw tkill() still hits --sandbox's -EPERM!
+        int32_t own_htid = 0;
+        if (vtid_lookup_own_host((int32_t)a0, &own_htid)) {
+            ret = svc_no_eintr3(__NR_tgkill, (long)vtid_main_host_tid(), (long)own_htid, a1);
+        } else {
+            ret = svc2(__NR_tkill, a0, a1);
+        }
+        break;
+    }
+    case __NR_rt_tgsigqueueinfo: {
+        long tgid = a0, tid = a1;
+        if (g_vstate && g_vstate->init_pid > 0 && tgid == 1) {
+            tgid = (long)g_vstate->init_pid;
+        } else if (tgid > 0 && tgid == (long)vtid_main_vtid()) {
+            tgid = (long)vtid_main_host_tid();
+        }
+        tid = (long)vtid_to_host((int32_t)tid);
+        ret = svc4(__NR_rt_tgsigqueueinfo, tgid, tid, a2, a3);
         break;
     }
     case __NR_getpgid: {
@@ -1438,12 +1471,43 @@ static __attribute__((noinline)) int vk_ops_proc_sig(
             break;
         }
         if (flags & CLONE_THREAD) {
-            // C-13: Executed when guest seccomp traps clone(CLONE_THREAD) via SIGSYS and allows it!
-            uint64_t regs32[32];
-            for (int r = 0; r < 31; r++) regs32[r] = uc->uc_mcontext.regs[r];
-            regs32[31] = uc->uc_mcontext.pc;
-            volatile int child_done = 0;
-            ret = real_svc_clone_thread((long)flags, orig_stack, a2, a3, a4, regs32, &child_done);
+            // Lab Exp #1: Intercept CLONE_THREAD to allocate a stable Virtual TID, record
+            // CLONE_CHILD_CLEARTID for restore, write vtid to *ptid/*ctid, and restore uc_sigmask!
+            int32_t vtid = 0;
+            volatile int32_t *slot_htid_ptr = NULL;
+            uint64_t clear_ctid = (flags & CLONE_CHILD_CLEARTID) ? (uint64_t)a4 : 0ULL;
+            int vslot = vtid_reserve_slot(clear_ctid, &vtid, &slot_htid_ptr);
+            if (vslot < 0) {
+                ret = -EAGAIN;
+                break;
+            }
+            struct clone_thr_ctx ctx;
+            k_memset(&ctx, 0, sizeof(ctx));
+            for (int r = 0; r < 31; r++) ctx.regs32[r] = uc->uc_mcontext.regs[r];
+            ctx.regs32[31] = uc->uc_mcontext.pc;
+            volatile int32_t child_done = 0;
+            ctx.slot_host_tid = slot_htid_ptr;
+            ctx.ptid = (flags & CLONE_PARENT_SETTID) ? (int32_t *)(uintptr_t)a2 : NULL;
+            ctx.ctid = (flags & CLONE_CHILD_SETTID) ? (int32_t *)(uintptr_t)a4 : NULL;
+            ctx.done = &child_done;
+            ctx.vtid = vtid;
+            uint64_t csm = 0;
+            k_memcpy(&csm, &uc->uc_sigmask, 8);
+            csm &= ~((1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)) |
+                     (1ULL << (SIGSYS - 1))  | (1ULL << (VROOT_CKPT_SIG - 1)) |
+                     (1ULL << (VROOT_KILL_THREAD_SIG - 1)));
+            ctx.child_sigmask = csm;
+            // Strip kernel SETTID flags so kernel does not overwrite our vtid with raw host_tid;
+            // keep CLONE_CHILD_CLEARTID intact so kernel still clears *ctid + futex_wake on exit!
+            unsigned long kflags = flags & ~(unsigned long)(CLONE_PARENT_SETTID | CLONE_CHILD_SETTID);
+            long hret = real_svc_clone_thread((long)kflags, orig_stack, a2, a3, a4, &ctx);
+            if (hret > 0) {
+                vtid_commit_or_abort_slot(vslot, (int32_t)hret);
+                ret = (long)vtid;
+            } else {
+                vtid_commit_or_abort_slot(vslot, 0);
+                ret = hret;
+            }
             break;
         }
         if ((flags & CLONE_VFORK) && !(flags & CLONE_THREAD)) {
@@ -1466,6 +1530,7 @@ static __attribute__((noinline)) int vk_ops_proc_sig(
             vseccomp_reset_lock();
             vroot_rewriter_reset_lock();
             vroot_exec_stage_reset_lock();
+            vtid_reset_on_fork_or_exec();
             vproc_record_cmdline(NULL, 0);
             // H-08: Record child PID in vshm attach_pids[] across fork() ONLY if process actually has attached SHM!
             if (g_vstate) {
@@ -1571,10 +1636,48 @@ static __attribute__((noinline)) int vk_ops_proc_sig(
         ret = svc4(__NR_prlimit64, a0, a1, a2, a3);
         if (ret == -EPERM && (a0 == 0 || a0 == svc1(__NR_getpid, 0))) ret = 0; // Nginx/Redis try raising own RLIMIT_NOFILE
         break;
-    case __NR_setpriority:
-    case __NR_sched_setscheduler:
-    case __NR_sched_setparam:
-    case __NR_sched_setaffinity:
+    case __NR_getpriority: {
+        long who = a1;
+        if (a0 == 0 /* PRIO_PROCESS */ && who > 0) who = (long)vtid_to_host((int32_t)who);
+        ret = svc2(__NR_getpriority, a0, who);
+        break;
+    }
+    case __NR_setpriority: {
+        long who = a1;
+        if (a0 == 0 /* PRIO_PROCESS */ && who > 0) who = (long)vtid_to_host((int32_t)who);
+        ret = svc3(__NR_setpriority, a0, who, a2);
+        break;
+    }
+    case __NR_sched_getscheduler: {
+        long pid = (a0 > 0) ? (long)vtid_to_host((int32_t)a0) : a0;
+        ret = svc1(__NR_sched_getscheduler, pid);
+        break;
+    }
+    case __NR_sched_setscheduler: {
+        long pid = (a0 > 0) ? (long)vtid_to_host((int32_t)a0) : a0;
+        ret = svc3(__NR_sched_setscheduler, pid, a1, a2);
+        break;
+    }
+    case __NR_sched_getparam: {
+        long pid = (a0 > 0) ? (long)vtid_to_host((int32_t)a0) : a0;
+        ret = svc2(__NR_sched_getparam, pid, a1);
+        break;
+    }
+    case __NR_sched_setparam: {
+        long pid = (a0 > 0) ? (long)vtid_to_host((int32_t)a0) : a0;
+        ret = svc2(__NR_sched_setparam, pid, a1);
+        break;
+    }
+    case __NR_sched_getaffinity: {
+        long pid = (a0 > 0) ? (long)vtid_to_host((int32_t)a0) : a0;
+        ret = svc3(__NR_sched_getaffinity, pid, a1, a2);
+        break;
+    }
+    case __NR_sched_setaffinity: {
+        long pid = (a0 > 0) ? (long)vtid_to_host((int32_t)a0) : a0;
+        ret = svc3(__NR_sched_setaffinity, pid, a1, a2);
+        break;
+    }
     case __NR_mlock:
     case __NR_mlockall:
     case __NR_set_robust_list:
@@ -1748,7 +1851,23 @@ static __attribute__((noinline)) int vk_ops_fs_read_fd(
         ret = svc4(__NR_openat, AT_FDCWD, (long)p1, a2, a3);
         if (ret >= 0 && g_vstate && g_vstate->init_pid > 0 &&
             (k_strcmp(gpath, "/proc") == 0 || k_strcmp(gpath, "/proc/") == 0)) {
-            vproc_dir_track((int)ret);
+            vproc_dir_track_kind((int)ret, VPROC_DIR_ROOT);
+        } else if (ret >= 0 && k_strncmp(gpath, "/proc/", 6) == 0) {
+            const char *pp = gpath + 6;
+            const char *psl = NULL;
+            for (size_t pi = 0; pp[pi]; pi++) {
+                if (pp[pi] == '/') { psl = pp + pi; break; }
+            }
+            if (psl && (k_strcmp(psl, "/task") == 0 || k_strcmp(psl, "/task/") == 0)) {
+                size_t plen = (size_t)(psl - pp);
+                int is_my_task = ((plen == 4 && k_strncmp(pp, "self", 4) == 0) ||
+                                  (plen == 11 && k_strncmp(pp, "thread-self", 11) == 0));
+                if (!is_my_task && plen > 0 && pp[0] >= '0' && pp[0] <= '9') {
+                    int32_t qpid = (int32_t)k_atou(pp);
+                    if (qpid == vtid_main_vtid() || qpid == vtid_main_host_tid()) is_my_task = 1;
+                }
+                if (is_my_task) vproc_dir_track_kind((int)ret, VPROC_DIR_TASK);
+            }
         } else if (ret >= 0 && ovl_has_child_bind(gpath)) {
             struct stat ost;
             if (svc2(__NR_fstat, ret, (long)&ost) == 0 && S_ISDIR(ost.st_mode)) {
@@ -3566,6 +3685,11 @@ int install_vroot_seccomp(void) {
 
     static const uint32_t trapped_syscalls[] = {
         __NR_getpid, __NR_getppid, __NR_getpgid, __NR_setpgid, __NR_getsid, __NR_kill, __NR_tgkill,
+        __NR_gettid, __NR_set_tid_address, __NR_tkill, __NR_rt_tgsigqueueinfo,
+        __NR_sched_getaffinity, __NR_sched_setaffinity,
+        __NR_sched_getparam, __NR_sched_setparam,
+        __NR_sched_getscheduler, __NR_sched_setscheduler,
+        __NR_getpriority, __NR_setpriority,
         __NR_getuid, __NR_geteuid, __NR_getgid, __NR_getegid,
         __NR_getresuid, __NR_getresgid,
         __NR_setuid, __NR_setgid, __NR_setreuid, __NR_setregid,
@@ -3593,7 +3717,7 @@ int install_vroot_seccomp(void) {
     };
     const size_t n_trapped = sizeof(trapped_syscalls) / sizeof(trapped_syscalls[0]);
 
-    struct sock_filter f[384];
+    struct sock_filter f[512];
     size_t idx = 0;
 
 #ifndef AUDIT_ARCH_AARCH64
@@ -3621,21 +3745,13 @@ int install_vroot_seccomp(void) {
     f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
 
     f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
-    // Trap all non-CLONE_THREAD clone() calls so child processes ALWAYS run atfork lock resets (C-14),
-    // vshm nattch accounting (H-08), CLONE_VFORK handling, and --pids-limit accounting;
-    // CLONE_THREAD stays native so pthread child_stack stays intact!
-    f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_clone, 0, 4);
-    f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0]));
-    f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, CLONE_THREAD, 1, 0);
-    f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP);
-    f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
-
+    // Trap ALL clone() calls (including CLONE_THREAD for Lab Exp #1 Virtual TID Table!)
+    // so both processes and worker threads run through vkernel.c cleanly.
     for (size_t i = 0; i < n_trapped; i++) {
-        if (trapped_syscalls[i] == __NR_clone) continue;
         f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, trapped_syscalls[i], 0, 1);
         f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP);
     }
-    int need_dir_traps = (g_upper_len > 0) || (g_vstate && (g_vstate->init_pid > 0 || g_vstate->bind_count > 0));
+    int need_dir_traps = 1;
     if (need_dir_traps) {
         f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_getdents64, 0, 1);
         f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP);

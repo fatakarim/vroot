@@ -33,6 +33,7 @@ void vkernel_on_exec_devfull(void) {}
 void vkernel_detach_shm_on_exec(void) {}
 void vmeta_reset_local_lock(void) {}
 void vseccomp_reset_lock(void) {}
+void vtid_reset_on_fork_or_exec(void) {}
 int vroot_vma_overlaps_protected(uintptr_t start, uintptr_t end) { (void)start; (void)end; return 0; }
 uint8_t *g_loader_stack_mem = NULL;
 uint8_t *g_altstack_mem = NULL;
