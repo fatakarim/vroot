@@ -100,15 +100,18 @@ void vroot_rewriter_init(void) {
         size_t stride = (size_t)RW_VK_STACK_USABLE + guard;
         size_t arena_sz = (size_t)RW_VK_STACK_SLOTS * stride;
         uint8_t *m = mmap(NULL, arena_sz + 2 * guard, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (m != MAP_FAILED) {
-            mprotect(m, guard, PROT_NONE);
-            mprotect(m + guard + arena_sz, guard, PROT_NONE);
-            for (size_t s = 0; s < (size_t)RW_VK_STACK_SLOTS; s++) {
-                mprotect(m + guard + s * stride, guard, PROT_NONE);
-            }
-            g_vk_stack_stride = stride;
-            g_vk_stack_arena = (uintptr_t)(m + guard);
+        if (m == MAP_FAILED) {
+            // Issue #9 L-01: Never silently fall back to running SIGSYS on small guest stacks (e.g. Go 32 KiB gsignal).
+            perror("vroot: mmap g_vk_stack_arena");
+            _exit(125);
         }
+        mprotect(m, guard, PROT_NONE);
+        mprotect(m + guard + arena_sz, guard, PROT_NONE);
+        for (size_t s = 0; s < (size_t)RW_VK_STACK_SLOTS; s++) {
+            mprotect(m + guard + s * stride, guard, PROT_NONE);
+        }
+        g_vk_stack_stride = stride;
+        g_vk_stack_arena = (uintptr_t)(m + guard);
     }
 
     if (g_vstate && g_vstate->no_rewrite) return;

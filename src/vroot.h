@@ -201,43 +201,98 @@ static inline void k_unlock_shield(volatile int *lk, uint64_t old_mask) {
     k_async_sig_shield_exit(old_mask);
 }
 
-// Resilient PID-owned cross-process lock for MAP_SHARED g_vstate spinlocks:
-// if a container process is killed by SIGKILL while holding a shared lock,
-// subsequent waiters detect the dead/zombie owner and atomically recover it.
-static inline int k_pid_is_dead_or_zombie(int pid) {
-    if (pid <= 1) return 0;
-    long kr = svc2(__NR_kill, (long)pid, 0);
-    if (kr == -ESRCH) return 1;
-    char pbuf[40];
-    pbuf[0] = '/'; pbuf[1] = 'p'; pbuf[2] = 'r'; pbuf[3] = 'o'; pbuf[4] = 'c'; pbuf[5] = '/';
-    k_utoa((unsigned long)(unsigned int)pid, pbuf + 6);
-    size_t pl = k_strlen(pbuf);
-    pbuf[pl] = '/'; pbuf[pl + 1] = 's'; pbuf[pl + 2] = 't'; pbuf[pl + 3] = 'a'; pbuf[pl + 4] = 't'; pbuf[pl + 5] = '\0';
-    int fd = (int)svc4(__NR_openat, AT_FDCWD, (long)pbuf, O_RDONLY | O_CLOEXEC, 0);
-    if (fd < 0) {
-        if (fd == -ENOENT || (fd == -EACCES && kr == -EPERM)) return 1;
-        return 0;
+// Resilient (PID, starttime)-owned 64-bit cross-process lock for MAP_SHARED g_vstate spinlocks
+// (Issue #9 M-02):
+//   - Token format: ((uint64_t)pid << 32) | starttime_tag (nonzero 32-bit fold of /proc/<pid>/stat field 22).
+//   - Eliminates PID-reuse ABA livelock on Android's 32768 pid_max and treats kill(pid,0)==-EPERM
+//     strictly as ALIVE (never steals a live owner's lock across UID/capability boundaries).
+//   - Recovery invariant: all 5 g_vstate tables guarded by k_lock_shared* (tracked_pids, vproc_cmds,
+//     vunix_maps, vnet_bound, shms) are fixed-size flat arrays with zero linked lists or heap pointers,
+//     so recovering a lock abandoned by a SIGKILL'd owner can never dereference a torn pointer.
+static inline int k_read_pid_stat(int pid, char *state_out, uint64_t *starttime_out) {
+    char pbuf[48];
+    if (pid <= 0) {
+        k_strlcpy(pbuf, "/proc/self/stat", sizeof(pbuf));
+    } else {
+        pbuf[0] = '/'; pbuf[1] = 'p'; pbuf[2] = 'r'; pbuf[3] = 'o'; pbuf[4] = 'c'; pbuf[5] = '/';
+        k_utoa((unsigned long)(unsigned int)pid, pbuf + 6);
+        size_t pl = k_strlen(pbuf);
+        pbuf[pl] = '/'; pbuf[pl + 1] = 's'; pbuf[pl + 2] = 't'; pbuf[pl + 3] = 'a'; pbuf[pl + 4] = 't'; pbuf[pl + 5] = '\0';
     }
-    char sb[160];
+    int fd = (int)svc4(__NR_openat, AT_FDCWD, (long)pbuf, O_RDONLY | O_CLOEXEC, 0);
+    if (fd < 0) return fd;
+    char sb[512];
     long n = svc3(__NR_read, fd, (long)sb, (long)(sizeof(sb) - 1));
     svc1(__NR_close, fd);
-    if (n <= 0) return 0;
+    if (n <= 0) return -EIO;
     sb[n] = '\0';
     long rp = -1;
     for (long i = n - 1; i >= 0; i--) {
         if (sb[i] == ')') { rp = i; break; }
     }
-    if (rp >= 0 && rp + 2 < n && (sb[rp + 2] == 'Z' || sb[rp + 2] == 'X')) return 1;
+    if (rp < 0 || rp + 2 >= n) return -EINVAL;
+    if (state_out) *state_out = sb[rp + 2];
+    if (starttime_out) {
+        // After ") ", field 3 is state; skip 19 space-separated tokens (fields 3..21) to reach field 22 (starttime).
+        const char *p = sb + rp + 2;
+        for (int f = 0; f < 19; f++) {
+            while (*p && *p != ' ') p++;
+            while (*p == ' ') p++;
+        }
+        if (*p < '0' || *p > '9') return -EINVAL;
+        *starttime_out = (uint64_t)k_atou(p);
+    }
     return 0;
 }
 
-static inline void k_lock_shared(volatile int *lk) {
+static inline uint32_t k_fold_starttime(uint64_t start_t) {
+    uint32_t tag = (uint32_t)(start_t ^ (start_t >> 32));
+    return tag ? tag : 1U;
+}
+
+static inline uint64_t k_self_shared_token(void) {
+    static uint64_t cached_tok = 0;
     int me = (int)svc1(__NR_getpid, 0);
     if (me <= 0) me = 1;
+    uint64_t tok = __atomic_load_n(&cached_tok, __ATOMIC_RELAXED);
+    if (__builtin_expect((int)(uint32_t)(tok >> 32) == me && (uint32_t)tok != 0U, 1)) {
+        return tok;
+    }
+    char st = 0;
+    uint64_t start_t = 0;
+    uint32_t tag = 1U;
+    if (k_read_pid_stat(0, &st, &start_t) == 0) {
+        tag = k_fold_starttime(start_t);
+    }
+    tok = ((uint64_t)(uint32_t)me << 32) | (uint64_t)tag;
+    __atomic_store_n(&cached_tok, tok, __ATOMIC_RELAXED);
+    return tok;
+}
+
+static inline int k_owner_is_dead_or_recycled(uint64_t owner_tok) {
+    int pid = (int)(uint32_t)(owner_tok >> 32);
+    uint32_t expected_tag = (uint32_t)(owner_tok & 0xFFFFFFFFULL);
+    if (pid <= 1) return 0;
+    long kr = svc2(__NR_kill, (long)pid, 0);
+    if (kr == -ESRCH) return 1;
+    // Issue #9 M-02(b): kill(pid, 0) == -EPERM means the process EXISTS (un-signalable UID/cap) -> ALIVE!
+    char st = 0;
+    uint64_t start_t = 0;
+    int sr = k_read_pid_stat(pid, &st, &start_t);
+    if (sr == -ENOENT) return 1;
+    if (sr < 0) return 0; // Unreadable /proc/<pid>/stat (e.g. EACCES/hidepid) -> treat as alive, never steal!
+    if (st == 'Z' || st == 'X') return 1;
+    // Issue #9 M-02(a): PID recycled by a newer process -> starttime mismatch -> dead original owner!
+    if (expected_tag != 0U && k_fold_starttime(start_t) != expected_tag) return 1;
+    return 0;
+}
+
+static inline void k_lock_shared(volatile uint64_t *lk) {
+    uint64_t me_tok = k_self_shared_token();
     unsigned int yields = 0;
     for (;;) {
-        int exp = 0;
-        if (__atomic_compare_exchange_n(lk, &exp, me, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+        uint64_t exp = 0;
+        if (__atomic_compare_exchange_n(lk, &exp, me_tok, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
             return;
         }
         for (int s = 0; s < 256; s++) {
@@ -245,15 +300,15 @@ static inline void k_lock_shared(volatile int *lk) {
             __asm__ volatile("yield");
         }
         exp = 0;
-        if (__atomic_compare_exchange_n(lk, &exp, me, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+        if (__atomic_compare_exchange_n(lk, &exp, me_tok, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
             return;
         }
         svc1(__NR_sched_yield, 0);
         yields++;
         if ((yields & 31U) == 0) {
-            int owner = __atomic_load_n(lk, __ATOMIC_RELAXED);
-            if (owner > 1 && owner != me && k_pid_is_dead_or_zombie(owner)) {
-                if (__atomic_compare_exchange_n(lk, &owner, me, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+            uint64_t owner = __atomic_load_n(lk, __ATOMIC_RELAXED);
+            if (owner != 0 && owner != me_tok && k_owner_is_dead_or_recycled(owner)) {
+                if (__atomic_compare_exchange_n(lk, &owner, me_tok, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
                     return;
                 }
             }
@@ -261,9 +316,18 @@ static inline void k_lock_shared(volatile int *lk) {
     }
 }
 
-static inline void k_lock_shared_shield(volatile int *lk, uint64_t *old_mask) {
+static inline void k_unlock_shared(volatile uint64_t *lk) {
+    __atomic_store_n(lk, 0ULL, __ATOMIC_RELEASE);
+}
+
+static inline void k_lock_shared_shield(volatile uint64_t *lk, uint64_t *old_mask) {
     *old_mask = k_async_sig_shield_enter();
     k_lock_shared(lk);
+}
+
+static inline void k_unlock_shared_shield(volatile uint64_t *lk, uint64_t old_mask) {
+    k_unlock_shared(lk);
+    k_async_sig_shield_exit(old_mask);
 }
 
 static inline void k_hex64(uint64_t v, char *buf) {
@@ -381,8 +445,8 @@ struct vkernel_state {
     int bind_count;
     struct bind_mount binds[MAX_BIND_MOUNTS];
     uint32_t vnet_ip;
-    volatile int shm_lock __attribute__((aligned(64)));
-    char _pad_shm[60];
+    volatile uint64_t shm_lock __attribute__((aligned(64)));
+    char _pad_shm[56];
     int next_shmid;
     struct vshm_entry shms[MAX_VSHM];
     struct ovl_shm_state direct_ovl_shm;
@@ -394,19 +458,19 @@ struct vkernel_state {
     int sandbox_mode;
     int read_only;
     int pids_limit;
-    volatile int pids_lock __attribute__((aligned(64)));
-    char _pad_pids[60];
+    volatile uint64_t pids_lock __attribute__((aligned(64)));
+    char _pad_pids[56];
     int tracked_pid_count;
     pid_t tracked_pids[MAX_TRACKED_PIDS];
-    volatile int cmd_lock __attribute__((aligned(64)));
-    char _pad_cmd[60];
+    volatile uint64_t cmd_lock __attribute__((aligned(64)));
+    char _pad_cmd[56];
     struct vproc_cmd_entry vproc_cmds[MAX_VPROC_CMDS];
-    volatile int unix_lock __attribute__((aligned(64)));
-    char _pad_unix[60];
+    volatile uint64_t unix_lock __attribute__((aligned(64)));
+    char _pad_unix[56];
     int unix_map_next;
     struct vunix_map vunix_maps[MAX_VUNIX_MAPS];
-    volatile int vnet_lock __attribute__((aligned(64)));
-    char _pad_vnet[60];
+    volatile uint64_t vnet_lock __attribute__((aligned(64)));
+    char _pad_vnet[56];
     int vnet_bound_next;
     struct vnet_bound_entry vnet_bound[MAX_VNET_BOUND_PORTS];
 };

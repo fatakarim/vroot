@@ -310,7 +310,7 @@ vroot_rewriter_bridge:
     br   x16
 
 // --- SIGSYS Private-Stack Wrapper ---
-// Pivots vroot_sigsys_handler(sig, info, uctx) onto a 128 KB private slot from g_vk_stack_arena
+// Pivots vroot_sigsys_handler(sig, info, uctx) onto a 256 KiB private slot (+ guard page) from g_vk_stack_arena
 // (using only 32 bytes on the caller's signal stack, preventing Go 32 KiB gsignal overflow under MAX_PATH=4096!).
 .balign 16
 .global vroot_sigsys_handler

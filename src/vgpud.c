@@ -1235,7 +1235,9 @@ static int recv_req_opt_fd(int sock, struct vgpu_req *req, int *fd_out) {
     struct msghdr msg;
     memset(&msg, 0, sizeof(msg));
     struct iovec iov = { .iov_base = req, .iov_len = sizeof(*req) };
-    char cbuf[CMSG_SPACE(sizeof(int))];
+    // Sized for up to 4 FDs so an adversarial peer sending >1 FD is caught and
+    // every extra FD is explicitly closed (in addition to MSG_CTRUNC rejection).
+    char cbuf[CMSG_SPACE(sizeof(int) * 4)];
     memset(cbuf, 0, sizeof(cbuf));
     msg.msg_iov = &iov;
     msg.msg_iovlen = 1;
@@ -1246,14 +1248,39 @@ static int recv_req_opt_fd(int sock, struct vgpu_req *req, int *fd_out) {
         n = recvmsg(sock, &msg, MSG_CMSG_CLOEXEC);
     } while (n < 0 && errno == EINTR);
     if (n <= 0) return -1;
-    size_t got = (size_t)n;
-    if (got < sizeof(*req) && read_exact(sock, ((uint8_t *)req) + got, sizeof(*req) - got) != 0) return -1;
+
+    // Issue #9 M-01 + L-02: Harvest ALL delivered SCM_RIGHTS FDs immediately after recvmsg()
+    // BEFORE read_exact() so a truncated header can never leak a kernel-installed FD!
+    int got_fd = -1;
+    int fd_count = 0;
     for (struct cmsghdr *cm = CMSG_FIRSTHDR(&msg); cm; cm = CMSG_NXTHDR(&msg, cm)) {
-        if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS && cm->cmsg_len >= CMSG_LEN(sizeof(int))) {
-            memcpy(fd_out, CMSG_DATA(cm), sizeof(int));
-            break;
+        if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS &&
+            cm->cmsg_len >= CMSG_LEN(sizeof(int))) {
+            size_t payload = cm->cmsg_len - CMSG_LEN(0);
+            size_t nfds = payload / sizeof(int);
+            const unsigned char *data = CMSG_DATA(cm);
+            for (size_t i = 0; i < nfds; i++) {
+                int f = -1;
+                memcpy(&f, data + i * sizeof(int), sizeof(int));
+                if (f < 0) continue;
+                fd_count++;
+                if (got_fd < 0) got_fd = f;
+                else close(f);
+            }
         }
     }
+    if ((msg.msg_flags & MSG_CTRUNC) || fd_count > 1) {
+        if (got_fd >= 0) close(got_fd);
+        errno = EINVAL;
+        return -1;
+    }
+
+    size_t got = (size_t)n;
+    if (got < sizeof(*req) && read_exact(sock, ((uint8_t *)req) + got, sizeof(*req) - got) != 0) {
+        if (got_fd >= 0) close(got_fd);
+        return -1;
+    }
+    *fd_out = got_fd;
     return 0;
 }
 
