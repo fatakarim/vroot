@@ -247,6 +247,8 @@ struct sandbox_policy {
     char upper[MAX_PATH];
     size_t upper_len;
     int upper_fd;
+    char meta_dir[MAX_PATH];
+    size_t meta_dir_len;
     char sock_dir[128];
     size_t sock_dir_len;
     int sock_dir_fd;
@@ -322,6 +324,16 @@ static int sup_is_upper_sidecar(const struct sandbox_policy *pol, const char *ca
     if (strncmp(canon, pol->upper, pol->upper_len) != 0) return 0;
     const char *tail = canon + pol->upper_len;
     return (strcmp(tail, "/.vroot_meta") == 0 || strcmp(tail, "/.wh..wh..shm") == 0);
+}
+
+static int sup_is_vmeta_grow_open(const struct sandbox_policy *pol, const char *canon, int flags) {
+    // Allow ONLY in-process vmeta_open_backing_svc(O_RDWR) on <meta_dir>/.vroot_meta for >2048 auto-grow
+    // (never O_CREAT, never O_TRUNC, never O_EXCL, always O_NOFOLLOW, never when --read-only, never .wh..wh..shm!)
+    if (!pol || pol->read_only || pol->meta_dir_len == 0 || !canon) return 0;
+    if ((flags & (O_CREAT | O_TRUNC | O_EXCL)) != 0) return 0;
+    if ((flags & O_NOFOLLOW) == 0) return 0;
+    if (strncmp(canon, pol->meta_dir, pol->meta_dir_len) != 0) return 0;
+    return strcmp(canon + pol->meta_dir_len, "/.vroot_meta") == 0;
 }
 
 static void sup_add_bound_endpoint(struct sandbox_policy *pol, const struct sup_bound_endpoint *ep) {
@@ -1893,234 +1905,12 @@ static int sup_dispatch_blocking_open(const struct sandbox_policy *pol, int nfd,
 // Shared policy core dispatcher for Category A (supervisor-emulated FS/metadata),
 // Category B (clone/kill/tgkill control), and SANDBOX_MODE_AUDIT fallback.
 // Works identically for both USER_NOTIF (nfd >= 0) and SECCOMP_RET_TRACE (nfd < 0).
-static int sup_dispatch_common_syscall(struct sandbox_policy *pol, int nfd, uint64_t id,
-                                       pid_t rpid, long nr, const uint64_t a[6],
-                                       struct sup_verdict *out) {
-    memset(out, 0, sizeof(*out));
-    out->kind = SUP_VERDICT_REPLY;
-
+// --- Modular Supervisor Policy Evaluators (Stage 2B-2) ---
+static __attribute__((noinline)) int sup_eval_fs_stat(
+    struct sandbox_policy *pol, int nfd, uint64_t id,
+    pid_t rpid, long nr, const uint64_t a[6], struct sup_verdict *out
+) {
     switch (nr) {
-    case __NR_unlinkat: {
-        sup_ro_cache_invalidate(pol);
-        char raw[MAX_PATH], canon[MAX_PATH];
-        int rrc = read_guest_str(nfd, id, rpid, a[1], raw, sizeof(raw));
-        if (rrc < 0) { out->err = rrc; return 1; }
-        int crc = canonicalize_host_path(pol, nfd, id, rpid, (int)a[0], raw, 0, canon, sizeof(canon));
-        if (crc < 0) { out->err = crc; return 1; }
-        int al = sandbox_path_allowed(pol, rpid, canon, 1);
-        if (al == 1 && sup_is_upper_sidecar(pol, canon)) al = 0;
-        if (al != 1) {
-            if (al == 0 || pol->debug) supervisor_log_block(pol, rpid, "unlinkat", canon);
-            out->err = (al < 0) ? al : -EACCES;
-            return 1;
-        }
-        if (check_notif_valid(nfd, id) != 0) { out->err = -ENOENT; return 1; }
-        int pdir = AT_FDCWD, pdir_owned = 0;
-        char leaf[MAX_PATH];
-        int rsc = safe_resolve_confined(pol, canon, &pdir, &pdir_owned, leaf, sizeof(leaf));
-        if (rsc < 0) { out->err = rsc; return 1; }
-        if (unlinkat(pdir, leaf, (int)a[2]) != 0) out->err = -errno;
-        if (pdir_owned) close(pdir);
-        return 1;
-    }
-    case __NR_mknodat: {
-        sup_ro_cache_invalidate(pol);
-        mode_t mode = (mode_t)a[2];
-        mode_t ftype = mode & S_IFMT;
-        // Only named pipes (S_IFIFO) are permitted inside --sandbox; device nodes (S_IFCHR/S_IFBLK) stay -EPERM!
-        if (ftype != S_IFIFO) {
-            out->err = -EPERM;
-            return 1;
-        }
-        char raw[MAX_PATH], canon[MAX_PATH];
-        int rrc = read_guest_str(nfd, id, rpid, a[1], raw, sizeof(raw));
-        if (rrc < 0) { out->err = rrc; return 1; }
-        int crc = canonicalize_host_path(pol, nfd, id, rpid, (int)a[0], raw, 0, canon, sizeof(canon));
-        if (crc < 0) { out->err = crc; return 1; }
-        int al = sandbox_path_allowed(pol, rpid, canon, 1);
-        if (al != 1) {
-            if (al == 0 || pol->debug) supervisor_log_block(pol, rpid, "mknodat", canon);
-            out->err = (al < 0) ? al : -EACCES;
-            return 1;
-        }
-        if (check_notif_valid(nfd, id) != 0) { out->err = -ENOENT; return 1; }
-        mode_t eff_fifo_mode = (mode & 0777) & ~lookup_guest_umask(nfd, id, rpid);
-        int pdir = AT_FDCWD, pdir_owned = 0;
-        char leaf[MAX_PATH];
-        int rsc = safe_resolve_confined(pol, canon, &pdir, &pdir_owned, leaf, sizeof(leaf));
-        if (rsc < 0) { out->err = rsc; return 1; }
-        if (mknodat(pdir, leaf, S_IFIFO | eff_fifo_mode, 0) != 0) out->err = -errno;
-        if (pdir_owned) close(pdir);
-        return 1;
-    }
-    case __NR_mkdirat: {
-        sup_ro_cache_invalidate(pol);
-        char raw[MAX_PATH], canon[MAX_PATH];
-        int rrc = read_guest_str(nfd, id, rpid, a[1], raw, sizeof(raw));
-        if (rrc < 0) { out->err = rrc; return 1; }
-        int crc = canonicalize_host_path(pol, nfd, id, rpid, (int)a[0], raw, 0, canon, sizeof(canon));
-        if (crc < 0) { out->err = crc; return 1; }
-        int al = sandbox_path_allowed(pol, rpid, canon, 1);
-        if (al != 1) {
-            if (al == 0 || pol->debug) supervisor_log_block(pol, rpid, "mkdirat", canon);
-            out->err = (al < 0) ? al : -EACCES;
-            return 1;
-        }
-        if (check_notif_valid(nfd, id) != 0) { out->err = -ENOENT; return 1; }
-        mode_t eff_dir_mode = ((mode_t)a[2] & 07777) & ~lookup_guest_umask(nfd, id, rpid);
-        int pdir = AT_FDCWD, pdir_owned = 0;
-        char leaf[MAX_PATH];
-        int rsc = safe_resolve_confined(pol, canon, &pdir, &pdir_owned, leaf, sizeof(leaf));
-        if (rsc < 0) { out->err = rsc; return 1; }
-        if (mkdirat(pdir, leaf, eff_dir_mode) != 0) out->err = -errno;
-        if (pdir_owned) close(pdir);
-        return 1;
-    }
-    case __NR_symlinkat: {
-        sup_ro_cache_invalidate(pol);
-        char target[MAX_PATH], raw[MAX_PATH], canon[MAX_PATH];
-        if (read_guest_str(nfd, id, rpid, a[0], target, sizeof(target)) < 0 ||
-            read_guest_str(nfd, id, rpid, a[2], raw, sizeof(raw)) < 0) {
-            out->err = -EFAULT;
-            return 1;
-        }
-        int crc = canonicalize_host_path(pol, nfd, id, rpid, (int)a[1], raw, 0, canon, sizeof(canon));
-        if (crc < 0) { out->err = crc; return 1; }
-        int al = sandbox_path_allowed(pol, rpid, canon, 1);
-        // C-01 & C-05: Never allow creating symlinks inside isolated sock_dir or over upper sidecars!
-        if (al == 1 &&
-            ((pol->sock_dir_len > 0 && is_under_prefix(canon, pol->sock_dir, pol->sock_dir_len)) ||
-             sup_is_upper_sidecar(pol, canon))) {
-            al = 0;
-        }
-        if (al != 1) {
-            if (al == 0 || pol->debug) supervisor_log_block(pol, rpid, "symlinkat", canon);
-            out->err = (al < 0) ? al : -EACCES;
-            return 1;
-        }
-        if (check_notif_valid(nfd, id) != 0) { out->err = -ENOENT; return 1; }
-        int pdir = AT_FDCWD, pdir_owned = 0;
-        char leaf[MAX_PATH];
-        int rsc = safe_resolve_confined(pol, canon, &pdir, &pdir_owned, leaf, sizeof(leaf));
-        if (rsc < 0) { out->err = rsc; return 1; }
-        if (symlinkat(target, pdir, leaf) != 0) out->err = -errno;
-        if (pdir_owned) close(pdir);
-        return 1;
-    }
-    case __NR_renameat:
-    case __NR_renameat2: {
-        sup_ro_cache_invalidate(pol);
-        char raw1[MAX_PATH], raw2[MAX_PATH], c1[MAX_PATH], c2[MAX_PATH];
-        if (read_guest_str(nfd, id, rpid, a[1], raw1, sizeof(raw1)) < 0 ||
-            read_guest_str(nfd, id, rpid, a[3], raw2, sizeof(raw2)) < 0) {
-            out->err = -EFAULT;
-            return 1;
-        }
-        int rc1 = canonicalize_host_path(pol, nfd, id, rpid, (int)a[0], raw1, 0, c1, sizeof(c1));
-        int rc2 = canonicalize_host_path(pol, nfd, id, rpid, (int)a[2], raw2, 0, c2, sizeof(c2));
-        if (rc1 < 0) { out->err = rc1; return 1; }
-        if (rc2 < 0) { out->err = rc2; return 1; }
-        int al1 = sandbox_path_allowed(pol, rpid, c1, 1);
-        int al2 = sandbox_path_allowed(pol, rpid, c2, 1);
-        if (al1 == 1 && sup_is_upper_sidecar(pol, c1)) al1 = 0;
-        if (al2 == 1 && sup_is_upper_sidecar(pol, c2)) al2 = 0;
-        if (al1 != 1 || al2 != 1) {
-            int err = (al1 == 0 || al2 == 0) ? -EACCES : ((al1 < 0) ? al1 : al2);
-            if (err == -EACCES || pol->debug) supervisor_log_block(pol, rpid, "renameat", c1);
-            out->err = err;
-            return 1;
-        }
-        if (check_notif_valid(nfd, id) != 0) { out->err = -ENOENT; return 1; }
-        int pdir1 = AT_FDCWD, pdir1_owned = 0, pdir2 = AT_FDCWD, pdir2_owned = 0;
-        char leaf1[MAX_PATH], leaf2[MAX_PATH];
-        int rsc1 = safe_resolve_confined(pol, c1, &pdir1, &pdir1_owned, leaf1, sizeof(leaf1));
-        if (rsc1 < 0) { out->err = rsc1; return 1; }
-        int rsc2 = safe_resolve_confined(pol, c2, &pdir2, &pdir2_owned, leaf2, sizeof(leaf2));
-        if (rsc2 < 0) {
-            if (pdir1_owned) close(pdir1);
-            out->err = rsc2;
-            return 1;
-        }
-        long r = (nr == __NR_renameat2)
-                     ? syscall(__NR_renameat2, pdir1, leaf1, pdir2, leaf2, (unsigned int)a[4])
-                     : syscall(__NR_renameat, pdir1, leaf1, pdir2, leaf2);
-        if (r != 0) out->err = -errno;
-        if (pdir1_owned) close(pdir1);
-        if (pdir2_owned) close(pdir2);
-        return 1;
-    }
-    case __NR_truncate: {
-        char raw[MAX_PATH], canon[MAX_PATH];
-        if (read_guest_str(nfd, id, rpid, a[0], raw, sizeof(raw)) < 0) { out->err = -EFAULT; return 1; }
-        int crc = canonicalize_host_path(pol, nfd, id, rpid, AT_FDCWD, raw, 1, canon, sizeof(canon));
-        if (crc < 0) { out->err = crc; return 1; }
-        int al = sandbox_path_allowed(pol, rpid, canon, 1);
-        if (al == 1 && sup_is_upper_sidecar(pol, canon)) al = 0;
-        if (al != 1) {
-            if (al == 0 || pol->debug) supervisor_log_block(pol, rpid, "truncate", canon);
-            out->err = (al < 0) ? al : -EACCES;
-            return 1;
-        }
-        if (check_notif_valid(nfd, id) != 0) { out->err = -ENOENT; return 1; }
-        int pdir = AT_FDCWD, pdir_owned = 0;
-        char leaf[MAX_PATH];
-        int rsc = safe_resolve_confined(pol, canon, &pdir, &pdir_owned, leaf, sizeof(leaf));
-        if (rsc < 0) { out->err = rsc; return 1; }
-        // H-06: Open with O_NONBLOCK so truncate(FIFO) NEVER deadlocks the supervisor!
-        int tfd = openat(pdir, leaf, O_WRONLY | O_NONBLOCK | O_CLOEXEC | (pdir != AT_FDCWD ? O_NOFOLLOW : 0));
-        if (tfd < 0) {
-            out->err = (errno == ENXIO) ? -EINVAL : -errno;
-        } else {
-            struct stat tst;
-            if (fstat(tfd, &tst) == 0 && S_ISFIFO(tst.st_mode)) {
-                out->err = -EINVAL;
-            } else if (ftruncate(tfd, (off_t)a[1]) != 0) {
-                out->err = -errno;
-            }
-            close(tfd);
-        }
-        if (pdir_owned) close(pdir);
-        return 1;
-    }
-    case __NR_fchmodat:
-    case __NR_fchmodat2: {
-        int flags = (nr == __NR_fchmodat2) ? (int)a[3] : 0;
-        if (flags & ~(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH)) { out->err = -EINVAL; return 1; }
-        char raw[MAX_PATH], canon[MAX_PATH];
-        if (read_guest_str(nfd, id, rpid, a[1], raw, sizeof(raw)) < 0) { out->err = -EFAULT; return 1; }
-        int follow = !(flags & AT_SYMLINK_NOFOLLOW);
-        int crc = canonicalize_host_path(pol, nfd, id, rpid, (int)a[0], raw, follow, canon, sizeof(canon));
-        if (crc < 0) { out->err = crc; return 1; }
-        int al = sandbox_path_allowed(pol, rpid, canon, 1);
-        if (al != 1) {
-            if (al == 0 || pol->debug) supervisor_log_block(pol, rpid, nr == __NR_fchmodat2 ? "fchmodat2" : "fchmodat", canon);
-            out->err = (al < 0) ? al : -EACCES;
-            return 1;
-        }
-        if (check_notif_valid(nfd, id) != 0) { out->err = -ENOENT; return 1; }
-        int pdir = AT_FDCWD, pdir_owned = 0;
-        char leaf[MAX_PATH];
-        int rsc = safe_resolve_confined(pol, canon, &pdir, &pdir_owned, leaf, sizeof(leaf));
-        if (rsc < 0) { out->err = rsc; return 1; }
-        if ((flags & AT_SYMLINK_NOFOLLOW) || pdir != AT_FDCWD) {
-            uint8_t kbuf[K_STAT_SZ];
-            if (syscall(__NR_newfstatat, pdir, leaf, kbuf, AT_SYMLINK_NOFOLLOW) != 0) {
-                out->err = -errno;
-                if (pdir_owned) close(pdir);
-                return 1;
-            }
-            uint32_t st_mode = 0;
-            memcpy(&st_mode, kbuf + 16, sizeof(st_mode));
-            if (S_ISLNK(st_mode)) {
-                out->err = (flags & AT_SYMLINK_NOFOLLOW) ? -EOPNOTSUPP : -ELOOP;
-                if (pdir_owned) close(pdir);
-                return 1;
-            }
-        }
-        if (syscall(__NR_fchmodat, pdir, leaf, (mode_t)a[2]) != 0) out->err = -errno;
-        if (pdir_owned) close(pdir);
-        return 1;
-    }
     case __NR_newfstatat: {
         uint8_t kbuf[K_STAT_SZ];
         int flags = (int)a[3];
@@ -2386,6 +2176,237 @@ static int sup_dispatch_common_syscall(struct sandbox_policy *pol, int nfd, uint
         }
         return 1;
     }
+    default:
+        return 0;
+    }
+}
+
+static __attribute__((noinline)) int sup_eval_fs_mutate(
+    struct sandbox_policy *pol, int nfd, uint64_t id,
+    pid_t rpid, long nr, const uint64_t a[6], struct sup_verdict *out
+) {
+    switch (nr) {
+    case __NR_unlinkat: {
+        sup_ro_cache_invalidate(pol);
+        char raw[MAX_PATH], canon[MAX_PATH];
+        int rrc = read_guest_str(nfd, id, rpid, a[1], raw, sizeof(raw));
+        if (rrc < 0) { out->err = rrc; return 1; }
+        int crc = canonicalize_host_path(pol, nfd, id, rpid, (int)a[0], raw, 0, canon, sizeof(canon));
+        if (crc < 0) { out->err = crc; return 1; }
+        int al = sandbox_path_allowed(pol, rpid, canon, 1);
+        if (al == 1 && sup_is_upper_sidecar(pol, canon)) al = 0;
+        if (al != 1) {
+            if (al == 0 || pol->debug) supervisor_log_block(pol, rpid, "unlinkat", canon);
+            out->err = (al < 0) ? al : -EACCES;
+            return 1;
+        }
+        if (check_notif_valid(nfd, id) != 0) { out->err = -ENOENT; return 1; }
+        int pdir = AT_FDCWD, pdir_owned = 0;
+        char leaf[MAX_PATH];
+        int rsc = safe_resolve_confined(pol, canon, &pdir, &pdir_owned, leaf, sizeof(leaf));
+        if (rsc < 0) { out->err = rsc; return 1; }
+        if (unlinkat(pdir, leaf, (int)a[2]) != 0) out->err = -errno;
+        if (pdir_owned) close(pdir);
+        return 1;
+    }
+    case __NR_mknodat: {
+        sup_ro_cache_invalidate(pol);
+        mode_t mode = (mode_t)a[2];
+        mode_t ftype = mode & S_IFMT;
+        // Only named pipes (S_IFIFO) are permitted inside --sandbox; device nodes (S_IFCHR/S_IFBLK) stay -EPERM!
+        if (ftype != S_IFIFO) {
+            out->err = -EPERM;
+            return 1;
+        }
+        char raw[MAX_PATH], canon[MAX_PATH];
+        int rrc = read_guest_str(nfd, id, rpid, a[1], raw, sizeof(raw));
+        if (rrc < 0) { out->err = rrc; return 1; }
+        int crc = canonicalize_host_path(pol, nfd, id, rpid, (int)a[0], raw, 0, canon, sizeof(canon));
+        if (crc < 0) { out->err = crc; return 1; }
+        int al = sandbox_path_allowed(pol, rpid, canon, 1);
+        if (al != 1) {
+            if (al == 0 || pol->debug) supervisor_log_block(pol, rpid, "mknodat", canon);
+            out->err = (al < 0) ? al : -EACCES;
+            return 1;
+        }
+        if (check_notif_valid(nfd, id) != 0) { out->err = -ENOENT; return 1; }
+        mode_t eff_fifo_mode = (mode & 0777) & ~lookup_guest_umask(nfd, id, rpid);
+        int pdir = AT_FDCWD, pdir_owned = 0;
+        char leaf[MAX_PATH];
+        int rsc = safe_resolve_confined(pol, canon, &pdir, &pdir_owned, leaf, sizeof(leaf));
+        if (rsc < 0) { out->err = rsc; return 1; }
+        if (mknodat(pdir, leaf, S_IFIFO | eff_fifo_mode, 0) != 0) out->err = -errno;
+        if (pdir_owned) close(pdir);
+        return 1;
+    }
+    case __NR_mkdirat: {
+        sup_ro_cache_invalidate(pol);
+        char raw[MAX_PATH], canon[MAX_PATH];
+        int rrc = read_guest_str(nfd, id, rpid, a[1], raw, sizeof(raw));
+        if (rrc < 0) { out->err = rrc; return 1; }
+        int crc = canonicalize_host_path(pol, nfd, id, rpid, (int)a[0], raw, 0, canon, sizeof(canon));
+        if (crc < 0) { out->err = crc; return 1; }
+        int al = sandbox_path_allowed(pol, rpid, canon, 1);
+        if (al != 1) {
+            if (al == 0 || pol->debug) supervisor_log_block(pol, rpid, "mkdirat", canon);
+            out->err = (al < 0) ? al : -EACCES;
+            return 1;
+        }
+        if (check_notif_valid(nfd, id) != 0) { out->err = -ENOENT; return 1; }
+        mode_t eff_dir_mode = ((mode_t)a[2] & 07777) & ~lookup_guest_umask(nfd, id, rpid);
+        int pdir = AT_FDCWD, pdir_owned = 0;
+        char leaf[MAX_PATH];
+        int rsc = safe_resolve_confined(pol, canon, &pdir, &pdir_owned, leaf, sizeof(leaf));
+        if (rsc < 0) { out->err = rsc; return 1; }
+        if (mkdirat(pdir, leaf, eff_dir_mode) != 0) out->err = -errno;
+        if (pdir_owned) close(pdir);
+        return 1;
+    }
+    case __NR_symlinkat: {
+        sup_ro_cache_invalidate(pol);
+        char target[MAX_PATH], raw[MAX_PATH], canon[MAX_PATH];
+        if (read_guest_str(nfd, id, rpid, a[0], target, sizeof(target)) < 0 ||
+            read_guest_str(nfd, id, rpid, a[2], raw, sizeof(raw)) < 0) {
+            out->err = -EFAULT;
+            return 1;
+        }
+        int crc = canonicalize_host_path(pol, nfd, id, rpid, (int)a[1], raw, 0, canon, sizeof(canon));
+        if (crc < 0) { out->err = crc; return 1; }
+        int al = sandbox_path_allowed(pol, rpid, canon, 1);
+        // C-01 & C-05: Never allow creating symlinks inside isolated sock_dir or over upper sidecars!
+        if (al == 1 &&
+            ((pol->sock_dir_len > 0 && is_under_prefix(canon, pol->sock_dir, pol->sock_dir_len)) ||
+             sup_is_upper_sidecar(pol, canon))) {
+            al = 0;
+        }
+        if (al != 1) {
+            if (al == 0 || pol->debug) supervisor_log_block(pol, rpid, "symlinkat", canon);
+            out->err = (al < 0) ? al : -EACCES;
+            return 1;
+        }
+        if (check_notif_valid(nfd, id) != 0) { out->err = -ENOENT; return 1; }
+        int pdir = AT_FDCWD, pdir_owned = 0;
+        char leaf[MAX_PATH];
+        int rsc = safe_resolve_confined(pol, canon, &pdir, &pdir_owned, leaf, sizeof(leaf));
+        if (rsc < 0) { out->err = rsc; return 1; }
+        if (symlinkat(target, pdir, leaf) != 0) out->err = -errno;
+        if (pdir_owned) close(pdir);
+        return 1;
+    }
+    case __NR_renameat:
+    case __NR_renameat2: {
+        sup_ro_cache_invalidate(pol);
+        char raw1[MAX_PATH], raw2[MAX_PATH], c1[MAX_PATH], c2[MAX_PATH];
+        if (read_guest_str(nfd, id, rpid, a[1], raw1, sizeof(raw1)) < 0 ||
+            read_guest_str(nfd, id, rpid, a[3], raw2, sizeof(raw2)) < 0) {
+            out->err = -EFAULT;
+            return 1;
+        }
+        int rc1 = canonicalize_host_path(pol, nfd, id, rpid, (int)a[0], raw1, 0, c1, sizeof(c1));
+        int rc2 = canonicalize_host_path(pol, nfd, id, rpid, (int)a[2], raw2, 0, c2, sizeof(c2));
+        if (rc1 < 0) { out->err = rc1; return 1; }
+        if (rc2 < 0) { out->err = rc2; return 1; }
+        int al1 = sandbox_path_allowed(pol, rpid, c1, 1);
+        int al2 = sandbox_path_allowed(pol, rpid, c2, 1);
+        if (al1 == 1 && sup_is_upper_sidecar(pol, c1)) al1 = 0;
+        if (al2 == 1 && sup_is_upper_sidecar(pol, c2)) al2 = 0;
+        if (al1 != 1 || al2 != 1) {
+            int err = (al1 == 0 || al2 == 0) ? -EACCES : ((al1 < 0) ? al1 : al2);
+            if (err == -EACCES || pol->debug) supervisor_log_block(pol, rpid, "renameat", c1);
+            out->err = err;
+            return 1;
+        }
+        if (check_notif_valid(nfd, id) != 0) { out->err = -ENOENT; return 1; }
+        int pdir1 = AT_FDCWD, pdir1_owned = 0, pdir2 = AT_FDCWD, pdir2_owned = 0;
+        char leaf1[MAX_PATH], leaf2[MAX_PATH];
+        int rsc1 = safe_resolve_confined(pol, c1, &pdir1, &pdir1_owned, leaf1, sizeof(leaf1));
+        if (rsc1 < 0) { out->err = rsc1; return 1; }
+        int rsc2 = safe_resolve_confined(pol, c2, &pdir2, &pdir2_owned, leaf2, sizeof(leaf2));
+        if (rsc2 < 0) {
+            if (pdir1_owned) close(pdir1);
+            out->err = rsc2;
+            return 1;
+        }
+        long r = (nr == __NR_renameat2)
+                     ? syscall(__NR_renameat2, pdir1, leaf1, pdir2, leaf2, (unsigned int)a[4])
+                     : syscall(__NR_renameat, pdir1, leaf1, pdir2, leaf2);
+        if (r != 0) out->err = -errno;
+        if (pdir1_owned) close(pdir1);
+        if (pdir2_owned) close(pdir2);
+        return 1;
+    }
+    case __NR_truncate: {
+        char raw[MAX_PATH], canon[MAX_PATH];
+        if (read_guest_str(nfd, id, rpid, a[0], raw, sizeof(raw)) < 0) { out->err = -EFAULT; return 1; }
+        int crc = canonicalize_host_path(pol, nfd, id, rpid, AT_FDCWD, raw, 1, canon, sizeof(canon));
+        if (crc < 0) { out->err = crc; return 1; }
+        int al = sandbox_path_allowed(pol, rpid, canon, 1);
+        if (al == 1 && sup_is_upper_sidecar(pol, canon)) al = 0;
+        if (al != 1) {
+            if (al == 0 || pol->debug) supervisor_log_block(pol, rpid, "truncate", canon);
+            out->err = (al < 0) ? al : -EACCES;
+            return 1;
+        }
+        if (check_notif_valid(nfd, id) != 0) { out->err = -ENOENT; return 1; }
+        int pdir = AT_FDCWD, pdir_owned = 0;
+        char leaf[MAX_PATH];
+        int rsc = safe_resolve_confined(pol, canon, &pdir, &pdir_owned, leaf, sizeof(leaf));
+        if (rsc < 0) { out->err = rsc; return 1; }
+        // H-06: Open with O_NONBLOCK so truncate(FIFO) NEVER deadlocks the supervisor!
+        int tfd = openat(pdir, leaf, O_WRONLY | O_NONBLOCK | O_CLOEXEC | (pdir != AT_FDCWD ? O_NOFOLLOW : 0));
+        if (tfd < 0) {
+            out->err = (errno == ENXIO) ? -EINVAL : -errno;
+        } else {
+            struct stat tst;
+            if (fstat(tfd, &tst) == 0 && S_ISFIFO(tst.st_mode)) {
+                out->err = -EINVAL;
+            } else if (ftruncate(tfd, (off_t)a[1]) != 0) {
+                out->err = -errno;
+            }
+            close(tfd);
+        }
+        if (pdir_owned) close(pdir);
+        return 1;
+    }
+    case __NR_fchmodat:
+    case __NR_fchmodat2: {
+        int flags = (nr == __NR_fchmodat2) ? (int)a[3] : 0;
+        if (flags & ~(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH)) { out->err = -EINVAL; return 1; }
+        char raw[MAX_PATH], canon[MAX_PATH];
+        if (read_guest_str(nfd, id, rpid, a[1], raw, sizeof(raw)) < 0) { out->err = -EFAULT; return 1; }
+        int follow = !(flags & AT_SYMLINK_NOFOLLOW);
+        int crc = canonicalize_host_path(pol, nfd, id, rpid, (int)a[0], raw, follow, canon, sizeof(canon));
+        if (crc < 0) { out->err = crc; return 1; }
+        int al = sandbox_path_allowed(pol, rpid, canon, 1);
+        if (al != 1) {
+            if (al == 0 || pol->debug) supervisor_log_block(pol, rpid, nr == __NR_fchmodat2 ? "fchmodat2" : "fchmodat", canon);
+            out->err = (al < 0) ? al : -EACCES;
+            return 1;
+        }
+        if (check_notif_valid(nfd, id) != 0) { out->err = -ENOENT; return 1; }
+        int pdir = AT_FDCWD, pdir_owned = 0;
+        char leaf[MAX_PATH];
+        int rsc = safe_resolve_confined(pol, canon, &pdir, &pdir_owned, leaf, sizeof(leaf));
+        if (rsc < 0) { out->err = rsc; return 1; }
+        if ((flags & AT_SYMLINK_NOFOLLOW) || pdir != AT_FDCWD) {
+            uint8_t kbuf[K_STAT_SZ];
+            if (syscall(__NR_newfstatat, pdir, leaf, kbuf, AT_SYMLINK_NOFOLLOW) != 0) {
+                out->err = -errno;
+                if (pdir_owned) close(pdir);
+                return 1;
+            }
+            uint32_t st_mode = 0;
+            memcpy(&st_mode, kbuf + 16, sizeof(st_mode));
+            if (S_ISLNK(st_mode)) {
+                out->err = (flags & AT_SYMLINK_NOFOLLOW) ? -EOPNOTSUPP : -ELOOP;
+                if (pdir_owned) close(pdir);
+                return 1;
+            }
+        }
+        if (syscall(__NR_fchmodat, pdir, leaf, (mode_t)a[2]) != 0) out->err = -errno;
+        if (pdir_owned) close(pdir);
+        return 1;
+    }
     case __NR_linkat: {
         sup_ro_cache_invalidate(pol);
         char raw1[MAX_PATH], raw2[MAX_PATH], c1[MAX_PATH], c2[MAX_PATH];
@@ -2488,6 +2509,17 @@ static int sup_dispatch_common_syscall(struct sandbox_policy *pol, int nfd, uint
         if (pdir_owned) close(pdir);
         return 1;
     }
+    default:
+        return 0;
+    }
+}
+
+static __attribute__((noinline)) int sup_eval_proc_sig(
+    struct sandbox_policy *pol, int nfd, uint64_t id,
+    pid_t rpid, long nr, const uint64_t a[6], struct sup_verdict *out
+) {
+    (void)nfd; (void)id;
+    switch (nr) {
     case __NR_prlimit64:
     case __NR_sched_setaffinity:
     case __NR_sched_setparam:
@@ -2571,9 +2603,19 @@ static int sup_dispatch_common_syscall(struct sandbox_policy *pol, int nfd, uint
         return 1;
     }
     default:
-        out->kind = SUP_VERDICT_UNHANDLED;
         return 0;
     }
+}
+
+static int sup_dispatch_common_syscall(struct sandbox_policy *pol, int nfd, uint64_t id,
+                                       pid_t rpid, long nr, const uint64_t a[6],
+                                       struct sup_verdict *out) {
+    memset(out, 0, sizeof(*out));
+    out->kind = SUP_VERDICT_REPLY;
+    if (sup_eval_fs_stat(pol, nfd, id, rpid, nr, a, out)) return 1;
+    if (sup_eval_fs_mutate(pol, nfd, id, rpid, nr, a, out)) return 1;
+    if (sup_eval_proc_sig(pol, nfd, id, rpid, nr, a, out)) return 1;
+    return 0;
 }
 
 static void sup_handle_unexpected_syscall(struct sandbox_policy *pol, pid_t rpid,
@@ -2711,6 +2753,7 @@ static int supervisor_loop(int nfd, struct sandbox_policy *pol, int *reaped_stat
             int crc = canonicalize_host_path(pol, nfd, req.id, rpid, (int)a[0], raw, follow, canon, sizeof(canon));
             if (crc < 0) { resp.error = crc; break; }
             int al = sandbox_path_allowed(pol, rpid, canon, want_write);
+            if (al == 0 && sup_is_vmeta_grow_open(pol, canon, flags)) al = 1;
             if (al == 1 && sup_open_denied(canon)) al = 0;
             if (al != 1) {
                 if (al == 0 || pol->debug) supervisor_log_block(pol, rpid, "openat", canon);
@@ -4196,6 +4239,7 @@ static void pt_handle_seccomp_stop(struct sandbox_policy *pol, struct pt_task_ta
         int crc = canonicalize_host_path(pol, -1, 0, tid, (int)a[0], raw, follow, canon, sizeof(canon));
         if (crc < 0) { (void)pt_skip_syscall(tid, &regs, crc); break; }
         int al = sandbox_path_allowed(pol, tid, canon, want_write);
+        if (al == 0 && sup_is_vmeta_grow_open(pol, canon, flags)) al = 1;
         if (al == 1 && sup_open_denied(canon)) al = 0;
         if (al != 1) {
             if (al == 0 || pol->debug) supervisor_log_block(pol, tid, "openat", canon);
@@ -4642,6 +4686,8 @@ static void sup_init_policy(struct sandbox_policy *pol, int no_net, int sandbox_
     pol->rootfs_len = g_rootfs_len;
     snprintf(pol->upper, sizeof(pol->upper), "%s", g_upper);
     pol->upper_len = g_upper_len;
+    snprintf(pol->meta_dir, sizeof(pol->meta_dir), "%s", g_meta_dir);
+    pol->meta_dir_len = g_meta_dir_len;
     snprintf(pol->sock_dir, sizeof(pol->sock_dir), "%s", g_sock_dir);
     pol->sock_dir_len = strlen(pol->sock_dir);
     if (g_vstate) {

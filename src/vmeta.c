@@ -105,9 +105,11 @@ static void vmeta_unlock(void) {
 }
 
 static int vmeta_open_backing_svc(int flags) {
-    if (g_upper_len == 0) return -1;
+    size_t mlen = 0;
+    const char *mbase = vroot_meta_base(&mlen);
+    if (mlen == 0) return -1;
     char mpath[MAX_PATH];
-    k_strlcpy(mpath, g_upper, sizeof(mpath));
+    k_strlcpy(mpath, mbase, sizeof(mpath));
     size_t pos = k_strlen(mpath);
     k_strlcpy(mpath + pos, "/.vroot_meta", sizeof(mpath) - pos);
     int fd = (int)svc4(__NR_openat, AT_FDCWD, (long)mpath, flags | O_NOFOLLOW | O_CLOEXEC, 0600);
@@ -238,10 +240,57 @@ static int vmeta_rehash_or_grow_locked(void) {
     return 0;
 }
 
+static __attribute__((noinline)) void vmeta_migrate_legacy_once(const char *dst_path) {
+    // Seamlessly migrate legacy upper/.vroot_meta into isolated host meta_dir/.vroot_meta
+    // only when dst_path does not exist yet and legacy file is a verified regular nlink==1 file.
+    if (g_meta_dir_len == 0 || g_upper_len == 0) return;
+    struct stat dst_st;
+    if (lstat(dst_path, &dst_st) == 0) return;
+    static char src_path[MAX_PATH];
+    static char tmp_path[MAX_PATH];
+    snprintf(src_path, sizeof(src_path), "%s/.vroot_meta", g_upper);
+    int sfd = open(src_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (sfd < 0) return;
+    struct stat sst;
+    if (fstat(sfd, &sst) != 0 || !S_ISREG(sst.st_mode) || sst.st_nlink != 1 ||
+        sst.st_size < (off_t)VMETA_SLOTS_OFF || sst.st_size > (off_t)(32ULL * 1024ULL * 1024ULL)) {
+        close(sfd);
+        return;
+    }
+    snprintf(tmp_path, sizeof(tmp_path), "%s/.vroot_meta.mig.%d", g_meta_dir, (int)getpid());
+    int dfd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (dfd < 0) { close(sfd); return; }
+    uint8_t buf[2048];
+    int ok = 1;
+    for (;;) {
+        ssize_t nr = read(sfd, buf, sizeof(buf));
+        if (nr == 0) break;
+        if (nr < 0) { if (errno == EINTR) continue; ok = 0; break; }
+        ssize_t off = 0;
+        while (off < nr) {
+            ssize_t nw = write(dfd, buf + off, (size_t)(nr - off));
+            if (nw < 0) { if (errno == EINTR) continue; ok = 0; break; }
+            off += nw;
+        }
+        if (!ok) break;
+    }
+    close(sfd);
+    close(dfd);
+    if (ok) {
+        if (link(tmp_path, dst_path) != 0 && errno != EEXIST) {
+            (void)rename(tmp_path, dst_path);
+        }
+    }
+    (void)unlink(tmp_path);
+}
+
 void vmeta_init(void) {
-    if (g_upper_len == 0) return;
+    size_t mlen = 0;
+    const char *mbase = vroot_meta_base(&mlen);
+    if (mlen == 0) return;
     char mpath[MAX_PATH];
-    snprintf(mpath, sizeof(mpath), "%s/.vroot_meta", g_upper);
+    snprintf(mpath, sizeof(mpath), "%s/.vroot_meta", mbase);
+    vmeta_migrate_legacy_once(mpath);
     int fd = open(mpath, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) return;
 
@@ -333,10 +382,16 @@ void vmeta_init(void) {
 }
 
 void vmeta_init_ro(void) {
-    if (g_upper_len == 0) return;
+    size_t mlen = 0;
+    const char *mbase = vroot_meta_base(&mlen);
+    if (mlen == 0) return;
     char mpath[MAX_PATH];
-    snprintf(mpath, sizeof(mpath), "%s/.vroot_meta", g_upper);
+    snprintf(mpath, sizeof(mpath), "%s/.vroot_meta", mbase);
     int fd = open(mpath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0 && g_meta_dir_len > 0 && g_upper_len > 0) {
+        snprintf(mpath, sizeof(mpath), "%s/.vroot_meta", g_upper);
+        fd = open(mpath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    }
     if (fd < 0) return;
     struct stat st;
     size_t hdr_len = g_page_size;

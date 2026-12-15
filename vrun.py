@@ -861,6 +861,7 @@ def _strip_imported_runtime_state(st: dict) -> None:
     """Drop host-specific runtime handles & untrusted privileges from imported checkpoint state."""
     st["vgpud_pid"] = 0
     st["vgpu_dir"] = ""
+    st["meta_dir"] = ""
     st["gpu"] = False
     st["gpu_raw_kgsl"] = False
     st["allow_loopback"] = []
@@ -1409,6 +1410,9 @@ def cmd_exec(args):
     upper = st.get("upper")
     if upper and os.path.isdir(upper):
         vroot_cmd.extend(["--upper", upper])
+        meta_dir = st.get("meta_dir") or str(Path(upper).parent / "meta")
+        if os.path.isdir(meta_dir) and not os.path.islink(meta_dir):
+            vroot_cmd.extend(["--meta-dir", meta_dir])
     if pid_alive(st.get("pid", 0)):
         vroot_cmd.extend(["--init-pid", str(st["pid"])])
     if args.debug:
@@ -2178,11 +2182,17 @@ def cmd_clone(args):
     st = json.loads(src_sf.read_text())
     dst_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. Clone OverlayFS upper/ delta & rw/
+    # 1. Clone OverlayFS upper/ delta, rw/, and host-only meta/
     if (src_dir / "upper").exists():
         safe_copytree(src_dir / "upper", dst_dir / "upper")
     if (src_dir / "rw").exists():
         safe_copytree(src_dir / "rw", dst_dir / "rw")
+    if (src_dir / "meta").exists() and not (src_dir / "meta").is_symlink():
+        safe_copytree(src_dir / "meta", dst_dir / "meta")
+        try:
+            os.chmod(dst_dir / "meta", 0o700)
+        except OSError:
+            pass
 
     # 2. Clone directory volumes into private dst_dir/vols/ so clone is 100% isolated from source!
     new_user_vols = []
@@ -2209,6 +2219,7 @@ def cmd_clone(args):
     new_st["pid"] = 0
     new_st["ip"] = new_ip
     new_st["upper"] = str(dst_dir / "upper")
+    new_st["meta_dir"] = str(dst_dir / "meta")
     new_st["ports"] = new_ports
     new_st["user_volumes"] = new_user_vols
     new_st["volumes"] = new_user_vols
@@ -2697,12 +2708,19 @@ def cmd_run(args):
     workdir = args.workdir or cfg.get("WorkingDir") or "/"
 
     ckpt_ctl = CONTAINERS_DIR / cname / "ckpt.ctl"
+    meta_dir = CONTAINERS_DIR / cname / "meta"
+    meta_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(meta_dir, 0o700)
+    except OSError:
+        pass
     vroot_cmd = [
         str(VROOT_BIN),
         "--hostname", cname,
         "--workdir", workdir,
         "--ip", vnet_ip,
         "--upper", str(upper_dir),
+        "--meta-dir", str(meta_dir),
         "--ckpt-ctl", str(ckpt_ctl),
         "--pid1",
         "--inherit-env",
@@ -2855,6 +2873,7 @@ def cmd_run(args):
             "stopped_by_user": False,
             "cmd": cmd_parts,
             "ckpt_ctl": str(ckpt_ctl),
+            "meta_dir": str(meta_dir),
             "sandbox": bool(
                 getattr(args, "sandbox", False)
                 or getattr(args, "sandbox_strict", False)
@@ -2975,12 +2994,14 @@ def cmd_checkpoint(args):
         print(f"vrun checkpoint: dump failed (status='{status_line or 'TIMEOUT'}')", file=sys.stderr)
         sys.exit(1)
 
-    # Snapshot OverlayFS upper/ and rw/ right alongside live RAM image
+    # Snapshot OverlayFS upper/, rw/, and host-only meta/ right alongside live RAM image
     shutil.copy2(sf, stage_dir / "state.json")
     if (cdir / "upper").exists():
         safe_copytree(cdir / "upper", stage_dir / "upper")
     if (cdir / "rw").exists():
         safe_copytree(cdir / "rw", stage_dir / "rw")
+    if (cdir / "meta").exists() and not (cdir / "meta").is_symlink():
+        safe_copytree(cdir / "meta", stage_dir / "meta")
 
     parent_id = getattr(args, "parent", None)
     full_img_bytes = img_file.stat().st_size
@@ -3599,6 +3620,7 @@ def cmd_restore(args):
     vnet_ip = args.ip or (orig_st.get("ip") if cname == meta["container"] else alloc_vnet_ip(cname))
     upper_dir = cdir / "upper"
     rw_dir = cdir / "rw"
+    meta_dir = cdir / "meta"
     if (ckdir / "upper").exists():
         safe_copytree(ckdir / "upper", upper_dir)
     else:
@@ -3607,6 +3629,14 @@ def cmd_restore(args):
         safe_copytree(ckdir / "rw", rw_dir)
     else:
         rw_dir.mkdir(parents=True, exist_ok=True)
+    if (ckdir / "meta").exists() and not (ckdir / "meta").is_symlink():
+        safe_copytree(ckdir / "meta", meta_dir)
+    else:
+        meta_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(meta_dir, 0o700)
+    except OSError:
+        pass
     for sub in ("tmp", "run"):
         sp = rw_dir / sub
         if sp.is_symlink():
@@ -3626,6 +3656,7 @@ def cmd_restore(args):
         "--hostname", orig_st.get("name", cname),
         "--ip", vnet_ip,
         "--upper", str(upper_dir),
+        "--meta-dir", str(meta_dir),
         "--ckpt-ctl", str(ckpt_ctl),
         "--restore", str(img_file),
         "--pid1",
@@ -3739,6 +3770,7 @@ def cmd_restore(args):
         new_st.update({
             "name": cname,
             "upper": str(upper_dir),
+            "meta_dir": str(meta_dir),
             "pid": proc.pid,
             "ip": vnet_ip,
             "ports": ports,
@@ -4087,12 +4119,19 @@ def cmd_wake(args):
         workdir = cfg.get("WorkingDir") or "/"
         cdir = CONTAINERS_DIR / cname
         cdir.mkdir(parents=True, exist_ok=True)
+        meta_dir = cdir / "meta"
+        meta_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(meta_dir, 0o700)
+        except OSError:
+            pass
         vroot_cmd = [
             str(VROOT_BIN),
             "--hostname", cname,
             "--workdir", workdir,
             "--ip", vnet_ip,
             "--upper", str(upper_dir),
+            "--meta-dir", str(meta_dir),
             "--pid1",
             "--inherit-env",
         ]
@@ -4193,6 +4232,7 @@ def cmd_wake(args):
         check_ckpt_va_compat(img_file)
         upper_dir = cdir / "upper"
         rw_dir = cdir / "rw"
+        meta_dir = cdir / "meta"
         if (ckdir / "upper").exists():
             safe_copytree(ckdir / "upper", upper_dir)
         else:
@@ -4201,6 +4241,14 @@ def cmd_wake(args):
             safe_copytree(ckdir / "rw", rw_dir)
         else:
             rw_dir.mkdir(parents=True, exist_ok=True)
+        if (ckdir / "meta").exists() and not (ckdir / "meta").is_symlink():
+            safe_copytree(ckdir / "meta", meta_dir)
+        else:
+            meta_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(meta_dir, 0o700)
+        except OSError:
+            pass
         (rw_dir / "tmp").mkdir(parents=True, exist_ok=True)
         (rw_dir / "run").mkdir(parents=True, exist_ok=True)
         binds = [f"{rw_dir / 'tmp'}:/tmp", f"{rw_dir / 'run'}:/run"]
@@ -4223,6 +4271,7 @@ def cmd_wake(args):
             "--hostname", orig_st.get("name", cname),
             "--ip", vnet_ip,
             "--upper", str(upper_dir),
+            "--meta-dir", str(meta_dir),
             "--ckpt-ctl", str(ckpt_ctl),
             "--restore", str(img_file),
             "--pid1",

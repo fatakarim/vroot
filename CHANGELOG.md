@@ -15,6 +15,9 @@ All notable changes to `vroot` / `vrun` are documented in this file.
   - Added 3 ASan+UBSan fuzz harnesses (`fuzz_checkpoint` 20k, `fuzz_vproc` 20k, `fuzz_vgpud` 2k live `AF_UNIX` sessions), expanding `make fuzz` to **152,000 iterations** across 6 subsystems.
   - Added runtime anti-recon `/proc/{self,thread-self,<pid>}[/task/<tid>]/maps` sanitization under `--sandbox` (hiding internal `vroot` VMAs, `ptrace` 64 KiB scratch pool, Android system/Bionic mappings, sidecars, and host Termux paths while rewriting guest paths cleanly) and blocked `/proc/<pid>/{pagemap,smaps,smaps_rollup,numa_maps}` plus `/proc/sys/net/*` & `/proc/<pid>/net/*` under `--no-net`.
   - Upgraded `vwake.c` to non-blocking asynchronous cold-wake (concurrent client buffering without stalling `epoll_wait`) with 5-second zero-byte silent port-scanner / Slowloris eviction.
+- **Fortress Stage 2B — Physical Host-Only `meta/` Separation & Modular Dispatcher Decomposition (`src/main.c`, `src/vroot.h`, `src/vmeta.c`, `src/overlayfs.c`, `src/vkernel.c`, `src/sandbox.c`, `src/vgpud.c`, `vrun.py`, `scripts/ci_fortress_gate.py`)**:
+  - Added `--meta-dir <dir>` (`0700`, non-symlink, fail-closed on overlap with `rootfs`/`upper`), physically moving `.vroot_meta` and `.wh..wh..shm` out of guest-writable `upper/` into host-only `containers/<name>/meta/` (with automatic safe legacy migration and full `clone`/`checkpoint`/`restore`/`exec`/`wake` integration).
+  - Decomposed the 3 monolithic dispatchers into clean `noinline` subsystem handlers: `vroot_dispatch_core` (`src/vkernel.c` -> 5 subsystem handlers; top-level router frame reduced from `25,024 B` to `< 2,048 B` and permanently enforced in Fortress Gate 2), `sup_dispatch_common_syscall` (`src/sandbox.c` -> 3 policy evaluators), and `vgpu_handle_vk_session` (`src/vgpud.c` -> 3 Vulkan RPC domain handlers).
 
 ### Fixed
 - **Issue #5 Deep Audit Round 2 Remediation (`#5`, `tests/test_issue5_hardening.py`)**:

@@ -98,6 +98,37 @@ int probe_main(int argc, char **argv) {
         return 0;
     }
 
+    if (streq(mode, "meta_chmod")) {
+        long fd = sc6(56 /* openat */, -100, (long)"/tmp/mfile", 0100 | 02 | 01000, 0644, 0, 0);
+        if (fd >= 0) sc6(57 /* close */, fd, 0, 0, 0, 0, 0);
+        long cm = sc6(53 /* fchmodat */, -100, (long)"/tmp/mfile", 0751, 0, 0, 0);
+        put_str("cm="); put_i64(cm); put_str("\n");
+        return 0;
+    }
+
+    if (streq(mode, "meta_stat")) {
+        unsigned char st[128];
+        for (int i = 0; i < 128; i++) st[i] = 0;
+        long sr = sc6(79 /* newfstatat */, -100, (long)"/tmp/mfile", (long)st, 0, 0, 0);
+        unsigned int md = *(unsigned int *)(st + 16);
+        put_str("sr="); put_i64(sr); put_str(" mode="); put_i64((long)(md & 07777)); put_str("\n");
+        return 0;
+    }
+
+    if (streq(mode, "meta_attack") && argc >= 4) {
+        // argv[2] = host path to meta/.vroot_meta, argv[3] = host path to meta/.wh..wh..shm
+        long r_ul = sc6(35 /* unlinkat */, -100, (long)argv[2], 0, 0, 0, 0);
+        long r_tr = sc6(45 /* truncate */, (long)argv[2], 0, 0, 0, 0, 0);
+        long r_ot = sc6(56 /* openat */, -100, (long)argv[2], 02 | 01000 | 0400000 /* O_RDWR|O_TRUNC|O_NOFOLLOW */, 0, 0, 0);
+        long r_sh = sc6(56 /* openat */, -100, (long)argv[3], 02 | 0400000 /* O_RDWR|O_NOFOLLOW */, 0, 0, 0);
+        put_str("ul="); put_i64(r_ul);
+        put_str(" tr="); put_i64(r_tr);
+        put_str(" ot="); put_i64(r_ot);
+        put_str(" sh="); put_i64(r_sh);
+        put_str("\n");
+        return 0;
+    }
+
     return 3;
 }
 
@@ -243,6 +274,78 @@ class TestFortressHardening(unittest.TestCase):
                 proc.stdout.close()
             if proc.stderr:
                 proc.stderr.close()
+
+    def test_meta_dir_physical_isolation_persistence_and_overlap_reject(self):
+        if not self.probe_bin:
+            self.skipTest("vroot binary or compiler unavailable")
+        up = self.td / "up_2b"
+        md = self.td / "meta_2b"
+        up.mkdir(exist_ok=True)
+        md.mkdir(exist_ok=True)
+
+        # 1. Fail-closed if --meta-dir overlaps upper or rootfs
+        bad1 = subprocess.run(
+            [str(VROOT_BIN), "--upper", str(up), "--meta-dir", str(up), str(self.rootfs), "/probe", "meta_stat"],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertNotEqual(bad1.returncode, 0, "meta-dir == upper should fail closed")
+        bad2 = subprocess.run(
+            [str(VROOT_BIN), "--upper", str(up), "--meta-dir", str(up / "submeta"), str(self.rootfs), "/probe", "meta_stat"],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertNotEqual(bad2.returncode, 0, "meta-dir inside upper should fail closed")
+
+        # 2. Create file + chmod 0751 with --meta-dir -> sidecars MUST live in meta/, NEVER in upper/
+        r1 = subprocess.run(
+            [str(VROOT_BIN), "--upper", str(up), "--meta-dir", str(md), str(self.rootfs), "/probe", "meta_chmod"],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        self.assertIn("cm=0", r1.stdout)
+        self.assertTrue((md / ".vroot_meta").is_file())
+        self.assertTrue((md / ".wh..wh..shm").is_file())
+        self.assertFalse((up / ".vroot_meta").exists(), ".vroot_meta leaked into upper/")
+        self.assertFalse((up / ".wh..wh..shm").exists(), ".wh..wh..shm leaked into upper/")
+
+        # 3. Verify persistence across fresh --read-only --meta-dir run
+        r2 = subprocess.run(
+            [str(VROOT_BIN), "--read-only", "--upper", str(up), "--meta-dir", str(md), str(self.rootfs), "/probe", "meta_stat"],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertIn("mode=489", r2.stdout)  # 0751 == 489
+
+        # 4. In --sandbox-strict, guest cannot unlink/truncate/open(O_TRUNC) meta/.vroot_meta or open meta/.wh..wh..shm
+        if _sandbox_supported():
+            r3 = subprocess.run(
+                [str(VROOT_BIN), "--sandbox-strict", "--upper", str(up), "--meta-dir", str(md),
+                 str(self.rootfs), "/probe", "meta_attack", str(md / ".vroot_meta"), str(md / ".wh..wh..shm")],
+                capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(r3.returncode, 0, r3.stderr)
+            kv = dict(tok.split("=", 1) for tok in r3.stdout.strip().split() if "=" in tok)
+            for k in ("ul", "tr", "ot", "sh"):
+                self.assertIn(int(kv[k]), (-2, -13), f"meta_dir attack {k} unexpectedly succeeded: {r3.stdout}")
+            self.assertTrue((md / ".vroot_meta").is_file() and (md / ".vroot_meta").stat().st_size > 0)
+            self.assertTrue((md / ".wh..wh..shm").is_file())
+
+        # 5. Seamless legacy migration: upper/.vroot_meta -> fresh meta_mig/.vroot_meta
+        up_leg = self.td / "up_legacy"
+        md_mig = self.td / "meta_mig"
+        up_leg.mkdir(exist_ok=True)
+        r_leg = subprocess.run(
+            [str(VROOT_BIN), "--upper", str(up_leg), str(self.rootfs), "/probe", "meta_chmod"],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(r_leg.returncode, 0, r_leg.stderr)
+        self.assertTrue((up_leg / ".vroot_meta").is_file())
+        r_mig = subprocess.run(
+            [str(VROOT_BIN), "--upper", str(up_leg), "--meta-dir", str(md_mig), str(self.rootfs), "/probe", "meta_stat"],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(r_mig.returncode, 0, r_mig.stderr)
+        self.assertIn("mode=489", r_mig.stdout)
+        self.assertTrue((md_mig / ".vroot_meta").is_file())
 
 
 if __name__ == "__main__":

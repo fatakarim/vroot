@@ -98,8 +98,11 @@ static int ovl_scan_for_whiteouts(const char *dir_path, int depth) {
 
 void ovl_init_shm(void) {
     if (g_upper_len == 0) return;
+    size_t mlen = 0;
+    const char *mbase = vroot_meta_base(&mlen);
+    if (mlen == 0) return;
     char shm_path[MAX_PATH];
-    k_strlcpy(shm_path, g_upper, sizeof(shm_path));
+    k_strlcpy(shm_path, mbase, sizeof(shm_path));
     size_t l = k_strlen(shm_path);
     k_strlcpy(shm_path + l, "/.wh..wh..shm", sizeof(shm_path) - l);
     int fd = open(shm_path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);

@@ -20,6 +20,8 @@ char g_rootfs[MAX_PATH];
 size_t g_rootfs_len = 0;
 char g_upper[MAX_PATH];
 size_t g_upper_len = 0;
+char g_meta_dir[MAX_PATH];
+size_t g_meta_dir_len = 0;
 char g_sock_dir[128] = "/data/data/com.termux/files/usr/tmp";
 int g_sock_dir_ephemeral = 0;
 
@@ -128,6 +130,7 @@ int main(int argc, char **argv) {
     const char *workdir = "/";
     const char *vnet_ip_str = NULL;
     const char *upper_arg = NULL;
+    const char *meta_dir_arg = NULL;
     const char *ckpt_ctl_arg = NULL;
     const char *restore_arg = NULL;
     int inherit_env = 0;
@@ -161,6 +164,8 @@ int main(int argc, char **argv) {
             vnet_ip_str = argv[++i];
         } else if (strcmp(argv[i], "--upper") == 0 && i + 1 < argc) {
             upper_arg = argv[++i];
+        } else if (strcmp(argv[i], "--meta-dir") == 0 && i + 1 < argc) {
+            meta_dir_arg = argv[++i];
         } else if (strcmp(argv[i], "--ckpt-ctl") == 0 && i + 1 < argc) {
             ckpt_ctl_arg = argv[++i];
         } else if (strcmp(argv[i], "--restore") == 0 && i + 1 < argc) {
@@ -294,6 +299,36 @@ int main(int argc, char **argv) {
         g_upper_len = strlen(g_upper);
         while (g_upper_len > 1 && g_upper[g_upper_len - 1] == '/') {
             g_upper[--g_upper_len] = '\0';
+        }
+        if (meta_dir_arg) {
+            // Host-only metadata directory (Stage 2B): physically outside rootfs & upper!
+            (void)mkdir(meta_dir_arg, 0700);
+            struct stat mst;
+            if (lstat(meta_dir_arg, &mst) != 0 || !S_ISDIR(mst.st_mode)) {
+                fprintf(stderr, "vroot: --meta-dir must be a non-symlink directory: %s\n", meta_dir_arg);
+                return 1;
+            }
+            if (!realpath(meta_dir_arg, g_meta_dir)) {
+                perror("realpath(meta-dir)");
+                return 1;
+            }
+            g_meta_dir_len = strlen(g_meta_dir);
+            while (g_meta_dir_len > 1 && g_meta_dir[g_meta_dir_len - 1] == '/') {
+                g_meta_dir[--g_meta_dir_len] = '\0';
+            }
+            (void)chmod(g_meta_dir, 0700);
+            int ov_rf = (strncmp(g_meta_dir, g_rootfs, g_rootfs_len) == 0 &&
+                         (g_meta_dir[g_rootfs_len] == '\0' || g_meta_dir[g_rootfs_len] == '/')) ||
+                        (strncmp(g_rootfs, g_meta_dir, g_meta_dir_len) == 0 &&
+                         (g_rootfs[g_meta_dir_len] == '\0' || g_rootfs[g_meta_dir_len] == '/'));
+            int ov_up = (strncmp(g_meta_dir, g_upper, g_upper_len) == 0 &&
+                         (g_meta_dir[g_upper_len] == '\0' || g_meta_dir[g_upper_len] == '/')) ||
+                        (strncmp(g_upper, g_meta_dir, g_meta_dir_len) == 0 &&
+                         (g_upper[g_meta_dir_len] == '\0' || g_upper[g_meta_dir_len] == '/'));
+            if (ov_rf || ov_up) {
+                fprintf(stderr, "vroot: --meta-dir '%s' must not overlap rootfs or upper!\n", g_meta_dir);
+                return 1;
+            }
         }
         if (!read_only) {
             ovl_init_shm();
