@@ -2862,7 +2862,7 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
         break;
     case __NR_prlimit64:
         ret = svc4(__NR_prlimit64, a0, a1, a2, a3);
-        if (ret == -EPERM) ret = 0; // Nginx/Redis try raising RLIMIT_NOFILE
+        if (ret == -EPERM && (a0 == 0 || a0 == svc1(__NR_getpid, 0))) ret = 0; // Nginx/Redis try raising own RLIMIT_NOFILE
         break;
     case __NR_setpriority:
     case __NR_sched_setscheduler:
