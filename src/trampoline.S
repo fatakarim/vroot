@@ -191,11 +191,13 @@ vroot_rewriter_bridge:
     b    .L_leaf_ret
 
 .L_got_slot:
-    // Pivot to 128 KB private vkernel stack slot: arena + (idx + 1) * 131072
+    // Pivot to 256 KiB usable + extra guard private vkernel stack slot: arena + (idx + 1) * g_vk_stack_stride
     // All vroot C code is compiled with -mgeneral-regs-only -fno-builtin (0 NEON q0..q31 touches),
     // eliminating 384 bytes (48 SIMD stp/ldp ops) per handled syscall!
     add  x17, x12, #1
-    add  x17, x10, x17, lsl #17
+    adrp x15, g_vk_stack_stride
+    ldr  x15, [x15, :lo12:g_vk_stack_stride]
+    madd x17, x17, x15, x10
     mov  x15, sp                        // save guest sp
     mov  sp, x17
 
@@ -289,7 +291,9 @@ vroot_sigsys_handler:
     mov  x19, sp
     mov  x20, x13
     add  x17, x12, #1
-    add  x17, x10, x17, lsl #17
+    adrp x15, g_vk_stack_stride
+    ldr  x15, [x15, :lo12:g_vk_stack_stride]
+    madd x17, x17, x15, x10
     mov  sp, x17
     mov  x29, #0
     bl   vroot_sigsys_handler_c

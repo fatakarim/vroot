@@ -26,6 +26,7 @@
 uint8_t g_syscall_class[512];
 uint8_t g_vk_stack_used[RW_VK_STACK_SLOTS];
 uintptr_t g_vk_stack_arena = 0;
+size_t g_vk_stack_stride = RW_VK_STACK_USABLE + 4096U;
 uintptr_t g_self_lo = 0;
 uintptr_t g_self_hi = 0;
 volatile uint64_t g_rw_patched_sites = 0;
@@ -91,19 +92,21 @@ void vroot_rewriter_init(void) {
     // resolve_dump_pc() never captures a thread running inside vroot's own C/asm bridge!
     init_self_bounds();
 
-    // Reserve demand-paged 64 x 128 KB stack pool arena (used by BOTH Zero-SIGSYS AND SIGSYS,
-    // including --no-rewrite, so Go's 32 KiB gsignal stack never overflows with MAX_PATH=4096!)
-    // with page-sized PROT_NONE guard pages at both ends so vma_merge() never merges guest VMAs!
+    // C-12: Reserve demand-paged 64 x (256 KiB usable + EXTRA g_page_size guard) stack pool arena!
+    // Guard page is ALWAYS extra (stride = RW_VK_STACK_USABLE + g_page_size), so 4K/16K/64K kernels
+    // ALL get a full 256 KiB usable stack per slot (>2.7x worst-case 94.7 KiB WCSD!).
     if (!g_vk_stack_arena) {
-        size_t arena_sz = (size_t)RW_VK_STACK_SLOTS * (size_t)RW_VK_STACK_SZ;
         size_t guard = g_page_size;
+        size_t stride = (size_t)RW_VK_STACK_USABLE + guard;
+        size_t arena_sz = (size_t)RW_VK_STACK_SLOTS * stride;
         uint8_t *m = mmap(NULL, arena_sz + 2 * guard, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (m != MAP_FAILED) {
             mprotect(m, guard, PROT_NONE);
             mprotect(m + guard + arena_sz, guard, PROT_NONE);
             for (size_t s = 0; s < (size_t)RW_VK_STACK_SLOTS; s++) {
-                mprotect(m + guard + s * (size_t)RW_VK_STACK_SZ, guard, PROT_NONE);
+                mprotect(m + guard + s * stride, guard, PROT_NONE);
             }
+            g_vk_stack_stride = stride;
             g_vk_stack_arena = (uintptr_t)(m + guard);
         }
     }
@@ -235,6 +238,10 @@ void vroot_rewriter_on_guest_seccomp(void) {
         }
         svc1(__NR_close, mfd);
     }
+}
+
+void vroot_rewriter_reset_lock(void) {
+    g_rw_lock = 0;
 }
 
 void vroot_rewriter_reset_on_exec(void) {

@@ -12,14 +12,14 @@
 // maps container init_pid -> PID 1, and synthesizes /proc/<pid>/stat, /proc/<pid>/status,
 // and /proc/sys/kernel/hostname via memfd_create() (zero read() syscall overhead!).
 
-#define MAX_VPROC_FDS 16
+#define MAX_VPROC_FDS 64
 static int g_vproc_fds[MAX_VPROC_FDS];
 static volatile int g_vproc_active = 0;
 static volatile int g_vproc_lock = 0;
 
 void vproc_dir_reset(void) {
     g_vproc_lock = 0;
-    g_vproc_active = 0;
+    __atomic_store_n(&g_vproc_active, 0, __ATOMIC_RELEASE);
     for (int i = 0; i < MAX_VPROC_FDS; i++) g_vproc_fds[i] = -1;
 }
 
@@ -32,11 +32,45 @@ void vproc_dir_track(int fd) {
     for (int i = 0; i < MAX_VPROC_FDS; i++) {
         if (g_vproc_fds[i] < 0) {
             g_vproc_fds[i] = fd;
-            g_vproc_active++;
+            __atomic_add_fetch(&g_vproc_active, 1, __ATOMIC_RELEASE);
             break;
         }
     }
     k_unlock_shield(&g_vproc_lock, _sm_28);
+}
+
+void vproc_dir_dup_slot(int oldfd, int newfd) {
+    if (oldfd < 0 || newfd < 0 || oldfd == newfd) return;
+    if (__atomic_load_n(&g_vproc_active, __ATOMIC_ACQUIRE) <= 0) return;
+    uint64_t _sm_d; k_lock_shield(&g_vproc_lock, &_sm_d);
+    int tracked = 0;
+    for (int i = 0; i < MAX_VPROC_FDS; i++) {
+        if (g_vproc_fds[i] == oldfd) { tracked = 1; break; }
+    }
+    if (tracked) {
+        int already = 0;
+        for (int i = 0; i < MAX_VPROC_FDS; i++) {
+            if (g_vproc_fds[i] == newfd) { already = 1; break; }
+        }
+        if (!already) {
+            for (int i = 0; i < MAX_VPROC_FDS; i++) {
+                if (g_vproc_fds[i] < 0) {
+                    g_vproc_fds[i] = newfd;
+                    __atomic_add_fetch(&g_vproc_active, 1, __ATOMIC_RELEASE);
+                    break;
+                }
+            }
+        }
+    } else {
+        for (int i = 0; i < MAX_VPROC_FDS; i++) {
+            if (g_vproc_fds[i] == newfd) {
+                g_vproc_fds[i] = -1;
+                __atomic_sub_fetch(&g_vproc_active, 1, __ATOMIC_RELEASE);
+                break;
+            }
+        }
+    }
+    k_unlock_shield(&g_vproc_lock, _sm_d);
 }
 
 void vproc_dir_close(int fd) {
@@ -45,7 +79,9 @@ void vproc_dir_close(int fd) {
     for (int i = 0; i < MAX_VPROC_FDS; i++) {
         if (g_vproc_fds[i] == fd) {
             g_vproc_fds[i] = -1;
-            if (g_vproc_active > 0) g_vproc_active--;
+            if (__atomic_load_n(&g_vproc_active, __ATOMIC_RELAXED) > 0) {
+                __atomic_sub_fetch(&g_vproc_active, 1, __ATOMIC_RELEASE);
+            }
             break;
         }
     }
@@ -670,7 +706,7 @@ int vproc_try_open_virtual(const char *guest_path, const char *host_path, long o
 
     if (k_strncmp(guest_path, "/proc/", 6) != 0) return -1;
     const char *p = guest_path + 6;
-    // Match /proc/<digits|self>/stat or /proc/<digits|self>/status
+    // Match /proc/<digits|self|thread-self>[/task/<tid>]/(stat|status|mounts|mountinfo|cgroup)
     const char *slash = NULL;
     for (size_t i = 0; p[i]; i++) {
         if (p[i] == '/') { slash = p + i; break; }
@@ -678,7 +714,8 @@ int vproc_try_open_virtual(const char *guest_path, const char *host_path, long o
     if (!slash) return -1;
     size_t seg_len = (size_t)(slash - p);
     int valid_pid_seg = 0;
-    if (seg_len == 4 && k_strncmp(p, "self", 4) == 0) {
+    if ((seg_len == 4 && k_strncmp(p, "self", 4) == 0) ||
+        (seg_len == 11 && k_strncmp(p, "thread-self", 11) == 0)) {
         valid_pid_seg = 1;
     } else if (seg_len > 0) {
         valid_pid_seg = 1;
@@ -688,11 +725,39 @@ int vproc_try_open_virtual(const char *guest_path, const char *host_path, long o
     }
     if (!valid_pid_seg) return -1;
 
-    if (k_strcmp(slash, "/stat") == 0) {
+    const char *leaf = slash;
+    if (k_strncmp(slash, "/task/", 6) == 0) {
+        const char *tp = slash + 6;
+        const char *tsl = NULL;
+        for (size_t i = 0; tp[i]; i++) {
+            if (tp[i] == '/') { tsl = tp + i; break; }
+        }
+        if (tsl && tsl > tp) {
+            int ok_tid = 1;
+            for (const char *q = tp; q < tsl; q++) {
+                if (*q < '0' || *q > '9') { ok_tid = 0; break; }
+            }
+            if (ok_tid) leaf = tsl;
+        }
+    }
+
+    if (k_strcmp(leaf, "/stat") == 0) {
         return vproc_synth_stat(host_path, open_flags);
     }
-    if (k_strcmp(slash, "/status") == 0) {
+    if (k_strcmp(leaf, "/status") == 0) {
         return vproc_synth_status(host_path, open_flags);
+    }
+    if (k_strcmp(leaf, "/mounts") == 0) {
+        return vproc_synth_mounts(open_flags);
+    }
+    if (k_strcmp(leaf, "/mountinfo") == 0) {
+        return vproc_synth_mountinfo(open_flags);
+    }
+    if (k_strcmp(leaf, "/mountstats") == 0) {
+        return vproc_synth_mountstats(open_flags);
+    }
+    if (k_strcmp(leaf, "/cgroup") == 0) {
+        return vproc_make_memfd("0::/\n", 5, open_flags);
     }
     return -1;
 }

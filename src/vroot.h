@@ -311,6 +311,7 @@ struct vkernel_state {
     struct bind_mount binds[MAX_BIND_MOUNTS];
     uint32_t vnet_ip;
     volatile int shm_lock __attribute__((aligned(64)));
+    char _pad_shm[60];
     int next_shmid;
     struct vshm_entry shms[MAX_VSHM];
     struct ovl_shm_state direct_ovl_shm;
@@ -323,14 +324,18 @@ struct vkernel_state {
     int read_only;
     int pids_limit;
     volatile int pids_lock __attribute__((aligned(64)));
+    char _pad_pids[60];
     int tracked_pid_count;
     pid_t tracked_pids[MAX_TRACKED_PIDS];
     volatile int cmd_lock __attribute__((aligned(64)));
+    char _pad_cmd[60];
     struct vproc_cmd_entry vproc_cmds[MAX_VPROC_CMDS];
     volatile int unix_lock __attribute__((aligned(64)));
+    char _pad_unix[60];
     int unix_map_next;
     struct vunix_map vunix_maps[MAX_VUNIX_MAPS];
     volatile int vnet_lock __attribute__((aligned(64)));
+    char _pad_vnet[60];
     int vnet_bound_next;
     struct vnet_bound_entry vnet_bound[MAX_VNET_BOUND_PORTS];
 };
@@ -487,7 +492,8 @@ void ovl_mark_opaque(const char *guest_dir);
 int ovl_parent_exists(const char *guest);
 int ovl_dir_is_empty(const char *guest_dir);
 void ovl_rm_whiteouts_in_dir(const char *up_dir);
-void ovl_copy_up_tree(const char *guest, int depth);
+int ovl_copy_up_tree(const char *guest, int depth);
+void ovl_atfork_reset_child(void);
 void guest_to_host(const char *guest, char *host, size_t hsz);
 int get_dirfd_guest_path(int dirfd, char *guest_dir, size_t gsz);
 int resolve_path(int dirfd, const char *in_path, char *host_out, size_t host_sz,
@@ -497,6 +503,7 @@ void remap_unix_path(const char *guest_path, char *out, size_t outsz);
 // --- src/vproc.c ---
 void vproc_dir_reset(void);
 void vproc_dir_track(int fd);
+void vproc_dir_dup_slot(int oldfd, int newfd);
 void vproc_dir_close(int fd);
 int vproc_dir_is_tracked(int fd);
 int vproc_pid_in_container(long pid);
@@ -527,8 +534,14 @@ void vroot_sigsys_handler(int sig, siginfo_t *info, void *uctx);
 void vroot_sigsys_handler_c(int sig, siginfo_t *info, void *uctx);
 int install_vroot_seccomp(void);
 void vkernel_on_exec_devfull(void);
+void vkernel_detach_shm_on_exec(void);
 void vkernel_install_vseccomp_trap(void);
 void vroot_ckpt_reset_on_exec(void);
+int vroot_vma_overlaps_protected(uintptr_t start, uintptr_t end);
+void vmeta_reset_local_lock(void);
+void vseccomp_reset_lock(void);
+void vroot_rewriter_reset_lock(void);
+void vroot_exec_stage_reset_lock(void);
 
 // --- src/vmeta.c (Dynamic Auto-Growing Persistent Virtual Ownership & Mode Sidecar) ---
 #define VMETA_HAS_UID  1U
@@ -560,7 +573,8 @@ int vseccomp_check(long nr, long a0, long a1, long a2, long a3, long a4, long a5
 
 // --- src/rewriter.c (ARM64 Dynamic Binary Syscall Rewriting / Zero-SIGSYS) ---
 #define RW_VK_STACK_SLOTS     64
-#define RW_VK_STACK_SZ        131072U
+#define RW_VK_STACK_USABLE    262144U
+#define RW_VK_STACK_SZ        262144U
 #define RW_CLASS_FALLBACK     0
 #define RW_CLASS_FAST         1
 #define RW_CLASS_LEAF         2
@@ -570,6 +584,7 @@ int vseccomp_check(long nr, long a0, long a1, long a2, long a3, long a4, long a5
 extern uint8_t g_syscall_class[512];
 extern uint8_t g_vk_stack_used[64];
 extern uintptr_t g_vk_stack_arena;
+extern size_t g_vk_stack_stride;
 extern uintptr_t g_self_lo;
 extern uintptr_t g_self_hi;
 extern uintptr_t g_pt_scratch_lo;

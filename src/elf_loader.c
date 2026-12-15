@@ -16,9 +16,82 @@ static void record_guest_map(void *addr, size_t len) {
     }
 }
 
+static int elf_parse_hex_u64(const char **pp, uint64_t *out) {
+    const char *p = *pp;
+    uint64_t v = 0;
+    int any = 0;
+    while (*p) {
+        uint64_t d;
+        if (*p >= '0' && *p <= '9') d = (uint64_t)(*p - '0');
+        else if (*p >= 'a' && *p <= 'f') d = (uint64_t)(*p - 'a' + 10);
+        else if (*p >= 'A' && *p <= 'F') d = (uint64_t)(*p - 'A' + 10);
+        else break;
+        v = (v << 4) | d;
+        any = 1;
+        p++;
+    }
+    *pp = p;
+    *out = v;
+    return any;
+}
+
 static void unmap_all_guest_maps(void) {
+    // H-07: Stream /proc/self/maps and unmap EVERY non-protected guest VMA (heap/mmap/dlopen/pthreads),
+    // closing the unbounded VMA leak across repeated in-process execve()!
+    for (int pass = 0; pass < 32; pass++) {
+        int mfd = (int)svc4(__NR_openat, AT_FDCWD, (long)"/proc/self/maps", O_RDONLY | O_CLOEXEC, 0);
+        if (mfd < 0) break;
+        uintptr_t lo_list[128], hi_list[128];
+        int n_unmap = 0;
+        char rbuf[4096], line[512];
+        size_t lpos = 0;
+        for (;;) {
+            long nr = svc3(__NR_read, mfd, (long)rbuf, sizeof(rbuf));
+            if (nr <= 0) break;
+            for (long i = 0; i < nr; i++) {
+                char c = rbuf[i];
+                if (c == '\n') {
+                    line[lpos] = '\0';
+                    const char *p = line;
+                    uint64_t lo = 0, hi = 0;
+                    if (elf_parse_hex_u64(&p, &lo) && *p == '-' && (p++, elf_parse_hex_u64(&p, &hi)) && hi > lo) {
+                        // Skip kernel special mappings ([vdso], [vvar], [vsyscall], [vectors])
+                        int special = 0;
+                        for (const char *q = p; *q; q++) {
+                            if (q[0] == '[' && (k_strncmp(q, "[vdso]", 6) == 0 ||
+                                                k_strncmp(q, "[vvar]", 6) == 0 ||
+                                                k_strncmp(q, "[vsyscall]", 10) == 0 ||
+                                                k_strncmp(q, "[vectors]", 9) == 0)) {
+                                special = 1;
+                                break;
+                            }
+                        }
+                        if (!special && !vroot_vma_overlaps_protected((uintptr_t)lo, (uintptr_t)hi)) {
+                            if (n_unmap < 128) {
+                                lo_list[n_unmap] = (uintptr_t)lo;
+                                hi_list[n_unmap] = (uintptr_t)hi;
+                                n_unmap++;
+                            }
+                        }
+                    }
+                    lpos = 0;
+                } else if (lpos + 1 < sizeof(line)) {
+                    line[lpos++] = c;
+                }
+            }
+        }
+        svc1(__NR_close, mfd);
+        if (n_unmap == 0) break;
+        for (int i = 0; i < n_unmap; i++) {
+            svc2(__NR_munmap, (long)lo_list[i], (long)(hi_list[i] - lo_list[i]));
+        }
+        if (n_unmap < 128) break;
+    }
     for (int i = 0; i < g_guest_map_count; i++) {
-        svc2(__NR_munmap, (long)g_guest_maps[i].addr, (long)g_guest_maps[i].len);
+        uintptr_t lo = (uintptr_t)g_guest_maps[i].addr;
+        if (lo && !vroot_vma_overlaps_protected(lo, lo + g_guest_maps[i].len)) {
+            svc2(__NR_munmap, (long)lo, (long)g_guest_maps[i].len);
+        }
     }
     g_guest_map_count = 0;
 }
@@ -175,20 +248,34 @@ static int load_elf_file(const char *host_path, struct loaded_elf *out) {
         }
     }
 
+#ifndef MAP_FIXED_NOREPLACE
+#define MAP_FIXED_NOREPLACE 0x100000
+#endif
     size_t total_sz = max_v - min_v;
     int map_flags = MAP_PRIVATE | MAP_ANONYMOUS;
     void *hint = NULL;
     if (eh.e_type == ET_EXEC) {
-        if (g_pt_scratch_lo && g_pt_scratch_hi && min_v < g_pt_scratch_hi && max_v > g_pt_scratch_lo) {
+        // C-09: Reject any ET_EXEC mapping that overlaps vroot host/internal VMAs and prefer MAP_FIXED_NOREPLACE!
+        if (vroot_vma_overlaps_protected(min_v, max_v) ||
+            (g_pt_scratch_lo && g_pt_scratch_hi && min_v < g_pt_scratch_hi && max_v > g_pt_scratch_lo)) {
             svc1(__NR_close, fd);
             return -EACCES;
         }
         hint = (void *)min_v;
-        map_flags |= MAP_FIXED;
+        map_flags |= MAP_FIXED_NOREPLACE;
     }
     // Reserve full contiguous address span as PROT_NONE first (just like Linux fs/binfmt_elf.c!)
     long mapped = svc6(__NR_mmap, (long)hint, (long)total_sz,
                        PROT_NONE, map_flags, -1, 0);
+    if (eh.e_type == ET_EXEC && (mapped == -EOPNOTSUPP || mapped == -EINVAL)) {
+        // Pre-4.17 kernel fallback (already verified non-overlap with protected VMAs above)
+        mapped = svc6(__NR_mmap, (long)hint, (long)total_sz,
+                      PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    }
+    if (eh.e_type == ET_EXEC && mapped == -EEXIST) {
+        svc1(__NR_close, fd);
+        return -EACCES;
+    }
     if (mapped < 0 && mapped > -4096) {
         svc1(__NR_close, fd);
         return (int)mapped;
@@ -388,8 +475,22 @@ static int load_elf_file(const char *host_path, struct loaded_elf *out) {
                         (shdrs[s].sh_flags & SHF_ALLOC) &&
                         shdrs[s].sh_type != SHT_NOBITS &&
                         shdrs[s].sh_size >= 4) {
-                        uintptr_t cur = load_bias + shdrs[s].sh_addr;
-                        uintptr_t end = cur + (size_t)shdrs[s].sh_size;
+                        // C-09: Reject integer overflow & require [cur, end) to lie strictly inside an executable PT_LOAD!
+                        uintptr_t cur = 0, end = 0;
+                        if (__builtin_add_overflow(load_bias, (uintptr_t)shdrs[s].sh_addr, &cur) ||
+                            __builtin_add_overflow(cur, (uintptr_t)shdrs[s].sh_size, &end) ||
+                            end <= cur) {
+                            continue;
+                        }
+                        int in_exec_load = 0;
+                        for (int j = 0; j < eh.e_phnum; j++) {
+                            if (phdrs[j].p_type == PT_LOAD && (phdrs[j].p_flags & PF_X) && phdrs[j].p_filesz > 0) {
+                                uintptr_t slo = load_bias + phdrs[j].p_vaddr;
+                                uintptr_t shi = slo + phdrs[j].p_filesz;
+                                if (cur >= slo && end <= shi) { in_exec_load = 1; break; }
+                            }
+                        }
+                        if (!in_exec_load) continue;
                         while (cur < end) {
                             uintptr_t pg = k_page_down(cur);
                             uintptr_t nxt = pg + g_page_size;
@@ -582,18 +683,28 @@ static void reset_signals_on_exec(void) {
 }
 
 void __attribute__((noreturn)) in_process_execve_trampoline(void) {
+    // H-07: Shield async signals and reset guest signal handlers + sigaltstack BEFORE unmapping guest .text!
+    uint64_t exec_sm = k_async_sig_shield_enter();
     terminate_sibling_threads();
+    reset_signals_on_exec();
+    {
+        stack_t ss = { .ss_sp = NULL, .ss_flags = SS_DISABLE, .ss_size = 0 };
+        svc2(__NR_sigaltstack, (long)&ss, 0);
+    }
+    vkernel_detach_shm_on_exec();
     vroot_rewriter_reset_on_exec();
     unmap_all_guest_maps();
     close_cloexec_fds();
-    // Reset OverlayFS directory merge tracking table, vproc, path cache & locks after execve
+    // Reset OverlayFS directory merge tracking table, vproc, path cache & ALL process-local locks after execve
     g_ovl_lock = 0;
     g_shm_att_lock = 0;
     g_exec_stage_lock = 0;
+    vmeta_reset_local_lock();
+    vseccomp_reset_lock();
     ovl_pcache_reset();
     vproc_dir_reset();
     vroot_ckpt_reset_on_exec();
-    g_ovl_dir_active = 0;
+    __atomic_store_n(&g_ovl_dir_active, 0, __ATOMIC_RELEASE);
     for (int i = 0; i < MAX_OVL_DIRS; i++) {
         if (g_ovl_dirs[i].in_use && g_ovl_dirs[i].seen_ext && g_ovl_dirs[i].seen_cap > 0) {
             size_t msz = (size_t)k_page_up((uintptr_t)g_ovl_dirs[i].seen_cap * sizeof(uint64_t));
@@ -605,12 +716,8 @@ void __attribute__((noreturn)) in_process_execve_trampoline(void) {
         g_ovl_dirs[i].fd = -1;
         g_ovl_dirs[i].lower_fd = -1;
     }
-    reset_signals_on_exec();
-    // Disable sigaltstack on fresh execve so every pthread uses its own private stack (zero shared-altstack race!),
-    // while Go runtime still installs per-M gsignal stacks on demand, and ensure SIGSYS is unblocked!
+    // Ensure SIGSYS / checkpoint / kill-thread signals are unblocked before entering new guest image!
     {
-        stack_t ss = { .ss_sp = NULL, .ss_flags = SS_DISABLE, .ss_size = 0 };
-        svc2(__NR_sigaltstack, (long)&ss, 0);
         uint64_t unblock = (1ULL << (SIGSYS - 1)) | (1ULL << (VROOT_CKPT_SIG - 1)) | (1ULL << (VROOT_KILL_THREAD_SIG - 1));
         svc4(__NR_rt_sigprocmask, SIG_UNBLOCK, (long)&unblock, 0, 8);
     }
@@ -692,7 +799,16 @@ void __attribute__((noreturn)) in_process_execve_trampoline(void) {
         shebang_depth++;
     }
 
-    k_strlcpy(g_current_exe, final_guest, sizeof(g_current_exe));
+    // C-12: Never store "/proc/self/exe" or "/proc/thread-self/exe" into g_current_exe!
+    if (k_strcmp(final_guest, "/proc/self/exe") != 0 && k_strcmp(final_guest, "/proc/thread-self/exe") != 0) {
+        k_strlcpy(g_current_exe, final_guest, sizeof(g_current_exe));
+    } else if (final_host[0]) {
+        char hg[MAX_PATH];
+        if (host_to_guest(final_host, hg, sizeof(hg)) &&
+            k_strcmp(hg, "/proc/self/exe") != 0 && k_strcmp(hg, "/proc/thread-self/exe") != 0) {
+            k_strlcpy(g_current_exe, hg, sizeof(g_current_exe));
+        }
+    }
     vseccomp_reset_sigsys_on_exec();
     // Update kernel task comm so `ps` & `/proc/<pid>/status` show `nginx`/`postgres`/`sh` instead of `vroot`!
     {
@@ -810,6 +926,14 @@ void __attribute__((noreturn)) in_process_execve_trampoline(void) {
         g_exec_guest_envp = NULL;
         g_exec_argc_cap = 0;
         svc2(__NR_munmap, (long)sbuf, (long)ssz);
+    }
+
+    // Restore pre-exec POSIX signal mask and ensure internal vroot signals are unblocked
+    // before entering the new guest image!
+    k_async_sig_shield_exit(exec_sm);
+    {
+        uint64_t unblock = (1ULL << (SIGSYS - 1)) | (1ULL << (VROOT_CKPT_SIG - 1)) | (1ULL << (VROOT_KILL_THREAD_SIG - 1));
+        svc4(__NR_rt_sigprocmask, SIG_UNBLOCK, (long)&unblock, 0, 8);
     }
 
     jump_to_guest(start_entry, sp);
@@ -981,9 +1105,48 @@ int stage_execve(const char *guest_path, char *const argv[], char *const envp[])
                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (mbuf < 0 && mbuf > -4096) return (int)mbuf;
 
+    // C-14 / MAN-5: Copy ALL guest argv/envp strings into private mbuf BEFORE acquiring g_exec_stage_lock
+    // so a fault on invalid guest pointers NEVER deadlocks g_exec_stage_lock!
+    char **base = (char **)mbuf;
+    char **loc_argv = base;
+    char **loc_envp = base + argc_cap;
+    char *strbuf = (char *)(base + ptr_slots);
+    size_t off = 0;
+
+    int loc_argc = 0;
+    if (synth_argv0) {
+        size_t l = k_strlen(guest_path) + 1;
+        if (l > str_bytes - off) goto stage_toctou_fail_unlocked;
+        k_memcpy(strbuf + off, guest_path, l);
+        loc_argv[loc_argc++] = strbuf + off;
+        off += l;
+    } else {
+        for (int i = 0; i < argc; i++) {
+            const char *s = argv[i];
+            if (!s) goto stage_toctou_fail_unlocked;
+            size_t l = k_strlen(s) + 1;
+            if (l > str_bytes - off) goto stage_toctou_fail_unlocked;
+            k_memcpy(strbuf + off, s, l);
+            loc_argv[loc_argc++] = strbuf + off;
+            off += l;
+        }
+    }
+    loc_argv[loc_argc] = NULL;
+
+    int loc_envc = 0;
+    for (int i = 0; i < envc; i++) {
+        const char *s = envp[i];
+        if (!s) goto stage_toctou_fail_unlocked;
+        size_t l = k_strlen(s) + 1;
+        if (l > str_bytes - off) goto stage_toctou_fail_unlocked;
+        k_memcpy(strbuf + off, s, l);
+        loc_envp[loc_envc++] = strbuf + off;
+        off += l;
+    }
+    loc_envp[loc_envc] = NULL;
+
     // H5.3: Serialize concurrent execve() across threads; keep lock held until
-    // exec_on_loader_stack() finishes terminate_sibling_threads(). Waiters unblock
-    // VROOT_KILL_THREAD_SIG so the winning execve thread can cleanly terminate them!
+    // in_process_execve_trampoline() finishes terminate_sibling_threads().
     while (!k_trylock(&g_exec_stage_lock)) {
         uint64_t unblk = (1ULL << (VROOT_KILL_THREAD_SIG - 1));
         svc4(__NR_rt_sigprocmask, SIG_UNBLOCK, (long)&unblk, 0, 8);
@@ -996,61 +1159,26 @@ int stage_execve(const char *guest_path, char *const argv[], char *const envp[])
         svc2(__NR_munmap, (long)g_exec_stage_buf, (long)g_exec_stage_sz);
     }
 
-    char **base = (char **)mbuf;
     g_exec_stage_buf = (void *)mbuf;
     g_exec_stage_sz = map_sz;
-    g_exec_argv = base;
-    g_exec_envp = base + argc_cap;
+    g_exec_argv = loc_argv;
+    g_exec_envp = loc_envp;
     g_exec_guest_argv = base + argc_cap + envc_cap;
     g_exec_guest_envp = base + 2 * argc_cap + envc_cap;
     g_exec_argc_cap = argc_cap;
-
-    char *strbuf = (char *)(base + ptr_slots);
-    size_t off = 0;
-
-    g_exec_argc = 0;
-    if (synth_argv0) {
-        size_t l = k_strlen(guest_path) + 1;
-        if (l > str_bytes - off) goto stage_toctou_fail;
-        k_memcpy(strbuf + off, guest_path, l);
-        g_exec_argv[g_exec_argc++] = strbuf + off;
-        off += l;
-    } else {
-        for (int i = 0; i < argc; i++) {
-            const char *s = argv[i];
-            if (!s) goto stage_toctou_fail;
-            size_t l = k_strlen(s) + 1;
-            if (l > str_bytes - off) goto stage_toctou_fail;
-            k_memcpy(strbuf + off, s, l);
-            g_exec_argv[g_exec_argc++] = strbuf + off;
-            off += l;
-        }
-    }
-    g_exec_argv[g_exec_argc] = NULL;
-
-    g_exec_envc = 0;
-    for (int i = 0; i < envc; i++) {
-        const char *s = envp[i];
-        if (!s) goto stage_toctou_fail;
-        size_t l = k_strlen(s) + 1;
-        if (l > str_bytes - off) goto stage_toctou_fail;
-        k_memcpy(strbuf + off, s, l);
-        g_exec_envp[g_exec_envc++] = strbuf + off;
-        off += l;
-    }
-    g_exec_envp[g_exec_envc] = NULL;
+    g_exec_argc = loc_argc;
+    g_exec_envc = loc_envc;
 
     k_strlcpy(g_exec_host_path, host_p, sizeof(g_exec_host_path));
     k_strlcpy(g_exec_guest_path, canon_g, sizeof(g_exec_guest_path));
     return 0;
 
-stage_toctou_fail:
-    if (g_exec_stage_buf && g_exec_stage_sz > 0) {
-        svc2(__NR_munmap, (long)g_exec_stage_buf, (long)g_exec_stage_sz);
-        g_exec_stage_buf = NULL;
-        g_exec_stage_sz = 0;
-    }
-    k_unlock(&g_exec_stage_lock);
+stage_toctou_fail_unlocked:
+    svc2(__NR_munmap, mbuf, (long)map_sz);
     return -EFAULT;
+}
+
+void vroot_exec_stage_reset_lock(void) {
+    g_exec_stage_lock = 0;
 }
 

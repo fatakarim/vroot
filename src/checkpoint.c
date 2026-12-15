@@ -386,8 +386,9 @@ static int is_host_or_internal_vma(uintptr_t start, uintptr_t end, const char *p
     if (g_pt_scratch_lo && g_pt_scratch_hi && start < g_pt_scratch_hi && end > g_pt_scratch_lo) return 1;
     if (g_vk_stack_arena) {
         // Include both PROT_NONE guard pages surrounding g_vk_stack_arena!
+        size_t stride = g_vk_stack_stride ? g_vk_stack_stride : ((size_t)RW_VK_STACK_USABLE + g_page_size);
         uintptr_t lo = (g_vk_stack_arena >= g_page_size) ? (g_vk_stack_arena - g_page_size) : 0;
-        uintptr_t hi = g_vk_stack_arena + ((uintptr_t)RW_VK_STACK_SLOTS * (uintptr_t)RW_VK_STACK_SZ) + g_page_size;
+        uintptr_t hi = g_vk_stack_arena + ((uintptr_t)RW_VK_STACK_SLOTS * (uintptr_t)stride) + g_page_size;
         if (start < hi && end > lo) return 1;
     }
     if (g_ovl_shm) {
@@ -398,6 +399,21 @@ static int is_host_or_internal_vma(uintptr_t start, uintptr_t end, const char *p
     // Check baseline host VMAs snapshotted before guest ELF load
     for (int i = 0; i < g_host_vma_count; i++) {
         if (start < g_host_vmas[i].end && end > g_host_vmas[i].start) return 1;
+    }
+    return 0;
+}
+
+int vroot_vma_overlaps_protected(uintptr_t start, uintptr_t end) {
+    if (is_host_or_internal_vma(start, end, NULL)) return 1;
+    if (g_exec_stage_buf && g_exec_stage_sz > 0) {
+        uintptr_t lo = (uintptr_t)g_exec_stage_buf;
+        if (start < lo + g_exec_stage_sz && end > lo) return 1;
+    }
+    int n_isl = vroot_rw_island_count();
+    uint32_t isz = vroot_rw_island_size();
+    for (int i = 0; i < n_isl; i++) {
+        uintptr_t lo = vroot_rw_island_base(i);
+        if (lo && start < lo + isz && end > lo) return 1;
     }
     return 0;
 }

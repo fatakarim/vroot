@@ -84,14 +84,22 @@ static volatile int g_guest_bpf_count = 0;
 static struct guest_bpf_prog g_guest_bpf_chain[MAX_GUEST_BPF_FILTERS];
 static struct guest_sigaction g_guest_sigsys_act;
 
+void vseccomp_reset_lock(void) {
+    g_guest_bpf_lock = 0;
+}
+
 long vseccomp_rt_sigaction(const void *act, void *oldact, size_t sigsetsize) {
     if (sigsetsize != 8) return -EINVAL;
+    // C-14: Copy guest structs outside g_guest_bpf_lock so invalid guest pointers never fault under lock!
+    struct guest_sigaction new_sa, old_sa;
+    if (act) k_memcpy(&new_sa, act, sizeof(new_sa));
     uint64_t sm = k_async_sig_shield_enter();
     k_lock(&g_guest_bpf_lock);
-    if (oldact) k_memcpy(oldact, &g_guest_sigsys_act, sizeof(g_guest_sigsys_act));
-    if (act) k_memcpy(&g_guest_sigsys_act, act, sizeof(g_guest_sigsys_act));
+    old_sa = g_guest_sigsys_act;
+    if (act) g_guest_sigsys_act = new_sa;
     k_unlock(&g_guest_bpf_lock);
     k_async_sig_shield_exit(sm);
+    if (oldact) k_memcpy(oldact, &old_sa, sizeof(old_sa));
     return 0;
 }
 

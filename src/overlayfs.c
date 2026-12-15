@@ -58,7 +58,7 @@ void ovl_mark_has_whiteouts(void) {
 }
 
 static int ovl_scan_for_whiteouts(const char *dir_path, int depth) {
-    if (depth > 16) return 0;
+    if (depth > 64) return 0;
     int fd = (int)svc4(__NR_openat, AT_FDCWD, (long)dir_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
     if (fd < 0) return 0;
     char buf[2048];
@@ -425,24 +425,58 @@ void ovl_create_whiteout(const char *guest) {
 }
 
 static int ovl_copy_up_file_data(const char *lower, const char *upper, mode_t mode) {
-    int sfd = (int)svc4(__NR_openat, AT_FDCWD, (long)lower, O_RDONLY, 0);
+    // H-10: Check read() errors AND write via temp file + atomic renameat() so partial copies never corrupt upper!
+    int sfd = (int)svc4(__NR_openat, AT_FDCWD, (long)lower, O_RDONLY | O_CLOEXEC, 0);
     if (sfd < 0) return sfd;
-    int dfd = (int)svc4(__NR_openat, AT_FDCWD, (long)upper, O_WRONLY | O_CREAT | O_TRUNC, (mode & 0777) | 0600);
+    char tmp_up[MAX_PATH];
+    k_strlcpy(tmp_up, upper, sizeof(tmp_up));
+    size_t ul = k_strlen(tmp_up);
+    char pids[32];
+    k_utoa((unsigned long)svc1(__NR_gettid, 0), pids);
+    int use_tmp = (ul + 6 + k_strlen(pids) < sizeof(tmp_up));
+    if (use_tmp) {
+        k_strlcpy(tmp_up + ul, ".vcu.", sizeof(tmp_up) - ul);
+        k_strlcpy(tmp_up + ul + 5, pids, sizeof(tmp_up) - ul - 5);
+    }
+    const char *dst = use_tmp ? tmp_up : upper;
+    int dfd = (int)svc4(__NR_openat, AT_FDCWD, (long)dst, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, (mode & 0777) | 0600);
     if (dfd < 0) { svc1(__NR_close, sfd); return dfd; }
     char buf[8192];
     long nr_b, err = 0;
-    while ((nr_b = svc3(__NR_read, sfd, (long)buf, sizeof(buf))) > 0) {
+    for (;;) {
+        nr_b = svc3(__NR_read, sfd, (long)buf, sizeof(buf));
+        if (nr_b < 0) {
+            if (nr_b == -EINTR) continue;
+            err = nr_b;
+            break;
+        }
+        if (nr_b == 0) break;
         long off = 0;
         while (off < nr_b) {
             long nw = svc3(__NR_write, dfd, (long)(buf + off), nr_b - off);
-            if (nw < 0) { err = nw; break; }
+            if (nw < 0) {
+                if (nw == -EINTR) continue;
+                err = nw;
+                break;
+            }
             off += nw;
         }
         if (err < 0) break;
     }
     svc1(__NR_close, dfd);
     svc1(__NR_close, sfd);
-    return (int)err;
+    if (err < 0) {
+        svc_no_eintr3(__NR_unlinkat, AT_FDCWD, (long)dst, 0);
+        return (int)err;
+    }
+    if (use_tmp) {
+        long rr = svc_no_eintr5(__NR_renameat, AT_FDCWD, (long)tmp_up, AT_FDCWD, (long)upper, 0);
+        if (rr < 0) {
+            svc_no_eintr3(__NR_unlinkat, AT_FDCWD, (long)tmp_up, 0);
+            return (int)rr;
+        }
+    }
+    return 0;
 }
 
 int ovl_copy_up(const char *guest, int skip_file_contents) {
@@ -496,7 +530,7 @@ static void ovl_dir_close_slot_locked(int fd) {
             g_ovl_dirs[i].in_use = 0;
             g_ovl_dirs[i].fd = -1;
             g_ovl_dirs[i].lower_fd = -1;
-            g_ovl_dir_active--;
+            __atomic_sub_fetch(&g_ovl_dir_active, 1, __ATOMIC_RELEASE);
             break;
         }
     }
@@ -554,7 +588,7 @@ void ovl_dir_dup_slot(int oldfd, int newfd) {
                     int n = src->seen_count <= MAX_OVL_SEEN ? src->seen_count : MAX_OVL_SEEN;
                     k_memcpy(dst->seen_hashes, src->seen_hashes, (size_t)n * sizeof(uint64_t));
                 }
-                g_ovl_dir_active++;
+                __atomic_add_fetch(&g_ovl_dir_active, 1, __ATOMIC_RELEASE);
                 break;
             }
         }
@@ -605,7 +639,7 @@ void ovl_dir_track(int fd, const char *guest, int open_lower) {
             g_ovl_dirs[i].seen_count = 0;
             g_ovl_dirs[i].seen_cap = 0;
             g_ovl_dirs[i].seen_ext = NULL;
-            g_ovl_dir_active++;
+            __atomic_add_fetch(&g_ovl_dir_active, 1, __ATOMIC_RELEASE);
             break;
         }
     }
@@ -807,16 +841,15 @@ struct ovl_walk_item {
     char path[MAX_PATH];
 };
 
-void ovl_copy_up_tree(const char *guest, int depth) {
-    if (depth > 16 || !guest || !is_overlay_path(guest)) return;
-    const size_t cap = 256;
-    const size_t map_sz = cap * sizeof(struct ovl_walk_item);
+int ovl_copy_up_tree(const char *guest, int depth) {
+    // H-10: Dynamically growing work-stack (up to 4096 dirs, depth 64) + propagate errors so
+    // renameat() NEVER places a whiteout over an incompletely copied-up lower directory!
+    if (depth > 64 || !guest || !is_overlay_path(guest)) return (depth > 64) ? -ELOOP : 0;
+    size_t cap = 256;
+    size_t map_sz = cap * sizeof(struct ovl_walk_item);
     long raw = svc6(__NR_mmap, 0, (long)map_sz, PROT_READ | PROT_WRITE,
                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (raw < 0 && raw >= -4095) {
-        ovl_copy_up(guest, 0);
-        return;
-    }
+    if (raw < 0 && raw >= -4095) return (int)raw;
     struct ovl_walk_item *stk = (struct ovl_walk_item *)(uintptr_t)raw;
     size_t top = 0;
     stk[top].depth = depth;
@@ -825,27 +858,29 @@ void ovl_copy_up_tree(const char *guest, int depth) {
 
     char lo[MAX_PATH], child_g[MAX_PATH], child_lo[MAX_PATH];
     char buf[2048];
-    while (top > 0) {
+    int err = 0;
+    while (top > 0 && err == 0) {
         top--;
         int cur_depth = stk[top].depth;
         k_strlcpy(lo, stk[top].path, sizeof(lo));
-        // Reuse child_g temporarily to hold current guest directory path
         k_strlcpy(child_g, lo, sizeof(child_g));
-        ovl_copy_up(child_g, 0);
-        if (cur_depth >= 16 || ovl_is_opaque_dir(child_g)) continue;
+        int cu_dir = ovl_copy_up(child_g, 0);
+        if (cu_dir < 0) { err = cu_dir; break; }
+        if (ovl_is_opaque_dir(child_g)) continue;
+        if (cur_depth >= 64) { err = -ELOOP; break; }
 
         ovl_join(g_rootfs, g_rootfs_len, child_g, lo, sizeof(lo));
         int lfd = (int)svc4(__NR_openat, AT_FDCWD, (long)lo, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
         if (lfd < 0) continue;
 
-        // Save current dir in lo while iterating entries into child_g
         k_strlcpy(lo, child_g, sizeof(lo));
         size_t base_len = k_strlen(lo);
-        for (;;) {
+        for (; err == 0;) {
             long n = svc3(__NR_getdents64, lfd, (long)buf, sizeof(buf));
-            if (n <= 0) break;
+            if (n < 0) { if (n == -EINTR) continue; err = (int)n; break; }
+            if (n == 0) break;
             long pos = 0;
-            while (pos < n) {
+            while (pos < n && err == 0) {
                 struct v_dirent64 *d = (struct v_dirent64 *)(buf + pos);
                 if (k_strcmp(d->d_name, ".") != 0 && k_strcmp(d->d_name, "..") != 0) {
                     k_strlcpy(child_g, lo, sizeof(child_g));
@@ -857,15 +892,25 @@ void ovl_copy_up_tree(const char *guest, int depth) {
                         ovl_join(g_rootfs, g_rootfs_len, child_g, child_lo, sizeof(child_lo));
                         if (ovl_lstat_exists(child_lo, &cst)) {
                             if (S_ISDIR(cst.st_mode)) {
-                                if (top < cap) {
-                                    stk[top].depth = cur_depth + 1;
-                                    k_strlcpy(stk[top].path, child_g, MAX_PATH);
-                                    top++;
-                                } else {
-                                    ovl_copy_up(child_g, 0);
+                                if (top >= cap) {
+                                    if (cap >= 4096) { err = -ENOMEM; break; }
+                                    size_t new_cap = cap * 2;
+                                    size_t new_sz = new_cap * sizeof(struct ovl_walk_item);
+                                    long nrw = svc6(__NR_mmap, 0, (long)new_sz, PROT_READ | PROT_WRITE,
+                                                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                                    if (nrw < 0 && nrw >= -4095) { err = -ENOMEM; break; }
+                                    k_memcpy((void *)(uintptr_t)nrw, stk, top * sizeof(struct ovl_walk_item));
+                                    svc2(__NR_munmap, (long)(uintptr_t)stk, (long)map_sz);
+                                    stk = (struct ovl_walk_item *)(uintptr_t)nrw;
+                                    cap = new_cap;
+                                    map_sz = new_sz;
                                 }
+                                stk[top].depth = cur_depth + 1;
+                                k_strlcpy(stk[top].path, child_g, MAX_PATH);
+                                top++;
                             } else {
-                                ovl_copy_up(child_g, 0);
+                                int cu = ovl_copy_up(child_g, 0);
+                                if (cu < 0) { err = cu; break; }
                             }
                         }
                     }
@@ -876,12 +921,25 @@ void ovl_copy_up_tree(const char *guest, int depth) {
         svc1(__NR_close, lfd);
     }
     svc2(__NR_munmap, (long)(uintptr_t)stk, (long)map_sz);
+    return err;
 }
 
-static int guest_to_host_checked(const char *guest, char *host, size_t hsz) {
+void ovl_atfork_reset_child(void) {
+    g_ovl_lock = 0;
+    g_pcache_lock = 0;
+    g_upper_top_lock = 0;
+}
+
+static int guest_to_host_checked_depth(const char *guest, char *host, size_t hsz, int depth) {
     if (hsz == 0) return -ENAMETOOLONG;
     if (k_strcmp(guest, "/proc/self/exe") == 0 || k_strcmp(guest, "/proc/thread-self/exe") == 0) {
-        return guest_to_host_checked(g_current_exe, host, hsz);
+        // C-12: Bounded depth prevents deterministic infinite loop/stack overflow if g_current_exe is /proc/self/exe!
+        if (depth >= 1 || !g_current_exe[0] ||
+            k_strcmp(g_current_exe, "/proc/self/exe") == 0 ||
+            k_strcmp(g_current_exe, "/proc/thread-self/exe") == 0) {
+            return -ELOOP;
+        }
+        return guest_to_host_checked_depth(g_current_exe, host, hsz, depth + 1);
     }
     if (k_strcmp(guest, "/dev/stdin") == 0)  { if (15 >= hsz) return -ENAMETOOLONG; k_strlcpy(host, "/proc/self/fd/0", hsz); return 0; }
     if (k_strcmp(guest, "/dev/stdout") == 0) { if (15 >= hsz) return -ENAMETOOLONG; k_strlcpy(host, "/proc/self/fd/1", hsz); return 0; }
@@ -919,7 +977,7 @@ static int guest_to_host_checked(const char *guest, char *host, size_t hsz) {
         char aliased[MAX_PATH];
         k_strlcpy(aliased, "/tmp", sizeof(aliased));
         k_strlcpy(aliased + 4, guest + 8, sizeof(aliased) - 4);
-        return guest_to_host_checked(aliased, host, hsz);
+        return guest_to_host_checked_depth(aliased, host, hsz, depth + 1);
     }
     if (k_strcmp(guest, "/") == 0) {
         const char *base = (g_upper_len > 0) ? g_upper : g_rootfs;
@@ -967,6 +1025,10 @@ static int guest_to_host_checked(const char *guest, char *host, size_t hsz) {
     return 0;
 }
 
+static int guest_to_host_checked(const char *guest, char *host, size_t hsz) {
+    return guest_to_host_checked_depth(guest, host, hsz, 0);
+}
+
 void guest_to_host(const char *guest, char *host, size_t hsz) {
     if (guest_to_host_checked(guest, host, hsz) != 0 && hsz > 0) {
         host[0] = '\0';
@@ -989,7 +1051,10 @@ int get_dirfd_guest_path(int dirfd, char *guest_dir, size_t gsz) {
     host_dir[n] = '\0';
     if (host_to_guest(host_dir, guest_dir, gsz)) return 1;
     // Host passthrough dirs (/proc, /sys, /dev) are valid guest paths too (needed for fstatat(proc_fd, "self/task/")!)
-    if (is_host_passthrough(host_dir)) return 1;
+    if (is_host_passthrough(host_dir)) {
+        k_strlcpy(guest_dir, host_dir, gsz);
+        return 1;
+    }
     return 0;
 }
 
@@ -1008,11 +1073,9 @@ static __attribute__((noinline)) int resolve_path_slow(
         k_memcpy(rem, in_path + 1, rlen + 1);
     } else {
         if (!get_dirfd_guest_path(dirfd, cur, sizeof(cur))) {
-            size_t il = k_strlen(in_path);
-            if (il >= host_sz || (guest_out && il >= guest_sz)) return -ENAMETOOLONG;
-            k_strlcpy(host_out, in_path, host_sz);
-            if (guest_out) k_strlcpy(guest_out, in_path, guest_sz);
-            return 0;
+            // H-12: Invalid dirfd must fail with -EBADF, never silently run against AT_FDCWD!
+            if (dirfd != AT_FDCWD) return -EBADF;
+            return -ENOENT;
         }
         size_t rlen = k_strlen(in_path);
         if (rlen >= sizeof(rem)) return -ENAMETOOLONG;
@@ -1147,7 +1210,8 @@ static __attribute__((noinline)) int resolve_path_slow(
         }
     }
 
-    if (cache_eligible && cache_gen > 0 &&
+    // M-06: Never cache bind-mounted or cross-bind-symlink paths in g_pcache (host changes externally!)
+    if (cache_eligible && cache_gen > 0 && !is_bind_mounted(in_path) && !is_bind_mounted(cur) &&
         (g_upper_len > 0 ? is_overlay_path(cur)
                          : (!is_host_passthrough(cur) && k_strncmp(cur, "/dev/", 5) != 0))) {
         size_t in_len = k_strlen(in_path);
