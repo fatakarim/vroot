@@ -364,6 +364,16 @@ def handle_migrate_receive(handler, node_name: str):
 
 # ---------------- Ingress Round-Robin Load Balancer ----------------
 
+def _parse_port_spec(spec: str):
+    """Parse 'HOST:GUEST' or 'BIND_IP:HOST:GUEST' into (bind_ip_or_none, host_port:int, guest_port:str)."""
+    parts = str(spec).strip().split(":")
+    if len(parts) == 2:
+        return (None, int(parts[0]), parts[1])
+    if len(parts) == 3:
+        return (parts[0].strip() or "0.0.0.0", int(parts[1]), parts[2])
+    raise ValueError(f"invalid port spec: {spec!r}")
+
+
 class SwarmIngressProxy:
     def __init__(self, manager_state, service_name: str, listen_host: str, listen_port: int):
         self.state = manager_state
@@ -382,14 +392,24 @@ class SwarmIngressProxy:
             if not nd["ready"]:
                 continue
             addr_host = urllib.parse.urlparse(nd["advertise_url"]).hostname or "127.0.0.1"
+            is_local = (nd.get("name") == self.state.node_name)
             for c in nd.get("containers") or []:
                 if not c.get("alive"):
                     continue
                 svc_lbl = (c.get("labels") or {}).get("vswarm.service", "")
                 if svc_lbl == self.service_name or c["name"] == self.service_name or c["name"].startswith(self.service_name + "-"):
                     if c.get("ports"):
-                        hp = int(c["ports"][0].split(":", 1)[0])
-                        backends.append((nd["name"], c["name"], addr_host, hp))
+                        try:
+                            bind_ip, hp, _gp = _parse_port_spec(c["ports"][0])
+                        except (ValueError, IndexError):
+                            continue
+                        if bind_ip is None or bind_ip in ("127.0.0.1", "localhost", "::1"):
+                            up_host = "127.0.0.1" if is_local else addr_host
+                        elif bind_ip == "0.0.0.0":
+                            up_host = "127.0.0.1" if is_local else addr_host
+                        else:
+                            up_host = bind_ip
+                        backends.append((nd["name"], c["name"], up_host, hp))
         return backends
 
     def start(self):
@@ -443,11 +463,14 @@ class SwarmIngressProxy:
                         last_err = str(e)
                         continue
 
-                msg = f"vswarm ingress: all backends failed ({last_err})\n".encode()
-                self.send_response(502)
-                self.send_header("Content-Length", str(len(msg)))
-                self.end_headers()
-                self.wfile.write(msg)
+                try:
+                    msg = f"vswarm ingress: all backends failed ({last_err})\n".encode()
+                    self.send_response(502)
+                    self.send_header("Content-Length", str(len(msg)))
+                    self.end_headers()
+                    self.wfile.write(msg)
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
 
             def do_GET(self): self._forward()
             def do_POST(self): self._forward()
@@ -627,10 +650,11 @@ def start_manager_daemon(args):
                     cname = svc_name if replicas == 1 else f"{svc_name}-{idx + 1}"
                     adj_ports = []
                     for pm in ports:
-                        if ":" in pm:
-                            hp_s, gp_s = pm.split(":", 1)
-                            adj_ports.append(f"{int(hp_s) + r_on_host}:{gp_s}")
-                        else:
+                        try:
+                            bind_ip, hp, gp = _parse_port_spec(pm)
+                            eff_bind = bind_ip or "0.0.0.0"
+                            adj_ports.append(f"{eff_bind}:{hp + r_on_host}:{gp}")
+                        except ValueError:
                             adj_ports.append(pm)
 
                     payload = {
@@ -943,7 +967,15 @@ def cmd_swarm_ps(args):
                 continue
             found = True
             ports = ",".join(c.get("ports") or []) or "-"
-            url_str = f"http://{host}:{c['ports'][0].split(':')[0]}" if c.get("ports") else "-"
+            if c.get("ports"):
+                try:
+                    bip, hp, _gp = _parse_port_spec(c["ports"][0])
+                    show_host = host if (not bip or bip == "0.0.0.0") else bip
+                    url_str = f"http://{show_host}:{hp}"
+                except ValueError:
+                    url_str = "-"
+            else:
+                url_str = "-"
             print(f"{n['name']:14s} {c['name']:18s} {c['image']:24s} {c['status']:14s} {ports:16s} {url_str}")
     if not found:
         print("(no running containers across cluster)")
@@ -1047,7 +1079,7 @@ def main():
 
     sp_init = sub.add_parser("init", help="Initialize Swarm Manager on this phone")
     sp_init.add_argument("--name", default="phone-1", help="Manager node name (default: phone-1)")
-    sp_init.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1; pass 0.0.0.0 for LAN)")
+    sp_init.add_argument("--host", default="0.0.0.0", help="Bind address (default: 0.0.0.0 for LAN access; pass 127.0.0.1 for local-only)")
     sp_init.add_argument("--port", type=int, default=2377, help="Manager port (default: 2377)")
     sp_init.add_argument("--advertise-ip", help="Override advertised LAN IP")
     sp_init.add_argument("--token", help="Custom cluster join token")
@@ -1057,7 +1089,7 @@ def main():
     sp_join.add_argument("manager", help="Manager address (IP:PORT)")
     sp_join.add_argument("--token", required=True, help="Cluster join token")
     sp_join.add_argument("--name", default="", help="Worker node name (e.g. phone-2)")
-    sp_join.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1; pass 0.0.0.0 for LAN)")
+    sp_join.add_argument("--host", default="0.0.0.0", help="Bind address (default: 0.0.0.0 for LAN access; pass 127.0.0.1 for local-only)")
     sp_join.add_argument("--port", type=int, default=2378, help="Worker agent port (default: 2378)")
     sp_join.add_argument("--advertise-ip", help="Override advertised LAN IP")
     sp_join.add_argument("-d", "--detach", action="store_true", help="Run worker in background")

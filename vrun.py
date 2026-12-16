@@ -1023,6 +1023,83 @@ def cmd_prune(args):
     print(f"[vrun prune] Total reclaimed: {format_bytes(freed)}")
 
 
+def cmd_rmi(args):
+    """Remove one or more cached OCI images safely."""
+    force = bool(getattr(args, "force", False))
+    failed = False
+    img_root = IMAGES_DIR.resolve() if IMAGES_DIR.exists() else IMAGES_DIR
+    for ref in args.names:
+        ref = (ref or "").strip()
+        if not ref or "\x00" in ref:
+            print(f"vrun rmi: invalid image reference {ref!r}", file=sys.stderr)
+            failed = True
+            continue
+        target_dir = None
+        target_ref = ref
+        if IMAGES_DIR.exists():
+            # 1) Match exact stored meta.json ref first (handles custom tags and @sha256 refs)
+            for d in sorted(IMAGES_DIR.iterdir()):
+                if d.is_symlink() or not d.is_dir():
+                    continue
+                mf = d / "meta.json"
+                if not mf.exists():
+                    continue
+                try:
+                    m = json.loads(mf.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                if m.get("ref") == ref or d.name == ref:
+                    target_dir = d
+                    target_ref = m.get("ref", ref)
+                    break
+            # 2) Fallback to normalized repo:tag image_key lookup
+            if target_dir is None:
+                try:
+                    repo, tag = parse_image_ref(ref)
+                    cand = IMAGES_DIR / image_key(repo, tag)
+                    if cand.is_dir() and not cand.is_symlink():
+                        target_dir = cand
+                        mf = cand / "meta.json"
+                        if mf.exists():
+                            try:
+                                target_ref = json.loads(mf.read_text(encoding="utf-8")).get("ref", ref)
+                            except Exception:
+                                pass
+                except ValueError:
+                    pass
+        if target_dir is None or target_dir.resolve().parent != img_root:
+            print(f"vrun rmi: image '{ref}' not found", file=sys.stderr)
+            failed = True
+            continue
+        target_rootfs = str((target_dir / "rootfs").resolve())
+        in_use_by = []
+        if CONTAINERS_DIR.exists() and not force:
+            for cd in CONTAINERS_DIR.iterdir():
+                sf = cd / "state.json"
+                if not sf.exists():
+                    continue
+                try:
+                    st = json.loads(sf.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                crf = st.get("rootfs", "")
+                if st.get("image") == target_ref or (crf and os.path.realpath(crf) == target_rootfs):
+                    status = "Up" if pid_alive(st.get("pid", 0)) else "Exited"
+                    in_use_by.append(f"{st.get('name', cd.name)} ({status})")
+        if in_use_by:
+            print(
+                f"vrun rmi: image '{target_ref}' is referenced by container(s): {', '.join(in_use_by)} (remove containers first or pass -f)",
+                file=sys.stderr,
+            )
+            failed = True
+            continue
+        freed = dir_size_bytes(target_dir)
+        shutil.rmtree(target_dir, ignore_errors=False)
+        print(f"Removed image {target_ref} ({format_bytes(freed)})")
+    if failed:
+        sys.exit(1)
+
+
 def cmd_start(args):
     validate_safe_name(args.name, "container name")
     sf = CONTAINERS_DIR / args.name / "state.json"
@@ -4582,6 +4659,10 @@ def main():
     sp_rm.add_argument("-f", "--force", action="store_true")
     sp_rm.add_argument("names", nargs="+", help="Container name(s)")
 
+    sp_rmi = sub.add_parser("rmi", help="Remove one or more local OCI images")
+    sp_rmi.add_argument("-f", "--force", action="store_true")
+    sp_rmi.add_argument("names", nargs="+", help="Image reference(s)")
+
     sp_prune = sub.add_parser("prune", help="Reclaim storage (OCI blob cache, stopped containers, optional snapshots)")
     sp_prune.add_argument("--snapshots", action="store_true", help="Also delete all saved snapshots")
 
@@ -4797,6 +4878,8 @@ def main():
         cmd_start(args)
     elif args.action == "rm":
         cmd_rm(args)
+    elif args.action == "rmi":
+        cmd_rmi(args)
     elif args.action == "prune":
         cmd_prune(args)
     elif args.action == "build":

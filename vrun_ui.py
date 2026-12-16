@@ -10,6 +10,7 @@ vrun_ui.py - Zero-dependency Real-Time Web Control Panel for vroot/vrun!
 Works 100% offline (no external CDN), mobile & desktop responsive.
 """
 import argparse
+import errno
 import hmac
 import http.cookies
 import http.server
@@ -36,6 +37,20 @@ SNAPSHOTS_DIR = STORE_DIR / "snapshots"
 SWARM_MGR_CFG = STORE_DIR / "swarm" / "manager.json"
 DEFAULT_STACK = BASE_DIR / "stack.json"
 UI_TOKEN = ""
+_CLIENT_DISCONNECT_ERRNOS = frozenset({
+    errno.EPIPE,
+    errno.ECONNRESET,
+    errno.ECONNABORTED,
+    errno.ESHUTDOWN,
+})
+
+
+def _is_client_disconnect(exc: BaseException) -> bool:
+    if isinstance(exc, (BrokenPipeError, ConnectionResetError)):
+        return True
+    if isinstance(exc, OSError) and exc.errno in _CLIENT_DISCONNECT_ERRNOS:
+        return True
+    return False
 
 
 def is_loopback_host(host: str) -> bool:
@@ -70,33 +85,66 @@ def pid_alive(pid: int) -> bool:
 
 
 def proc_group_stats(pgid: int):
-    """Return (proc_count, rss_mb) for all processes belonging to process group pgid."""
-    if not pgid or not pid_alive(pgid):
+    """Return (proc_count, rss_mb) for container root PID and all descendant/worker processes."""
+    root_pid = int(pgid or 0)
+    if not root_pid or not pid_alive(root_pid):
         return 0, 0.0
-    count = 0
-    rss_kb = 0
+    procs = {}
+    children = {}
     try:
         for entry in os.listdir("/proc"):
             if not entry.isdigit():
                 continue
+            pid = int(entry)
             try:
                 stat_txt = Path(f"/proc/{entry}/stat").read_text()
-                # Fields after last ')' -> state(0) ppid(1) pgrp(2)
-                after = stat_txt[stat_txt.rfind(")") + 2:].split()
-                pgrp = int(after[2])
-                if pgrp != pgid:
+                rp = stat_txt.rfind(")")
+                if rp < 0:
                     continue
-                count += 1
+                after = stat_txt[rp + 2:].split()
+                if len(after) < 3:
+                    continue
+                ppid = int(after[1])
+                pgrp = int(after[2])
+                rss_kb = 0
                 status_txt = Path(f"/proc/{entry}/status").read_text()
                 for ln in status_txt.splitlines():
                     if ln.startswith("VmRSS:"):
-                        rss_kb += int(ln.split()[1])
+                        rss_kb = int(ln.split()[1])
                         break
-            except OSError:
+                procs[pid] = (ppid, pgrp, rss_kb)
+                children.setdefault(ppid, []).append(pid)
+            except (OSError, ValueError, IndexError):
                 continue
     except OSError:
         pass
-    return count, round(rss_kb / 1024.0, 1)
+
+    if root_pid not in procs:
+        return 1, 0.0
+    root_pgrp = procs[root_pid][1]
+    seen = {root_pid}
+    queue = [root_pid]
+    if root_pgrp == root_pid:
+        for pid, (_pp, pgrp, _rss) in procs.items():
+            if pgrp == root_pgrp and pid not in seen:
+                seen.add(pid)
+                queue.append(pid)
+    while queue:
+        cur = queue.pop()
+        for ch in children.get(cur, ()):
+            if ch not in seen:
+                seen.add(ch)
+                queue.append(ch)
+    total_rss_kb = sum(procs[p][2] for p in seen if p in procs)
+    return len(seen), round(total_rss_kb / 1024.0, 1)
+
+
+def _is_safe_name(name: str) -> bool:
+    if not isinstance(name, str) or not name or len(name) > 128:
+        return False
+    if name.startswith("-") or "/" in name or "\\" in name or ".." in name or "\x00" in name:
+        return False
+    return all(32 < ord(c) < 127 for c in name)
 
 
 def host_info():
@@ -199,10 +247,11 @@ def get_swarm_state():
         )
         with urllib.request.urlopen(req, timeout=2) as resp:
             st = json.loads(resp.read().decode("utf-8"))
-        lan_host = urllib.parse.urlparse(cfg["advertise_url"]).hostname
+        lan_host = urllib.parse.urlparse(cfg["advertise_url"]).hostname or "127.0.0.1"
         return {
             "active": True,
             "manager": cfg.get("name"),
+            "lan_host": lan_host,
             "join_cmd": f"vrun swarm join {lan_host}:{cfg['port']} --token {cfg['token']} --name phone-2 -d",
             "nodes": st.get("nodes") or [],
             "ingresses": st.get("ingresses") or {},
@@ -271,16 +320,18 @@ h1{margin:0;font-size:1.25rem}
 .sec-head{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;margin-bottom:12px}
 h2{margin:0;font-size:1rem}
 .btn{background:var(--card2);color:var(--txt);border:1px solid var(--border);border-radius:8px;padding:6px 11px;font-size:.8rem;cursor:pointer;font-weight:600;transition:.15s}
-.btn:hover{border-color:var(--blue)}
+.btn:hover:not(:disabled){border-color:var(--blue)}
+.btn:disabled{opacity:.45;cursor:not-allowed;border-color:var(--border)}
 .btn.primary{background:#1f6feb;border-color:#388bfd;color:#fff}
 .btn.green{background:#238636;border-color:#2ea043;color:#fff}
 .btn.red{background:#b62324;border-color:#f85149;color:#fff}
 .btn.sm{padding:4px 8px;font-size:.74rem}
 .clist{display:flex;flex-direction:column;gap:10px}
 .citem{background:var(--card2);border:1px solid var(--border);border-radius:11px;padding:12px;display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between}
-.cinfo{min-width:220px;flex:1}
-.cname{font-weight:700;font-size:.98rem;display:flex;align-items:center;gap:8px}
-.dot{width:9px;height:9px;border-radius:50%;display:inline-block}
+.cinfo{min-width:0;flex:1 1 220px;max-width:100%}
+.cname{font-weight:700;font-size:.98rem;display:flex;flex-wrap:wrap;align-items:center;gap:8px;overflow-wrap:anywhere;word-break:break-word;min-width:0}
+.cname .sub,.meta span,.meta a{overflow-wrap:anywhere;word-break:break-word;min-width:0}
+.dot{width:9px;height:9px;border-radius:50%;display:inline-block;flex-shrink:0}
 .dot.up{background:var(--green);box-shadow:0 0 8px var(--green)}
 .dot.exited{background:#6e7681}
 .meta{font-size:.78rem;color:var(--muted);margin-top:4px;display:flex;flex-wrap:wrap;gap:10px}
@@ -288,6 +339,8 @@ h2{margin:0;font-size:1rem}
 .meta a:hover{text-decoration:underline}
 .actions{display:flex;flex-wrap:wrap;gap:6px}
 .row{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:8px}
+.field{display:flex;flex-direction:column;gap:4px;flex:1;min-width:140px}
+.field label{font-size:.74rem;color:var(--muted);font-weight:600}
 input,textarea,select{background:#0b0f17;color:var(--txt);border:1px solid var(--border);border-radius:8px;padding:7px 10px;font-size:.84rem;font-family:inherit}
 input{flex:1;min-width:140px}
 textarea{width:100%;font-family:ui-monospace,monospace;min-height:110px}
@@ -337,7 +390,8 @@ pre{background:#070a10;border:1px solid var(--border);border-radius:10px;padding
   <div class="sec-head">
     <h2>Phone Swarm Cluster</h2>
     <div class="actions">
-      <button class="btn green" onclick="swarmInit()">Init Swarm</button>
+      <button class="btn green" id="btnInitSwarm" onclick="swarmInit()">Init Swarm</button>
+      <button class="btn red" id="btnStopSwarm" style="display:none" onclick="swarmStop()">Stop Swarm</button>
       <button class="btn primary" onclick="openSwarmDeploy()">+ Swarm Deploy</button>
     </div>
   </div>
@@ -380,6 +434,8 @@ pre{background:#070a10;border:1px solid var(--border);border-radius:10px;padding
 
 <script>
 const $ = id => document.getElementById(id);
+const escHtml = s => String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+const escJs = s => String(s ?? '').replace(/\\/g,'\\\\').replace(/'/g,"\\'").replace(/"/g,'&quot;');
 function toast(msg){ const t=$('toast'); t.textContent=msg; t.style.display='block'; clearTimeout(t._tm); t._tm=setTimeout(()=>t.style.display='none',3000); }
 async function api(path, body){
   const opts = body ? {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)} : {};
@@ -408,59 +464,73 @@ async function refresh(){
     if(!d.containers.length){
       $('containerList').innerHTML = '<div class="sub">Belum ada container. Klik "Stack Up (3-Tier)" atau "+ Run Container"!</div>';
     } else {
+      const uiHost = window.location.hostname || '127.0.0.1';
       $('containerList').innerHTML = d.containers.map(c=>{
         const isUp = c.alive || c.status.startsWith('Up');
         const portLinks = c.ports.map(p=>{
-          const hp = p.split(':')[0];
-          return `<a href="http://127.0.0.1:${hp}" target="_blank">${p}</a>`;
+          const pts = String(p).split(':');
+          const hp = pts.length === 3 ? pts[1] : pts[0];
+          const bip = pts.length === 3 ? (pts[0] === '0.0.0.0' ? uiHost : pts[0]) : '127.0.0.1';
+          return `<a href="http://${escHtml(bip)}:${escHtml(hp)}" target="_blank">${escHtml(p)}</a>`;
         }).join(', ') || '-';
+        const execBtn = isUp
+          ? `<button class="btn sm primary" onclick="openExec('${escJs(c.name)}')">Exec</button>`
+          : `<button class="btn sm primary" disabled title="Container Exited — Start terlebih dahulu">Exec</button>`;
         return `<div class="citem">
           <div class="cinfo">
-            <div class="cname"><span class="dot ${isUp?'up':'exited'}"></span>${c.name} <span class="sub">(${c.image})</span></div>
+            <div class="cname"><span class="dot ${isUp?'up':'exited'}"></span>${escHtml(c.name)} <span class="sub">(${escHtml(c.image)})</span></div>
             <div class="meta">
-              <span>Status: <b>${c.status}</b></span>
-              <span>IP: <b>${c.ip}</b></span>
+              <span>Status: <b>${escHtml(c.status)}</b></span>
+              <span>IP: <b>${escHtml(c.ip)}</b></span>
               <span>Ports: ${portLinks}</span>
               ${isUp ? `<span>RAM: <b>${c.rss_mb} MB</b> (${c.procs} proc)</span>` : ''}
             </div>
           </div>
           <div class="actions">
             ${isUp
-              ? `<button class="btn sm red" onclick="cAction('stop','${c.name}')">Stop</button>`
-              : `<button class="btn sm green" onclick="cAction('start','${c.name}')">Start</button>`}
-            <button class="btn sm" onclick="viewLogs('${c.name}')">Logs</button>
-            <button class="btn sm primary" onclick="openExec('${c.name}')">Exec</button>
-            <button class="btn sm" onclick="openSnap('${c.name}')">Snap</button>
-            <button class="btn sm" onclick="openClone('${c.name}')">Clone</button>
-            <button class="btn sm" onclick="openCommit('${c.name}')">Commit</button>
-            <button class="btn sm" onclick="cAction('rm','${c.name}')">Rm</button>
+              ? `<button class="btn sm red" onclick="cAction('stop','${escJs(c.name)}')">Stop</button>`
+              : `<button class="btn sm green" onclick="cAction('start','${escJs(c.name)}')">Start</button>`}
+            <button class="btn sm" onclick="viewLogs('${escJs(c.name)}')">Logs</button>
+            ${execBtn}
+            <button class="btn sm" onclick="openSnap('${escJs(c.name)}')">Snap</button>
+            <button class="btn sm" onclick="openClone('${escJs(c.name)}')">Clone</button>
+            <button class="btn sm" onclick="openCommit('${escJs(c.name)}')">Commit</button>
+            <button class="btn sm" onclick="cAction('rm','${escJs(c.name)}')">Rm</button>
           </div>
         </div>`;
       }).join('');
     }
 
     const sw = d.swarm || {active:false};
+    if($('btnInitSwarm')) $('btnInitSwarm').style.display = sw.active ? 'none' : '';
+    if($('btnStopSwarm')) $('btnStopSwarm').style.display = sw.active ? '' : 'none';
     if(!sw.active){
       $('swarmPanel').innerHTML = '<div class="sub">Swarm belum aktif. Klik "Init Swarm" atau jalankan <code>vrun swarm init -d</code> untuk gabungkan beberapa HP Android!</div>';
     } else {
+      const uiHost = window.location.hostname || '127.0.0.1';
       const nodesHtml = (sw.nodes||[]).map(n=>{
         const upc = (n.containers||[]).filter(c=>c.alive).length;
         return `<div class="citem">
           <div class="cinfo">
-            <div class="cname"><span class="dot ${n.ready?'up':'exited'}"></span>${n.name} <span class="pill">${n.role.toUpperCase()}</span> <span class="sub">(${n.model})</span></div>
+            <div class="cname"><span class="dot ${n.ready?'up':'exited'}"></span>${escHtml(n.name)} <span class="pill">${escHtml(n.role.toUpperCase())}</span> <span class="sub">(${escHtml(n.model)})</span></div>
             <div class="meta">
-              <span>Status: <b>${n.status}</b></span>
-              <span>Addr: <b>${n.advertise_url}</b></span>
+              <span>Status: <b>${escHtml(n.status)}</b></span>
+              <span>Addr: <b>${escHtml(n.advertise_url)}</b></span>
               <span>RAM Free: <b>${(n.mem_avail_mb/1024).toFixed(1)} / ${(n.mem_total_mb/1024).toFixed(1)} GB</b></span>
               <span>Running: <b>${upc}</b></span>
             </div>
           </div>
         </div>`;
       }).join('');
-      const ingHtml = Object.keys(sw.ingresses||{}).length
-        ? `<div class="meta" style="margin-top:8px">Ingress LB: ${Object.entries(sw.ingresses).map(([k,p])=>`<a href="http://127.0.0.1:${p}" target="_blank"><b>${k}</b> (:${p})</a>`).join(' · ')}</div>`
+      const ingEntries = Object.entries(sw.ingresses||{});
+      const ingHtml = ingEntries.length
+        ? `<div class="meta" style="margin-top:8px">Ingress LB: ${ingEntries.map(([k,p])=>{
+            const ingHost = (sw.lan_host && sw.lan_host !== '127.0.0.1' && uiHost !== '127.0.0.1') ? sw.lan_host : uiHost;
+            const lanNote = (sw.lan_host && sw.lan_host !== '127.0.0.1' && ingHost === '127.0.0.1') ? ` <span class="sub">(LAN: ${escHtml(sw.lan_host)}:${p})</span>` : '';
+            return `<a href="http://${escHtml(ingHost)}:${p}" target="_blank"><b>${escHtml(k)}</b> (:${p})</a>${lanNote}`;
+          }).join(' · ')}</div>`
         : '';
-      $('swarmPanel').innerHTML = `<div class="clist">${nodesHtml}</div>${ingHtml}<pre style="margin-top:8px;font-size:.74rem">Join HP lain di Wi-Fi sama:\n${sw.join_cmd}</pre>`;
+      $('swarmPanel').innerHTML = `<div class="clist">${nodesHtml}</div>${ingHtml}<pre style="margin-top:8px;font-size:.74rem">Join HP lain di Wi-Fi sama:\n${escHtml(sw.join_cmd)}</pre>`;
     }
 
     const snaps = d.snapshots || [];
@@ -471,17 +541,17 @@ async function refresh(){
         const dt = s.created_at ? new Date(s.created_at*1000).toLocaleString() : '-';
         return `<div class="citem">
           <div class="cinfo">
-            <div class="cname">${s.id} <span class="sub">(${s.container} · ${s.image})</span></div>
+            <div class="cname">${escHtml(s.id)} <span class="sub">(${escHtml(s.container)} · ${escHtml(s.image)})</span></div>
             <div class="meta">
               <span>Size: <b>${s.size_kb} KB</b></span>
               <span>Vols: <b>${s.volumes}</b></span>
-              <span>Created: ${dt}</span>
-              ${s.note ? `<span>Note: <b>${s.note}</b></span>` : ''}
+              <span>Created: ${escHtml(dt)}</span>
+              ${s.note ? `<span>Note: <b>${escHtml(s.note)}</b></span>` : ''}
             </div>
           </div>
           <div class="actions">
-            <button class="btn sm green" onclick="restoreSnap('${s.container}','${s.id}')">Restore</button>
-            <button class="btn sm red" onclick="rmSnap('${s.id}')">Delete</button>
+            <button class="btn sm green" onclick="restoreSnap('${escJs(s.container)}','${escJs(s.id)}')">Restore</button>
+            <button class="btn sm red" onclick="rmSnap('${escJs(s.id)}')">Delete</button>
           </div>
         </div>`;
       }).join('');
@@ -490,10 +560,13 @@ async function refresh(){
     $('imageList').innerHTML = d.images.map(im=>`
       <div class="citem">
         <div class="cinfo">
-          <div class="cname">${im.ref} ${im.built_locally?'<span class="pill" style="color:var(--green)">LOCAL BUILD</span>':''}</div>
-          <div class="meta"><span>Cmd: ${(im.entrypoint.concat(im.cmd)).join(' ') || '-'}</span></div>
+          <div class="cname">${escHtml(im.ref)} ${im.built_locally?'<span class="pill" style="color:var(--green)">LOCAL BUILD</span>':''}</div>
+          <div class="meta"><span>Cmd: ${escHtml((im.entrypoint.concat(im.cmd)).join(' ') || '-')}</span></div>
         </div>
-        <button class="btn sm primary" onclick="openDeploy('${im.ref}')">Run</button>
+        <div class="actions">
+          <button class="btn sm primary" onclick="openDeploy('${escJs(im.ref)}')">Run</button>
+          <button class="btn sm red" onclick="rmImage('${escJs(im.ref)}')">Rmi</button>
+        </div>
       </div>`).join('') || '<div class="sub">Belum ada image.</div>';
   }catch(e){}
 }
@@ -614,13 +687,32 @@ async function doCommit(name){
 async function swarmInit(){
   toast('Starting Swarm Manager...');
   const r = await api('/api/swarm/init', {});
-  toast(r.ok ? 'Swarm Manager UP!' : 'Swarm init error');
+  toast(r.ok ? 'Swarm Manager UP!' : (r.output || 'Swarm init error'));
+  refresh();
+}
+async function swarmStop(){
+  toast('Stopping Swarm Cluster...');
+  const r = await api('/api/swarm/stop', {});
+  toast(r.ok ? 'Swarm Cluster stopped' : (r.output || 'Swarm stop error'));
+  refresh();
+}
+async function rmImage(ref){
+  toast(`Removing image ${ref}...`);
+  const r = await api('/api/image/rm', {image: ref});
+  toast(r.ok ? `Removed ${ref}` : (r.output || 'Rmi error'));
   refresh();
 }
 function openSwarmDeploy(){
   openModal('Swarm Replicated Deploy', `
-    <div class="row"><input id="swName" value="web" placeholder="Service name"><input id="swImg" value="nginx:alpine" placeholder="Image"></div>
-    <div class="row"><input id="swRep" value="2" placeholder="Replicas"><input id="swPort" value="8090:80" placeholder="Port -p (e.g. 8090:80)"><input id="swLb" value="8088" placeholder="Ingress LB port (optional)"></div>
+    <div class="row">
+      <div class="field"><label for="swName">Nama Service</label><input id="swName" value="web" placeholder="Service name"></div>
+      <div class="field"><label for="swImg">Image OCI</label><input id="swImg" value="nginx:alpine" placeholder="Image"></div>
+    </div>
+    <div class="row">
+      <div class="field"><label for="swRep">Replicas</label><input id="swRep" value="2" placeholder="Replicas"></div>
+      <div class="field"><label for="swPort">Port Mapping (-p)</label><input id="swPort" value="8090:80" placeholder="Port -p (e.g. 8090:80)"></div>
+      <div class="field"><label for="swLb">Ingress LB Port (opsional)</label><input id="swLb" value="8088" placeholder="Ingress LB port (optional)"></div>
+    </div>
     <button class="btn green" onclick="doSwarmDeploy()">Deploy Across Cluster</button>
     <pre id="swOut" style="display:none"></pre>`);
 }
@@ -643,13 +735,24 @@ class UIHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
 
+    def _safe_write(self, data: bytes):
+        try:
+            self.wfile.write(data)
+        except OSError as e:
+            if not _is_client_disconnect(e):
+                raise
+
     def send_json(self, obj, code=200):
         data = json.dumps(obj).encode("utf-8")
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        except OSError as e:
+            if not _is_client_disconnect(e):
+                raise
 
     def read_json(self):
         n = int(self.headers.get("Content-Length", "0"))
@@ -693,13 +796,17 @@ class UIHandler(http.server.BaseHTTPRequestHandler):
             return
         if u.path == "/":
             data = HTML_PAGE.encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(data)))
-            if UI_TOKEN and qtok and hmac.compare_digest(qtok, UI_TOKEN):
-                self.send_header("Set-Cookie", f"vrun_token={UI_TOKEN}; Path=/; HttpOnly; SameSite=Strict")
-            self.end_headers()
-            self.wfile.write(data)
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(data)))
+                if UI_TOKEN and qtok and hmac.compare_digest(qtok, UI_TOKEN):
+                    self.send_header("Set-Cookie", f"vrun_token={UI_TOKEN}; Path=/; HttpOnly; SameSite=Strict")
+                self.end_headers()
+                self.wfile.write(data)
+            except OSError as e:
+                if not _is_client_disconnect(e):
+                    raise
         elif u.path == "/api/state":
             self.send_json({
                 "host": host_info(),
@@ -710,12 +817,19 @@ class UIHandler(http.server.BaseHTTPRequestHandler):
             })
         elif u.path == "/api/logs":
             name = (q.get("name") or [""])[0]
+            if not _is_safe_name(name):
+                self.send_json({"ok": False, "error": "invalid container name"}, 400)
+                return
             lf = CONTAINERS_DIR / name / "container.log"
             logs = lf.read_text(errors="replace")[-16000:] if lf.exists() else ""
             self.send_json({"ok": True, "logs": logs})
         else:
-            self.send_response(404)
-            self.end_headers()
+            try:
+                self.send_response(404)
+                self.end_headers()
+            except OSError as e:
+                if not _is_client_disconnect(e):
+                    raise
 
     def do_POST(self):
         if not self._check_auth():
@@ -736,7 +850,24 @@ class UIHandler(http.server.BaseHTTPRequestHandler):
             rc, out = run_vrun(["stack", act, str(DEFAULT_STACK)])
             self.send_json({"ok": rc == 0, "output": out})
         elif self.path == "/api/exec":
-            name = body["name"]
+            name = (body.get("name") or "").strip()
+            if not _is_safe_name(name):
+                self.send_json({"ok": False, "output": "invalid container name"}, 400)
+                return
+            sf = CONTAINERS_DIR / name / "state.json"
+            if not sf.exists():
+                self.send_json({"ok": False, "output": f"Container '{name}' tidak ditemukan."}, 404)
+                return
+            try:
+                st = json.loads(sf.read_text())
+            except Exception:
+                st = {}
+            if not pid_alive(st.get("pid", 0)):
+                self.send_json({
+                    "ok": False,
+                    "output": f"Container '{name}' berstatus Exited; tidak dapat menjalankan Exec. Start container terlebih dahulu.",
+                }, 409)
+                return
             cmd_str = body.get("cmd", "id")
             rc, out = run_vrun(["exec", name, "/bin/sh", "-c", cmd_str], timeout=30)
             self.send_json({"ok": rc == 0, "output": out})
@@ -789,8 +920,18 @@ class UIHandler(http.server.BaseHTTPRequestHandler):
         elif self.path == "/api/commit":
             rc, out = run_vrun(["commit", body["container"], body["image"]], timeout=180)
             self.send_json({"ok": rc == 0, "output": out})
+        elif self.path == "/api/image/rm":
+            ref = (body.get("image") or "").strip()
+            if not ref or ref.startswith("-") or "\x00" in ref:
+                self.send_json({"ok": False, "output": "invalid image reference"}, 400)
+                return
+            rc, out = run_vrun(["rmi", ref])
+            self.send_json({"ok": rc == 0, "output": out})
         elif self.path == "/api/swarm/init":
             rc, out = run_vrun(["swarm", "init", "-d"])
+            self.send_json({"ok": rc == 0, "output": out})
+        elif self.path == "/api/swarm/stop":
+            rc, out = run_vrun(["swarm", "leave"])
             self.send_json({"ok": rc == 0, "output": out})
         elif self.path == "/api/swarm/deploy":
             argv = ["swarm", "deploy", "--name", body["name"], "--replicas", str(body.get("replicas", 1))]
@@ -808,6 +949,12 @@ class UIHandler(http.server.BaseHTTPRequestHandler):
 class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+
+    def handle_error(self, request, client_address):
+        exc = sys.exc_info()[1]
+        if exc is not None and _is_client_disconnect(exc):
+            return
+        super().handle_error(request, client_address)
 
 
 def main():
