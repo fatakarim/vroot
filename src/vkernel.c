@@ -1483,6 +1483,7 @@ static __attribute__((noinline)) int vk_ops_fs_read_fd(
             }
             int vfd = vproc_try_open_virtual(gpath, p1, a2);
             if (vfd >= 0) { ret = vfd; break; }
+            if (g_vstate && g_vstate->sandbox && vproc_is_maps_path(gpath)) { ret = -EACCES; break; }
         }
         // On Android PTYs, opening /proc/self/fd/0..2 by path can fail with EACCES under SELinux;
         // duping the fd directly always works on both PTY and pipes!

@@ -26,6 +26,11 @@ size_t g_current_cmdline_len = 17;
 long real_svc6(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
     return syscall(nr, a0, a1, a2, a3, a4, a5);
 }
+long real_svc_maps6(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
+    return syscall(nr, a0, a1, a2, a3, a4, a5);
+}
+char real_svc_maps_start[1];
+char real_svc_maps_end[1];
 int vroot_vma_overlaps_protected(uintptr_t start, uintptr_t end) {
     // Simulate protected vroot/host range [0x5500000000, 0x5500200000)
     return (start < 0x5500200000ULL && end > 0x5500000000ULL) ? 1 : 0;

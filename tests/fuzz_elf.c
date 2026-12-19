@@ -58,6 +58,11 @@ gid_t g_virt_gid = 0, g_virt_egid = 0;
 long real_svc6(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
     return syscall(nr, a0, a1, a2, a3, a4, a5);
 }
+long real_svc_maps6(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
+    return syscall(nr, a0, a1, a2, a3, a4, a5);
+}
+char real_svc_maps_start[1];
+char real_svc_maps_end[1];
 void jump_to_guest(uintptr_t entry, uintptr_t guest_sp) { (void)entry; (void)guest_sp; _exit(1); }
 size_t vroot_rewrite_region_prot(uintptr_t start, size_t len, int prot) { (void)start; (void)len; (void)prot; return 0; }
 void vroot_rewriter_reset_on_exec(void) {}

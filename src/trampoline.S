@@ -14,6 +14,9 @@
 .global real_svc6
 .global real_svc_start
 .global real_svc_end
+.global real_svc_maps6
+.global real_svc_maps_start
+.global real_svc_maps_end
 real_svc6:
     mov x8, x0
     mov x0, x1
@@ -38,6 +41,20 @@ real_svc_clone_thread:
     mov x20, x6
     mov x8, #220
     svc #0
+// long real_svc_maps6(long nr, long a0, long a1, long a2, long a3, long a4, long a5)
+// Dedicated internal syscall site for opening /proc/<pid>/maps from vroot internals ONLY.
+real_svc_maps6:
+    mov  x8, x0
+    mov  x0, x1
+    mov  x1, x2
+    mov  x2, x3
+    mov  x3, x4
+    mov  x4, x5
+    mov  x5, x6
+real_svc_maps_start:
+    svc  #0
+    ret
+real_svc_maps_end:
 real_svc_end:
     cbz x0, .L_clone_thr_child
     cmp x0, #0

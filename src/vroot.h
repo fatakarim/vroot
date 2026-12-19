@@ -44,7 +44,14 @@ long real_svc_clone_thread(long flags, long stack, long ptid, long tls, long cti
                            const uint64_t *regs32, volatile int *done);
 extern char real_svc_start[];
 extern char real_svc_end[];
+extern long real_svc_maps6(long nr, long a0, long a1, long a2, long a3, long a4, long a5);
+extern char real_svc_maps_start[];
+extern char real_svc_maps_end[];
 extern void jump_to_guest(uintptr_t entry, uintptr_t guest_sp) __attribute__((noreturn));
+
+static inline long svc_maps_open(const char *path, long flags) {
+    return real_svc_maps6(__NR_openat, AT_FDCWD, (long)path, flags, 0, 0, 0);
+}
 
 static inline long svc1(long nr, long a0) { return real_svc6(nr, a0, 0, 0, 0, 0, 0); }
 static inline long svc2(long nr, long a0, long a1) { return real_svc6(nr, a0, a1, 0, 0, 0, 0); }
@@ -456,6 +463,7 @@ struct vkernel_state {
     int gpu;
     int sandbox;
     int sandbox_mode;
+    int no_net;
     int read_only;
     int pids_limit;
     volatile uint64_t pids_lock __attribute__((aligned(64)));
@@ -656,6 +664,7 @@ int vproc_pid_in_container(long pid);
 int vproc_check_guest_path(const char *guest_path);
 long vproc_getdents64(int fd, void *user_buf, size_t user_sz);
 int vproc_try_open_virtual(const char *guest_path, const char *host_path, long open_flags);
+int vproc_is_maps_path(const char *path);
 void vproc_record_cmdline(char *const argv[], int argc);
 
 // --- src/sandbox.c ---

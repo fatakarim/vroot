@@ -39,7 +39,7 @@ static void unmap_all_guest_maps(void) {
     // H-07: Stream /proc/self/maps and unmap EVERY non-protected guest VMA (heap/mmap/dlopen/pthreads),
     // closing the unbounded VMA leak across repeated in-process execve()!
     for (int pass = 0; pass < 32; pass++) {
-        int mfd = (int)svc4(__NR_openat, AT_FDCWD, (long)"/proc/self/maps", O_RDONLY | O_CLOEXEC, 0);
+        int mfd = (int)svc_maps_open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
         if (mfd < 0) break;
         uintptr_t lo_list[128], hi_list[128];
         int n_unmap = 0;
