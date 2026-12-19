@@ -3,7 +3,7 @@
 [![CI](https://github.com/fatakarim/vroot/actions/workflows/ci.yml/badge.svg)](https://github.com/fatakarim/vroot/actions/workflows/ci.yml)
 ![Arch](https://img.shields.io/badge/arch-ARM64%20(aarch64)-blue)
 ![License](https://img.shields.io/badge/license-MPL--2.0-green)
-![Release](https://img.shields.io/badge/release-v4.2.0-blue)
+![Release](https://img.shields.io/badge/release-v4.2.1-blue)
 
 > **100% Non-Root — NOT a VM, NOT QEMU, NOT PRoot `ptrace`.**
 > Run ARM64 Linux OCI containers (`debian`, `ubuntu`, `postgres`, `redis`, `nginx`, `node`, `traefik`) on unrooted Android/Termux or unprivileged Linux without root, Magisk, kernel namespaces, or emulation.
@@ -16,12 +16,12 @@
 <p align="center">
   <img src="docs/assets/demo.gif" alt="vroot running sandboxed nginx:alpine on non-root Android Termux" width="680">
   <br>
-  <sub><em>Live capture on unrooted Android 16 Termux (ARM64, recorded on v3.2.0; current GA is <strong>v4.2.0</strong>): <code>vrun doctor</code>, sandboxed <code>nginx:alpine</code> (HTTP 200), <code>vrun top</code>, and out-of-process <code>--sandbox</code> blocking <code>/proc/self/mem</code>.</em></sub>
+  <sub><em>Live capture on unrooted Android 16 Termux (ARM64, recorded on v3.2.0; current GA is <strong>v4.2.1</strong>): <code>vrun doctor</code>, sandboxed <code>nginx:alpine</code> (HTTP 200), <code>vrun top</code>, and out-of-process <code>--sandbox</code> blocking <code>/proc/self/mem</code>.</em></sub>
 </p>
 
 `vroot` is a ~27.4k LOC C + ARM64 assembly userspace ELF loader and virtual kernel paired with a zero-dependency Python 3 stdlib OCI runner (`vrun`). To set clear maintenance expectations for a single-maintainer project, features are explicitly split into **Core Stable** and **Experimental / Tech Preview**:
 
-- **Core Stable (Primary Focus & Bugfix Priority)**: Non-root in-process ARM64 ELF loader (dynamic `4 KiB` / `16 KiB` / `64 KiB` page-size support incl. shared-page 16K `PT_LOAD` merging, `MAX_PATH=4096`, and malformed ELF hardening), `SECCOMP_RET_TRAP` virtual kernel (`--no-rewrite`), Userspace OverlayFS + persistent virtual ownership/mode store (`vmeta v2` in host-only `meta/` separated from guest-writable `upper/`, auto-growing up to `65,536` slots) + dual-enforced `--read-only` rootfs & `:ro` binds, userspace cBPF VM for guest `seccomp()` (`vseccomp`), **`152,000`-case ASan+UBSan CI fuzz suite** across 6 subsystems + `make gate` (5 Fortress invariants) + **`150` security/regression tests**, virtual `/proc` PID 1 + non-root `/proc/stat` telemetry (`vproc`), anti-drift `--pids-limit`, interactive TTY job control, `vrun` lifecycle (`rmi`, `login`/`logout`, Compose, `doctor`), and `vrootd` (Unix-socket `0600` Docker Engine API v1.47 + static `/etc/hosts` & `resolv.conf` + watchdog).
+- **Core Stable (Primary Focus & Bugfix Priority)**: Non-root in-process ARM64 ELF loader (dynamic `4 KiB` / `16 KiB` / `64 KiB` page-size support incl. shared-page 16K `PT_LOAD` merging, `MAX_PATH=4096`, and malformed ELF hardening), `SECCOMP_RET_TRAP` virtual kernel (`--no-rewrite`), Userspace OverlayFS + persistent virtual ownership/mode store (`vmeta v2` in host-only `meta/` separated from guest-writable `upper/`, auto-growing up to `65,536` slots) + dual-enforced `--read-only` rootfs & `:ro` binds, userspace cBPF VM for guest `seccomp()` (`vseccomp`), **`152,000`-case ASan+UBSan CI fuzz suite** across 6 subsystems + `make gate` (5 Fortress invariants) + **`155` security/regression tests**, virtual `/proc` PID 1 + non-root `/proc/stat` telemetry (`vproc`), anti-drift `--pids-limit`, interactive TTY job control, `vrun` lifecycle (`rmi`, `login`/`logout`, Compose, `doctor`), and `vrootd` (Unix-socket `0600` Docker Engine API v1.47 + static `/etc/hosts` & `resolv.conf` + watchdog).
 - **Experimental / Tech Preview (Opt-In, Best-Effort)**:
   1. **Out-of-Process `--sandbox` / `--sandbox-strict` / `--no-net` (`src/sandbox.c`)**: Best-effort defense-in-depth supervisor (`SECCOMP_RET_USER_NOTIF` on Linux `5.9+`, automatic `SECCOMP_RET_TRACE + PTRACE_SEIZE + PTRACE_O_EXITKILL` fallback on Linux `4.14–5.8`; **`80` kernel hard-denied syscalls** + `clone3 -> ENOSYS` + `139`-syscall `--sandbox-strict` allowlist = **`268` explicitly covered syscalls**, supervisor-executed path/`connect`/`bind` with `0 CONTINUE` FD-swap TOCTOU, host loopback isolation `--allow-loopback`, dual `--read-only` `-EROFS`, `/proc/<tgid>/task` `--pids-limit`, `/proc/*/maps` anti-recon sanitization, and `PR_SET_DUMPABLE=0`). Not formally audited.
   2. **ARM64 `svc #0` Binary Rewriting (`src/rewriter.c`, opt-out via `--no-rewrite`)**: Rewrites guest `svc #0` instructions at load time into PC-relative branches (`b stub_i`, preserving `RWX` merged pages and `SHF_EXECINSTR`-bounded `.rodata` on both `mmap` and `mprotect(PROT_EXEC)`) to bypass the `~13–25 µs` kernel `SECCOMP_RET_TRAP` → `SIGSYS` round-trip.
@@ -36,7 +36,7 @@
 > - **Full / Strict Sandbox (`--sandbox` / `--sandbox-strict`)**: **Best-effort defense-in-depth confinement** using an out-of-process supervisor (`SECCOMP_RET_USER_NOTIF` on Linux **`>= 5.9`**, automatic `SECCOMP_RET_TRACE` + `PTRACE_SEIZE` fallback on Linux **`4.14–5.8`**; fails fast with `rc=125` if neither backend is available). **Not formally audited, not guaranteed immune to escape** (see [SECURITY.md](SECURITY.md)).
 > - **GPU Isolation (`--sandbox --gpu`)**: **`vrun run --sandbox --gpu`** keeps `/dev/kgsl-3d0` and `/dev/mali0` **blocked (`-EACCES`)** (reduced-surface default) and routes Vulkan Compute over an isolated per-container `/run/vgpu.sock` + `/run/vgpu.token` RPC v2 bridge (`libvulkan_vroot.so`) with per-session VRAM quotas (`VGPU_MAX_VRAM_MB`, default `min(2048 MiB, 25% host RAM)`) and fence timeout caps (`VGPU_MAX_FENCE_MS`, default `10000 ms`; raise e.g. `VGPU_MAX_FENCE_MS=60000` for long LLM prefills). Raw `/dev/kgsl-3d0` is **only** opened when `--gui` is also passed (for 3D Turnip+Zink graphics) or when invoking low-level `vroot --gpu --sandbox` directly — do not pass `--gui --gpu` to untrusted workloads.
 
-### Isolation Levels at a Glance (`v4.2.0`)
+### Isolation Levels at a Glance (`v4.2.1`)
 
 | Mode | Kernel Requirement | Filesystem Isolation | Syscall / Network Filter | Performance Profile |
 |---|---|---|---|---|
@@ -45,7 +45,7 @@
 | **Full Sandbox** (`--sandbox`) | Linux `5.9+` (`USER_NOTIF`) / `4.14–5.8` (`SECCOMP_RET_TRACE` + `PTRACE_SEIZE`) | Out-of-process `O_NOFOLLOW` + `ADDFD` / `ptrace` syscall mediation (`openat2(RESOLVE_IN_ROOT)` on native Linux) + `--read-only` | `80` hard-denies (`EPERM`), host loopback isolation, `--pids-limit`, `/proc/*/maps` anti-recon, `--no-net` socket allowlist | `~18.3×` native `stat` on `USER_NOTIF` (`ptrace` fallback slower on path-heavy ops); native CPU/GPU |
 | **Strict Sandbox** (`--sandbox-strict`, opt-in) | Same as Full Sandbox | Same as Full Sandbox | **Default-deny cBPF binary-search allowlist** (`139` allowed + `31` mediated + `80` hard-denied; unknown syscalls → `ENOSYS`; `--sandbox-audit` logs misses) | Nearly identical to `--sandbox` (`~18.9×` native `stat`) |
 
-> **Notes on Networking & Web UI Defaults (`v4.2.0`):**
+> **Notes on Networking & Web UI Defaults (`v4.2.1`):**
 > - **Published ports (`-p`) now default to `127.0.0.1`:** `-p 8080:80` binds **`127.0.0.1:8080`** (loopback only, safe on public Wi-Fi). To expose a port on LAN interfaces, pass the bind address explicitly: **`-p 0.0.0.0:8080:80`**.
 > - **`--no-net` allowlist note:** Permits `AF_UNIX` (local IPC & `vgpud`) and `AF_NETLINK` (so glibc/Go/Node interface probes do not crash; this allows reading host interface metadata but blocks all external network packets).
 > - **Web UI (`vrun ui`):** Defaults to `127.0.0.1:9000` and **fails closed** (refuses to start) if bound to any non-loopback `--host` without `--token <secret>` or `VRUN_UI_TOKEN`.
@@ -61,7 +61,7 @@
 
 ## At a Glance: `vroot` vs PRoot vs Docker
 
-| Capability | **`vroot` (v4.2.0)** | **PRoot / `proot-distro`** | **Docker / `runc`** |
+| Capability | **`vroot` (v4.2.1)** | **PRoot / `proot-distro`** | **Docker / `runc`** |
 |---|---|---|---|
 | **Works on 100% Non-Root Android (Termux)** | **Yes** (no root, no namespaces, no VM) | **Yes** | No (requires root & kernel namespaces) |
 | **Syscall interception** | In-process `SECCOMP_RET_TRAP` + ARM64 `svc #0` binary rewriting | Out-of-process `ptrace` (2 context switches/syscall) | Native kernel namespaces |
@@ -73,11 +73,11 @@
 
 ## Quickstart (ARM64 Android Termux or Linux)
 
-### Option A: Prebuilt Release (`v4.2.0`, Verified with `SHA256SUMS` & SLSA Attestation)
+### Option A: Prebuilt Release (`v4.2.1`, Verified with `SHA256SUMS` & SLSA Attestation)
 
 **Android / Termux ARM64 (`.deb`, Bionic NDK API 26, 16 KiB ELF aligned; Fast Mode targets Android 8.0+, `--sandbox` works on `5.9+` `USER_NOTIF` & `4.14–5.8` `SECCOMP_RET_TRACE`):**
 ```bash
-TAG="v4.2.0"
+TAG="v4.2.1"
 BASE="https://github.com/fatakarim/vroot/releases/download/${TAG}"
 curl -fsSLO "${BASE}/vroot-${TAG}-termux-aarch64.deb"
 curl -fsSLO "${BASE}/SHA256SUMS"
@@ -95,7 +95,7 @@ vrun run -d --name web -p 8080:80 nginx:alpine && curl -sI http://127.0.0.1:8080
 
 **Linux ARM64 (`.tar.gz`, `-static-pie` musl `vroot` & `vwake` + zero-libc `libvulkan_vroot.so`, 64 KiB ELF aligned — zero glibc dependency; `vgpud` remains dynamic for `dlopen("libvulkan.so")`):**
 ```bash
-TAG="v4.2.0"
+TAG="v4.2.1"
 BASE="https://github.com/fatakarim/vroot/releases/download/${TAG}"
 curl -fsSLO "${BASE}/vroot-${TAG}-linux-aarch64.tar.gz"
 curl -fsSLO "${BASE}/SHA256SUMS"
@@ -117,7 +117,7 @@ vrun exec web ps -o pid,ppid,comm                                      # Virtual
 vrun bench --markdown                                                  # Reproduce Native vs vroot benchmark locally
 ```
 
-### Advanced Workflows (`v4.2.0`)
+### Advanced Workflows (`v4.2.1`)
 
 ```bash
 # Zero-SIGSYS binary rewriting + strict default-deny allowlist (--sandbox-strict) & hardened controls
@@ -204,7 +204,7 @@ To avoid overstating coverage, this table explicitly separates **environments ph
 | **Android 14 (`2409BRN2CY`)**, Linux `5.10.209`, 4 KiB page, MediaTek + Mali-G52 MC2 (Termux) | Verified | Verified (`addfd_send=0`, 2-step `ADDFD`) | **Physically verified** (`vrun doctor` `10 OK` incl. Mali ready & `25.9–29.9 ms`, 5,000× `stat` Fast/`--no-rewrite`/`--sandbox`, `apk add jq`, `/dev/shm`, Mini-CRIU v5 delta `99.9%` + `--sandbox` restore) | Proves NDK API 26, non-Snapdragon MediaTek, and kernel `5.9–5.13` 2-step `ADDFD` on real hardware |
 | **Android 13 (`2201116TG`)**, Linux `4.19.191`, 4 KiB page, MediaTek Helio G96 + Mali-G57 MC2 (Termux) | Verified | Verified (`ptrace_seccomp=1`, `v4.2.0` GA) | **Physically verified on `v4.2.0` GA** (`make gate` 5/5, `152k` fuzz, **`150/150` security tests (`0` skipped)**, `--sandbox`/`--sandbox-strict` Alpine + `nginx:alpine` + `vulkaninfo` + SLSA attestation) | Proves `v4.2.0` out-of-process `SECCOMP_RET_TRACE + PTRACE_SEIZE` `--sandbox` parity and Mali-G57 Vulkan 1.1 on real `< 5.9` Android hardware |
 | **Android 13 (`21121119SG` / Redmi 10 2022)**, Linux `4.14.186`, 4 KiB page, MediaTek Helio G88 + Mali-G52 MC2 (Termux) | Verified (`v4.0.0`) | Targeted in `v4.2.0` (`ptrace_seccomp`, re-test pending; `v4.0` exited `125`) | **Physically verified on `v4.0.0`** (`vrun doctor` `24.2 ms`, `apk`, `curl HTTP/2`, `commit`, `snapshot`, `clone`, `build`, Mini-CRIU `77.6 ms` freeze / `96.0 ms` restore, **`vgpud` Mali-G52 Vulkan 1.1 `1.36 GFLOP/s`**) | Proves real Android kernel `< 5.0` (`4.14.186`) Fast Mode & Mali Vulkan 1.1 (`v4.2.0` `ptrace` `--sandbox` pending field re-test) |
-| **Ubuntu 24.04 ARM64**, **Debian 12 (`debian:12-slim`)**, & **Alpine 3.21 (musl)**, 4 KiB page (GitHub Actions `ubuntu-24.04-arm`) | Verified | Verified | **Verified in CI** (`150` security tests + `make gate` 5/5 + **`152k` ASan+UBSan fuzz** + live `-static-pie` `--sandbox` smoke tests in Ubuntu 24.04, Debian 12 & Alpine 3.21) | `newfstatat`: `962 ns` (`1.24×` native); Mini-CRIU freeze `22.2 ms`; GPU step skipped |
+| **Ubuntu 24.04 ARM64**, **Debian 12 (`debian:12-slim`)**, & **Alpine 3.21 (musl)**, 4 KiB page (GitHub Actions `ubuntu-24.04-arm`) | Verified | Verified | **Verified in CI** (`155` security tests + `make gate` 5/5 + **`152k` ASan+UBSan fuzz** + live `-static-pie` `--sandbox` smoke tests in Ubuntu 24.04, Debian 12 & Alpine 3.21) | `newfstatat`: `962 ns` (`1.24×` native); Mini-CRIU freeze `22.2 ms`; GPU step skipped |
 | **ARM64 Linux 16 KiB & 64 KiB Kernels** (`Debian 13 6.12.118 arm64-16k`, `Ubuntu 6.8.0 generic-64k`) via headless `qemu-system-aarch64` | Verified | Verified (`addfd_send=1`) | **Verified in QEMU CI** (run `47798620356`: Fast Mode, `--no-rewrite`, `--sandbox`, CoW, `vmeta v2`, `vproc` + 4K-aligned `test4k` ELF in all 3 modes) | Live-verified `page_size=16384` & `65536`, 4K-on-16K/64K `PT_LOAD` merging, overlapping `AT_PHDR`/`RELRO` sanitization, and `64 KiB` rewriter islands (`-static-pie` musl `vroot`, 0 glibc) |
 | **Android 15/16 (16 KiB page devices)** | Targeted (16K Linux verified) | Targeted (16K Linux verified) | **ABI-gated in CI + 16K Linux kernel verified in QEMU; physical Android 16K hardware pending** | `vroot`, `vgpud` & `vwake` all verified `PT_LOAD p_align >= 0x4000`; dynamic `g_page_size`, 4K-on-16K overlap merging & `AT_PHDR`/`RELRO` fix verified on real 16K Linux kernel |
 | **Android 11–13 (kernel `5.9–5.14+`, 4 KiB)** | Targeted | Verified on `5.10.209` | **Kernel `5.10` verified; other OEMs pending reports** | Built with NDK API 26 (`llvm-nm -u` verified zero strong post-API-26 Bionic imports); 2-step `ADDFD` verified on `5.10.209` |

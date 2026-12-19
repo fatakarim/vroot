@@ -2,6 +2,15 @@
 
 All notable changes to `vroot` / `vrun` are documented in this file.
 
+## [4.2.1] — 2026-12-20
+### Security
+- **PR #15 Static Security Audit Hardening Batch (`fix/security-audit-hardening`, `tests/test_security_audit_batch.py`, expanding `make test-security` to `155/155` on both `USER_NOTIF` and `ptrace`)**:
+  - **Bounded `sendmsg` `cmsg_len` parsing (`src/sandbox.c`)**: Replaced unchecked `CMSG_NXTHDR` traversal with an explicit bounded offset walk rejecting `cmsg_len < sizeof(struct cmsghdr)` (including `0`) or `cmsg_len` exceeding the remaining ancillary buffer before reading `SCM_RIGHTS` FDs (`-EINVAL`).
+  - **Parent-FD `O_NOFOLLOW` `AF_UNIX` TOCTOU mitigation (`src/sandbox.c`)**: Added `sup_pin_unix_path()` across both `USER_NOTIF` and `ptrace` backends for `connect`/`bind`/`sendto`/`sendmsg`/`sendmmsg`, resolving ancestors with `O_DIRECTORY | O_NOFOLLOW` via `safe_resolve_confined()`, pinning non-`bind` leaves via `/proc/self/fd/<tfd>`, and verifying `!S_ISLNK` + `readlink("/proc/self/fd/<pdir>")` on `bind`.
+  - **Strict `/proc/*/maps` raw-open denial (`src/sandbox.c`, `src/trampoline.S`, `src/vroot.h`, `src/vproc.c`, `src/vkernel.c`, `src/checkpoint.c`, `src/rewriter.c`, `src/elf_loader.c`, `tests/fuzz_*.c`)**: Added `/maps` to `sandbox_path_allowed()` and `sup_open_denied()` while scoping `sup_is_internal_maps_open()` strictly to the dedicated `real_svc_maps6` (`real_svc_maps_start..real_svc_maps_end`) internal call site via `svc_maps_open()` and failing closed (`-EACCES`) on unhandled `/maps` paths (`vproc_is_maps_path()`) in `vkernel.c`.
+  - **Checkpoint socket restore validation (`src/checkpoint.c`, `src/main.c`, `src/vroot.h`)**: Added `ckpt_sock_proto_ok()`, `ckpt_sock_addr_valid()`, and `ckpt_restore_one_sock()` (combined with `v4.2.0` `ckpt_apply_sock_port_remap()`) enforcing capture/restore `(domain, type, protocol)` whitelists, rejecting `AF_INET`/`AF_INET6` under `--no-net` (`g_vstate->no_net`), blocking abstract `AF_UNIX` sockets, and validating single-leaf `<sock_dir>/vr-*` paths while keeping `checkpoint.c` within Gate 2 (`5,264 B <= 8,192 B`).
+  - **`vgpud` UAF, descriptor overflow & command replay guards (`src/vgpud.c`)**: Invalidated `buf->mem_id = 0` and stale `ds_meta` entries (`sess_invalidate_buf_in_desc_sets()`) on `VGPU_VK_OP_FREE_MEMORY`, enforced `VGPU_DS_TRACK_MAX` (`16`) fail-closed before calling host `vkUpdateDescriptorSets`, required `bo->mem_id != 0` in `COPY_BUFFER`/`FILL_BUFFER`/`UPDATE_BUFFER`, and tracked `cb_pipe_bound` / `cb_ds_bound_mask` on `VGPU_CMD_DISPATCH` (requiring descriptor sets only when `cb_pipe_need_sets > 0`).
+
 ## [4.2.0] — 2026-12-19
 ### Added
 - **Automatic `SECCOMP_RET_TRACE` + `PTRACE_SEIZE` Sandbox Fallback for `< 5.9` Kernels (`src/sandbox.c`, `src/main.c`, `src/vroot.h`, `vrun.py`)**:
