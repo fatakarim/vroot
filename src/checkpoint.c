@@ -1033,6 +1033,126 @@ static int ckpt_sig_is_internal(int sig) {
             sig == VROOT_CKPT_SIG || sig == VROOT_KILL_THREAD_SIG);
 }
 
+// Store reverse-mapped guest port in unused tail of sd->addr[120..127] (preserving ckpt=v6 ABI!)
+#define CKPT_SOCK_GP_OFF 120
+#define CKPT_SOCK_FLAG_PUBLISHED 0x01u
+
+static uint16_t ckpt_be16_get(const uint8_t *p) {
+    return (uint16_t)(((uint16_t)p[0] << 8) | (uint16_t)p[1]);
+}
+
+static void ckpt_be16_put(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)((v >> 8) & 0xffu);
+    p[1] = (uint8_t)(v & 0xffu);
+}
+
+static void ckpt_tag_sock_guest_port(struct ckpt_sock_desc *sd) {
+    uint16_t hport = 0;
+    uint32_t bound_ip4 = 0;
+    int is_v4 = 0;
+    if (sd->domain == AF_INET && sd->addr_len >= sizeof(struct sockaddr_in) && sd->addr_len <= CKPT_SOCK_GP_OFF) {
+        struct sockaddr_in sin;
+        k_memcpy(&sin, sd->addr, sizeof(sin));
+        hport = ckpt_be16_get((const uint8_t *)&sin.sin_port);
+        bound_ip4 = sin.sin_addr.s_addr;
+        is_v4 = 1;
+    } else if (sd->domain == AF_INET6 && sd->addr_len >= sizeof(struct sockaddr_in6) && sd->addr_len <= CKPT_SOCK_GP_OFF) {
+        struct sockaddr_in6 sin6;
+        k_memcpy(&sin6, sd->addr, sizeof(sin6));
+        hport = ckpt_be16_get((const uint8_t *)&sin6.sin6_port);
+    } else {
+        return;
+    }
+    if (hport == 0) return;
+    uint16_t gport = hport;
+    uint8_t flags = 0;
+    if (g_vstate) {
+        int match = -1;
+        for (int i = 0; i < g_vstate->port_map_count; i++) {
+            if (g_vstate->port_maps[i].host_port == hport) {
+                if (match < 0) match = i;
+                if (is_v4 && g_vstate->port_maps[i].bind_ip == bound_ip4) {
+                    match = i;
+                    break;
+                }
+            }
+        }
+        if (match >= 0) {
+            gport = g_vstate->port_maps[match].guest_port;
+            flags |= CKPT_SOCK_FLAG_PUBLISHED;
+        } else if (hport > DEFAULT_PORT_OFFSET && hport < DEFAULT_PORT_OFFSET + 1024) {
+            gport = (uint16_t)(hport - DEFAULT_PORT_OFFSET);
+        }
+    } else if (hport > DEFAULT_PORT_OFFSET && hport < DEFAULT_PORT_OFFSET + 1024) {
+        gport = (uint16_t)(hport - DEFAULT_PORT_OFFSET);
+    }
+    sd->addr[CKPT_SOCK_GP_OFF + 0] = 'V';
+    sd->addr[CKPT_SOCK_GP_OFF + 1] = 'R';
+    sd->addr[CKPT_SOCK_GP_OFF + 2] = 'G';
+    sd->addr[CKPT_SOCK_GP_OFF + 3] = 'P';
+    sd->addr[CKPT_SOCK_GP_OFF + 4] = (uint8_t)(gport & 0xffu);
+    sd->addr[CKPT_SOCK_GP_OFF + 5] = (uint8_t)((gport >> 8) & 0xffu);
+    sd->addr[CKPT_SOCK_GP_OFF + 6] = flags;
+    sd->addr[CKPT_SOCK_GP_OFF + 7] = 0;
+}
+
+static void ckpt_apply_sock_port_remap(const struct ckpt_sock_desc *sd, uint8_t bind_addr[128]) {
+    k_memcpy(bind_addr, sd->addr, sizeof(sd->addr));
+    if (sd->addr_len > CKPT_SOCK_GP_OFF) return;
+    if (sd->addr[CKPT_SOCK_GP_OFF + 0] != 'V' || sd->addr[CKPT_SOCK_GP_OFF + 1] != 'R' ||
+        sd->addr[CKPT_SOCK_GP_OFF + 2] != 'G' || sd->addr[CKPT_SOCK_GP_OFF + 3] != 'P') {
+        return;
+    }
+    uint16_t gport = (uint16_t)((uint16_t)sd->addr[CKPT_SOCK_GP_OFF + 4] |
+                                ((uint16_t)sd->addr[CKPT_SOCK_GP_OFF + 5] << 8));
+    uint8_t flags = sd->addr[CKPT_SOCK_GP_OFF + 6];
+    if (gport == 0) return;
+
+    int pub_idx = -1;
+    uint16_t new_hport = gport;
+    if (g_vstate) {
+        for (int i = 0; i < g_vstate->port_map_count; i++) {
+            if (g_vstate->port_maps[i].guest_port == gport) {
+                pub_idx = i;
+                new_hport = g_vstate->port_maps[i].host_port;
+                break;
+            }
+        }
+    }
+    if (pub_idx < 0 && gport < 1024) {
+        new_hport = (uint16_t)(gport + DEFAULT_PORT_OFFSET);
+    }
+
+    if (sd->domain == AF_INET && sd->addr_len >= sizeof(struct sockaddr_in)) {
+        struct sockaddr_in sin;
+        k_memcpy(&sin, bind_addr, sizeof(sin));
+        ckpt_be16_put((uint8_t *)&sin.sin_port, new_hport);
+        if (pub_idx >= 0 && (flags & CKPT_SOCK_FLAG_PUBLISHED)) {
+            sin.sin_addr.s_addr = g_vstate->port_maps[pub_idx].bind_ip;
+        }
+        k_memcpy(bind_addr, &sin, sizeof(sin));
+    } else if (sd->domain == AF_INET6 && sd->addr_len >= sizeof(struct sockaddr_in6)) {
+        struct sockaddr_in6 sin6;
+        k_memcpy(&sin6, bind_addr, sizeof(sin6));
+        ckpt_be16_put((uint8_t *)&sin6.sin6_port, new_hport);
+        if (pub_idx >= 0 && (flags & CKPT_SOCK_FLAG_PUBLISHED)) {
+            uint32_t bip = g_vstate->port_maps[pub_idx].bind_ip;
+            uint8_t *a = sin6.sin6_addr.s6_addr;
+            k_memset(a, 0, 16);
+            if (bip != 0) {
+                if (sd->v6only) {
+                    a[15] = 1;
+                } else {
+                    a[10] = 0xff;
+                    a[11] = 0xff;
+                    k_memcpy(a + 12, &bip, 4);
+                }
+            }
+        }
+        k_memcpy(bind_addr, &sin6, sizeof(sin6));
+    }
+}
+
 static int capture_socket_desc(int gfd, uint64_t ino, struct ckpt_sock_desc *sd) {
     k_memset(sd, 0, sizeof(*sd));
     sd->sock_ino = ino;
@@ -1082,6 +1202,7 @@ static int capture_socket_desc(int gfd, uint64_t ino, struct ckpt_sock_desc *sd)
     if (svc5(__NR_getsockopt, gfd, SOL_SOCKET, SO_REUSEADDR, (long)&val, (long)&vlen) == 0) sd->reuseaddr = val ? 1 : 0;
     vlen = sizeof(val); val = 0;
     if (svc5(__NR_getsockopt, gfd, SOL_SOCKET, SO_REUSEPORT, (long)&val, (long)&vlen) == 0) sd->reuseport = val ? 1 : 0;
+    ckpt_tag_sock_guest_port(sd);
     return 0;
 }
 
@@ -2246,7 +2367,9 @@ static void __attribute__((noreturn)) restore_on_loader_stack(void) {
             }
             svc3(__NR_unlinkat, AT_FDCWD, (long)upath, 0);
         }
-        if (svc3(__NR_bind, ns, (long)sd->addr, (long)sd->addr_len) < 0) {
+        uint8_t bind_addr[128];
+        ckpt_apply_sock_port_remap(sd, bind_addr);
+        if (svc3(__NR_bind, ns, (long)bind_addr, (long)sd->addr_len) < 0) {
             k_write_str(2, "vroot-restore: warning: socket replay bind failed\n");
             svc1(__NR_close, ns);
             continue;

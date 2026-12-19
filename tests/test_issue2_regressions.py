@@ -33,7 +33,10 @@ def _sandbox_supported():
     try:
         out = subprocess.check_output([str(VROOT_BIN), "--probe-kernel"], text=True, timeout=15)
         info = json.loads(out.strip())
-        return bool(info.get("user_notif") and info.get("addfd") and info.get("pidfd_getfd"))
+        return bool(
+            (info.get("user_notif") and info.get("addfd") and info.get("pidfd_getfd"))
+            or info.get("ptrace_seccomp")
+        )
     except Exception:
         return False
 

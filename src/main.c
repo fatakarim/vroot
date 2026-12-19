@@ -414,6 +414,26 @@ int main(int argc, char **argv) {
         NULL
     };
     char **guest_envp = inherit_env ? environ : default_envp;
+    char **filtered_envp = NULL;
+    if (inherit_env && environ) {
+        size_t ecnt = 0;
+        while (environ[ecnt]) ecnt++;
+        filtered_envp = (char **)calloc(ecnt + 1, sizeof(char *));
+        if (filtered_envp) {
+            size_t out = 0;
+            for (size_t k = 0; k < ecnt; k++) {
+                // Keep host-only sandbox control vars visible to vroot/supervisor via getenv(),
+                // but strip them from the guest container's staged environment.
+                if (strncmp(environ[k], "VROOT_SANDBOX_BACKEND=", 22) == 0 ||
+                    strncmp(environ[k], "VROOT_SANDBOX_LOG=", 18) == 0) {
+                    continue;
+                }
+                filtered_envp[out++] = environ[k];
+            }
+            filtered_envp[out] = NULL;
+            guest_envp = filtered_envp;
+        }
+    }
 
     size_t vstate_sz = (size_t)k_page_up(sizeof(struct vkernel_state));
     g_vstate = mmap(NULL, vstate_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);

@@ -250,9 +250,9 @@ jobs:
           Homepage: https://github.com/fatakarim/vroot
           Description: Rootless ARM64 Linux OCI container engine for Android/Termux
            Run real ARM64 Linux Docker/OCI images natively without root, PRoot, or QEMU
-           using Zero-SIGSYS ARM64 binary rewriting, True OverlayFS, vmeta v2, Mini-CRIU v5,
+           using Zero-SIGSYS ARM64 binary rewriting, True OverlayFS, vmeta v2, Mini-CRIU v6,
            native C vwake Scale-to-Zero, zero-libc Compute-Only Vulkan ICD (libvulkan_vroot.so),
-           and an out-of-process SECCOMP_RET_USER_NOTIF --sandbox.
+           and an out-of-process USER_NOTIF (5.9+) / SECCOMP_RET_TRACE (4.14–5.8) --sandbox.
           EOF
           dpkg-deb --root-owner-group --build "${PKG_ROOT}" "dist/vroot-${REL_TAG}-termux-aarch64.deb"
           dpkg-deb -I "dist/vroot-${REL_TAG}-termux-aarch64.deb"
