@@ -1,25 +1,38 @@
 # `vroot` Roadmap
 
-`vroot` is maintained as a focused, single-maintainer systems project. To keep **Core Stable** reliable while advancing experimental capabilities, each release targets one well-scoped architectural theme with strict regression gates (`11/11` adversarial suite, 110k ASan+UBSan fuzzing, live QEMU 4-kernel matrix, and physical Android hardware checks).
+`vroot` is a single-maintainer ARM64 userspace OCI container engine. Every release focuses on one well-scoped architectural theme gated by `make gate` (5 Fortress static/ELF/ABI invariants), `make fuzz` (152,000 ASan+UBSan iterations across 6 subsystems), `make test-security` (`150` security/regression tests), GitHub Actions CI, and physical Android hardware checks.
+
+> **Quick Reality Check (Read This Before Reviewing):**
+> - **100% Non-Root — NOT a VM, NOT QEMU, NOT PRoot `ptrace`:** Fast Mode runs native ARM64 guest ELFs **in-process** via `SECCOMP_RET_TRAP` + ARM64 `svc #0` binary rewriting — no root, no Magisk, no kernel modules, no emulation, no Linux namespaces.
+> - **`--sandbox` IS supported on `< 5.9` kernels (`v4.2.0+`):** `SECCOMP_RET_USER_NOTIF` (`5.9+`) with automatic `SECCOMP_RET_TRACE` + `PTRACE_SEIZE` fallback (`4.14–5.8`), best-effort out-of-process confinement (still **not** a multi-tenant VM boundary; see [SECURITY.md](../SECURITY.md)).
 
 ---
 
-## Current Baseline — `v4.0.0` (Released)
+## Current Baseline — `v4.2.0` GA (Released 2026-12-19)
 
-- **Core Stable:** Dynamic `4K`/`16K`/`64K` ARM64 ELF loader (with 4K-on-16K/64K `AT_PHDR`/`PT_GNU_RELRO` sanitization and `elf_validate_plan()` guards), `SECCOMP_RET_TRAP` virtual kernel, Userspace OverlayFS + auto-growing `vmeta v2` + dual-enforced `--read-only` rootfs, userspace cBPF `vseccomp`, virtual `/proc` PID 1 + non-root `/proc/stat` `cpuidle` telemetry (`vproc`), anti-drift `--pids-limit` (without `RLIMIT_NPROC`), `vrun` OCI/Compose CLI (`login`/`logout`, multi-arg `stop`/`rm`, `ps -a -q`, `checkpoints rm`), and `vrootd`.
-- **Verified Matrix:** Physically verified across 3 ARM64 Android devices (`4.14.186` Mali, `5.10.209` Mali 2-step `ADDFD`, `5.15.197` Adreno 610 `DMA-BUF`), CI ARM64 Linux (`Ubuntu 24.04`, `Debian 12`, `Alpine 3.21`, 110k ASan+UBSan fuzzing), and live QEMU ARM64 kernels (`16 KiB 6.12`, `64 KiB 6.8`, `5.4`, `4.19`).
-- **Experimental / Tech Preview:** Zero-SIGSYS `svc #0` binary rewriter (`E1–E4` leaf/zero-NEON/512-slot path cache + `SHF_EXECINSTR`-bounded `mmap` & `mprotect` rewriting), out-of-process `--sandbox` supervisor (loopback isolation + `--allow-loopback`, `--read-only`, `--pids-limit`), Mini-CRIU v5 + **`18 KB` native C `vwake` proxy** (`~560 kB` private `RssAnon`, `~164 ms` `--sandbox` wake, plus `--image` on-demand cold start), and **`v4.0` Zero-Libc Compute-Only Vulkan ICD (`57 KB` `libvulkan_vroot.so`, `0 DT_NEEDED`/`0 U`, true zero-copy `DMA-BUF`/`VK_EXT_external_memory_host`, safe `--sandbox --gpu` without `/dev/kgsl-3d0`, verified with `vulkaninfo`, `vk_saxpy`, and stock Alpine `llama.cpp-vulkan`)**.
+- **Core Stable:** Dynamic `4K`/`16K`/`64K` ARM64 ELF loader (`elf_validate_plan()`, `AT_PHDR`/`PT_GNU_RELRO` overlap sanitization, `MAX_PATH=4096` / `NAME_MAX=255`, dynamic `execve` staging), `SECCOMP_RET_TRAP` virtual kernel (`--no-rewrite`) + zero-SIGSYS `svc #0` binary rewriter, Userspace OverlayFS + host-only `meta/` (`vmeta v2` moved out of guest-writable `upper/`) + dual-enforced `--read-only` rootfs & `:ro` bind mounts, userspace cBPF `vseccomp`, virtual `/proc` PID 1 + non-root `/proc/stat` telemetry, anti-drift `--pids-limit`, interactive TTY job control, `vrun` CLI (`rmi`, `login`/`logout`, `compose`, `daemon`/`vrootd` with `0600` socket & DNS watchdog), and `vrun_ui.py` (loopback fail-closed).
+- **Out-of-Process Confinement (`--sandbox` / `--sandbox-strict`):** Dual backend (`USER_NOTIF` on `5.9+` and `SECCOMP_RET_TRACE` + `PTRACE_SEIZE` + `PTRACE_O_EXITKILL` on `4.14–5.8`), `80` cBPF hard-denied syscalls + `139`-syscall `--sandbox-strict` allowlist (`268` explicitly covered syscalls total), host loopback isolation (`--allow-loopback`), runtime `/proc/*/maps` anti-recon sanitization, supervisor POSIX non-`EINTR` retry allowlist, and non-blocking FIFO / `AF_UNIX` confinement.
+- **Experimental / Tech Preview:** `Mini-CRIU v6` (`rt_sigaction`, `timerfd`, unlinked/`memfd`, 2048 VMAs / 512 FDs, `--sandbox` checkpointing across both backends, checkpoint host-port remap, incremental `--parent` page deltas), non-blocking `18 KB` native C `vwake` scale-to-zero proxy, `vswarm` multi-device LAN clustering (`X-Swarm-Token`), and zero-libc `libvulkan_vroot.so` (`0 DT_NEEDED` / `0 U`) + `vgpud` (`DMA-BUF` / `VK_EXT_external_memory_host` / staged `memfd`, `--sandbox --gpu` without exposing `/dev/kgsl-3d0`).
+- **Verified Matrix (Physical + CI):** Android 13 `4.19.191` Mali-G57 (`make gate` 5/5, 152k fuzz, `150/150` security tests `0 skipped`, `--sandbox`/`--sandbox-strict` `ptrace`, Vulkan 1.1, `nginx:alpine`), Android 14 `5.10.209` Mali-G52 (2-step `ADDFD`), Android 16 `5.15.197` Adreno 610 (`DMA-BUF`), Android 13 `4.14.186` Mali-G52, CI `ubuntu-24.04-arm` (`Ubuntu 24.04`, `Debian 12`, `Alpine 3.21`), and live QEMU 4-kernel page-size matrix (`16K 6.12`, `64K 6.8`, `5.4`, `4.19`).
 
 ### Completed Milestones
-- **`v3.2.0` (Released):** Hardened `--sandbox`, real 16K/64K/5.4/4.19 QEMU kernel matrix, 3-device physical verification, and `E1–E4` hot-path optimizations.
-- **`v3.2.1` (Released):** Non-root `/proc/stat` CPU telemetry (`src/vproc.c`), `mprotect(PROT_EXEC)` `.rodata` guard (`src/rewriter.c`), and Docker-compatible CLI ergonomics + `vrun login`/`logout`.
-- **`v3.3.0` (Released):** Tiny `18 KB` native C `vwake` Scale-to-Zero proxy (`src/vwake.c`) + `--image` on-demand mode, `--sandbox` host loopback isolation (`--allow-loopback`), dual-enforced `--read-only` rootfs, anti-drift `--pids-limit`, and 110k ASan+UBSan fuzzers (`fuzz_vroot`, `fuzz_elf`, `fuzz_sandbox`).
-- **`v4.0.0` (Released):** Zero-libc (`0 DT_NEEDED`, `0 U`) Compute-Only Khronos Vulkan ICD v5 (`src/libvulkan_vroot.c`, `src/vgpu_proto.h`, `src/vgpud.c`) with zero-RPC local command buffer recorder, true zero-copy `DMA-BUF` / `VK_EXT_external_memory_host` (`SCM_RIGHTS`), safe `vrun --sandbox --gpu` auto-wiring (`/dev/kgsl-3d0` stays `-EACCES`), and end-to-end stock Alpine `llama.cpp-vulkan` inference + `vwake --image --gpu --sandbox` Pocket AI Server readiness.
+- **`v4.2.0` (2026-12-19):** Automatic `SECCOMP_RET_TRACE` + `PTRACE_SEIZE` `--sandbox` fallback (`4.14–5.8`), Fortress Stage 2A/2B (`make gate`, 152k fuzz, host-only `meta/`, dispatcher decomposition, `/proc/*/maps` anti-recon, non-blocking `vwake`), `Mini-CRIU v6`, supervisor non-`EINTR` retry, `vrun rmi`, UI/Swarm polish, and Issue #9/#12 hardening fixes.
+- **`v4.1.0` (2026-12-14):** Hardened `--hardened` & `< 5.9` `--no-net` pure-cBPF mode, `--sandbox-strict` binary-search allowlist, Issue #1–#4 deep POSIX & security waves (`107` security tests), TTY job control, and Vulkan 1.2/1.3 timeline/staged `memfd` async fixes.
+- **`v4.0.1` – `v4.0.2` (2026-12-09):** Per-container `vgpud` token auth & VRAM/fence quotas, SLSA build provenance attestation, `AUDIT_ARCH_AARCH64` BPF guard, OCI/bundle tar extraction hardening, and Mali-G57 field verification.
+- **`v4.0.0` (2026-12-08):** Zero-libc Compute-Only Vulkan ICD (`libvulkan_vroot.so` + `vgpud` `DMA-BUF`) and `llama.cpp-vulkan` inside Alpine `--sandbox`.
+- **`v3.2.0` – `v3.3.0` (2026-12-07):** Leaf/Zero-NEON rewriter (`E1–E4`), 4K-on-16K/64K ELF overlap sanitization, non-root `/proc/stat`, native C `vwake`, loopback isolation, `--read-only`, `--pids-limit`, and 110k fuzzers.
 
 ---
 
-## Longer-Term Exploration (Post-`v4.0`)
+## Next Up — `v4.3.0` Candidates (Active R&D in `vroot-lab`)
 
-- Field verification & profiling (`tok/s`) of `llama.cpp` `ggml-vulkan` on hardware GPUs with `VK_KHR_16bit_storage` (`Adreno 618+/640+/650+/7xx` & `Mali Valhall` / `Immortalis`) and physical Android 15/16 `16 KiB` page-size phones.
+- **Virtual TID Table (`lab/exp1-virtual-tid`):** Persistent `vtid <-> host_tid` mapping across `clone(CLONE_THREAD)`, `tgkill`, `/proc/self/task`, and `Mini-CRIU v6` multithread checkpoint/restore without TID drift (rebase to `v4.2.0` `main` + CI verification).
+- **Live GPU VRAM Checkpoint & Restore (`lab/exp2-vgpud-ckpt`):** `vgpud` quiesce-and-replay (`VGCKPT01` binary image with CRC-32, zero-page skipping, LZ4 block codec, ref-counted shaders/pipelines, and Mali-G57 + Adreno verification).
+- **Multi-Process CRIU & TCP Hold:** Coordinated process-tree freeze/restore (e.g. multi-worker `nginx`/`postgres`) and TCP connection-hold research.
+- **`vswarm` Security Hardening:** Optional TLS/encrypted transport warning & hardening for default `--host 0.0.0.0` multi-phone LAN clusters on untrusted Wi-Fi.
+
+## Longer-Term Exploration
+
+- Field profiling (`tok/s`) of `llama.cpp` `ggml-vulkan` on hardware GPUs with `VK_KHR_16bit_storage` (`Adreno 618+/640+/650+/7xx` & newer Mali) and physical Android 15/16 `16 KiB` page-size phones.
 - Optional `x86_64` backend (`trampoline.S`, `rewriter.c`, `checkpoint.c`) for unprivileged Linux servers, WSL, and Chromebooks.
 - Optional Termux APT repository hosting (GitHub Pages) alongside signed `.deb` releases.

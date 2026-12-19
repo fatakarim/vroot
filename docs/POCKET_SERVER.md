@@ -1,6 +1,6 @@
 # Pocket Server & Edge Homelab Guide
 
-Turn an unrooted ARM64 Android phone (Termux) or ARM64 Linux SBC into a low-power personal OCI container server with Compose stacks, sub-100 ms warm-boot snapshots, and LAN live migration.
+Turn an unrooted (**100% Non-Root**, no VM, no QEMU) ARM64 Android phone (Termux) or ARM64 Linux SBC into a low-power personal OCI container server with Compose stacks, sub-100 ms warm-boot snapshots, and LAN live migration.
 
 > **Scope & Security Note:** This setup is designed for **personal servers, homelabs, edge nodes, and trusted internal workloads**. Do **not** use any userspace container runtime (including `vroot --sandbox`) to host untrusted multi-tenant public VPS customers — commercial multi-tenant hosting requires hardware VM isolation (KVM / microVMs). Read [SECURITY.md](../SECURITY.md) before exposing services.
 
@@ -44,9 +44,9 @@ vrun top
 
 ---
 
-## 3. Serverless Scale-to-Zero (`vrun wake`) & Incremental Delta Time-Travel (`Mini-CRIU v5`)
+## 3. Serverless Scale-to-Zero (`vrun wake`) & Incremental Delta Time-Travel (`Mini-CRIU v6`)
 
-Freeze a listening HTTP server (`nginx:alpine`, `python:3-alpine`, etc.) so the container sleeps at `0 B` RAM, then put `vrun wake` in front of it (the lightweight Python proxy stays resident to accept TCP connections): incoming requests are held cleanly while the container wakes inside `--sandbox` (`~160–200 ms` on the Snapdragon testbed), served with `HTTP 200 OK`, and automatically stopped back to `0 B` container RAM after idle timeout:
+Freeze a listening HTTP server (`nginx:alpine`, `python:3-alpine`, etc.) so the container sleeps at `0 B` RAM, then put `vrun wake` in front of it (by default `vrun wake` `execve`s into the `18 KB` native C non-blocking `vwake` proxy — `~560 kB` private RSS, `0` resident Python): incoming requests are buffered cleanly while the container wakes inside `--sandbox`, served with `HTTP 200 OK`, and automatically stopped back to `0 B` container RAM after idle timeout:
 
 ```bash
 # 1. Boot once & freeze listening server (captures TCP_LISTEN + epoll + RAM)
