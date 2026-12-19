@@ -25,7 +25,10 @@ from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
 VRUN_PY = BASE_DIR / "vrun.py"
-CONTAINERS_DIR = BASE_DIR / "oci-store" / "containers"
+if str(BASE_DIR) not in sys.path:
+    sys.path.insert(0, str(BASE_DIR))
+from vrun import STORE_DIR, alloc_vnet_ip  # noqa: E402
+CONTAINERS_DIR = STORE_DIR / "containers"
 
 
 # --- Zero-Dependency YAML Parser (tailored for docker-compose.yml) ---
@@ -299,11 +302,20 @@ def compose_up(compose_file: Path, debug: bool = False):
     order = topo_sort_services(services)
     print(f"[vrun compose] Launching {len(order)} services in order: {' -> '.join(order)}")
 
-    # Pre-compute container names & extra hosts
+    # Pre-compute container names, VNET IPs & extra hosts so inter-service DNS works without vrootd!
     svc_to_cname = {}
+    svc_ips = {}
+    extra_hosts = []
     for sname in order:
         scfg = services[sname] or {}
-        svc_to_cname[sname] = str(scfg.get("container_name") or sname)
+        cname = str(scfg.get("container_name") or sname)
+        svc_to_cname[sname] = cname
+        ip = str(scfg.get("ip") or alloc_vnet_ip(cname))
+        svc_ips[sname] = ip
+        names = [sname]
+        if cname != sname:
+            names.append(cname)
+        extra_hosts.append(f"{ip} {' '.join(names)}")
 
     for sname in order:
         scfg = services[sname] or {}
@@ -359,7 +371,9 @@ def compose_up(compose_file: Path, debug: bool = False):
                     k, v = s.split("=", 1)
                     env_merged[k] = v
 
-        argv = [sys.executable, str(VRUN_PY), "run", "-d", "--name", cname]
+        argv = [sys.executable, str(VRUN_PY), "run", "-d", "--name", cname, "--ip", svc_ips[sname]]
+        for eh in extra_hosts:
+            argv += ["--add-host", eh]
         if debug:
             argv.append("--debug")
         if scfg.get("working_dir"):
@@ -384,8 +398,8 @@ def compose_up(compose_file: Path, debug: bool = False):
                 if hp.startswith(".") or hp.startswith("~") or hp.startswith("/"):
                     hp_res = str((base_dir / os.path.expanduser(hp)).resolve())
                 else:
-                    # Named volume -> store in oci-store/volumes/<name>
-                    vol_dir = BASE_DIR / "oci-store" / "volumes" / hp
+                    # Named volume -> store in $VROOT_STORE_DIR/volumes/<name>
+                    vol_dir = STORE_DIR / "volumes" / hp
                     vol_dir.mkdir(parents=True, exist_ok=True)
                     hp_res = str(vol_dir)
                 # H6.4: Preserve :ro read-only bind mount flag end-to-end into vrun/vroot!

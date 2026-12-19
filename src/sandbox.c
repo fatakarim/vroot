@@ -4940,6 +4940,13 @@ static enum sup_backend_kind select_sandbox_backend(void) {
         }
         return SUP_BACKEND_UNOTIF;
     }
+    if (env && env[0] != '\0' && strcmp(env, "auto") != 0) {
+        fprintf(stderr,
+                "[vroot --sandbox] Unknown VROOT_SANDBOX_BACKEND='%s' "
+                "(expected auto, unotif, or ptrace).\n",
+                env);
+        _exit(125);
+    }
     // Default ("auto"): prefer USER_NOTIF+ADDFD+pidfd_getfd on Linux 5.9+,
     // automatically falling back to SECCOMP_RET_TRACE+PTRACE_SEIZE on Linux 4.14–5.8!
     if (sandbox_unotif_supported()) {
@@ -4976,6 +4983,13 @@ int sandbox_kernel_supported(void) {
     const char *env = getenv("VROOT_SANDBOX_BACKEND");
     if (env && strcmp(env, "unotif") == 0) return sandbox_unotif_supported();
     if (env && strcmp(env, "ptrace") == 0) return probe_isolated(probe_ptrace_seccomp_fn);
+    if (env && env[0] != '\0' && strcmp(env, "auto") != 0) {
+        fprintf(stderr,
+                "[vroot --sandbox] Unknown VROOT_SANDBOX_BACKEND='%s' "
+                "(expected auto, unotif, or ptrace).\n",
+                env);
+        _exit(125);
+    }
     if (sandbox_unotif_supported()) return 1;
     return probe_isolated(probe_ptrace_seccomp_fn);
 }

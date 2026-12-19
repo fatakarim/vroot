@@ -328,6 +328,36 @@ def _safe_write_confined_text(root: Path, rel_parts, text: str, mode: int = 0o64
         os.close(fd)
 
 
+def _with_host_vroot_env(guest_env: dict) -> dict:
+    """Forward host-only vroot sandbox control env vars across execve/Popen without polluting state.json."""
+    out = dict(guest_env)
+    for key in ("VROOT_SANDBOX_BACKEND", "VROOT_SANDBOX_LOG"):
+        val = os.environ.get(key)
+        if val is not None and val != "":
+            out[key] = val
+    return out
+
+
+def _normalize_extra_hosts(extra_hosts=None, add_hosts=None):
+    """Normalize 'IP host...' and Docker-style 'host:IP' entries safely for /etc/hosts."""
+    lines = []
+    for raw in list(extra_hosts or []) + list(add_hosts or []):
+        s = str(raw).strip()
+        if not s or any(ch in s for ch in ("\r", "\n", "\x00")):
+            continue
+        if ":" in s and " " not in s:
+            host, ip = s.rsplit(":", 1)
+            host = host.strip()
+            ip = ip.strip()
+            if host and ip:
+                s = f"{ip} {host}"
+            else:
+                continue
+        if s not in lines:
+            lines.append(s)
+    return lines
+
+
 def _safe_host_exec_env(env: dict) -> dict:
     """C-06: Strip host dynamic-linker & GPU injection variables before launching dynamically linked vroot/vwake."""
     clean, _ = _sanitize_imported_env(env)
@@ -1452,7 +1482,7 @@ def cmd_exec(args):
             vroot_cmd.extend(["--bind", f"{hp_real}:{gp}"])
     vroot_cmd.append(rootfs)
     vroot_cmd.extend(args.cmd if args.cmd else ["/bin/sh"])
-    os.execve(str(VROOT_BIN), vroot_cmd, env)
+    os.execve(str(VROOT_BIN), vroot_cmd, _with_host_vroot_env(env))
 
 
 def parse_publish_spec(spec: str):
@@ -2669,8 +2699,12 @@ def cmd_run(args):
             pass
     vnet_ip = args.ip or alloc_vnet_ip(cname)
 
+    extra_hosts = _normalize_extra_hosts(
+        getattr(args, "extra_hosts", None),
+        getattr(args, "add_host", None),
+    )
     upper_dir, overlay_binds = prepare_container_overlay(
-        cname, rootfs, vnet_ip, getattr(args, "extra_hosts", None)
+        cname, rootfs, vnet_ip, extra_hosts
     )
 
     env = {
@@ -2822,50 +2856,29 @@ def cmd_run(args):
     cores_spec = getattr(args, "cores", None)
     cpu_set = parse_cpuset(cores_spec) if cores_spec else None
 
-    if args.detach:
-        cdir = CONTAINERS_DIR / cname
-        cdir.mkdir(parents=True, exist_ok=True)
-        log_path = cdir / "container.log"
-        log_f = open(log_path, "wb")
+    labels = {}
+    for lb in getattr(args, "label", None) or []:
+        if "=" in lb:
+            k, v = lb.split("=", 1)
+            labels[k] = v
+        else:
+            labels[lb] = ""
 
-        def _preexec():
-            os.setsid()
-            if cpu_set and hasattr(os, "sched_setaffinity"):
-                try:
-                    os.sched_setaffinity(0, cpu_set)
-                except OSError:
-                    pass
-
-        proc = subprocess.Popen(
-            vroot_cmd,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=log_f,
-            stderr=subprocess.STDOUT,
-            preexec_fn=_preexec,
-        )
-        log_f.close()
-        labels = {}
-        for lb in getattr(args, "label", None) or []:
-            if "=" in lb:
-                k, v = lb.split("=", 1)
-                labels[k] = v
-            else:
-                labels[lb] = ""
-        state = {
+    def _make_state(pid_val: int) -> dict:
+        return {
             "name": cname,
             "image": format_image_ref(repo, tag),
             "rootfs": str(rootfs),
             "upper": str(upper_dir),
             "workdir": workdir,
             "env": env,
-            "pid": proc.pid,
+            "pid": pid_val,
             "ip": vnet_ip,
             "ports": args.publish or [],
             "exposed_ports": list((cfg.get("ExposedPorts") or {}).keys()),
             "volumes": all_volumes,
             "user_volumes": args.volume or [],
-            "extra_hosts": getattr(args, "extra_hosts", None) or [],
+            "extra_hosts": extra_hosts,
             "labels": labels,
             "cores": cores_spec,
             "restart": getattr(args, "restart", None) or "no",
@@ -2895,6 +2908,31 @@ def cmd_run(args):
             "no_rewrite": bool(getattr(args, "no_rewrite", False)),
             "started_at": time.time(),
         }
+
+    cdir = CONTAINERS_DIR / cname
+    cdir.mkdir(parents=True, exist_ok=True)
+    if args.detach:
+        log_path = cdir / "container.log"
+        log_f = open(log_path, "wb")
+
+        def _preexec():
+            os.setsid()
+            if cpu_set and hasattr(os, "sched_setaffinity"):
+                try:
+                    os.sched_setaffinity(0, cpu_set)
+                except OSError:
+                    pass
+
+        proc = subprocess.Popen(
+            vroot_cmd,
+            env=_with_host_vroot_env(env),
+            stdin=subprocess.DEVNULL,
+            stdout=log_f,
+            stderr=subprocess.STDOUT,
+            preexec_fn=_preexec,
+        )
+        log_f.close()
+        state = _make_state(proc.pid)
         _write_json_atomic(cdir / "state.json", state)
         extra_info = []
         if cores_spec:
@@ -2909,6 +2947,9 @@ def cmd_run(args):
             print(f"[vrun] Ports (host:container): {', '.join(args.publish)}")
         return
 
+    # Record state.json before execve (PID is preserved across execve) so ps, snapshot,
+    # clone, commit, rm, and prune all track foreground containers without orphan leaks!
+    _write_json_atomic(cdir / "state.json", _make_state(os.getpid()))
     print(f"[vrun] Starting {format_image_ref(repo, tag)} ({cname}, ip={vnet_ip}) -> {' '.join(cmd_parts)}")
     if args.publish:
         print(f"[vrun] Ports (host:container): {', '.join(args.publish)}")
@@ -2920,7 +2961,7 @@ def cmd_run(args):
             os.sched_setaffinity(0, cpu_set)
         except OSError:
             pass
-    os.execve(str(VROOT_BIN), vroot_cmd, env)
+    os.execve(str(VROOT_BIN), vroot_cmd, _with_host_vroot_env(env))
 
 
 CHECKPOINTS_DIR = STORE_DIR / "checkpoints"
@@ -3318,7 +3359,7 @@ _UNSAFE_IMPORTED_ENV = frozenset({
     "VK_ICD_FILENAMES", "VK_DRIVER_FILES", "VK_LAYER_PATH", "VK_INSTANCE_LAYERS",
     "VGPU_SOCK", "VGPU_TOKEN_FILE", "VGPU_MAX_VRAM_MB", "VGPU_MAX_FENCE_MS",
 })
-_UNSAFE_IMPORTED_ENV_PREFIXES = ("LD_", "VK_", "VGPU_", "VROOT_VGPU_")
+_UNSAFE_IMPORTED_ENV_PREFIXES = ("LD_", "VK_", "VGPU_", "VROOT_VGPU_", "VROOT_SANDBOX_")
 
 
 def _sanitize_imported_env(env):
@@ -3735,7 +3776,7 @@ def cmd_restore(args):
             attempts += 1
             log_f = open(log_path, "wb")
             proc = subprocess.Popen(
-                vroot_cmd, env=env, stdin=subprocess.DEVNULL,
+                vroot_cmd, env=_with_host_vroot_env(env), stdin=subprocess.DEVNULL,
                 stdout=log_f, stderr=subprocess.STDOUT, start_new_session=True,
             )
             log_f.close()
@@ -3812,7 +3853,7 @@ def cmd_restore(args):
 
     print(f"[vrun restore] Resurrecting '{ckpt_id}' -> '{cname}' (foreground)...")
     sys.stdout.flush()
-    os.execve(str(VROOT_BIN), vroot_cmd, env)
+    os.execve(str(VROOT_BIN), vroot_cmd, _with_host_vroot_env(env))
 
 
 def cmd_checkpoints(args):
@@ -4149,8 +4190,21 @@ def cmd_wake(args):
             "--pid1",
             "--inherit-env",
         ]
-        if use_sandbox:
+        use_sandbox_strict = bool(getattr(args, "sandbox_strict", False))
+        use_sandbox_audit = bool(getattr(args, "sandbox_audit", False))
+        use_hardened = bool(getattr(args, "hardened", False))
+        use_no_net = bool(getattr(args, "no_net", False))
+        eff_sandbox = bool(use_sandbox or use_sandbox_strict or use_sandbox_audit)
+        if use_sandbox_strict:
+            vroot_cmd.append("--sandbox-strict")
+        elif use_sandbox_audit:
+            vroot_cmd.append("--sandbox-audit")
+        elif use_sandbox:
             vroot_cmd.append("--sandbox")
+        elif use_hardened:
+            vroot_cmd.append("--hardened")
+        if use_no_net:
+            vroot_cmd.append("--no-net")
         if getattr(args, "read_only", False):
             vroot_cmd.append("--read-only")
         if int(getattr(args, "pids_limit", 0) or 0) > 0:
@@ -4158,7 +4212,7 @@ def cmd_wake(args):
         wake_gpu_vols = []
         if getattr(args, "gpu", False):
             need_raw_kgsl, _ = _wire_vgpu_compute(
-                wake_gpu_vols, env, is_sandbox=use_sandbox, is_gui=False, watch_pid=os.getpid()
+                wake_gpu_vols, env, is_sandbox=eff_sandbox, is_gui=False, watch_pid=os.getpid()
             )
             if need_raw_kgsl:
                 vroot_cmd.append("--gpu")
@@ -4195,7 +4249,7 @@ def cmd_wake(args):
         if getattr(args, "health_path", ""):
             vwake_argv.extend(["--health-path", args.health_path])
         vwake_argv += ["--"] + vroot_cmd
-        os.execve(str(VWAKE_BIN), vwake_argv, env)
+        os.execve(str(VWAKE_BIN), vwake_argv, _with_host_vroot_env(env))
 
     # Mode B: Mini-CRIU v5 checkpoint wake
     ckpt_id = args.checkpoint
@@ -4276,7 +4330,7 @@ def cmd_wake(args):
         eff_sandbox_audit = bool(getattr(args, "sandbox_audit", False) or orig_st.get("sandbox_audit", False))
         eff_hardened = bool(getattr(args, "hardened", False) or orig_st.get("hardened", False))
         eff_sandbox = bool(use_sandbox or orig_st.get("sandbox", False) or eff_sandbox_strict or eff_sandbox_audit)
-        eff_no_net = bool(orig_st.get("no_net", False))
+        eff_no_net = bool(getattr(args, "no_net", False) or orig_st.get("no_net", False))
         eff_read_only = bool(getattr(args, "read_only", False) or orig_st.get("read_only", False))
         eff_pids_limit = int(getattr(args, "pids_limit", 0) or orig_st.get("pids_limit") or 0)
         eff_gpu_raw = bool(getattr(args, "gpu", False) or orig_st.get("gpu_raw_kgsl", False))
@@ -4342,7 +4396,7 @@ def cmd_wake(args):
         if getattr(args, "health_path", ""):
             vwake_argv.extend(["--health-path", args.health_path])
         vwake_argv += ["--"] + vroot_cmd
-        os.execve(str(VWAKE_BIN), vwake_argv, env)
+        os.execve(str(VWAKE_BIN), vwake_argv, _with_host_vroot_env(env))
 
     stop_event = threading.Event()
     wake_lock = threading.Lock()
@@ -4673,6 +4727,12 @@ def main():
     sp_rest.add_argument("-p", "--publish", action="append", help="Override port mapping HOST:CONTAINER")
     sp_rest.add_argument("-d", "--detach", action="store_true", help="Run restored container in background")
     sp_rest.add_argument("--sandbox", action="store_true", help="Resurrect inside out-of-process --sandbox supervisor")
+    sp_rest.add_argument("--sandbox-strict", action="store_true", help="Resurrect inside --sandbox-strict default-deny allowlist supervisor")
+    sp_rest.add_argument("--sandbox-audit", action="store_true", help="Resurrect inside --sandbox-audit mode (dev/testing only)")
+    sp_rest.add_argument("--hardened", action="store_true", help="Resurrect in Hardened Fast Mode (no filesystem isolation)")
+    sp_rest.add_argument("--read-only", action="store_true", help="Mount restored container rootfs read-only (-EROFS)")
+    sp_rest.add_argument("--pids-limit", type=int, default=0, help="Max live processes/threads inside container (0=unlimited)")
+    sp_rest.add_argument("--allow-loopback", type=int, action="append", help="Allow --sandbox container to connect to specific host loopback TCP/UDP port (repeatable)")
     sp_rest.add_argument("--no-net", action="store_true", help="Resurrect air-gapped (--no-net)")
     sp_rest.add_argument("--gpu", action="store_true", help="Resurrect with Adreno --gpu enabled")
     sp_rest.add_argument("--no-rewrite", action="store_true", help="Disable binary rewriting on restored container")
@@ -4719,6 +4779,10 @@ def main():
     sp_wake.add_argument("-v", "--volume", action="append", help="Bind mount HOST_DIR:CONTAINER_DIR (--image mode)")
     sp_wake.add_argument("-e", "--env", action="append", help="Set env KEY=VAL (--image mode)")
     sp_wake.add_argument("--sandbox", action="store_true", help="Wake container inside out-of-process --sandbox supervisor")
+    sp_wake.add_argument("--sandbox-strict", action="store_true", help="Wake container inside --sandbox-strict allowlist supervisor")
+    sp_wake.add_argument("--sandbox-audit", action="store_true", help="Wake container inside --sandbox-audit mode (dev/testing only)")
+    sp_wake.add_argument("--hardened", action="store_true", help="Wake container in Hardened Fast Mode (no filesystem isolation)")
+    sp_wake.add_argument("--no-net", action="store_true", help="Air-gap woken container (--no-net)")
     sp_wake.add_argument("--read-only", action="store_true", help="Mount container rootfs read-only (-EROFS)")
     sp_wake.add_argument("--pids-limit", type=int, default=0, help="Max live processes/threads inside container (0=unlimited)")
     sp_wake.add_argument("--allow-loopback", type=int, action="append", help="Allow specific host loopback port in --sandbox")
@@ -4738,6 +4802,7 @@ def main():
     sp_run.add_argument("--gpu", action="store_true", help="Passthrough bare-metal Adreno KGSL (/dev/kgsl-3d0) & Turnip Vulkan 1.3 Compute (/run/vgpu.sock)")
     sp_run.add_argument("--name", help="Container name & hostname")
     sp_run.add_argument("--ip", help="Virtual IP (default: auto 127.10.x.y)")
+    sp_run.add_argument("--add-host", action="append", help="Add custom /etc/hosts entry ('HOST:IP' or 'IP HOST...')")
     sp_run.add_argument("--workdir", help="Working directory inside container")
     sp_run.add_argument("--entrypoint", help="Override entrypoint")
     sp_run.add_argument("--cores", help="Pin container to CPU cores (e.g. 0-3 or 4-7)")
