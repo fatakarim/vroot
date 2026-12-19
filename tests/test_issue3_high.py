@@ -4,9 +4,11 @@
 #
 # Regression tests for GitHub Issue #3 Wave 2 (High Security & Reliability Fixes H1-H6 + L2/L3/M4/M5/M8).
 # Run with: python3 -m unittest tests/test_issue3_high.py -v
+import atexit
 import json
 import os
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -798,6 +800,7 @@ class TestIssue3HighFixes(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.td = Path(tempfile.mkdtemp(prefix="vroot_i3_high_"))
+        atexit.register(shutil.rmtree, cls.td, True)
         cls.rootfs = cls.td / "rootfs"
         cls.rootfs.mkdir()
         (cls.rootfs / "tmp").mkdir()
@@ -1226,15 +1229,58 @@ class TestIssue3HighFixes(unittest.TestCase):
         # probe fix this could wedge the single-threaded supervisor (container never exits).
         if not self.has_sandbox:
             self.skipTest("requires --sandbox")
-        up = self.td / "up_fifo_race"
+        race_td = Path(tempfile.mkdtemp(prefix="vroot_fifo_race_"))
+        up = race_td / "up_fifo_race"
         up.mkdir(exist_ok=True)
-        r = subprocess.run(
+        # Match vroot's deterministic FNV-1a vrs-<hash> socket dir for this ephemeral upper dir
+        h = 1469598103934665603
+        for b in str(up.resolve()).encode("utf-8"):
+            h = ((h ^ b) * 1099511628211) & 0xFFFFFFFFFFFFFFFF
+        sock_iso_name = f"vrs-{h & 0xFFFFFFFFFFFF:012x}"
+
+        proc = subprocess.Popen(
             [str(VROOT_BIN), "--upper", str(up), "--sandbox-strict", str(self.rootfs),
              "/probe", "sandbox_fifo_swap_race"],
-            capture_output=True, text=True, timeout=30,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            start_new_session=True,
         )
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("race_done", r.stdout)
+        pgid = proc.pid
+        try:
+            try:
+                out, err = proc.communicate(timeout=20)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(pgid, signal.SIGKILL)
+                except OSError:
+                    pass
+                try:
+                    proc.communicate(timeout=5)
+                except Exception:
+                    pass
+                self.fail("sandbox_fifo_swap_race timed out (supervisor/child deadlocked)")
+            self.assertEqual(proc.returncode, 0, err)
+            self.assertIn("race_done", out)
+        finally:
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except OSError:
+                pass
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=3)
+                except Exception:
+                    pass
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
+            shutil.rmtree(race_td, ignore_errors=True)
+            for tmp_base in {Path(tempfile.gettempdir()), Path("/tmp")}:
+                if tmp_base.exists():
+                    shutil.rmtree(tmp_base / sock_iso_name, ignore_errors=True)
+                    for stale in tmp_base.glob("vroot_fifo_race_*"):
+                        shutil.rmtree(stale, ignore_errors=True)
 
     def test_sandbox_published_udp_reply_allowed_and_arbitrary_loopback_still_blocked(self):
         if not self.has_sandbox:
