@@ -751,7 +751,7 @@ static size_t vproc_sanitize_maps_line(const char *line, char *out, size_t out_s
 }
 
 static __attribute__((noinline)) int vproc_synth_maps(const char *host_path, long open_flags) {
-    int ifd = (int)svc4(__NR_openat, AT_FDCWD, (long)host_path, O_RDONLY | O_CLOEXEC, 0);
+    int ifd = (int)svc_maps_open(host_path, O_RDONLY | O_CLOEXEC);
     if (ifd < 0) return -1;
     int ofd = vproc_create_backing_fd(open_flags);
     if (ofd < 0) {
@@ -795,6 +795,12 @@ static __attribute__((noinline)) int vproc_synth_maps(const char *host_path, lon
     svc1(__NR_close, ifd);
     svc3(__NR_lseek, ofd, 0, SEEK_SET);
     return ofd;
+}
+
+int vproc_is_maps_path(const char *path) {
+    if (!path || k_strncmp(path, "/proc/", 6) != 0) return 0;
+    size_t len = k_strlen(path);
+    return (len >= 11 && k_strcmp(path + len - 5, "/maps") == 0);
 }
 
 int vproc_try_open_virtual(const char *guest_path, const char *host_path, long open_flags) {

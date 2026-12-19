@@ -30,9 +30,16 @@ char g_ckpt_ctl_path[MAX_PATH] = "";
 int g_restore_fd = -1;
 size_t g_page_size = 4096;
 struct vkernel_state *g_vstate = NULL;
+uintptr_t g_self_lo = 0x5500000000ULL;
+uintptr_t g_self_hi = 0x5500100000ULL;
 long real_svc6(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
     return syscall(nr, a0, a1, a2, a3, a4, a5);
 }
+long real_svc_maps6(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
+    return syscall(nr, a0, a1, a2, a3, a4, a5);
+}
+char real_svc_maps_start[1];
+char real_svc_maps_end[1];
 
 #include "../src/sandbox.c"
 

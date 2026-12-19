@@ -508,7 +508,7 @@ void vroot_snapshot_host_vmas(void) {
     // fclose(), reused by guest mmap() (e.g. musl mallocng meta_area), and then silently dropped
     // from checkpoints causing SEGV_MAPERR on restore!
     g_host_vma_count = 0;
-    int mfd = (int)svc4(__NR_openat, AT_FDCWD, (long)"/proc/self/maps", O_RDONLY | O_CLOEXEC, 0);
+    int mfd = (int)svc_maps_open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
     if (mfd < 0) return;
     char rbuf[4096];
     char line[1024];
@@ -1153,6 +1153,185 @@ static void ckpt_apply_sock_port_remap(const struct ckpt_sock_desc *sd, uint8_t 
     }
 }
 
+static int ckpt_sock_proto_ok(int domain, int type, int protocol) {
+    if (domain != AF_INET && domain != AF_INET6 && domain != AF_UNIX) return 0;
+    if (type != SOCK_STREAM && type != SOCK_DGRAM) return 0;
+    if (domain == AF_UNIX) return (protocol == 0);
+    if (protocol == 0) return 1;
+    if (type == SOCK_STREAM && protocol == IPPROTO_TCP) return 1;
+    if (type == SOCK_DGRAM && protocol == IPPROTO_UDP) return 1;
+    return 0;
+}
+
+static int ckpt_sock_addr_valid(const struct ckpt_sock_desc *sd) {
+    if (sd->addr_len < 2 || sd->addr_len > sizeof(sd->addr)) return 0;
+    uint16_t fam = 0;
+    k_memcpy(&fam, sd->addr, sizeof(fam));
+    if ((int)fam != sd->domain) return 0;
+    if (sd->domain == AF_INET) return (sd->addr_len >= sizeof(struct sockaddr_in));
+    if (sd->domain == AF_INET6) return (sd->addr_len >= sizeof(struct sockaddr_in6));
+    if (sd->domain == AF_UNIX) return (sd->addr_len > 2 && sd->addr_len <= sizeof(struct sockaddr_un));
+    return 0;
+}
+
+static int ckpt_restore_one_sock(const struct ckpt_sock_desc *sd) {
+    if (!ckpt_sock_proto_ok(sd->domain, sd->type, sd->protocol)) {
+        k_write_str(2, "vroot-restore: rejected disallowed socket tuple\n");
+        return -1;
+    }
+    if (g_vstate && g_vstate->no_net && (sd->domain == AF_INET || sd->domain == AF_INET6)) {
+        k_write_str(2, "vroot-restore: rejected AF_INET/6 socket under --no-net\n");
+        return -1;
+    }
+    if (!ckpt_sock_addr_valid(sd)) {
+        k_write_str(2, "vroot-restore: rejected invalid socket address\n");
+        return -1;
+    }
+
+    static struct sockaddr_un clean_su;
+    static uint8_t remapped_addr[128];
+    const void *bind_addr = NULL;
+    uint32_t bind_len = sd->addr_len;
+    if (sd->domain == AF_UNIX) {
+        if (sd->addr[2] == '\0') {
+            k_write_str(2, "vroot-restore: rejected abstract AF_UNIX socket\n");
+            return -1;
+        }
+        static char upath[128];
+        k_memset(upath, 0, sizeof(upath));
+        size_t raw_len = (size_t)(sd->addr_len - 2);
+        if (raw_len >= sizeof(upath)) {
+            k_write_str(2, "vroot-restore: rejected oversized AF_UNIX socket path\n");
+            return -1;
+        }
+        size_t ulen = raw_len;
+        for (size_t k = 0; k < raw_len; k++) {
+            if (sd->addr[2 + k] == '\0') {
+                ulen = k;
+                for (size_t t = k + 1; t < raw_len; t++) {
+                    if (sd->addr[2 + t] != '\0') {
+                        k_write_str(2, "vroot-restore: rejected malformed AF_UNIX socket path\n");
+                        return -1;
+                    }
+                }
+                break;
+            }
+            upath[k] = (char)sd->addr[2 + k];
+        }
+        upath[ulen] = '\0';
+        if (ulen == 0) {
+            k_write_str(2, "vroot-restore: rejected empty AF_UNIX socket path\n");
+            return -1;
+        }
+        // H4.1 + H-13 + Item 5: Never unlinkat/bind arbitrary host paths, symlinks, nested /vr-* paths, or --read-only rootfs!
+        int safe_u = 0;
+        size_t sdl = k_strlen(g_sock_dir);
+        int is_sock_dir = 0;
+        if (sdl > 0 && k_strncmp(upath, g_sock_dir, sdl) == 0 &&
+            k_strncmp(upath + sdl, "/vr-", 4) == 0) {
+            const char *tail = upath + sdl + 4;
+            int tail_ok = (tail[0] != '\0' && tail[0] != '.');
+            for (const char *q = tail; tail_ok && *q; q++) {
+                char c = *q;
+                int ok_c = ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+                            (c >= 'A' && c <= 'F') || c == '.' || c == '_' || c == '-');
+                if (!ok_c) tail_ok = 0;
+                if (c == '.' && q[1] == '.') tail_ok = 0;
+            }
+            if (tail_ok) {
+                safe_u = 1;
+                is_sock_dir = 1;
+            }
+        } else if (!(g_vstate && g_vstate->read_only) &&
+                   g_upper_len > 0 && k_strncmp(upath, g_upper, g_upper_len) == 0 &&
+                   upath[g_upper_len] == '/') {
+            safe_u = 1;
+        } else if (!(g_vstate && g_vstate->read_only) &&
+                   g_rootfs_len > 0 && k_strncmp(upath, g_rootfs, g_rootfs_len) == 0 &&
+                   upath[g_rootfs_len] == '/') {
+            safe_u = 1;
+        }
+        for (const char *p = upath; safe_u && *p; ) {
+            while (*p == '/') p++;
+            const char *e = p;
+            while (*e && *e != '/') e++;
+            if ((e - p) == 2 && p[0] == '.' && p[1] == '.') safe_u = 0;
+            p = e;
+        }
+        if (safe_u && !is_sock_dir) {
+            size_t root_pref = (g_upper_len > 0 && k_strncmp(upath, g_upper, g_upper_len) == 0)
+                                   ? g_upper_len : g_rootfs_len;
+            static char sub[128];
+            k_strlcpy(sub, upath, sizeof(sub));
+            for (size_t k = root_pref + 1; sub[k]; k++) {
+                if (sub[k] == '/') {
+                    sub[k] = '\0';
+                    struct stat pst;
+                    if (svc4(__NR_newfstatat, AT_FDCWD, (long)sub, (long)&pst, AT_SYMLINK_NOFOLLOW) == 0 &&
+                        S_ISLNK(pst.st_mode)) {
+                        safe_u = 0;
+                        break;
+                    }
+                    sub[k] = '/';
+                }
+            }
+        }
+        if (safe_u) {
+            struct stat ust;
+            if (svc4(__NR_newfstatat, AT_FDCWD, (long)upath, (long)&ust, AT_SYMLINK_NOFOLLOW) == 0 &&
+                !S_ISSOCK(ust.st_mode)) {
+                safe_u = 0;
+            }
+        }
+        if (!safe_u) {
+            k_write_str(2, "vroot-restore: rejected unsafe AF_UNIX socket path\n");
+            return -1;
+        }
+        if (ulen >= sizeof(clean_su.sun_path)) return -1;
+        k_memset(&clean_su, 0, sizeof(clean_su));
+        clean_su.sun_family = AF_UNIX;
+        k_memcpy(clean_su.sun_path, upath, ulen + 1);
+        bind_addr = &clean_su;
+        bind_len = (uint32_t)(2 + ulen + 1);
+    } else {
+        ckpt_apply_sock_port_remap(sd, remapped_addr);
+        bind_addr = remapped_addr;
+    }
+
+    int ns = (int)svc3(__NR_socket, sd->domain, sd->type | SOCK_CLOEXEC, sd->protocol);
+    if (ns < 0) return -1;
+    int one = 1;
+    svc5(__NR_setsockopt, ns, SOL_SOCKET, SO_REUSEADDR, (long)&one, sizeof(one));
+    if (sd->reuseport) {
+        svc5(__NR_setsockopt, ns, SOL_SOCKET, SO_REUSEPORT, (long)&one, sizeof(one));
+    }
+    if (sd->domain == AF_INET6) {
+        int v6 = sd->v6only ? 1 : 0;
+        svc5(__NR_setsockopt, ns, IPPROTO_IPV6, IPV6_V6ONLY, (long)&v6, sizeof(v6));
+    }
+    if (sd->domain == AF_UNIX) {
+        svc3(__NR_unlinkat, AT_FDCWD, (long)clean_su.sun_path, 0);
+    }
+    if (svc3(__NR_bind, ns, (long)bind_addr, (long)bind_len) < 0) {
+        k_write_str(2, "vroot-restore: warning: socket replay bind failed\n");
+        svc1(__NR_close, ns);
+        return -1;
+    }
+    if (sd->listening) {
+        if (svc2(__NR_listen, ns, 128) < 0) {
+            k_write_str(2, "vroot-restore: warning: socket replay listen failed\n");
+            svc1(__NR_close, ns);
+            return -1;
+        }
+    }
+    int hi = (int)svc3(__NR_fcntl, ns, F_DUPFD_CLOEXEC, CKPT_STAGE_FD_BASE);
+    if (hi >= 0) {
+        svc1(__NR_close, ns);
+        return hi;
+    }
+    return ns;
+}
+
 static int capture_socket_desc(int gfd, uint64_t ino, struct ckpt_sock_desc *sd) {
     k_memset(sd, 0, sizeof(*sd));
     sd->sock_ino = ino;
@@ -1168,6 +1347,7 @@ static int capture_socket_desc(int gfd, uint64_t ino, struct ckpt_sock_desc *sd)
 
     vlen = sizeof(val); val = 0;
     if (svc5(__NR_getsockopt, gfd, SOL_SOCKET, SO_PROTOCOL, (long)&val, (long)&vlen) == 0) sd->protocol = val;
+    if (!ckpt_sock_proto_ok(sd->domain, sd->type, sd->protocol)) return -1;
 
     vlen = sizeof(val); val = 0;
     if (svc5(__NR_getsockopt, gfd, SOL_SOCKET, SO_ACCEPTCONN, (long)&val, (long)&vlen) == 0) sd->listening = val ? 1 : 0;
@@ -1292,7 +1472,7 @@ static __attribute__((noinline)) void perform_live_checkpoint_coord(ucontext_t *
     }
 
     // 3. Collect all guest VMAs from /proc/self/maps via streaming (no 64 KiB cap)
-    int mfd = (int)svc4(__NR_openat, AT_FDCWD, (long)"/proc/self/maps", O_RDONLY | O_CLOEXEC, 0);
+    int mfd = (int)svc_maps_open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
     if (mfd < 0) {
         mt_release_and_reset(MT_RELEASE);
         write_ctl_status("ERR_MAPS\n");
@@ -2066,7 +2246,7 @@ static void __attribute__((noreturn)) restore_on_loader_stack(void) {
     // Live /proc/self/maps sweep (never truncated even if process has > MAX_HOST_VMAS mappings!)
     // H-13: Fail closed if /proc/self/maps cannot be opened!
     {
-        int mfd = (int)svc4(__NR_openat, AT_FDCWD, (long)"/proc/self/maps", O_RDONLY | O_CLOEXEC, 0);
+        int mfd = (int)svc_maps_open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
         if (mfd < 0) {
             k_write_str(2, "vroot-restore: cannot open /proc/self/maps for collision check\n");
             svc1(__NR_close, fd);
@@ -2291,103 +2471,8 @@ static void __attribute__((noreturn)) restore_on_loader_stack(void) {
     static int rsfd[MAX_CKPT_SOCKS];
     for (uint32_t s = 0; s < MAX_CKPT_SOCKS; s++) rsfd[s] = -1;
     for (uint32_t s = 0; s < g_restore_hdr.sock_count; s++) {
-        struct ckpt_sock_desc *sd = &socks[s];
-        if (sd->addr_len < 2 || sd->addr_len > sizeof(sd->addr)) continue;
-        int ns = (int)svc3(__NR_socket, sd->domain, sd->type | SOCK_CLOEXEC, sd->protocol);
-        if (ns < 0) continue;
-        int one = 1;
-        svc5(__NR_setsockopt, ns, SOL_SOCKET, SO_REUSEADDR, (long)&one, sizeof(one));
-        if (sd->reuseport) {
-            svc5(__NR_setsockopt, ns, SOL_SOCKET, SO_REUSEPORT, (long)&one, sizeof(one));
-        }
-        if (sd->domain == AF_INET6) {
-            int v6 = sd->v6only ? 1 : 0;
-            svc5(__NR_setsockopt, ns, IPPROTO_IPV6, IPV6_V6ONLY, (long)&v6, sizeof(v6));
-        }
-        if (sd->domain == AF_UNIX && sd->addr_len > 2 && sd->addr[2] != '\0') {
-            char upath[128];
-            size_t ulen = sd->addr_len - 2;
-            if (ulen >= sizeof(upath)) ulen = sizeof(upath) - 1;
-            k_memcpy(upath, sd->addr + 2, ulen);
-            upath[ulen] = '\0';
-            // H4.1 + H-13: Never unlinkat/bind arbitrary host paths, symlinks, or --read-only rootfs!
-            int safe_u = 0;
-            size_t sdl = k_strlen(g_sock_dir);
-            int is_sock_dir = 0;
-            if (sdl > 0 && k_strncmp(upath, g_sock_dir, sdl) == 0 &&
-                k_strncmp(upath + sdl, "/vr-", 4) == 0) {
-                safe_u = 1;
-                is_sock_dir = 1;
-            } else if (!(g_vstate && g_vstate->read_only) &&
-                       g_upper_len > 0 && k_strncmp(upath, g_upper, g_upper_len) == 0 &&
-                       upath[g_upper_len] == '/') {
-                safe_u = 1;
-            } else if (!(g_vstate && g_vstate->read_only) &&
-                       g_rootfs_len > 0 && k_strncmp(upath, g_rootfs, g_rootfs_len) == 0 &&
-                       upath[g_rootfs_len] == '/') {
-                safe_u = 1;
-            }
-            for (const char *p = upath; safe_u && *p; ) {
-                while (*p == '/') p++;
-                const char *e = p;
-                while (*e && *e != '/') e++;
-                if ((e - p) == 2 && p[0] == '.' && p[1] == '.') safe_u = 0;
-                p = e;
-            }
-            if (safe_u && !is_sock_dir) {
-                // Verify no symlink exists at any subpath under rootfs/upper!
-                size_t root_pref = (g_upper_len > 0 && k_strncmp(upath, g_upper, g_upper_len) == 0)
-                                       ? g_upper_len : g_rootfs_len;
-                char sub[128];
-                k_strlcpy(sub, upath, sizeof(sub));
-                for (size_t k = root_pref + 1; sub[k]; k++) {
-                    if (sub[k] == '/') {
-                        sub[k] = '\0';
-                        struct stat pst;
-                        if (svc4(__NR_newfstatat, AT_FDCWD, (long)sub, (long)&pst, AT_SYMLINK_NOFOLLOW) == 0 &&
-                            S_ISLNK(pst.st_mode)) {
-                            safe_u = 0;
-                            break;
-                        }
-                        sub[k] = '/';
-                    }
-                }
-            }
-            if (safe_u) {
-                struct stat ust;
-                if (svc4(__NR_newfstatat, AT_FDCWD, (long)upath, (long)&ust, AT_SYMLINK_NOFOLLOW) == 0 &&
-                    !S_ISSOCK(ust.st_mode)) {
-                    safe_u = 0;
-                }
-            }
-            if (!safe_u) {
-                k_write_str(2, "vroot-restore: rejected unsafe AF_UNIX socket path\n");
-                svc1(__NR_close, ns);
-                continue;
-            }
-            svc3(__NR_unlinkat, AT_FDCWD, (long)upath, 0);
-        }
-        uint8_t bind_addr[128];
-        ckpt_apply_sock_port_remap(sd, bind_addr);
-        if (svc3(__NR_bind, ns, (long)bind_addr, (long)sd->addr_len) < 0) {
-            k_write_str(2, "vroot-restore: warning: socket replay bind failed\n");
-            svc1(__NR_close, ns);
-            continue;
-        }
-        if (sd->listening) {
-            if (svc2(__NR_listen, ns, 128) < 0) {
-                k_write_str(2, "vroot-restore: warning: socket replay listen failed\n");
-                svc1(__NR_close, ns);
-                continue;
-            }
-        }
-        int hi = (int)svc3(__NR_fcntl, ns, F_DUPFD_CLOEXEC, CKPT_STAGE_FD_BASE);
-        if (hi >= 0) {
-            svc1(__NR_close, ns);
-            rsfd[s] = hi;
-        } else {
-            rsfd[s] = ns;
-        }
+        int rfd = ckpt_restore_one_sock(&socks[s]);
+        if (rfd >= 0) rsfd[s] = rfd;
     }
 
     for (uint32_t i = 0; i < g_restore_hdr.fd_count; i++) {

@@ -608,7 +608,7 @@ static __attribute__((noinline)) void rw_rewrite_mprotect_exec(uintptr_t addr, s
     uintptr_t req_hi = addr + len;
     if (req_hi <= req_lo) return;
 
-    int mfd = (int)svc4(__NR_openat, AT_FDCWD, (long)"/proc/self/maps", O_RDONLY | O_CLOEXEC, 0);
+    int mfd = (int)svc_maps_open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
     if (mfd < 0) {
         vroot_rewrite_region_prot(addr, len, restore_prot);
         return;

@@ -492,6 +492,7 @@ int main(int argc, char **argv) {
     g_vstate->gpu = enable_gpu;
     g_vstate->sandbox = enable_sandbox;
     g_vstate->sandbox_mode = sandbox_mode;
+    g_vstate->no_net = no_net;
     g_vstate->read_only = read_only;
     g_vstate->pids_limit = pids_limit;
     if (pids_limit > 0) {
