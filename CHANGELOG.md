@@ -2,7 +2,7 @@
 
 All notable changes to `vroot` / `vrun` are documented in this file.
 
-## [Unreleased] (v4.2.0 Development)
+## [4.2.0] — 2026-12-19
 ### Added
 - **Automatic `SECCOMP_RET_TRACE` + `PTRACE_SEIZE` Sandbox Fallback for `< 5.9` Kernels (`src/sandbox.c`, `src/main.c`, `src/vroot.h`, `vrun.py`)**:
   - Refactored `src/sandbox.c` into a shared policy core (`sandbox_policy`) + dual backend adapters (`USER_NOTIF` on Linux `5.9+`, and `SECCOMP_RET_TRACE` + `PTRACE_SEIZE` + `PTRACE_O_TRACESECCOMP` + `PTRACE_O_EXITKILL` fallback on Linux `4.14–5.8`).
@@ -27,6 +27,11 @@ All notable changes to `vroot` / `vrun` are documented in this file.
   - Decomposed the 3 monolithic dispatchers into clean `noinline` subsystem handlers: `vroot_dispatch_core` (`src/vkernel.c` -> 5 subsystem handlers; top-level router frame reduced from `25,024 B` to `< 2,048 B` and permanently enforced in Fortress Gate 2), `sup_dispatch_common_syscall` (`src/sandbox.c` -> 3 policy evaluators), and `vgpu_handle_vk_session` (`src/vgpud.c` -> 3 Vulkan RPC domain handlers).
 
 ### Fixed
+- **Issue #12 Verification Fixes on Linux `4.19.191` (PR #13, `vcompose.py`, `vrun.py`, `src/main.c`, `src/checkpoint.c`, `src/sandbox.c`, `tests/`, `.github/workflows/release.yml`)**:
+  - Honored `VROOT_STORE_DIR` and added `--ip`/`--add-host` DNS wiring in `vcompose.py`; forwarded host `VROOT_SANDBOX_BACKEND`/`VROOT_SANDBOX_LOG` safely while stripping them from guest `environ`; failed closed (`rc=125`) on unknown `VROOT_SANDBOX_BACKEND` values in both `select_sandbox_backend()` and `sandbox_kernel_supported()`.
+  - Remapped listening/bound checkpointed ports through `g_vstate->port_maps` (`VRGP` metadata in `sd->addr[120..127]`, keeping `ckpt=v6` ABI), wrote foreground `state.json` before `os.execve()`, exposed missing security flags on `restore`/`wake` and `--add-host` on `run`, enabled `ptrace_seccomp` across 8 test modules (0 skips on `4.19.191`), and synced `.deb` description metadata.
+- **UI, Swarm & Test Cleanup Polish (PR #14, `vrun.py`, `vrun_ui.py`, `vswarm.py`, `tests/test_ui_swarm_polish.py`, `tests/test_issue3_high.py`)**:
+  - Added `vrun rmi [-f] <ref...>` with symlink/parent confinement and in-use checks, XSS escaping, `_is_safe_name` validation, Exited-container `409` Exec guard, descendant-aware `proc_group_stats()`, Swarm Ingress LB 502 fix for local backends, LAN-by-default `vswarm init`/`join --host 0.0.0.0` (with `X-Swarm-Token` auth enforced on all routes), and `fifo_race` timeout/process-group cleanup.
 - **Issue #9 Static & Logic Audit Remediation (`#9`, `src/vgpud.c`, `src/vroot.h`, `src/vkernel.c`, `src/vproc.c`, `src/rewriter.c`, `src/trampoline.S`, `tests/test_issue9_hardening.py`)**:
   - **`M-01` + `L-02` (`src/vgpud.c`)**: Harvested all `SCM_RIGHTS` FDs in `recv_req_opt_fd()` immediately after `recvmsg()` before `read_exact()`, closing every delivered FD on truncated headers, rejecting `MSG_CTRUNC`, and closing/rejecting payloads with `> 1` ancillary FD (prevents `RLIMIT_NOFILE` FD-leak DoS).
   - **`M-02` (`src/vroot.h`, `src/vkernel.c`, `src/vproc.c`)**: Upgraded all 5 `MAP_SHARED` `g_vstate` spinlocks (`shm_lock`, `pids_lock`, `cmd_lock`, `unix_lock`, `vnet_lock`) to 64-bit `(pid, starttime)` owner tokens (`volatile uint64_t`, 64-byte padded) using field 22 of `/proc/<pid>/stat` (cached per-PID and auto-refreshed on `fork()`), eliminating PID-reuse ABA livelocks and treating `kill(pid, 0) == -EPERM` / unreadable `/proc/<pid>/stat` strictly as alive.

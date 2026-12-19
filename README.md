@@ -3,7 +3,7 @@
 [![CI](https://github.com/fatakarim/vroot/actions/workflows/ci.yml/badge.svg)](https://github.com/fatakarim/vroot/actions/workflows/ci.yml)
 ![Arch](https://img.shields.io/badge/arch-ARM64%20(aarch64)-blue)
 ![License](https://img.shields.io/badge/license-MPL--2.0-green)
-![Release](https://img.shields.io/badge/release-v4.1.0-blue)
+![Release](https://img.shields.io/badge/release-v4.2.0-blue)
 
 > **Run ARM64 Linux OCI containers (`debian`, `ubuntu`, `postgres`, `redis`, `nginx`, `node`, `traefik`) without root, Linux user/mount namespaces, PRoot (`ptrace`), QEMU, or external Python `pip` dependencies.**
 
@@ -19,7 +19,7 @@
 - **Experimental / Tech Preview (Opt-In, Best-Effort)**:
   1. **Out-of-Process `--sandbox` / `--no-net` Hardening (`src/sandbox.c`)**: Best-effort defense-in-depth `SECCOMP_RET_USER_NOTIF` supervisor (62 kernel hard-denied syscalls + `clone3 -> ENOSYS`, supervisor-executed path/`connect`/`bind` with 0 `CONTINUE` FD-swap TOCTOU, host loopback isolation `127.0.0.0/8` / `0.0.0.0` / `::1` / `::ffff:127/8` -> `-EACCES` with `--allow-loopback` & self-bound port allowlisting, dual `--read-only` `-EROFS`, `/proc/<tgid>/task` `--pids-limit`, abstract `AF_UNIX` & `kill(-1)` blocks, component-by-component `O_NOFOLLOW` walks, and `PR_SET_DUMPABLE=0`). Not formally audited.
   2. **ARM64 `svc #0` Binary Rewriting (`src/rewriter.c`, opt-out via `--no-rewrite`)**: Rewrites guest `svc #0` instructions at load time into PC-relative branches (`b stub_i`, preserving `RWX` merged pages and `SHF_EXECINSTR`-bounded `.rodata` on both `mmap` and `mprotect(PROT_EXEC)`) to bypass the `~13–25 µs` kernel `SECCOMP_RET_TRAP` → `SIGSYS` round-trip.
-  3. **Rootless Live Checkpoint, Incremental Delta, Native C `vwake` Scale-to-Zero & LAN Migration (`Mini-CRIU v5` in `src/checkpoint.c`, `src/vwake.c`, `vrun warm`, `vrun wake`, `vrun checkpoint --parent`, `vrun migrate`, `vswarm`)**: Cooperative multi-thread quiesce (up to 64 threads) + `rt_sigreturn` restore of GPRs, NEON `v0..v31`, `TPIDR_EL0`, `uc_sigmask`, VMAs, FDs, pipes (`<= 64 KiB`), `TCP_LISTEN`/bound sockets, `epoll`, and `eventfd`; post-freeze page-hash deltas (`--parent`, up to 99.9% smaller on mostly-idle workloads); native C **`vwake`** holding proxy (`18 KB` binary, `~560 kB` private `RssAnon`, `0` resident Python, `0 B` container RAM while sleeping, `~164 ms` `--sandbox` cold wake, plus CRIU-free `vrun wake --image` on-demand mode for Pocket AI / `llama-server`); and LAN migration (`vswarm` requires `X-Swarm-Token`, LAN-only without TLS, fail-fast `VA_BITS` guard).
+  3. **Rootless Live Checkpoint, Incremental Delta, Native C `vwake` Scale-to-Zero & LAN Migration (`Mini-CRIU v6` in `src/checkpoint.c`, `src/vwake.c`, `vrun warm`, `vrun wake`, `vrun checkpoint --parent`, `vrun migrate`, `vswarm`)**: Cooperative multi-thread quiesce (up to 64 threads) + `rt_sigreturn` restore of GPRs, NEON `v0..v31`, `TPIDR_EL0`, `uc_sigmask`, VMAs, FDs, pipes (`<= 64 KiB`), `TCP_LISTEN`/bound sockets, `epoll`, and `eventfd`; post-freeze page-hash deltas (`--parent`, up to 99.9% smaller on mostly-idle workloads); native C **`vwake`** holding proxy (`18 KB` binary, `~560 kB` private `RssAnon`, `0` resident Python, `0 B` container RAM while sleeping, `~164 ms` `--sandbox` cold wake, plus CRIU-free `vrun wake --image` on-demand mode for Pocket AI / `llama-server`); and LAN migration (`vswarm` requires `X-Swarm-Token`, LAN-only without TLS, fail-fast `VA_BITS` guard).
   4. **Zero-Libc Compute-Only Vulkan ICD (`v4.0`, `libvulkan_vroot.so` + `src/vgpud.c` + `--gpu --sandbox`)**: A `57 KB` libc-agnostic (`-nostdlib`, `0 DT_NEEDED`, `0` undefined dynamic symbols) Khronos Vulkan ICD v5 that runs identically inside Alpine musl, Debian/Ubuntu glibc, and Termux Bionic containers over an isolated per-container `/run/vgpu.sock` + `/run/vgpu.token` channel (`SCM_RIGHTS` true zero-copy `DMA-BUF` / `VK_EXT_external_memory_host`, staged `memfd` fallback, default per-session GPU memory quota `min(2048 MiB, ~25% host RAM)` via `VGPU_MAX_VRAM_MB`, and `10s` fence cap via `VGPU_MAX_FENCE_MS`). Under `vrun run --sandbox --gpu` (and `vrun wake --image ... --sandbox --gpu`), `/dev/kgsl-3d0` stays **100% blocked (`-EACCES`)** while stock `vulkaninfo`, `vk_saxpy` (`N=65536`, `max_err=0` on Turnip Adreno 610), and stock Alpine `llama.cpp-vulkan` (`llama-cli --list-devices` & `llama-completion` end-to-end LLM inference) work out of the box. *(Hardware note: `ggml-vulkan` LLM inference requires hardware `VK_KHR_16bit_storage` (`16bit=1`, e.g., Adreno 618+/640+/650+/7xx or Mali Valhall); Adreno 610 lacks hardware 16-bit storage (`16bit=0` on both Turnip and Qualcomm's system driver), so Adreno 610 is detected cleanly and runs FP32/Vulkan 1.3 compute shaders natively via `DMA-BUF` zero-copy, while full `llama-completion` inference inside Alpine `--sandbox` was verified via `VGPU_FORCE_SW=1` Vulkan 1.4 `llvmpipe` at `43.70 tok/s`.)*
 
 > **Deep Technical Dive & Guides:** Read **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** for the low-level ARM64 ABI, `vma_merge()` interval subtraction, `rt_sigreturn` resurrection, `ADDFD` vs `CONTINUE` TOCTOU analysis, and OverlayFS coherence internals — **[docs/POCKET_SERVER.md](docs/POCKET_SERVER.md)** to turn an ARM64 Android phone/SBC into a personal pocket OCI/AI server — or **[docs/ROADMAP.md](docs/ROADMAP.md)** for the `v3.2` → `v3.3` → `v4.0` evolution and post-`v4.0` plans.
@@ -27,19 +27,19 @@
 > **Security Boundary (Read [SECURITY.md](SECURITY.md) First):**
 > - **Default Fast Mode (`vrun run`)**: In-process virtualizer for **trusted developer workloads only** — **NOT** a security sandbox.
 > - **Hardened Fast Mode (`--hardened`, or `--no-net` on `< 5.9`)**: Pure-cBPF outer filter (`AUDIT_ARCH_AARCH64`, 62 hard-denied syscalls, optional `--no-net` `AF_UNIX`+`AF_NETLINK` socket allowlist) at Fast Mode speed — reduces kernel attack surface, **NO filesystem isolation**.
-> - **Full / Strict Sandbox (`--sandbox` / `--sandbox-strict`)**: **Best-effort defense-in-depth confinement** using an out-of-process `SECCOMP_RET_USER_NOTIF` supervisor (requires **Linux kernel `>= 5.9`**; explicit `--sandbox`/`--sandbox-strict` fails fast with `rc=125` on `< 5.9`). **Not formally audited, not guaranteed immune to escape** (see [SECURITY.md](SECURITY.md)).
+> - **Full / Strict Sandbox (`--sandbox` / `--sandbox-strict`)**: **Best-effort defense-in-depth confinement** using an out-of-process supervisor (`SECCOMP_RET_USER_NOTIF` on Linux **`>= 5.9`**, automatic `SECCOMP_RET_TRACE` + `PTRACE_SEIZE` fallback on Linux **`4.14–5.8`**; fails fast with `rc=125` if neither backend is available). **Not formally audited, not guaranteed immune to escape** (see [SECURITY.md](SECURITY.md)).
 > - **GPU Isolation (`--sandbox --gpu`)**: **`vrun run --sandbox --gpu`** keeps `/dev/kgsl-3d0` and `/dev/mali0` **blocked (`-EACCES`)** (reduced-surface default) and routes Vulkan Compute over an isolated per-container `/run/vgpu.sock` + `/run/vgpu.token` RPC v2 bridge (`libvulkan_vroot.so`) with per-session VRAM quotas (`VGPU_MAX_VRAM_MB`, default `min(2048 MiB, 25% host RAM)`) and fence timeout caps (`VGPU_MAX_FENCE_MS`, default `10000 ms`; raise e.g. `VGPU_MAX_FENCE_MS=60000` for long LLM prefills). Raw `/dev/kgsl-3d0` is **only** opened when `--gui` is also passed (for 3D Turnip+Zink graphics) or when invoking low-level `vroot --gpu --sandbox` directly — do not pass `--gui --gpu` to untrusted workloads.
 
-### Isolation Levels at a Glance (`v4.1.0`)
+### Isolation Levels at a Glance (`v4.2.0`)
 
 | Mode | Kernel Requirement | Filesystem Isolation | Syscall / Network Filter | Performance Profile |
 |---|---|---|---|---|
 | **Fast Mode** *(default)* | Linux `4.14+` | None (in-process virtualizer) | `AUDIT_ARCH_AARCH64` only | Fastest (`~1.08–1.12×` native `stat`, `~1.0×` CPU) |
 | **Hardened Fast Mode** (`--hardened` / `--no-net` on `<5.9`) | Linux `4.14+` *(physically verified on Android 13 Linux `4.19.191`)* | **None** (explicitly warned) | 62 kernel hard-denies (`EPERM`, no IP bypass); `--no-net` allows `AF_UNIX`+`AF_NETLINK` only (`EACCES` on `AF_INET`/`AF_INET6`/raw) | Fast Mode speed (`~1.1×` native) |
-| **Full Sandbox** (`--sandbox`) | Linux `5.9+` (`USER_NOTIF`+`ADDFD`+`pidfd_getfd`) | Out-of-process `O_NOFOLLOW` + `ADDFD` (`openat2(RESOLVE_IN_ROOT)` on native Linux) + `--read-only` | 62 hard-denies (`EPERM`), host loopback isolation, `--pids-limit`, `--no-net` socket allowlist | `~18.3×` native `stat` (supervisor IPC); native CPU/GPU |
-| **Strict Sandbox** (`--sandbox-strict`, opt-in) | Linux `5.9+` | Same as Full Sandbox | **Default-deny cBPF binary-search allowlist** (unknown/future syscalls → `ENOSYS` fallback, 62 dangerous → `EPERM`; `--sandbox-audit` logs misses to stderr) | Nearly identical to `--sandbox` (`~18.9×` native `stat`) |
+| **Full Sandbox** (`--sandbox`) | Linux `5.9+` (`USER_NOTIF`) / `4.14–5.8` (`SECCOMP_RET_TRACE` + `PTRACE_SEIZE`) | Out-of-process `O_NOFOLLOW` + `ADDFD` (`openat2(RESOLVE_IN_ROOT)` on native Linux) + `--read-only` | 62 hard-denies (`EPERM`), host loopback isolation, `--pids-limit`, `--no-net` socket allowlist | `~18.3×` native `stat` (supervisor IPC); native CPU/GPU |
+| **Strict Sandbox** (`--sandbox-strict`, opt-in) | Same as Full Sandbox | Same as Full Sandbox | **Default-deny cBPF binary-search allowlist** (unknown/future syscalls → `ENOSYS` fallback, 62 dangerous → `EPERM`; `--sandbox-audit` logs misses to stderr) | Nearly identical to `--sandbox` (`~18.9×` native `stat`) |
 
-> **Notes on Networking & Web UI Defaults (`v4.1.0`):**
+> **Notes on Networking & Web UI Defaults (`v4.2.0`):**
 > - **Published ports (`-p`) now default to `127.0.0.1`:** `-p 8080:80` binds **`127.0.0.1:8080`** (loopback only, safe on public Wi-Fi). To expose a port on LAN interfaces, pass the bind address explicitly: **`-p 0.0.0.0:8080:80`**.
 > - **`--no-net` allowlist note:** Permits `AF_UNIX` (local IPC & `vgpud`) and `AF_NETLINK` (so glibc/Go/Node interface probes do not crash; this allows reading host interface metadata but blocks all external network packets).
 > - **Web UI (`vrun ui`):** Defaults to `127.0.0.1:9000` and **fails closed** (refuses to start) if bound to any non-loopback `--host` without `--token <secret>` or `VRUN_UI_TOKEN`.
@@ -55,23 +55,23 @@
 
 ## At a Glance: `vroot` vs PRoot vs Docker
 
-| Capability | **`vroot` (v4.1.0)** | **PRoot / `proot-distro`** | **Docker / `runc`** |
+| Capability | **`vroot` (v4.2.0)** | **PRoot / `proot-distro`** | **Docker / `runc`** |
 |---|---|---|---|
 | **Works on non-root Android (Termux)** | **Yes** (no root, no namespaces) | **Yes** | No (requires root & kernel namespaces) |
 | **Syscall interception** | In-process `SECCOMP_RET_TRAP` + ARM64 `svc #0` binary rewriting | Out-of-process `ptrace` (2 context switches/syscall) | Native kernel namespaces |
 | **OCI images, OverlayFS CoW & Compose** | **Built-in** (`vrun pull`/`run`/`build`/`compose`/`daemon`) | Rootfs tarballs only | **Built-in** |
-| **Optional confinement (`--sandbox`)** | **Yes** (out-of-process `SECCOMP_RET_USER_NOTIF`, Linux `5.9+`, best-effort) | No | Kernel namespaces + cgroups + seccomp |
-| **Live checkpoint / Scale-to-Zero / GPU** | **Experimental** (`Mini-CRIU v5`, `vwake`, zero-libc Vulkan ICD `libvulkan_vroot.so` + `vgpud` `DMA-BUF`) | No | CRIU (root only) / NVIDIA Container Toolkit |
+| **Optional confinement (`--sandbox`)** | **Yes** (out-of-process `USER_NOTIF` `5.9+` / `SECCOMP_RET_TRACE` `4.14–5.8`, best-effort) | No | Kernel namespaces + cgroups + seccomp |
+| **Live checkpoint / Scale-to-Zero / GPU** | **Experimental** (`Mini-CRIU v6`, `vwake`, zero-libc Vulkan ICD `libvulkan_vroot.so` + `vgpud` `DMA-BUF`) | No | CRIU (root only) / NVIDIA Container Toolkit |
 
 ---
 
 ## Quickstart (ARM64 Android Termux or Linux)
 
-### Option A: Prebuilt Release (`v4.1.0`, Verified with `SHA256SUMS` & SLSA Attestation)
+### Option A: Prebuilt Release (`v4.2.0`, Verified with `SHA256SUMS` & SLSA Attestation)
 
-**Android / Termux ARM64 (`.deb`, Bionic NDK API 26, 16 KiB ELF aligned; Fast Mode targets Android 8.0+, `--sandbox` requires kernel `>= 5.9`):**
+**Android / Termux ARM64 (`.deb`, Bionic NDK API 26, 16 KiB ELF aligned; Fast Mode targets Android 8.0+, `--sandbox` works on `5.9+` `USER_NOTIF` & `4.14–5.8` `SECCOMP_RET_TRACE`):**
 ```bash
-TAG="v4.1.0"
+TAG="v4.2.0"
 BASE="https://github.com/fatakarim/vroot/releases/download/${TAG}"
 curl -fsSLO "${BASE}/vroot-${TAG}-termux-aarch64.deb"
 curl -fsSLO "${BASE}/SHA256SUMS"
@@ -89,7 +89,7 @@ vrun run -d --name web -p 8080:80 nginx:alpine && curl -sI http://127.0.0.1:8080
 
 **Linux ARM64 (`.tar.gz`, `-static-pie` musl `vroot` & `vwake` + zero-libc `libvulkan_vroot.so`, 64 KiB ELF aligned — zero glibc dependency; `vgpud` remains dynamic for `dlopen("libvulkan.so")`):**
 ```bash
-TAG="v4.1.0"
+TAG="v4.2.0"
 BASE="https://github.com/fatakarim/vroot/releases/download/${TAG}"
 curl -fsSLO "${BASE}/vroot-${TAG}-linux-aarch64.tar.gz"
 curl -fsSLO "${BASE}/SHA256SUMS"
@@ -111,7 +111,7 @@ vrun exec web ps -o pid,ppid,comm                                      # Virtual
 vrun bench --markdown                                                  # Reproduce Native vs vroot benchmark locally
 ```
 
-### Advanced Workflows (`v4.1.0`)
+### Advanced Workflows (`v4.2.0`)
 
 ```bash
 # Zero-SIGSYS binary rewriting + strict default-deny allowlist (--sandbox-strict) & hardened controls
