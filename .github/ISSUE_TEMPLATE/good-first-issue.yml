@@ -1,0 +1,34 @@
+name: Good First Issue
+description: Starter task for new contributors (CLI tests, UX error hints, docs/cookbooks — no C/ASM required)
+labels: ["good first issue"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Welcome! We intentionally scope `good first issue` tasks to **Python CLI UX, tests, docs, and verification** so you can land your first PR without touching the freestanding C virtual kernel or ARM64 assembly.
+        Please check [CONTRIBUTING.md](CONTRIBUTING.md) and [docs/SYSCALL_COVERAGE.md](docs/SYSCALL_COVERAGE.md) before starting.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Contribution Area
+      options:
+        - "CLI unit/integration tests (tests/test_*.py, e.g. vrun ps/images/exec/rmi or guest ls/ps)"
+        - "Actionable error messages & UX hints (vrun.py / vcompose.py / vrun_ui.py)"
+        - "Documentation, distro cookbook, or README polish (docs/)"
+        - "Syscall coverage / hardware benchmark matrix (docs/SYSCALL_COVERAGE.md)"
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What do you want to improve or add?
+      description: "Describe the target file(s), edge case, or user pain point (no third-party Python dependencies)."
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Proposed acceptance criteria & how to verify
+      description: "Which command verifies it? e.g. python3 -m pyflakes *.py scripts/*.py tests/*.py, python3 scripts/gen_syscall_board.py --check, or python3 -m unittest ..."
+    validations:
+      required: true
