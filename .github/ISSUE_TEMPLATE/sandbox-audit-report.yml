@@ -1,0 +1,54 @@
+name: Sandbox Strict Audit Report
+description: Report syscalls logged by `vrun run --sandbox-audit` for an app or OCI image (no C coding required)
+labels: ["sandbox-audit", "compatibility"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Help expand `--sandbox-strict` compatibility without editing C code! Run your app with `--sandbox-audit` (dev/testing mode only — logs unallowlisted syscalls to `stderr` instead of returning `ENOSYS`) and paste the output below.
+  - type: input
+    id: workload
+    attributes:
+      label: OCI Image / Workload
+      placeholder: "e.g. node:22-alpine, caddy:alpine, python3 -m http.server"
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Exact `vrun` / `vroot` Command Used
+      placeholder: "vrun run --name audit-test --sandbox-audit alpine:latest /bin/sh -c '...'"
+      render: bash
+    validations:
+      required: true
+  - type: textarea
+    id: env
+    attributes:
+      label: "`vroot --version` & `vroot --probe-kernel` output"
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: audit_logs
+    attributes:
+      label: "`[vroot-sandbox-audit]` lines from stderr"
+      description: "Paste all lines matching `[vroot-sandbox-audit] nr=... (...)` (and any error observed under `--sandbox-strict`)."
+      render: text
+    validations:
+      required: true
+  - type: dropdown
+    id: baseline_modes
+    attributes:
+      label: Behavior in Fast Mode (`vrun run`) and Standard `--sandbox`
+      options:
+        - "Works in BOTH Fast Mode and --sandbox, only fails in --sandbox-strict"
+        - "Works in Fast Mode, fails in --sandbox too"
+        - "Fails in Fast Mode as well (likely non-root kernel limit or missing vkernel.c feature)"
+        - "Not tested in other modes yet"
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Additional context / error output (optional)
+      render: text

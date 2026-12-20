@@ -1,56 +1,91 @@
 # Contributing to `vroot`
 
-Thanks for your interest in `vroot`! Even if you don't write C or ARM64 assembly, running **`vrun bench --markdown`** on your Android phone, ARM64 SBC, or Linux server and filing a Device Compatibility Report helps expand our hardware matrix.
+Thanks for your interest in `vroot`! Adding new virtualized kernel syscalls in C/ARM64 assembly has strict ABI and freestanding constraints, **so first-time contributors do NOT need to touch core C or assembly code** to make high-impact PRs or reports.
 
-For deep implementation notes (ABI constraints, trampoline islands, Mini-CRIU `vma_merge()` handling, `ADDFD` vs `CONTINUE` TOCTOU), read **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
+## Non-Core Ways to Start (No C/ASM Required)
 
-## Codebase Map (`v3.0`)
+1. **Report missing syscalls via `--sandbox-audit`**: Run your favorite workload with `vrun run --sandbox-audit ...` and submit a **[Sandbox Strict Audit Report](.github/ISSUE_TEMPLATE/sandbox-audit-report.yml)** — no C edits needed!
+2. **Expand CLI & regression tests (`tests/test_*.py`)**: Add focused Python `unittest` cases for `vrun` commands (`ps`, `images`, `exec`, `logs`, `rmi`), guest CLI smoke tests (`ls`, `ps`, `sh`), error exit codes, flag validation, `vcompose.py`, or `vrun_ui.py`.
+3. **Improve Python CLI UX & error hints (`vrun.py`, `vcompose.py`, `vrun_ui.py`, `vrootd.py`)**: Better actionable messages when an image/flag/socket/container path fails, while preserving `0` third-party dependencies.
+4. **Docs, Cookbooks & Compatibility Matrix**: Add verified workload guides (`docs/`), keep **[docs/SYSCALL_COVERAGE.md](docs/SYSCALL_COVERAGE.md)** synced with `python3 scripts/gen_syscall_board.py --check`, or submit hardware runs (`vrun bench --markdown`) via **[Device Compatibility Report](.github/ISSUE_TEMPLATE/device-report.yml)**.
+
+Pick or propose a starter task using the **[Good First Issue](.github/ISSUE_TEMPLATE/good-first-issue.yml)** template. For deep implementation notes (ARM64 ABI, trampoline islands, Mini-CRIU `vma_merge()`, `ADDFD` vs `CONTINUE` TOCTOU, OverlayFS coherence), read **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** and **[SECURITY.md](SECURITY.md)**.
+
+---
+
+## Codebase Map (`v4.2.1`)
 
 | Path | Responsibility |
 |---|---|
-| `src/vroot.h` | Shared data structures, freestanding string/mem helpers (no libc calls inside `SIGSYS` / rewritten dispatch!), ARM64 spinlocks |
-| `src/trampoline.S` | ARM64 `real_svc6` raw syscall bridge (`real_svc_start..real_svc_end`), `jump_to_guest`, 32B near-island stub template & 64KB lock-free stack-pool bridge |
-| `src/rewriter.c` | Experimental ARM64 `svc #0` binary rewriter, `±128 MB` near islands, `MOVZ X8` elision, `mmap`/`mprotect` hooks |
-| `src/checkpoint.c` | Experimental rootless Mini-CRIU v4 (multi-thread `/proc/self/task` quiesce, anonymous pipes + `FIONREAD` in-flight buffers, whole-image CRC-32, `VROOT_CKPT_SIG`, VMA subtraction, island re-binding & `clone` + `rt_sigreturn` resurrection) |
-| `src/overlayfs.c` | Path translation, Copy-on-Write copy-up, `.wh.*` whiteouts, opaque dirs, merged `getdents64`, `MAP_SHARED` coherence page & 64-slot path cache |
-| `src/vmeta.c` | Zero-SQLite persistent virtual `chown`/`chmod` sidecar (`upper/.vroot_meta` `MAP_SHARED` open-addressing hash table, `suid`/`sgid`/`sticky` bits & non-root UID/GID) |
-| `src/vseccomp.c` | Userspace classic BPF (cBPF) VM for guest `seccomp()` & `PR_SET_NO_NEW_PRIVS` (filter validation, stacking, `RW_CLASS_SECCOMP_GATE` native syscall gating) |
-| `src/vproc.c` | Virtual `/proc` PID namespace (`getdents64` filtering, `/proc/<host_pid>` hiding, `memfd_create` `/proc/<pid>/stat` & `status` synthesis) |
-| `src/sandbox.c` | Out-of-process `SECCOMP_RET_USER_NOTIF` + `ADDFD` / `pidfd_getfd` security supervisor (`--sandbox`, `--no-net`, `--gpu` gate, `--probe-kernel`, 42 kernel hard-denied syscalls, TOCTOU-closed) |
-| `src/elf_loader.c` | In-process ARM64 ELF loader (`e_phnum <= 256`, dynamic `4K`/`16K`/`64K` `PT_LOAD` shared-page merging), `SHF_EXECINSTR` rewrite, `PR_SET_NAME`, shebang, `de_thread()`, `/proc/self/fd` `FD_CLOEXEC`, `execve` trampoline |
-| `src/vkernel.c` | Shared syscall dispatcher (PID 1, UID/GID, VNET, `sendmmsg`/`recvmmsg`, `vshm` + dead-PID GC, `--trace`, Android polyfills) & inner BPF filter |
-| `src/main.c` | CLI parser (`--sandbox`, `--no-net`, `--gpu`, `--ckpt-ctl`, `--restore`, `--no-rewrite`), `PR_SET_CHILD_SUBREAPER`, `SIGSYS` async-signal shield |
-| `src/vgpud.c` | Experimental Adreno Turnip Vulkan 1.3 compute RPC server (SPIR-V SAXPY & SGEMM) |
-| `vrun.py` | Zero-dependency OCI CLI (`pull` w/ SHA-256 verification, `build`, `run`, `exec`, `checkpoint`, `restore`, `top`, `doctor`, `bench`, `strace`, `snapshot`, `clone`, `commit`, `prune`) |
-| `vrootd.py` | Optional companion: Docker Engine API v1.47 daemon + `vroot-dns` + `--restart`/`--mem` watchdog |
-| `vcompose.py` | Optional companion: `docker-compose.yml` orchestrator |
-| `vswarm.py` | Optional companion: Multi-Node LAN Swarm + Round-Robin Ingress LB |
-| `vrun_ui.py` | Optional companion: Real-time Web Control Panel |
-| `vbench.py` | `vrun bench` reproducible Native vs `vroot` (vs PRoot) benchmark & Markdown report generator |
-| `test_vroot.py` | 11-part adversarial torture, 21-vector Red-Team sandbox + MT TOCTOU regression, ABI red-zone canary & Mini-CRIU verification suite |
-| `.github/workflows/ci.yml` | Native `ubuntu-24.04-arm` CI (build, `pyflakes` hard gate, and full adversarial suite) |
+| `src/vroot.h` | Shared structs (`struct vkernel_state`), freestanding `k_*` helpers, dynamic `g_page_size`, signal shields, 64-bit owner spinlocks, non-EINTR retry allowlist |
+| `src/trampoline.S` | ARM64 `real_svc6` / `real_svc_maps6` raw syscall bridges, `jump_to_guest`, 32B near-island stub template & `256 KiB` lock-free stack-arena pivot |
+| `src/rewriter.c` | Experimental ARM64 `svc #0` binary rewriter, `±128 MB` islands, `MOVZ X8` elision, `RW_CLASS_LEAF` / `RW_CLASS_FAST` / `RW_CLASS_EXEC_HOOK` (`mmap`/`mprotect`) |
+| `src/checkpoint.c` | Experimental rootless `Mini-CRIU v6` (multi-thread quiesce, `rt_sigaction`, `timerfd`, `memfd`/unlinked, `2048` VMAs / `512` FDs, `--sandbox` ckpt, CRC-32, host-port remap) |
+| `src/overlayfs.c` | Userspace OverlayFS translation, atomic Copy-on-Write copy-up, `.wh.*` whiteouts, opaque dirs, merged `getdents64`, `MAP_SHARED` coherence page & 512-slot path cache |
+| `src/vmeta.c` | Persistent virtual `chown`/`chmod` store (`meta/.vroot_meta` separated from guest `upper/`, lock-free VMA check, `--read-only` guarded) |
+| `src/vseccomp.c` | Userspace classic BPF (cBPF) VM for guest `seccomp()` & `PR_SET_NO_NEW_PRIVS` (`SECCOMP_RET_KILL_THREAD` semantics on div/mod by zero) |
+| `src/vproc.c` | Virtual `/proc` PID 1 namespace, `/proc/stat` cpuidle telemetry, `memfd_create` (w/ fallback), runtime `/proc/*/maps` anti-recon filtering |
+| `src/sandbox.c` | Out-of-process supervisor (`USER_NOTIF` `5.9+` & `SECCOMP_RET_TRACE` + `PTRACE_SEIZE` `4.14–5.8`), `80` cBPF hard-denies, `--sandbox-strict` allowlist, `--no-net`, loopback & `AF_UNIX` `O_NOFOLLOW` confinement |
+| `src/elf_loader.c` | In-process ARM64 ELF loader (`elf_validate_plan`, `4K`/`16K`/`64K` `PT_LOAD` merging), `SHF_EXECINSTR` rewrite, `PR_SET_NAME`, `de_thread()`, `execve` trampoline |
+| `src/vkernel.c` | Decomposed virtual syscall dispatcher (`vroot_dispatch_core` -> 5 `vk_ops_*`), `--read-only`, `--pids-limit`, `vshm` + dead-PID GC, non-EINTR supervisor retry, inner `SECCOMP_RET_TRAP` |
+| `src/main.c` | CLI parser (`--sandbox`, `--sandbox-strict`, `--sandbox-audit`, `--hardened`, `--meta-dir`, `--no-net`, `--read-only`, `--pids-limit`, `--gpu`, `--probe-kernel`, `--restore`, `--no-rewrite`) |
+| `src/vwake.c` | Non-blocking `18 KB` native C `epoll` Scale-to-Zero holding proxy (concurrent client buffering, `--health-path`, 5s silent-evict) |
+| `src/vgpu_proto.h` | Shared Vulkan Compute RPC v2 wire protocol & local `vkCmd*` command stream definitions |
+| `src/libvulkan_vroot.c` | Zero-libc (`-nostdlib`, `0 DT_NEEDED`, `0 U`) Compute-Only Khronos Vulkan ICD (`SCM_RIGHTS` `DMA-BUF`/`memfd`) |
+| `src/vgpud.c` | Decomposed Vulkan Compute RPC server (`DMA-BUF`/`external_memory_host`, `/run/vgpu.token` auth, VRAM/fence quotas, UAF/descriptor guards) |
+| `scripts/ci_fortress_gate.py` | Automated 5-gate static, ABI, stack-budget, lock-hygiene & ELF/API-26 checker (`make gate`) |
+| `scripts/gen_syscall_board.py` | Generates & `--check`s [docs/SYSCALL_COVERAGE.md](docs/SYSCALL_COVERAGE.md) + `README.md` metrics directly from `src/` |
+| `vrun.py`, `vrootd.py`, `vcompose.py`, `vswarm.py`, `vrun_ui.py`, `vbench.py` | Zero-dependency Python 3 stdlib OCI CLI, Unix-socket Docker daemon wrapper, Compose, LAN Swarm, Web UI, and benchmark runner |
+| `tests/` | `6` ASan+UBSan fuzz targets (`tests/fuzz_*.c`) + self-authored security/regression suites (`tests/test_*.py`) |
+| `test_vroot.py` | 11-part end-to-end functional & adversarial suite (`nginx:alpine`, `traefik:v3.2`, compose, Mini-CRIU, GPU) |
 
-## Coding Rules
+---
 
-1. **Zero compiler warnings**: `make clean && make` must compile cleanly with `-O2 -fno-stack-protector -ffixed-x28 -Wall -Wextra`.
-2. **Freestanding inside guest-context syscall dispatch**: Never call Bionic/glibc `libc` functions (`malloc`, `printf`, `strcmp`, `errno`) inside `vroot_sigsys_handler()` or any function reachable from the rewritten trampoline or `SIGSYS` path — use `k_*` helpers and `svc1..svc6` in `src/vroot.h`. Keep `-ffixed-x28` intact so Go's `g` register is never clobbered. (Out-of-process `src/sandbox.c` runs in the separate supervisor process and may use standard libc safely.)
-3. **Zero external Python dependencies & zero `pyflakes` warnings**: Keep all `.py` tools pure Python 3 stdlib and pass `python3 -m pyflakes *.py`.
-4. **Always verify before PR**:
-   ```bash
-   make clean && make
-   python3 -m pyflakes *.py && python3 -m py_compile *.py
-   vrun doctor
-   python3 test_vroot.py
-   ```
+## Core Engineering Rules & 5 Fortress Gates (`make gate`)
 
-## Good First Issues
+All PRs touching runtime code must respect the rules below and pass `make gate`:
 
-- [ ] **Multi-device testing**: Run `vrun bench --markdown` on Android 12–16 (Snapdragon / MediaTek / Exynos / Tensor) or ARM64 Linux SBCs/servers and submit a Device Compatibility Report.
-- [ ] **GHCR / Private Registry Auth**: Extend `get_token()` in `vrun.py` to parse `WWW-Authenticate` Bearer headers dynamically for `ghcr.io`, `quay.io`, and custom registries.
-- [ ] **Extended Dockerfile Builder**: Add `ARG`, `USER`, `HEALTHCHECK`, and layer caching in `cmd_build()` (`vrun.py`).
-- [x] **Multi-Thread Mini-CRIU Checkpoint (`src/checkpoint.c`)**: Quiesce sibling threads under `/proc/self/task`, capture & restore per-thread GPR/NEON/`TPIDR_EL0`/`uc->uc_sigmask` state cleanly (shipped in Mini-CRIU v3, up to 64 threads).
-- [ ] **Syscall & Binary-Rewriter Fuzzer**: Fuzz `--sandbox` path canonicalization edge cases and `src/rewriter.c` instruction-boundary scanning.
-- [ ] **Sandboxed TCP Loopback Filtering**: Add optional localhost port allowlist in `src/sandbox.c` `connect()` handler for finer network control without full `--no-net`.
+1. **Zero compiler warnings**: `make clean && make all` must compile cleanly with `-Wall -Wextra` (runtime C uses `-O2 -fno-stack-protector -ffixed-x28 -mgeneral-regs-only -fno-builtin`).
+2. **Freestanding inside guest-context dispatch**: Never call Bionic/glibc `libc` functions (`malloc`, `printf`, `strcmp`, `errno`) from rewritten/SIGSYS handlers — use `k_*` helpers and `svc1..svc6` in `src/vroot.h`. Keep `-ffixed-x28` intact so Go's `g` register is preserved. (`src/sandbox.c` runs out-of-process and uses standard libc.)
+3. **5 Fortress Gates (`make gate` / `scripts/ci_fortress_gate.py`)**:
+   - **Gate 1 — ABI & Struct Layout**: `offsetof(struct vkernel_state, init_pid) == 68`, `>= 64 B` cacheline padding between `MAP_SHARED` locks, and `RW_VK_STACK_USABLE >= 262144`.
+   - **Gate 2 — Stack-Frame Budget**: Enforces per-module `-Wframe-larger-than` ceilings (`src/checkpoint.c <= 8192 B`, `vroot_dispatch_core <= 2048 B`, etc.).
+   - **Gate 3 — Async-Signal & Lock Hygiene**: `0` heap/stdio calls (`fopen`/`malloc`/`calloc`/`realloc`/`free`) in `src/checkpoint.c`, resilient `k_lock_shared` across `MAP_SHARED` `g_vstate` locks, and lock-free `vmeta_is_internal_vma`.
+   - **Gate 4 — Syscall & cBPF Coverage**: Preserves `AUDIT_ARCH_AARCH64`, `PTRACE_O_EXITKILL`, and critical deny/trap syscalls.
+   - **Gate 5 — ELF, Zero-Libc ICD & Android API-26**: `libvulkan_vroot.so` must keep `0 DT_NEEDED` and `0` undefined dynamic symbols; Android binaries must keep `16 KiB` `PT_LOAD` alignment and `0` strong imports post-API-26.
+4. **Keep Fuzz Targets Synchronized**: `tests/fuzz_*.c` compile subsets of `src/` in isolation. If you introduce a new cross-module function call (e.g., from `elf_loader.c` or `vkernel.c`), check and update stubs in `tests/fuzz_*.c` and verify with `make fuzz`.
+5. **Zero External Python Dependencies & Clean Lint**: Keep root/script Python modules pure Python 3 stdlib and pass `pyflakes` + `py_compile`.
+6. **Keep Docs & Syscall Counts in Sync**: If you change syscall tables in `src/vkernel.c`, `src/rewriter.c`, or `src/sandbox.c`, update `README.md` if needed and regenerate `docs/SYSCALL_COVERAGE.md` with `python3 scripts/gen_syscall_board.py`.
+
+---
+
+## Verification Checklist Before Opening a PR
+
+Run the checks matching the scope of your change:
+
+```bash
+# Docs / Python / Tests only:
+python3 scripts/gen_syscall_board.py --check
+python3 -m pyflakes *.py scripts/*.py tests/*.py && python3 -m py_compile *.py scripts/*.py tests/*.py
+make test-security
+
+# When modifying C / Assembly / Sandbox / Rewriter / Loader:
+make clean && make all
+make gate
+make fuzz FUZZ_CFLAGS="-O2 -g -Wall -Wextra -fsanitize=address,undefined -fno-omit-frame-pointer"
+make test-security                                   # default backend (USER_NOTIF on 5.9+, ptrace on 4.14–5.8)
+VROOT_SANDBOX_BACKEND=ptrace make test-security      # explicit ptrace parity check (when touching sandbox/ptrace)
+python3 test_vroot.py                                # full 11-part end-to-end suite (requires pulled images)
+```
+
+---
+
+## Starter Backlog Ideas (Non-Core Friendly)
+
+- [ ] **CLI & UX Error Hints (`vrun.py`, `vcompose.py`)**: Add clearer hints for common failures (e.g., missing container name suggestions, `:ro` bind write hints, missing `vulkan-loader` inside Alpine `--gpu` guests).
+- [ ] **Command & Flag Unit Tests (`tests/`)**: Add isolated unit/integration tests for `vrun ps` / `images` / `exec` / `logs` / `rmi`, guest `ls` / `ps` smoke tests, and invalid CLI argument diagnostics.
+- [ ] **Workload Audit & Docs (`docs/`)**: Profile popular ARM64 images with `--sandbox-audit`, file **[Sandbox Strict Audit Reports](.github/ISSUE_TEMPLATE/sandbox-audit-report.yml)**, or contribute verified container cookbooks under `docs/`.
+- [ ] **Multi-Device Hardware Reports**: Run `vrun bench --markdown` on Android 8–16 (especially 16 KiB page phones and Mali/Xclipse/PowerVR GPUs) or ARM64 Linux SBCs and open a **[Device Compatibility Report](.github/ISSUE_TEMPLATE/device-report.yml)**.
 
 ## License
 
