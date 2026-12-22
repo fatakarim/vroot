@@ -3635,6 +3635,8 @@ def cmd_run(args):
         pass  # Wired below via _wire_vgpu_compute() so --sandbox keeps /dev/kgsl-3d0 blocked when ICD is active!
     if getattr(args, "no_rewrite", False):
         vroot_cmd.append("--no-rewrite")
+    if getattr(args, "anon_exec", False) or os.environ.get("VROOT_ANON_EXEC") == "1":
+        vroot_cmd.append("--anon-exec")
     for pm in args.publish or []:
         parsed = parse_publish_spec(pm)
         if parsed:
@@ -5675,6 +5677,7 @@ def main():
     sp_run.add_argument("--pids-limit", type=int, default=0, help="Max live processes/threads inside container without RLIMIT_NPROC (0=unlimited)")
     sp_run.add_argument("--allow-loopback", type=int, action="append", help="Allow --sandbox container to connect to specific host loopback TCP/UDP port (repeatable)")
     sp_run.add_argument("--no-rewrite", action="store_true", help="Disable experimental Zero-SIGSYS binary rewriting (run in stable SIGSYS-only mode)")
+    sp_run.add_argument("--anon-exec", action="store_true", help="Experimental: load ELF/shared-lib RX segments into anonymous memory (RW->clear_cache->RX) for targetSdk 35+ compat")
     sp_run.add_argument("image")
     sp_run.add_argument("cmd", nargs=argparse.REMAINDER)
 

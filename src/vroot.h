@@ -471,6 +471,7 @@ struct vkernel_state {
     int trace;
     int no_rewrite;
     int force_vhl;
+    int anon_exec;
     int gpu;
     int sandbox;
     int sandbox_mode;
@@ -809,6 +810,7 @@ struct rw_dispatch_ctx {
 
 long vroot_rewriter_dispatch(long nr, long a0, long a1, long a2, long a3, long a4, long a5,
                              struct rw_dispatch_ctx *ctx);
+long vk_do_mmap(long addr, long len, long prot, long flags, long fd, long offset);
 int vroot_rw_island_count(void);
 uintptr_t vroot_rw_island_base(int idx);
 uint32_t vroot_rw_island_size(void);

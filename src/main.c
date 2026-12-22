@@ -152,6 +152,9 @@ int main(int argc, char **argv) {
     int debug = 0;
     int trace = 0;
     int no_rewrite = 0;
+    int anon_exec = 0;
+    const char *ae_env = getenv("VROOT_ANON_EXEC");
+    if (ae_env && ae_env[0] == '1' && ae_env[1] == '\0') anon_exec = 1;
     int enable_gpu = 0;
     int enable_sandbox = 0;
     int explicit_sandbox = 0;
@@ -195,6 +198,8 @@ int main(int argc, char **argv) {
             trace = 1;
         } else if (strcmp(argv[i], "--no-rewrite") == 0) {
             no_rewrite = 1;
+        } else if (strcmp(argv[i], "--anon-exec") == 0) {
+            anon_exec = 1;
         } else if (strcmp(argv[i], "--gpu") == 0) {
             enable_gpu = 1;
         } else if (strcmp(argv[i], "--sandbox") == 0) {
@@ -529,6 +534,7 @@ int main(int argc, char **argv) {
         const char *fvhl = getenv("VROOT_FORCE_VHL");
         if (fvhl && strcmp(fvhl, "1") == 0) g_vstate->force_vhl = 1;
     }
+    g_vstate->anon_exec = anon_exec;
     g_vstate->gpu = enable_gpu;
     g_vstate->sandbox = enable_sandbox;
     g_vstate->sandbox_mode = sandbox_mode;

@@ -792,7 +792,9 @@ long vroot_rewriter_dispatch(long nr, long a0, long a1, long a2, long a3, long a
                 return sc_ret;
             }
         }
-        long ret = svc6(__NR_mmap, a0, a1, a2, a3, a4, a5);
+        long ret = (g_vstate && g_vstate->anon_exec)
+                       ? vk_do_mmap(a0, a1, a2, a3, a4, a5)
+                       : svc6(__NR_mmap, a0, a1, a2, a3, a4, a5);
         if (!(ret < 0 && ret > -4096) && (a2 & PROT_EXEC) && a1 > 0) {
             rewrite_mapped_exec((uintptr_t)ret, (size_t)a1, a2, a3, a4, a5);
         }

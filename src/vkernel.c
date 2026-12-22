@@ -3382,6 +3382,86 @@ static __attribute__((noinline)) int vk_ops_ipc_shm(
     return 1;
 }
 
+// Exp #15: Anon ELF Loader helper for dynamic shared library mmap(..., PROT_EXEC, fd >= 0).
+// Note: preserves MAP_SHARED/MAP_SHARED_VALIDATE semantics unmodified. Loaders that map fd PROT_READ
+// first and only later upgrade via mprotect(PROT_EXEC) without a PROT_EXEC mmap stay file-backed.
+long __attribute__((noinline)) vk_do_mmap(long addr, long len, long prot, long flags, long fd, long offset) {
+#ifndef MAP_TYPE
+#define MAP_TYPE 0x0f
+#endif
+#ifndef MAP_FIXED_NOREPLACE
+#define MAP_FIXED_NOREPLACE 0x100000
+#endif
+#ifndef O_PATH
+#define O_PATH 010000000
+#endif
+    if (!g_vstate || !g_vstate->anon_exec || !(prot & PROT_EXEC) ||
+        (flags & MAP_ANONYMOUS) || (flags & MAP_TYPE) != MAP_PRIVATE || fd < 0) {
+        return svc6(__NR_mmap, addr, len, prot, flags, fd, offset);
+    }
+    if (len <= 0 || offset < 0 || ((uint64_t)offset & (uint64_t)(g_page_size - 1)) != 0) {
+        return -EINVAL;
+    }
+    if ((flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) &&
+        ((uintptr_t)addr & (uintptr_t)(g_page_size - 1)) != 0) {
+        return -EINVAL;
+    }
+    uintptr_t ulen = (uintptr_t)len;
+    size_t map_len = (size_t)k_page_up(ulen);
+    if (map_len < (size_t)ulen || map_len > (size_t)0x80000000UL) {
+        return -ENOMEM;
+    }
+    if (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) {
+        uintptr_t uaddr = (uintptr_t)addr;
+        if (uaddr + map_len < uaddr || vroot_vma_overlaps_protected(uaddr, uaddr + map_len) ||
+            (g_pt_scratch_lo && g_pt_scratch_hi && uaddr < g_pt_scratch_hi && uaddr + map_len > g_pt_scratch_lo)) {
+            return -EACCES;
+        }
+    }
+    // Validate fd type and read permissions BEFORE MAP_FIXED so invalid fds never unmap guest VMAs!
+    struct stat st;
+    if (svc2(__NR_fstat, fd, (long)&st) != 0 || !S_ISREG(st.st_mode)) {
+        return svc6(__NR_mmap, addr, len, prot, flags, fd, offset);
+    }
+    long fl = svc2(__NR_fcntl, fd, F_GETFL);
+    if (fl < 0) return -EBADF;
+    if ((fl & O_PATH) || (fl & O_ACCMODE) == O_WRONLY) return -EACCES;
+
+    long anon_flags = MAP_PRIVATE | MAP_ANONYMOUS | (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE));
+    long mapped = svc6(__NR_mmap, addr, (long)map_len, PROT_READ | PROT_WRITE, anon_flags, -1, 0);
+    if (mapped < 0 && mapped > -4096) {
+        return mapped;
+    }
+    size_t bytes_read = 0;
+    if (st.st_size > 0 && (uint64_t)offset < (uint64_t)st.st_size) {
+        uint64_t avail = (uint64_t)st.st_size - (uint64_t)offset;
+        size_t to_read = (avail < (uint64_t)map_len) ? (size_t)avail : map_len;
+        while (bytes_read < to_read) {
+            long r = svc4(__NR_pread64, fd, (long)((uintptr_t)mapped + bytes_read),
+                          (long)(to_read - bytes_read), (long)((uint64_t)offset + bytes_read));
+            if (r < 0) {
+                if (r == -EINTR) continue;
+                if (!(flags & MAP_FIXED)) svc2(__NR_munmap, mapped, (long)map_len);
+                return r;
+            }
+            if (r == 0) break;
+            bytes_read += (size_t)r;
+        }
+    }
+    // Flush ARM64 D/I cache ONLY across touched file pages so untouched EOF tail pages stay lazy!
+    if (bytes_read > 0) {
+        size_t flush_len = (size_t)k_page_up((uintptr_t)bytes_read);
+        if (flush_len > map_len) flush_len = map_len;
+        __builtin___clear_cache((char *)mapped, (char *)(mapped + flush_len));
+    }
+    long mr = svc3(__NR_mprotect, mapped, (long)map_len, prot);
+    if (mr < 0) {
+        if (!(flags & MAP_FIXED)) svc2(__NR_munmap, mapped, (long)map_len);
+        return mr;
+    }
+    return mapped;
+}
+
 // --- Virtual Kernel Syscall Core Router (shared by Zero-SIGSYS Rewriter & SIGSYS Fallback) ---
 long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, long a5,
                          int is_fast_path, int *need_fallback, ucontext_t *uc) {
@@ -3396,6 +3476,11 @@ long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, l
             if (need_fallback) *need_fallback = 0;
             return sc_ret;
         }
+    }
+
+    if (nr == __NR_mmap && g_vstate && g_vstate->anon_exec) {
+        if (need_fallback) *need_fallback = 0;
+        return vk_do_mmap(a0, a1, a2, a3, a4, a5);
     }
 
     long ret = -ENOSYS;
@@ -3578,6 +3663,22 @@ int install_vroot_seccomp(void) {
         f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[1]));
         f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0x540FU, 1, 0);
         f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0x5410U, 0, 1);
+        f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP);
+    }
+    if (g_vstate && g_vstate->anon_exec) {
+        // Trap only (flags & MAP_TYPE) == MAP_PRIVATE file-backed PROT_EXEC mmap() so
+        // MAP_SHARED_VALIDATE (0x03) and anonymous mappings stay native with zero trap overhead.
+#ifndef MAP_TYPE
+#define MAP_TYPE 0x0f
+#endif
+        f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
+        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_mmap, 0, 7);
+        f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[2]));
+        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, PROT_EXEC, 0, 5);
+        f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[3]));
+        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, MAP_ANONYMOUS, 3, 0);
+        f[idx++] = (struct sock_filter)BPF_STMT(BPF_ALU | BPF_AND | BPF_K, MAP_TYPE);
+        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, MAP_PRIVATE, 0, 1);
         f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP);
     }
 
