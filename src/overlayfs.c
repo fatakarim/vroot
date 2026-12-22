@@ -427,8 +427,80 @@ void ovl_create_whiteout(const char *guest) {
     ovl_mark_has_whiteouts();
 }
 
+static int ovl_copy_fd_seq(int sfd, int dfd, char *buf, size_t bsz) {
+    for (;;) {
+        long nr_b = svc3(__NR_read, sfd, (long)buf, (long)bsz);
+        if (nr_b < 0) {
+            if (nr_b == -EINTR) continue;
+            return (int)nr_b;
+        }
+        if (nr_b == 0) return 0;
+        long off = 0;
+        while (off < nr_b) {
+            long nw = svc3(__NR_write, dfd, (long)(buf + off), nr_b - off);
+            if (nw < 0) {
+                if (nw == -EINTR) continue;
+                return (int)nw;
+            }
+            if (nw == 0) return -EIO;
+            off += nw;
+        }
+    }
+}
+
+__attribute__((noinline)) int ovl_copy_fd_data(int sfd, int dfd) {
+    // Exp #13: Fast in-kernel copy_file_range (raw syscall #285, zero Bionic API-34 symbol)
+    // with 5 multi-device guards: S_ISREG, partial/-EINTR/>2GiB loop, fatal ENOSPC propagate,
+    // short-zero/legacy-errno fallback synced at exact offset loff_t, and atomic tmp caller.
+    struct stat fst;
+    uint64_t copied = 0;
+    int use_cfr = (svc2(__NR_fstat, sfd, (long)&fst) == 0 && S_ISREG(fst.st_mode) && fst.st_size > 0);
+    if (use_cfr) {
+        while (copied < (uint64_t)fst.st_size) {
+            uint64_t rem = (uint64_t)fst.st_size - copied;
+            size_t chunk = (rem > (64ULL * 1024ULL * 1024ULL)) ? (64U * 1024U * 1024U) : (size_t)rem;
+            int64_t off_in = (int64_t)copied;
+            int64_t off_out = (int64_t)copied;
+            long nc = svc6(__NR_copy_file_range, sfd, (long)&off_in, dfd, (long)&off_out, (long)chunk, 0);
+            if (nc == -EINTR) continue;
+            if (nc > 0) {
+                copied += (uint64_t)nc;
+                continue;
+            }
+            if (nc == 0) break; // Guard silent 0-byte EOF mid-file -> resume via pread64/pwrite64
+            if (nc == -ENOSPC || nc == -EDQUOT || nc == -EFBIG || nc == -EIO || nc == -ENOMEM) {
+                return (int)nc;
+            }
+            break; // Fallback for -ENOSYS/-EXDEV/-EINVAL/-EOPNOTSUPP/-EPERM etc.
+        }
+        if (copied >= (uint64_t)fst.st_size) return 0;
+    }
+
+    char buf[8192];
+    for (;;) {
+        long nr_b = svc4(__NR_pread64, sfd, (long)buf, (long)sizeof(buf), (long)copied);
+        if (nr_b < 0) {
+            if (nr_b == -EINTR) continue;
+            if (nr_b == -ESPIPE && copied == 0) return ovl_copy_fd_seq(sfd, dfd, buf, sizeof(buf));
+            return (int)nr_b;
+        }
+        if (nr_b == 0) return 0;
+        long off = 0;
+        while (off < nr_b) {
+            long nw = svc4(__NR_pwrite64, dfd, (long)(buf + off), nr_b - off, (long)(copied + (uint64_t)off));
+            if (nw < 0) {
+                if (nw == -EINTR) continue;
+                return (int)nw;
+            }
+            if (nw == 0) return -EIO;
+            off += nw;
+        }
+        copied += (uint64_t)nr_b;
+    }
+}
+
 static int ovl_copy_up_file_data(const char *lower, const char *upper, mode_t mode) {
-    // H-10: Check read() errors AND write via temp file + atomic renameat() so partial copies never corrupt upper!
+    // H-10: Check read/copy errors AND write via temp file + atomic renameat() so partial copies never corrupt upper!
     int sfd = (int)svc4(__NR_openat, AT_FDCWD, (long)lower, O_RDONLY | O_CLOEXEC, 0);
     if (sfd < 0) return sfd;
     char tmp_up[MAX_PATH];
@@ -444,33 +516,12 @@ static int ovl_copy_up_file_data(const char *lower, const char *upper, mode_t mo
     const char *dst = use_tmp ? tmp_up : upper;
     int dfd = (int)svc4(__NR_openat, AT_FDCWD, (long)dst, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, (mode & 0777) | 0600);
     if (dfd < 0) { svc1(__NR_close, sfd); return dfd; }
-    char buf[8192];
-    long nr_b, err = 0;
-    for (;;) {
-        nr_b = svc3(__NR_read, sfd, (long)buf, sizeof(buf));
-        if (nr_b < 0) {
-            if (nr_b == -EINTR) continue;
-            err = nr_b;
-            break;
-        }
-        if (nr_b == 0) break;
-        long off = 0;
-        while (off < nr_b) {
-            long nw = svc3(__NR_write, dfd, (long)(buf + off), nr_b - off);
-            if (nw < 0) {
-                if (nw == -EINTR) continue;
-                err = nw;
-                break;
-            }
-            off += nw;
-        }
-        if (err < 0) break;
-    }
+    int err = ovl_copy_fd_data(sfd, dfd);
     svc1(__NR_close, dfd);
     svc1(__NR_close, sfd);
     if (err < 0) {
         svc_no_eintr3(__NR_unlinkat, AT_FDCWD, (long)dst, 0);
-        return (int)err;
+        return err;
     }
     if (use_tmp) {
         long rr = svc_no_eintr5(__NR_renameat, AT_FDCWD, (long)tmp_up, AT_FDCWD, (long)upper, 0);

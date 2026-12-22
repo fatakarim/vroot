@@ -907,28 +907,21 @@ static __attribute__((noinline)) long vk_linkat_copy_fallback(const char *p1, co
     }
     if (S_ISDIR(st.st_mode)) return -EPERM;
     if (!S_ISREG(st.st_mode)) return -EACCES;
-    int sfd = (int)svc4(__NR_openat, AT_FDCWD, (long)p1, O_RDONLY, 0);
+    int sfd = (int)svc4(__NR_openat, AT_FDCWD, (long)p1, O_RDONLY | O_CLOEXEC, 0);
     if (sfd < 0) return sfd;
     mode_t fmode = (st.st_mode & 0777) | 0600;
-    int dfd = (int)svc4(__NR_openat, AT_FDCWD, (long)p2, O_WRONLY | O_CREAT | O_EXCL, fmode);
+    int dfd = (int)svc4(__NR_openat, AT_FDCWD, (long)p2, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, fmode);
     if (dfd < 0) { svc1(__NR_close, sfd); return dfd; }
-    char cbuf[4096];
-    long nr_b;
-    long copy_err = 0;
-    while ((nr_b = svc3(__NR_read, sfd, (long)cbuf, sizeof(cbuf))) > 0) {
-        long off = 0;
-        while (off < nr_b) {
-            long nw = svc3(__NR_write, dfd, (long)(cbuf + off), nr_b - off);
-            if (nw < 0) { copy_err = nw; break; }
-            off += nw;
-        }
-        if (copy_err < 0) break;
-    }
+    int copy_err = ovl_copy_fd_data(sfd, dfd);
     // Restore exact mode unaffected by host umask (e.g. Termux 0077)
-    svc2(__NR_fchmod, dfd, fmode);
+    if (copy_err == 0) svc2(__NR_fchmod, dfd, fmode);
     svc1(__NR_close, dfd);
     svc1(__NR_close, sfd);
-    return (copy_err < 0) ? copy_err : 0;
+    if (copy_err < 0) {
+        svc_no_eintr3(__NR_unlinkat, AT_FDCWD, (long)p2, 0);
+        return copy_err;
+    }
+    return 0;
 }
 
 static __attribute__((noinline)) long vk_handle_sendmmsg(long a0, long a1, long a2, long a3) {

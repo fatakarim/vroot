@@ -72,6 +72,9 @@ static inline long svc6(long nr, long a0, long a1, long a2, long a3, long a4, lo
 #ifndef __NR_close_range
 #define __NR_close_range 436
 #endif
+#ifndef __NR_copy_file_range
+#define __NR_copy_file_range 285
+#endif
 #ifndef __NR_openat2
 #define __NR_openat2 437
 #endif
@@ -634,6 +637,7 @@ int ovl_is_hidden_lower(const char *guest);
 void ovl_mkdir_parents(const char *upper_path);
 void ovl_clear_whiteout(const char *guest);
 void ovl_create_whiteout(const char *guest);
+int ovl_copy_fd_data(int sfd, int dfd);
 int ovl_copy_up(const char *guest, int skip_file_contents);
 void ovl_dir_close_slot(int fd);
 void ovl_dir_dup_slot(int oldfd, int newfd);
