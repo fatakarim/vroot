@@ -2542,208 +2542,929 @@ def cmd_strace(args):
         cmd_run(run_ns)
 
 
-def cmd_doctor():
-    """Run comprehensive self-diagnostics on host kernel, vroot binary, OverlayFS, vrootd, GPU, RAM, and disk."""
-    import platform
-    print(f"=== vrun doctor (vroot v{VROOT_VERSION} diagnostics) ===")
-    ok_cnt = 0
-    warn_cnt = 0
-
-    def chk(status, label, detail):
-        nonlocal ok_cnt, warn_cnt
-        icon = "OK" if status == "ok" else ("INFO" if status == "info" else ("WARN" if status == "warn" else "FAIL"))
-        if status == "ok":
-            ok_cnt += 1
-        elif status != "info":
-            warn_cnt += 1
-        print(f"  [{icon:4s}] {label:26s}: {detail}")
-
-    krel = os.uname().release if hasattr(os, "uname") else platform.release()
-    chk("ok", "Kernel / Arch", f"{krel} ({platform.machine()})")
-    if VROOT_BIN.exists() and os.access(VROOT_BIN, os.X_OK):
-        chk("ok", "vroot binary", f"{VROOT_BIN} ({format_bytes(VROOT_BIN.stat().st_size)})")
-        try:
-            pr = subprocess.run([str(VROOT_BIN), "--probe-kernel"], capture_output=True, text=True, timeout=5)
-            kp = json.loads(pr.stdout.strip()) if pr.returncode == 0 and pr.stdout.strip() else {}
-            if kp:
-                core_ok = bool(kp.get("trap") and kp.get("memfd"))
-                psz_kb = int(kp.get("page_size", 4096)) // 1024
-                chk("ok" if core_ok else "fail", "Kernel Core/Fast Mode",
-                    f"page={psz_kb}K seccomp={kp.get('trap',0)} memfd={kp.get('memfd',0)} statx={kp.get('statx',0)} faccessat2={kp.get('faccessat2',0)}")
-                unotif_ok = bool(kp.get("user_notif") and kp.get("pidfd_open") and kp.get("pidfd_getfd") and kp.get("addfd"))
-                ptrace_ok = bool(kp.get("ptrace_seccomp"))
-                if unotif_ok:
-                    sbx_ok = True
-                    sbx_detail = (
-                        f"USER_NOTIF+ADDFD(send={kp.get('addfd_send',0)})+pidfd_getfd ready "
-                        f"(SECCOMP_RET_TRACE fallback={kp.get('ptrace_seccomp',0)})"
-                    )
-                elif ptrace_ok:
-                    sbx_ok = True
-                    sbx_detail = (
-                        f"SECCOMP_RET_TRACE+PTRACE_SEIZE fallback ready (kernel <5.9; "
-                        f"unotif={kp.get('user_notif',0)} pidfd_getfd={kp.get('pidfd_getfd',0)} addfd={kp.get('addfd',0)})"
-                    )
-                else:
-                    sbx_ok = False
-                    sbx_detail = (
-                        f"NONE — Fast Mode & Hardened Fast Mode (--hardened / --no-net) only "
-                        f"(unotif={kp.get('user_notif',0)} pidfd_getfd={kp.get('pidfd_getfd',0)} "
-                        f"addfd={kp.get('addfd',0)} ptrace_seccomp=0)"
-                    )
-                chk("ok" if sbx_ok else "warn", "Kernel --sandbox", sbx_detail)
-        except Exception as e:
-            chk("warn", "Kernel capability probe", str(e))
-    else:
-        chk("fail", "vroot binary", f"missing or not executable at {VROOT_BIN}")
-
-    # CPU big/little topology
-    freqs = {}
-    for cpu_idx in range(os.cpu_count() or 1):
-        fp = Path(f"/sys/devices/system/cpu/cpu{cpu_idx}/cpufreq/cpuinfo_max_freq")
-        if fp.exists():
-            try:
-                ghz = int(fp.read_text().strip()) / 1_000_000.0
-                freqs.setdefault(f"{ghz:.2f}GHz", []).append(cpu_idx)
-            except Exception:
-                pass
-    topo = ", ".join(f"cpu{min(v)}-{max(v)}@{k}" for k, v in sorted(freqs.items())) if freqs else f"{os.cpu_count()} cores"
-    chk("ok", "CPU topology", topo)
-
-    # RAM
-    meminfo = {}
+def _doctor_sanitize_text(val, max_len=64):
+    """Strip PII (paths, usernames, UID tokens) and control characters from diagnostic strings."""
+    if val is None:
+        return ""
+    s = str(val)
+    s = re.sub(r"[\x00-\x1f\x7f]+", " ", s).strip()
+    if not s:
+        return ""
+    sensitive = []
+    for p in (BASE_DIR, STORE_DIR):
+        ps = str(p)
+        if ps and len(ps) > 3:
+            sensitive.append(ps)
+    for env_k in ("HOME", "VROOT_STORE_DIR"):
+        ev = os.environ.get(env_k, "")
+        if ev and len(ev) > 3:
+            sensitive.append(ev)
     try:
-        for line in Path("/proc/meminfo").read_text().splitlines():
-            parts = line.split()
-            if len(parts) >= 2:
-                meminfo[parts[0].rstrip(":")] = int(parts[1])
+        hs = str(Path.home())
+        if hs and len(hs) > 3:
+            sensitive.append(hs)
     except Exception:
         pass
-    mem_avail_mb = meminfo.get("MemAvailable", 0) / 1024.0
-    mem_tot_mb = meminfo.get("MemTotal", 0) / 1024.0
-    chk("ok" if mem_avail_mb >= 512 else "warn", "Host RAM", f"{mem_avail_mb:.0f} MB available / {mem_tot_mb:.0f} MB total")
+    for tok in sorted(set(sensitive), key=len, reverse=True):
+        s = s.replace(tok, "<redacted>")
+    user_tokens = set()
+    for uk in ("USER", "LOGNAME"):
+        uv = os.environ.get(uk, "")
+        if uv:
+            user_tokens.add(uv)
+    try:
+        user_tokens.add(getpass.getuser())
+    except Exception:
+        pass
+    for uv in sorted(user_tokens, key=len, reverse=True):
+        if len(uv) >= 3 and uv not in ("root", "shell", "user", "app", "bin", "sys"):
+            s = re.sub(r"(?<![A-Za-z0-9])" + re.escape(uv) + r"(?![A-Za-z0-9])", "<user>", s)
+    s = re.sub(r"(?<![A-Za-z0-9])u\d+_a\d+(?![A-Za-z0-9])", "app_uid", s)
+    s = re.sub(r"/data/(?:data|user/\d+)/[^\s,;:\"']+", "<app_dir>", s)
+    s = re.sub(r"/home/[^\s,;:\"']+", "<home_dir>", s)
+    if len(s) > max_len:
+        s = s[: max(1, max_len - 3)] + "..."
+    return s
 
-    # Disk
-    du = shutil.disk_usage(str(STORE_DIR if STORE_DIR.exists() else BASE_DIR))
-    free_gb = du.free / (1024 ** 3)
-    chk("ok" if free_gb >= 5.0 else "warn", "Storage free", f"{free_gb:.1f} GB free / {du.total / (1024 ** 3):.1f} GB total")
 
-    # Android OS platform diagnostics: Phantom Process Killer (Android 12+) & SELinux PROT_EXEC / targetSdk
-    if os.path.exists("/system/bin/getprop") or "ANDROID_ROOT" in os.environ:
-        sdk_int = 0
-        android_rel = ""
-        try:
-            sdk_out = subprocess.run(
-                ["/system/bin/getprop", "ro.build.version.sdk"],
-                capture_output=True, text=True, timeout=3,
-            ).stdout.strip()
-            if sdk_out.isdigit():
-                sdk_int = int(sdk_out)
-            android_rel = subprocess.run(
-                ["/system/bin/getprop", "ro.build.version.release"],
-                capture_output=True, text=True, timeout=3,
-            ).stdout.strip()
-        except Exception:
-            pass
-        if sdk_int >= 31:
-            ppk_override = ""
+def _doctor_getprop(prop):
+    gp = "/system/bin/getprop"
+    if not os.path.exists(gp):
+        return ""
+    try:
+        r = subprocess.run([gp, prop], capture_output=True, text=True, timeout=2)
+        if r.returncode == 0:
+            return _doctor_sanitize_text(r.stdout.strip(), 48)
+    except Exception:
+        pass
+    return ""
+
+
+def _doctor_inspect_elf(path, host_page_size=4096):
+    """Parse ELF64 PT_LOAD alignment purely in Python without external readelf."""
+    p = Path(path)
+    info = {
+        "name": p.name,
+        "exists": p.exists(),
+        "executable": os.access(p, os.X_OK) if p.exists() else False,
+        "size": 0,
+        "align": 0,
+        "ok_16k": False,
+        "ok_host_page": False,
+    }
+    if not p.exists():
+        return info
+    try:
+        st = p.stat()
+        info["size"] = int(st.st_size)
+        with p.open("rb") as f:
+            ehdr = f.read(64)
+            if len(ehdr) < 64 or ehdr[:4] != b"\x7fELF" or ehdr[4] != 2:
+                return info
+            e_phoff, = struct.unpack_from("<Q", ehdr, 32)
+            e_phentsize, e_phnum = struct.unpack_from("<HH", ehdr, 54)
+            if e_phentsize < 56 or e_phnum == 0 or e_phnum > 128:
+                return info
+            f.seek(e_phoff)
+            aligns = []
+            for _ in range(e_phnum):
+                ph = f.read(e_phentsize)
+                if len(ph) < 56:
+                    break
+                p_type, = struct.unpack_from("<I", ph, 0)
+                if p_type == 1:  # PT_LOAD
+                    p_align, = struct.unpack_from("<Q", ph, 48)
+                    aligns.append(int(p_align))
+            if aligns:
+                min_a = min(aligns)
+                info["align"] = min_a
+                info["ok_16k"] = (min_a >= 16384)
+                info["ok_host_page"] = (min_a >= int(host_page_size))
+    except Exception:
+        pass
+    return info
+
+
+def _doctor_probe_copy_file_range(probe_dir):
+    """Safely test raw syscall __NR_copy_file_range (285 on aarch64) via temp file."""
+    import ctypes
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        payload = b"vroot_cfr_probe_"
+        with tempfile.TemporaryDirectory(prefix="vdoc-cfr-", dir=str(probe_dir)) as td:
+            sp = Path(td) / "a.bin"
+            dp = Path(td) / "b.bin"
+            sp.write_bytes(payload)
+            sfd = os.open(str(sp), os.O_RDONLY)
+            dfd = os.open(str(dp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             try:
-                ppk_override = subprocess.run(
-                    ["/system/bin/getprop", "persist.sys.fflag.override.settings_enable_monitor_phantom_procs"],
-                    capture_output=True, text=True, timeout=3,
-                ).stdout.strip().lower()
+                r = libc.syscall(285, sfd, 0, dfd, 0, len(payload), 0)
+                err = ctypes.get_errno() if r < 0 else 0
+            finally:
+                os.close(dfd)
+                os.close(sfd)
+            ok = (r == len(payload) and dp.read_bytes() == payload)
+            return {"supported": bool(ok), "errno": int(err)}
+    except Exception as e:
+        return {"supported": False, "errno": -1, "error": _doctor_sanitize_text(e, 32)}
+
+
+def _doctor_probe_env():
+    """Collect safe, non-PII host environment, SELinux, context, PPK, EXEC, and GPU status."""
+    import platform
+    import mmap
+
+    krel = os.uname().release if hasattr(os, "uname") else platform.release()
+    arch = platform.machine() or "unknown"
+    try:
+        page_size = int(os.sysconf("SC_PAGE_SIZE"))
+    except Exception:
+        page_size = 4096
+
+    is_android = os.path.exists("/system/bin/getprop") or ("ANDROID_ROOT" in os.environ)
+    android_rel = _doctor_getprop("ro.build.version.release") if is_android else ""
+    api_s = _doctor_getprop("ro.build.version.sdk") if is_android else ""
+    api_level = int(api_s) if api_s.isdigit() else 0
+    model = _doctor_getprop("ro.product.model") if is_android else ""
+    soc_plat = _doctor_getprop("ro.board.platform") if is_android else ""
+    soc_hw = _doctor_getprop("ro.hardware") if is_android else ""
+    soc = "/".join(x for x in (soc_plat, soc_hw) if x)
+    vk_prop = _doctor_getprop("ro.hardware.vulkan") if is_android else ""
+    egl_prop = _doctor_getprop("ro.hardware.egl") if is_android else ""
+
+    # SELinux status without failing on restricted denials
+    selinux = "Unknown"
+    enf_p = Path("/sys/fs/selinux/enforce")
+    try:
+        if enf_p.exists():
+            raw = enf_p.read_text(errors="replace").strip()
+            if raw == "1":
+                selinux = "Enforcing"
+            elif raw == "0":
+                selinux = "Permissive"
+        elif not Path("/sys/fs/selinux").exists():
+            selinux = "Disabled"
+    except Exception:
+        pass
+    if selinux == "Unknown":
+        ge = shutil.which("getenforce")
+        if ge:
+            try:
+                gr = subprocess.run([ge], capture_output=True, text=True, timeout=2)
+                val = gr.stdout.strip()
+                if gr.returncode == 0 and val:
+                    selinux = _doctor_sanitize_text(val, 24)
             except Exception:
                 pass
-            if ppk_override == "false":
-                chk("ok", f"Android PPK (API {sdk_int})", "Phantom Process Killer monitoring disabled in Developer Options")
-            else:
-                chk(
-                    "info",
-                    f"Android PPK (API {sdk_int})",
-                    f"Advisory (Android {android_rel or '12+'}): only affects background (-d) / vrun wake "
-                    f"containers exceeding 32 child procs; optional fix: Developer Options -> 'Disable child process restrictions' "
-                    f"or: adb shell device_config put activity_manager max_phantom_processes 2147483647",
-                )
-        elif sdk_int > 0:
-            chk("ok", f"Android PPK (API {sdk_int})", f"Android {android_rel} (<12, no Phantom Process Killer)")
 
-        try:
-            import mmap
-            mm = mmap.mmap(-1, 4096, prot=mmap.PROT_READ | mmap.PROT_WRITE | mmap.PROT_EXEC)
-            mm.close()
-            chk("ok", "Android EXEC/targetSdk", "PROT_EXEC allowed (Termux targetSdk<=28 compatible)")
-        except OSError as e:
-            chk(
-                "warn",
-                "Android EXEC/targetSdk",
-                f"PROT_EXEC blocked ({e}); targetSdk>=29 SELinux restriction? Use F-Droid/GitHub Termux (targetSdk 28)",
-            )
-
-    # Hardware GPU & vgpud check
-    kgsl_ok = os.path.exists("/dev/kgsl-3d0") and os.access("/dev/kgsl-3d0", os.R_OK | os.W_OK)
-    mali_ok = os.path.exists("/dev/mali0")
-    sys_vk_ok = os.path.exists("/system/lib64/libvulkan.so")
-    vgpud_ok = (BASE_DIR / "vgpud").exists() and os.access(BASE_DIR / "vgpud", os.X_OK)
-    if kgsl_ok and vgpud_ok:
-        chk("ok", "GPU (--gpu / vgpud)", "/dev/kgsl-3d0 (Adreno RW) + vgpud Vulkan 1.1 ready")
-    elif kgsl_ok:
-        chk("ok", "GPU (--gpu / KGSL)", "/dev/kgsl-3d0 (Adreno RW) ready (vgpud not built)")
-    elif (mali_ok or sys_vk_ok) and vgpud_ok:
-        dev_lbl = "/dev/mali0 + " if mali_ok else ""
-        chk("ok", "GPU (vgpud Vulkan)", f"{dev_lbl}/system/lib64/libvulkan.so (vgpud Vulkan 1.1 fallback ready)")
+    # Runtime context classification (never print raw app UID / u0_a...)
+    uid = os.getuid()
+    attr_cur = ""
+    try:
+        attr_cur = Path("/proc/self/attr/current").read_text(errors="replace").strip("\x00\n ")
+    except Exception:
+        pass
+    if uid == 0:
+        runtime_ctx = "root"
+    elif uid == 2000 or ":shell:" in attr_cur:
+        runtime_ctx = "shell (UID 2000)"
+    elif is_android or ":untrusted_app" in attr_cur:
+        runtime_ctx = "untrusted_app"
     else:
-        chk("warn", "GPU (--gpu / vgpud)", "no Android GPU (/dev/kgsl-3d0, /dev/mali0) detected")
+        runtime_ctx = "linux-user"
 
-    # vrootd & vroot-dns
-    sock_up = unix_sock_alive(BASE_DIR / "vroot.sock")
-    chk("ok" if sock_up else "warn", "vrootd Docker API", "UP (vroot.sock)" if sock_up else "STOPPED (start via: vrun daemon &)")
+    # Android PPK check
+    if not is_android:
+        ppk_status = "UNSUPPORTED"
+        ppk_detail = "N/A (non-Android host)"
+    elif api_level >= 31:
+        ppk_ovr = _doctor_getprop("persist.sys.fflag.override.settings_enable_monitor_phantom_procs").lower()
+        if ppk_ovr == "false":
+            ppk_status = "PASS"
+            ppk_detail = f"API {api_level}: PPK monitoring disabled in Dev Options"
+        else:
+            ppk_status = "FALLBACK"
+            ppk_detail = f"API {api_level}: PPK active (>32 bg procs risk; DevOpts disable optional)"
+    elif api_level > 0:
+        ppk_status = "PASS"
+        ppk_detail = f"Android {android_rel or api_level} (<12, no PPK)"
+    else:
+        ppk_status = "FALLBACK"
+        ppk_detail = "Android SDK prop unreadable"
 
-    # Images & containers
-    imgs = [d.name for d in IMAGES_DIR.iterdir() if (d / "meta.json").exists()] if IMAGES_DIR.exists() else []
-    c_total = 0
-    c_up = 0
-    if CONTAINERS_DIR.exists():
-        for d in CONTAINERS_DIR.iterdir():
-            sf = d / "state.json"
-            if sf.exists():
-                c_total += 1
-                try:
-                    if pid_alive(json.loads(sf.read_text()).get("pid", 0)):
-                        c_up += 1
-                except Exception:
-                    pass
-    chk("ok", "OCI Store", f"{len(imgs)} image(s), {c_up}/{c_total} container(s) running")
+    # Anonymous RW->RX / PROT_EXEC compatibility check
+    try:
+        mm = mmap.mmap(-1, page_size, prot=mmap.PROT_READ | mmap.PROT_WRITE | mmap.PROT_EXEC)
+        mm.close()
+        exec_status = "PASS"
+        exec_detail = "PROT_EXEC allowed (targetSdk<=28 compat)"
+    except OSError as e:
+        exec_status = "FAIL"
+        exec_detail = f"PROT_EXEC blocked ({_doctor_sanitize_text(e, 32)})"
 
-    # Quick live SECCOMP_RET_TRAP + OverlayFS smoke check
-    sample_rf = None
-    for d in sorted(IMAGES_DIR.iterdir()) if IMAGES_DIR.exists() else []:
-        sh_p = d / "rootfs" / "bin" / "sh"
-        if sh_p.exists() or sh_p.is_symlink():
-            sample_rf = d / "rootfs"
-            break
-    if sample_rf and VROOT_BIN.exists():
-        tmp_up = Path(tempfile.mkdtemp(prefix="vdoc-up-", dir=str(STORE_DIR)))
+    # Safe GPU / Vulkan ICD summary (no raw /data/data paths)
+    kgsl = os.path.exists("/dev/kgsl-3d0")
+    kgsl_rw = kgsl and os.access("/dev/kgsl-3d0", os.R_OK | os.W_OK)
+    mali = os.path.exists("/dev/mali0")
+    pvr = os.path.exists("/dev/pvr_sync") or os.path.exists("/dev/pvrsrvkm")
+    dri = os.path.exists("/dev/dri/renderD128")
+    sys_vk = os.path.exists("/system/lib64/libvulkan.so") or os.path.exists("/usr/lib/libvulkan.so.1")
+    turnip = os.path.exists("/data/data/com.termux/files/usr/share/vulkan/icd.d/freedreno_icd.aarch64.json")
+    vgpud_ok = (BASE_DIR / "vgpud").exists() and os.access(BASE_DIR / "vgpud", os.X_OK)
+    gpu_parts = []
+    if kgsl_rw:
+        gpu_parts.append("/dev/kgsl-3d0 (RW)")
+    elif kgsl:
+        gpu_parts.append("/dev/kgsl-3d0 (RO)")
+    if mali:
+        gpu_parts.append("/dev/mali0")
+    if pvr:
+        gpu_parts.append("PowerVR")
+    if dri:
+        gpu_parts.append("renderD128")
+    hw_vk = vk_prop or egl_prop
+    if hw_vk:
+        gpu_parts.append(hw_vk)
+    if turnip:
+        gpu_parts.append("turnip-icd")
+    elif sys_vk:
+        gpu_parts.append("libvulkan.so")
+    if vgpud_ok:
+        gpu_parts.append("vgpud")
+    if (kgsl_rw or ((mali or pvr or dri or sys_vk) and hw_vk)) and vgpud_ok:
+        gpu_status = "PASS"
+    elif gpu_parts:
+        gpu_status = "FALLBACK"
+    else:
+        gpu_status = "UNSUPPORTED"
+    gpu_detail = ", ".join(gpu_parts) if gpu_parts else "none detected"
+
+    return {
+        "is_android": is_android,
+        "android_release": android_rel or ("linux" if not is_android else "unknown"),
+        "api_level": api_level,
+        "model": model or ("linux-host" if not is_android else "unknown"),
+        "soc": soc or "unknown",
+        "kernel_release": _doctor_sanitize_text(krel, 48),
+        "arch": _doctor_sanitize_text(arch, 16),
+        "page_size": page_size,
+        "selinux": selinux,
+        "runtime_context": runtime_ctx,
+        "ppk_status": ppk_status,
+        "ppk_detail": ppk_detail,
+        "exec_status": exec_status,
+        "exec_detail": exec_detail,
+        "gpu_status": gpu_status,
+        "gpu_detail": gpu_detail,
+    }
+
+
+def _doctor_probe_binaries(page_size):
+    names = ("vroot", "vgpud", "vwake", "libvulkan_vroot.so")
+    bins = {}
+    missing = []
+    misaligned = []
+    for nm in names:
+        bi = _doctor_inspect_elf(BASE_DIR / nm, page_size)
+        bins[nm] = bi
+        if not bi["exists"]:
+            missing.append(nm)
+        elif not bi["ok_host_page"] or (page_size >= 16384 and not bi["ok_16k"]):
+            misaligned.append(nm)
+    if missing:
+        status = "FAIL"
+        detail = f"missing: {', '.join(missing)}"
+    elif misaligned:
+        status = "FAIL"
+        detail = f"page align <{page_size // 1024}K: {', '.join(misaligned)}"
+    elif any(not bins[nm]["ok_16k"] for nm in names):
+        status = "FALLBACK"
+        detail = "4/4 present (4K align only; rebuild for 16K)"
+    else:
+        status = "PASS"
+        detail = "4/4 present (16K ELF aligned)"
+    return {"status": status, "detail": detail, "items": bins}
+
+
+def _doctor_probe_kernel(probe_dir):
+    res = {
+        "probe_ok": False,
+        "raw": {},
+        "cfr": _doctor_probe_copy_file_range(probe_dir),
+        "core_status": "FAIL",
+        "core_detail": "vroot --probe-kernel unavailable",
+        "sandbox_status": "UNSUPPORTED",
+        "sandbox_detail": "NONE",
+    }
+    if not (VROOT_BIN.exists() and os.access(VROOT_BIN, os.X_OK)):
+        res["core_detail"] = "vroot binary missing"
+        return res
+    try:
+        pr = subprocess.run([str(VROOT_BIN), "--probe-kernel"], capture_output=True, text=True, timeout=5)
+        kp = json.loads(pr.stdout.strip()) if pr.returncode == 0 and pr.stdout.strip() else {}
+        if kp:
+            res["probe_ok"] = True
+            res["raw"] = kp
+            core_ok = bool(kp.get("trap") and kp.get("memfd"))
+            psz_kb = int(kp.get("page_size", 4096)) // 1024
+            cfr_v = 1 if res["cfr"].get("supported") else 0
+            res["core_status"] = "PASS" if core_ok else "FAIL"
+            res["core_detail"] = (
+                f"page={psz_kb}K seccomp={kp.get('trap', 0)} memfd={kp.get('memfd', 0)} "
+                f"statx={kp.get('statx', 0)} faccessat2={kp.get('faccessat2', 0)} cfr={cfr_v}"
+            )
+            unotif_ok = bool(kp.get("user_notif") and kp.get("pidfd_open") and kp.get("pidfd_getfd") and kp.get("addfd"))
+            ptrace_ok = bool(kp.get("ptrace_seccomp"))
+            if unotif_ok:
+                res["sandbox_status"] = "PASS"
+                res["sandbox_detail"] = (
+                    f"USER_NOTIF+ADDFD(send={kp.get('addfd_send', 0)})+pidfd_getfd ready "
+                    f"(ptrace={kp.get('ptrace_seccomp', 0)})"
+                )
+            elif ptrace_ok:
+                res["sandbox_status"] = "FALLBACK"
+                res["sandbox_detail"] = (
+                    f"SECCOMP_RET_TRACE+PTRACE_SEIZE ready (unotif={kp.get('user_notif', 0)} "
+                    f"pidfd_getfd={kp.get('pidfd_getfd', 0)} addfd={kp.get('addfd', 0)})"
+                )
+            else:
+                res["sandbox_status"] = "UNSUPPORTED"
+                res["sandbox_detail"] = (
+                    f"NONE (unotif={kp.get('user_notif', 0)} pidfd_getfd={kp.get('pidfd_getfd', 0)} "
+                    f"addfd={kp.get('addfd', 0)} ptrace=0) — use --hardened/Fast Mode"
+                )
+        else:
+            res["core_detail"] = f"probe exited rc={pr.returncode}"
+    except Exception as e:
+        res["core_detail"] = _doctor_sanitize_text(e, 48)
+    return res
+
+
+def _a64_movz(rd, imm16):
+    return 0xD2800000 | ((imm16 & 0xFFFF) << 5) | (rd & 31)
+
+
+def _a64_movn(rd, imm16):
+    return 0x92800000 | ((imm16 & 0xFFFF) << 5) | (rd & 31)
+
+
+def _a64_mov(rd, rm):
+    return 0xAA0003E0 | ((rm & 31) << 16) | (rd & 31)
+
+
+def _a64_adr(rd, byte_off):
+    immlo = byte_off & 3
+    immhi = (byte_off >> 2) & 0x7FFFF
+    return 0x10000000 | (immlo << 29) | (immhi << 5) | (rd & 31)
+
+
+def _a64_b_cond(cond, byte_off):
+    return 0x54000000 | (((byte_off >> 2) & 0x7FFFF) << 5) | (cond & 15)
+
+
+def _a64_cbz(rn, byte_off):
+    return 0xB4000000 | (((byte_off >> 2) & 0x7FFFF) << 5) | (rn & 31)
+
+
+def _a64_cbnz(rn, byte_off):
+    return 0xB5000000 | (((byte_off >> 2) & 0x7FFFF) << 5) | (rn & 31)
+
+
+def _a64_wrap_elf64_dyn(code_words, tail_bytes):
+    """Build a minimal 64K-aligned static AArch64 ET_DYN ELF64 binary without a compiler."""
+    eh_sz, ph_sz = 64, 56
+    hdr_sz = eh_sz + ph_sz  # 120 bytes (4-byte aligned)
+    code_bytes = b"".join(struct.pack("<I", w & 0xFFFFFFFF) for w in code_words)
+    payload = code_bytes + tail_bytes
+    total_sz = hdr_sz + len(payload)
+    eh = struct.pack(
+        "<16sHHIQQQIHHHHHH",
+        b"\x7fELF\x02\x01\x01" + b"\x00" * 9,
+        3,          # ET_DYN (PIE)
+        183,        # EM_AARCH64
+        1,
+        hdr_sz,     # e_entry
+        eh_sz,      # e_phoff
+        0,          # e_shoff
+        0,
+        eh_sz,
+        ph_sz,
+        1,          # e_phnum
+        0, 0, 0,
+    )
+    ph = struct.pack(
+        "<IIQQQQQQ",
+        1,          # PT_LOAD
+        5,          # PF_R | PF_X
+        0,          # p_offset
+        0,          # p_vaddr
+        0,          # p_paddr
+        total_sz,   # p_filesz
+        total_sz,   # p_memsz
+        0x10000,    # 64K alignment (4K/16K/64K safe)
+    )
+    return eh + ph + payload
+
+
+def _build_smoke_ovl_elf():
+    """Freestanding ELF: append 'OK\\n' to /lower.txt, assert getpid()==1, exit 0."""
+    tail = b"/lower.txt\x00OK\n\x00"
+    insns = []
+    patches = []
+
+    def emit(w):
+        insns.append(w)
+
+    def adr_lbl(rd, label):
+        patches.append(("adr", len(insns), rd, label))
+        emit(0)
+
+    def bcond_lbl(cond, label):
+        patches.append(("bcond", len(insns), cond, label))
+        emit(0)
+
+    labels = {}
+    # openat(AT_FDCWD=-100, "/lower.txt", O_RDWR|O_APPEND=0x402, 0)
+    emit(_a64_movn(0, 99))
+    adr_lbl(1, "str_path")
+    emit(_a64_movz(2, 0x0402))
+    emit(_a64_movz(3, 0))
+    emit(_a64_movz(8, 56))
+    emit(0xD4000001)  # svc #0
+    emit(0xF100001F)  # cmp x0, #0
+    bcond_lbl(11, "fail_open")  # b.lt
+    emit(_a64_mov(19, 0))
+
+    # write(x19, "OK\n", 3)
+    emit(_a64_mov(0, 19))
+    adr_lbl(1, "str_ok")
+    emit(_a64_movz(2, 3))
+    emit(_a64_movz(8, 64))
+    emit(0xD4000001)
+    emit(0xF1000C1F)  # cmp x0, #3
+    bcond_lbl(1, "fail_write")  # b.ne
+
+    # close(x19)
+    emit(_a64_mov(0, 19))
+    emit(_a64_movz(8, 57))
+    emit(0xD4000001)
+    emit(0xF100001F)  # cmp x0, #0
+    bcond_lbl(11, "fail_close")
+
+    # getpid() == 1
+    emit(_a64_movz(8, 172))
+    emit(0xD4000001)
+    emit(0xF100041F)  # cmp x0, #1
+    bcond_lbl(1, "fail_pid")  # b.ne
+
+    emit(_a64_movz(0, 0))
+    emit(_a64_movz(8, 94))
+    emit(0xD4000001)
+
+    for lbl, rc in (("fail_open", 10), ("fail_write", 11), ("fail_close", 12), ("fail_pid", 13)):
+        labels[lbl] = len(insns) * 4
+        emit(_a64_movz(0, rc))
+        emit(_a64_movz(8, 94))
+        emit(0xD4000001)
+
+    code_sz = len(insns) * 4
+    labels["str_path"] = code_sz
+    labels["str_ok"] = code_sz + len(b"/lower.txt\x00")
+    for kind, idx, arg, lbl in patches:
+        off = labels[lbl] - (idx * 4)
+        insns[idx] = _a64_adr(arg, off) if kind == "adr" else _a64_b_cond(arg, off)
+    return _a64_wrap_elf64_dyn(insns, tail)
+
+
+def _build_smoke_ckpt_elf():
+    """Freestanding ELF: create /ready, poll /go via newfstatat+nanosleep, write /done='RESURRECTED\\n'."""
+    ts_bytes = struct.pack("<QQ", 0, 5_000_000)  # 5ms (no svc #0 pattern)
+    str_ready = b"/ready\x00"
+    str_go = b"/go\x00"
+    str_done = b"/done\x00"
+    str_msg = b"RESURRECTED\n"
+    tail = ts_bytes + str_ready + str_go + str_done + str_msg
+
+    insns = []
+    patches = []
+    labels = {}
+
+    def emit(w):
+        insns.append(w)
+
+    def adr_lbl(rd, label):
+        patches.append(("adr", len(insns), rd, label))
+        emit(0)
+
+    def br_lbl(kind, arg, label):
+        patches.append((kind, len(insns), arg, label))
+        emit(0)
+
+    # sub sp, sp, #160 (stack room for struct stat)
+    emit(0xD10283FF)
+    # openat(-100, "/ready", 0x241, 0x1a4)
+    emit(_a64_movn(0, 99))
+    adr_lbl(1, "str_ready")
+    emit(_a64_movz(2, 0x0241))
+    emit(_a64_movz(3, 0x01A4))
+    emit(_a64_movz(8, 56))
+    emit(0xD4000001)
+    emit(0xF100001F)
+    br_lbl("bcond", 11, "fail_ready")
+    emit(_a64_movz(8, 57))  # close(x0)
+    emit(0xD4000001)
+
+    emit(_a64_movz(19, 1000))  # 1000 * 5ms = 5s failsafe
+    labels["loop"] = len(insns) * 4
+    emit(_a64_movn(0, 99))
+    adr_lbl(1, "str_go")
+    emit(0x910003E2)  # mov x2, sp
+    emit(_a64_movz(3, 0))
+    emit(_a64_movz(8, 79))  # __NR_newfstatat
+    emit(0xD4000001)
+    br_lbl("cbz", 0, "done_wait")
+    adr_lbl(0, "ts")
+    emit(_a64_movz(1, 0))
+    emit(_a64_movz(8, 101))  # __NR_nanosleep
+    emit(0xD4000001)
+    emit(0xD1000673)  # sub x19, x19, #1
+    br_lbl("cbnz", 19, "loop")
+
+    # Timeout -> exit 21
+    emit(_a64_movz(0, 21))
+    emit(_a64_movz(8, 94))
+    emit(0xD4000001)
+
+    labels["done_wait"] = len(insns) * 4
+    emit(_a64_movn(0, 99))
+    adr_lbl(1, "str_done")
+    emit(_a64_movz(2, 0x0241))
+    emit(_a64_movz(3, 0x01A4))
+    emit(_a64_movz(8, 56))
+    emit(0xD4000001)
+    emit(0xF100001F)
+    br_lbl("bcond", 11, "fail_done")
+    emit(_a64_mov(20, 0))
+
+    emit(_a64_mov(0, 20))
+    adr_lbl(1, "str_msg")
+    emit(_a64_movz(2, 12))
+    emit(_a64_movz(8, 64))
+    emit(0xD4000001)
+    emit(0xF100301F)  # cmp x0, #12
+    br_lbl("bcond", 1, "fail_write")
+
+    emit(_a64_mov(0, 20))
+    emit(_a64_movz(8, 57))
+    emit(0xD4000001)
+    emit(_a64_movz(0, 0))
+    emit(_a64_movz(8, 94))
+    emit(0xD4000001)
+
+    for lbl, rc in (("fail_ready", 20), ("fail_done", 22), ("fail_write", 23)):
+        labels[lbl] = len(insns) * 4
+        emit(_a64_movz(0, rc))
+        emit(_a64_movz(8, 94))
+        emit(0xD4000001)
+
+    code_sz = len(insns) * 4
+    labels["ts"] = code_sz
+    labels["str_ready"] = code_sz + len(ts_bytes)
+    labels["str_go"] = labels["str_ready"] + len(str_ready)
+    labels["str_done"] = labels["str_go"] + len(str_go)
+    labels["str_msg"] = labels["str_done"] + len(str_done)
+    for kind, idx, arg, lbl in patches:
+        off = labels[lbl] - (idx * 4)
+        if kind == "adr":
+            insns[idx] = _a64_adr(arg, off)
+        elif kind == "bcond":
+            insns[idx] = _a64_b_cond(arg, off)
+        elif kind == "cbz":
+            insns[idx] = _a64_cbz(arg, off)
+        elif kind == "cbnz":
+            insns[idx] = _a64_cbnz(arg, off)
+    return _a64_wrap_elf64_dyn(insns, tail)
+
+
+def _doctor_kill_proc(p):
+    if p is None:
+        return
+    try:
+        pg = os.getpgid(p.pid)
+    except OSError:
+        pg = p.pid
+    if p.poll() is None:
+        try:
+            os.kill(p.pid, signal.SIGTERM)
+            p.wait(timeout=1.0)
+        except Exception:
+            pass
+    try:
+        os.killpg(pg, signal.SIGKILL)
+    except OSError:
+        pass
+    if p.poll() is None:
+        try:
+            p.kill()
+        except OSError:
+            pass
+        try:
+            p.wait(timeout=2)
+        except Exception:
+            pass
+
+
+def _doctor_run_smoke(env_info, kernel_info, binaries_info):
+    """Run zero-download, zero-compiler smoke checks (<15s total) inside auto-cleaned temp dirs."""
+    smoke = {
+        "fast_mode": {"status": "UNSUPPORTED", "detail": "skipped"},
+        "overlayfs_copy_up": {"status": "UNSUPPORTED", "detail": "skipped"},
+        "sandbox_strict": {"status": "UNSUPPORTED", "detail": "skipped"},
+        "mini_criu": {"status": "UNSUPPORTED", "detail": "skipped"},
+    }
+    if env_info.get("arch") not in ("aarch64", "arm64"):
+        for k in smoke:
+            smoke[k]["detail"] = f"arch={env_info.get('arch')} (requires aarch64)"
+        return smoke
+    vroot_bi = binaries_info.get("items", {}).get("vroot", {})
+    if not (vroot_bi.get("exists") and vroot_bi.get("executable")):
+        for k in smoke:
+            smoke[k] = {"status": "FAIL", "detail": "vroot binary missing or not executable"}
+        return smoke
+    if kernel_info.get("core_status") != "PASS":
+        for k in smoke:
+            smoke[k] = {"status": "UNSUPPORTED", "detail": "kernel seccomp/memfd unavailable"}
+        return smoke
+
+    base_tmp = STORE_DIR if (STORE_DIR.exists() and os.access(STORE_DIR, os.W_OK)) else Path(tempfile.gettempdir())
+    with tempfile.TemporaryDirectory(prefix="vdoc-smoke-", dir=str(base_tmp)) as td_s:
+        td = Path(td_s)
+        rf = td / "rootfs"
+        rf.mkdir()
+        (rf / "lower.txt").write_bytes(b"LOWER\n")
+        ovl_bin = rf / "smoke_ovl"
+        ovl_bin.write_bytes(_build_smoke_ovl_elf())
+        os.chmod(ovl_bin, 0o755)
+        ckpt_bin = rf / "smoke_ckpt"
+        ckpt_bin.write_bytes(_build_smoke_ckpt_elf())
+        os.chmod(ckpt_bin, 0o755)
+
+        # 1. Fast Mode + OverlayFS Copy-Up
+        up1 = td / "up_fast"
+        md1 = td / "md_fast"
+        up1.mkdir(); md1.mkdir()
         try:
             t0 = time.monotonic()
             r = subprocess.run(
-                [str(VROOT_BIN), "--pid1", "--upper", str(tmp_up), str(sample_rf), "/bin/sh", "-c",
-                 "echo ok > /etc/.vdoc_test && test -f /etc/.vdoc_test && test $$ -eq 1"],
-                capture_output=True, text=True, timeout=10,
+                [str(VROOT_BIN), "--pid1", "--upper", str(up1), "--meta-dir", str(md1), str(rf), "/smoke_ovl"],
+                capture_output=True, text=True, timeout=6,
             )
-            dt_ms = (time.monotonic() - t0) * 1000
-            clean_base = not (sample_rf / "etc" / ".vdoc_test").exists()
-            if r.returncode == 0 and clean_base:
-                chk("ok", "SECCOMP+PID1+OverlayFS", f"PASS in {dt_ms:.1f} ms (base rootfs untouched)")
+            dt_ms = (time.monotonic() - t0) * 1000.0
+            lower_ok = (rf / "lower.txt").read_bytes() == b"LOWER\n"
+            up_ok = (up1 / "lower.txt").exists() and (up1 / "lower.txt").read_bytes() == b"LOWER\nOK\n"
+            if r.returncode == 0 and lower_ok and up_ok:
+                smoke["fast_mode"] = {"status": "PASS", "detail": f"PID1 ELF ok ({dt_ms:.1f} ms)"}
+                smoke["overlayfs_copy_up"] = {"status": "PASS", "detail": "copy-up + lower RO intact"}
             else:
-                chk("fail", "SECCOMP+PID1+OverlayFS", f"rc={r.returncode}, clean_base={clean_base}")
+                smoke["fast_mode"] = {"status": "FAIL", "detail": f"rc={r.returncode}"}
+                smoke["overlayfs_copy_up"] = {"status": "FAIL", "detail": f"lower_ok={lower_ok} up_ok={up_ok}"}
         except Exception as e:
-            chk("fail", "SECCOMP+PID1+OverlayFS", str(e))
-        finally:
-            shutil.rmtree(tmp_up, ignore_errors=True)
-    else:
-        chk("warn", "SECCOMP+PID1+OverlayFS", "skipped (no image with /bin/sh pulled yet)")
+            smoke["fast_mode"] = {"status": "FAIL", "detail": _doctor_sanitize_text(e, 48)}
+            smoke["overlayfs_copy_up"] = {"status": "FAIL", "detail": "smoke aborted"}
 
-    print(f"Summary: {ok_cnt} OK, {warn_cnt} WARN/FAIL")
+        # 2. --sandbox-strict (prefer USER_NOTIF, auto-test ptrace fallback if unsupported)
+        sbx_st = kernel_info.get("sandbox_status")
+        if sbx_st in ("PASS", "FALLBACK"):
+            backend = "unotif" if sbx_st == "PASS" else "ptrace"
+            up2 = td / "up_sbx"
+            md2 = td / "md_sbx"
+            up2.mkdir(); md2.mkdir()
+            env2 = dict(os.environ)
+            env2["VROOT_SANDBOX_BACKEND"] = backend
+            try:
+                t0 = time.monotonic()
+                r2 = subprocess.run(
+                    [str(VROOT_BIN), "--sandbox-strict", "--pid1", "--upper", str(up2),
+                     "--meta-dir", str(md2), str(rf), "/smoke_ovl"],
+                    env=env2, capture_output=True, text=True, timeout=8,
+                )
+                dt_ms = (time.monotonic() - t0) * 1000.0
+                up2_ok = (up2 / "lower.txt").exists() and (up2 / "lower.txt").read_bytes() == b"LOWER\nOK\n"
+                if r2.returncode == 0 and up2_ok:
+                    st_lbl = "PASS" if backend == "unotif" else "FALLBACK"
+                    smoke["sandbox_strict"] = {"status": st_lbl, "detail": f"{backend} strict ok ({dt_ms:.1f} ms)"}
+                else:
+                    smoke["sandbox_strict"] = {"status": "FAIL", "detail": f"{backend} rc={r2.returncode}"}
+            except Exception as e:
+                smoke["sandbox_strict"] = {"status": "FAIL", "detail": f"{backend}: {_doctor_sanitize_text(e, 36)}"}
+        else:
+            smoke["sandbox_strict"] = {"status": "UNSUPPORTED", "detail": "no USER_NOTIF/ptrace backend"}
+
+        # 3. Mini-CRIU v6 checkpoint -> restore smoke
+        up3 = td / "up_ckpt"
+        md3 = td / "md_ckpt"
+        up3.mkdir(); md3.mkdir()
+        ctl = td / "ckpt.ctl"
+        done_ctl = td / "ckpt.ctl.done"
+        img = td / "smoke.ckpt"
+        p0 = None
+        rp = None
+        try:
+            t0 = time.monotonic()
+            p0 = subprocess.Popen(
+                [str(VROOT_BIN), "--pid1", "--upper", str(up3), "--meta-dir", str(md3),
+                 "--ckpt-ctl", str(ctl), str(rf), "/smoke_ckpt"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
+            )
+            dl = time.monotonic() + 2.5
+            ready = False
+            while time.monotonic() < dl:
+                if (up3 / "ready").exists():
+                    ready = True
+                    break
+                if p0.poll() is not None:
+                    break
+                time.sleep(0.01)
+            if not ready:
+                smoke["mini_criu"] = {"status": "FAIL", "detail": f"guest ready timeout (rc={p0.poll()})"}
+            else:
+                ckpt_status = ""
+                for _ in range(15):
+                    done_ctl.unlink(missing_ok=True)
+                    ctl.write_text(str(img) + "\n", encoding="utf-8")
+                    os.kill(p0.pid, 63)
+                    dl2 = time.monotonic() + 1.5
+                    while time.monotonic() < dl2:
+                        if done_ctl.exists():
+                            txt = done_ctl.read_text(encoding="utf-8").strip()
+                            if txt:
+                                ckpt_status = txt
+                                break
+                        time.sleep(0.01)
+                    if ckpt_status.startswith("OK"):
+                        break
+                    if ckpt_status.startswith("RETRY"):
+                        time.sleep(0.01)
+                        continue
+                    break
+                _doctor_kill_proc(p0)
+                p0 = None
+                if not ckpt_status.startswith("OK") or not img.exists():
+                    smoke["mini_criu"] = {"status": "FAIL", "detail": f"dump {_doctor_sanitize_text(ckpt_status or 'timeout', 32)}"}
+                else:
+                    (up3 / "go").write_text("1\n", encoding="utf-8")
+                    r_rc = None
+                    for _ in range(6):
+                        rp = subprocess.Popen(
+                            [str(VROOT_BIN), "--restore", str(img), "--pid1",
+                             "--upper", str(up3), "--meta-dir", str(md3), str(rf)],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
+                        )
+                        rp.wait(timeout=3.5)
+                        r_rc = rp.returncode
+                        if r_rc == 75:
+                            rp = None
+                            continue
+                        break
+                    dt_ms = (time.monotonic() - t0) * 1000.0
+                    done_ok = (up3 / "done").exists() and (up3 / "done").read_bytes() == b"RESURRECTED\n"
+                    if r_rc == 0 and done_ok:
+                        smoke["mini_criu"] = {"status": "PASS", "detail": f"v6 checkpoint/restore ok ({dt_ms:.1f} ms)"}
+                    else:
+                        smoke["mini_criu"] = {"status": "FAIL", "detail": f"restore rc={r_rc} done_ok={done_ok}"}
+        except Exception as e:
+            smoke["mini_criu"] = {"status": "FAIL", "detail": _doctor_sanitize_text(e, 48)}
+        finally:
+            _doctor_kill_proc(p0)
+            _doctor_kill_proc(rp)
+    return smoke
+
+
+def _doctor_build_recommendations(env_info, binaries_info, kernel_info, smoke_info):
+    recs = []
+    if kernel_info.get("sandbox_status") == "FALLBACK":
+        recs.append("Kernel lacks USER_NOTIF+ADDFD; export VROOT_SANDBOX_BACKEND=ptrace for --sandbox")
+    elif kernel_info.get("sandbox_status") == "UNSUPPORTED":
+        recs.append("No kernel --sandbox backend; use --hardened / Fast Mode")
+    if binaries_info.get("status") != "PASS":
+        recs.append("Rebuild missing/4K binaries via 'make all' for 16K page compatibility")
+    if env_info.get("exec_status") == "FAIL":
+        recs.append("PROT_EXEC blocked; use Termux F-Droid/GitHub build (targetSdk<=28)")
+    if env_info.get("ppk_status") == "FALLBACK":
+        recs.append("Dev Options -> disable child process restrictions if bg containers >32 procs")
+    if smoke_info.get("mini_criu", {}).get("status") == "FAIL" and kernel_info.get("core_status") == "PASS":
+        recs.append("Mini-CRIU smoke failed; re-run with VROOT_DEBUG=1 if persistent")
+    return recs
+
+
+def collect_doctor_report():
+    """Collect structured non-PII Multi-Device QA diagnostics with per-section fault isolation."""
+    t0 = time.monotonic()
+    try:
+        env_info = _doctor_probe_env()
+    except Exception as e:
+        env_info = {
+            "is_android": False, "android_release": "unknown", "api_level": 0,
+            "model": "unknown", "soc": "unknown", "kernel_release": "unknown",
+            "arch": "unknown", "page_size": 4096, "selinux": "Unknown",
+            "runtime_context": "unknown", "ppk_status": "FAIL",
+            "ppk_detail": _doctor_sanitize_text(e, 48), "exec_status": "FAIL",
+            "exec_detail": "env probe failed", "gpu_status": "FAIL", "gpu_detail": "env probe failed",
+        }
+    page_sz = env_info.get("page_size", 4096)
+
+    try:
+        binaries_info = _doctor_probe_binaries(page_sz)
+    except Exception as e:
+        binaries_info = {"status": "FAIL", "detail": _doctor_sanitize_text(e, 48), "items": {}}
+
+    probe_dir = STORE_DIR if (STORE_DIR.exists() and os.access(STORE_DIR, os.W_OK)) else Path(tempfile.gettempdir())
+    try:
+        kernel_info = _doctor_probe_kernel(probe_dir)
+    except Exception as e:
+        kernel_info = {
+            "probe_ok": False, "raw": {}, "cfr": {"supported": False, "errno": -1},
+            "core_status": "FAIL", "core_detail": _doctor_sanitize_text(e, 48),
+            "sandbox_status": "FAIL", "sandbox_detail": "kernel probe failed",
+        }
+
+    try:
+        smoke_info = _doctor_run_smoke(env_info, kernel_info, binaries_info)
+    except Exception as e:
+        msg = _doctor_sanitize_text(e, 48)
+        smoke_info = {
+            "fast_mode": {"status": "FAIL", "detail": msg},
+            "overlayfs_copy_up": {"status": "FAIL", "detail": "smoke exception"},
+            "sandbox_strict": {"status": "FAIL", "detail": "smoke exception"},
+            "mini_criu": {"status": "FAIL", "detail": "smoke exception"},
+        }
+
+    recs = _doctor_build_recommendations(env_info, binaries_info, kernel_info, smoke_info)
+    statuses = [
+        env_info["gpu_status"], binaries_info["status"],
+        kernel_info["core_status"], kernel_info["sandbox_status"],
+        env_info["ppk_status"], env_info["exec_status"],
+        smoke_info["fast_mode"]["status"], smoke_info["sandbox_strict"]["status"],
+        smoke_info["overlayfs_copy_up"]["status"], smoke_info["mini_criu"]["status"],
+    ]
+    counts = {s: statuses.count(s) for s in ("PASS", "FALLBACK", "FAIL", "UNSUPPORTED")}
+    return {
+        "version": VROOT_VERSION,
+        "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 1),
+        "environment": env_info,
+        "binaries": binaries_info,
+        "kernel": kernel_info,
+        "smoke": smoke_info,
+        "recommendations": recs,
+        "summary": counts,
+    }
+
+
+def format_doctor_report(report):
+    """Render a compact (~16-20 line) copy-paste ready non-PII diagnostic block."""
+    env = report.get("environment", {})
+    bins = report.get("binaries", {})
+    kern = report.get("kernel", {})
+    smk = report.get("smoke", {})
+    cnt = report.get("summary", {})
+    recs = report.get("recommendations", [])
+
+    os_lbl = (f"Android {env.get('android_release')} (API {env.get('api_level')})"
+              if env.get("is_android") else "Linux")
+    lines = [
+        "=== VROOT DOCTOR REPORT ===",
+        f"vrun doctor (v{report.get('version', VROOT_VERSION)}) | Host: {os_lbl} | Model: {env.get('model')} ({env.get('soc')})",
+        f"Context: {env.get('runtime_context')} | SELinux: {env.get('selinux')} | Kernel: {env.get('kernel_release')} {env.get('arch')}",
+        f"GPU / Vulkan ICD      : [{env.get('gpu_status', 'FAIL'):11s}] {env.get('gpu_detail', '')}",
+        f"Binaries (16K ELF)    : [{bins.get('status', 'FAIL'):11s}] {bins.get('detail', '')}",
+        f"Kernel Core/Fast Mode : [{kern.get('core_status', 'FAIL'):11s}] {kern.get('core_detail', '')}",
+        f"Kernel --sandbox      : [{kern.get('sandbox_status', 'FAIL'):11s}] {kern.get('sandbox_detail', '')}",
+        f"Android PPK           : [{env.get('ppk_status', 'FAIL'):11s}] {env.get('ppk_detail', '')}",
+        f"Android EXEC/targetSdk: [{env.get('exec_status', 'FAIL'):11s}] {env.get('exec_detail', '')}",
+        f"Smoke Fast Mode       : [{smk.get('fast_mode', {}).get('status', 'FAIL'):11s}] {smk.get('fast_mode', {}).get('detail', '')}",
+        f"Smoke --sandbox-strict: [{smk.get('sandbox_strict', {}).get('status', 'FAIL'):11s}] {smk.get('sandbox_strict', {}).get('detail', '')}",
+        f"Smoke OverlayFS       : [{smk.get('overlayfs_copy_up', {}).get('status', 'FAIL'):11s}] {smk.get('overlayfs_copy_up', {}).get('detail', '')}",
+        f"Smoke Mini-CRIU       : [{smk.get('mini_criu', {}).get('status', 'FAIL'):11s}] {smk.get('mini_criu', {}).get('detail', '')}",
+    ]
+    if recs:
+        lines.append(f"Recommendation        : {' | '.join(recs[:2])}")
+    else:
+        lines.append("Recommendation        : All checks green; ready for workload testing")
+    lines.append(
+        f"Summary:              {cnt.get('PASS', 0)} PASS, {cnt.get('FALLBACK', 0)} FALLBACK, "
+        f"{cnt.get('FAIL', 0)} FAIL, {cnt.get('UNSUPPORTED', 0)} UNSUPPORTED ({report.get('elapsed_ms', 0)} ms)"
+    )
+    lines.append("=== END REPORT ===")
+    return "\n".join(lines)
+
+
+def cmd_doctor(args=None):
+    """Run Multi-Device QA diagnostics (non-PII text report or --json)."""
+    report = collect_doctor_report()
+    if getattr(args, "json", False):
+        print(json.dumps(report, indent=2))
+    else:
+        print(format_doctor_report(report))
 
 
 def cmd_run(args):
@@ -4686,7 +5407,8 @@ def main():
     sp_ps.add_argument("-a", "--all", action="store_true", help="Show all containers (default in vrun)")
     sp_ps.add_argument("-q", "--quiet", action="store_true", help="Only display container names")
     sub.add_parser("top", help="Live CPU%%, RSS RAM, threads, and OverlayFS delta of running containers")
-    sub.add_parser("doctor", help="Run host/kernel/vroot/OverlayFS/vrootd self-diagnostics")
+    sp_doctor = sub.add_parser("doctor", help="Run multi-device host/kernel/vroot/OverlayFS/Mini-CRIU diagnostics")
+    sp_doctor.add_argument("--json", action="store_true", help="Output machine-readable non-PII JSON report")
 
     sp_bench = sub.add_parser("bench", help="Reproducible Native vs vroot (vs PRoot) microbenchmark & Markdown report")
     sp_bench.add_argument("--markdown", action="store_true", help="Output GitHub Markdown compatibility report")
@@ -4925,7 +5647,7 @@ def main():
     elif args.action == "top":
         cmd_top(args)
     elif args.action == "doctor":
-        cmd_doctor()
+        cmd_doctor(args)
     elif args.action == "bench":
         bargs = [sys.executable, str(BASE_DIR / "vbench.py")]
         if args.markdown:
