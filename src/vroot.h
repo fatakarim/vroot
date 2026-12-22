@@ -470,6 +470,7 @@ struct vkernel_state {
     int debug;
     int trace;
     int no_rewrite;
+    int force_vhl;
     int gpu;
     int sandbox;
     int sandbox_mode;
@@ -638,7 +639,9 @@ int is_host_passthrough(const char *guest_path);
 int host_to_guest(const char *host, char *guest, size_t gsz);
 int is_rootfs_guest_path(const char *guest);
 int is_overlay_path(const char *guest);
+int is_vroot_hl_path(const char *gpath);
 int is_vroot_internal_sidecar(const char *gpath);
+void ovl_hl_backing_path(uint64_t hl_ino, char *out, size_t osz);
 void ovl_join(const char *base, size_t blen, const char *guest, char *out, size_t osz);
 int ovl_lstat_exists(const char *hpath, struct stat *st_out);
 int ovl_is_opaque_dir(const char *guest_dir);
@@ -715,16 +718,38 @@ void vseccomp_reset_lock(void);
 void vroot_rewriter_reset_lock(void);
 void vroot_exec_stage_reset_lock(void);
 
-// --- src/vmeta.c (Dynamic Auto-Growing Persistent Virtual Ownership & Mode Sidecar) ---
-#define VMETA_HAS_UID  1U
-#define VMETA_HAS_GID  2U
-#define VMETA_HAS_MODE 4U
+// --- src/vmeta.c (Dynamic Auto-Growing Persistent Virtual Ownership, Mode & Hardlink Store) ---
+#define VMETA_HAS_UID     1U
+#define VMETA_HAS_GID     2U
+#define VMETA_HAS_MODE    4U
+#define VMETA_HAS_HL      8U
+#define VMETA_IS_HL_INODE 16U
+#define VMETA_HL_INO_BASE 0x0000800000000001ULL
 void vmeta_init(void);
 void vmeta_init_ro(void);
 void vmeta_swap(const char *g1, const char *g2);
+void vmeta_swap_locked(const char *g1, const char *g2);
 int vmeta_internal_fd(void);
 int vmeta_is_internal_vma(uintptr_t start, uintptr_t end);
 int vmeta_has_entries(void);
+int vmeta_has_hl(void);
+int vmeta_ever_had_hl(void);
+int vmeta_hl_path_ok(const char *gpath);
+int vmeta_parse_hl_gpath(const char *gpath, uint64_t *ino_out);
+uint64_t vmeta_hl_lookup_path(const char *gpath);
+int vmeta_lookup_ext(const char *gpath, uint32_t *uid_out, uint32_t *gid_out,
+                     uint32_t *mode_out, uint32_t *flags_out,
+                     uint64_t *hl_ino_out, uint64_t *hl_nlink_out);
+uint64_t vmeta_hl_lock_enter(void);
+void vmeta_hl_lock_exit(uint64_t saved_mask);
+int vmeta_hl_reserve_slots_locked(uint32_t needed);
+int vmeta_hl_can_rename_locked(const char *old_gpath, const char *new_gpath, int is_exchange);
+uint64_t vmeta_hl_lookup_path_locked(const char *gpath);
+uint64_t vmeta_hl_alloc_ino_locked(void);
+int vmeta_hl_promote_and_link_locked(const char *g1, const char *g2, uint64_t new_ino);
+int vmeta_hl_add_link_locked(const char *g2, uint64_t hl_ino);
+uint64_t vmeta_hl_unlink_locked(const char *gpath);
+uint64_t vmeta_rename_hl_locked(const char *old_gpath, const char *new_gpath);
 void vmeta_set_owner(const char *gpath, uid_t uid, gid_t gid);
 void vmeta_set_mode(const char *gpath, uint32_t mode_bits);
 int vmeta_lookup(const char *gpath, uint32_t *uid_out, uint32_t *gid_out,

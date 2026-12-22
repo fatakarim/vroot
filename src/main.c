@@ -525,6 +525,10 @@ int main(int argc, char **argv) {
     g_vstate->debug = debug;
     g_vstate->trace = trace;
     g_vstate->no_rewrite = no_rewrite;
+    {
+        const char *fvhl = getenv("VROOT_FORCE_VHL");
+        if (fvhl && strcmp(fvhl, "1") == 0) g_vstate->force_vhl = 1;
+    }
     g_vstate->gpu = enable_gpu;
     g_vstate->sandbox = enable_sandbox;
     g_vstate->sandbox_mode = sandbox_mode;

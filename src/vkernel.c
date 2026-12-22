@@ -267,10 +267,15 @@ static void apply_vmeta_stat(const char *gpath, struct stat *st) {
     st->st_uid = __atomic_load_n(&g_virt_euid, __ATOMIC_RELAXED);
     st->st_gid = __atomic_load_n(&g_virt_egid, __ATOMIC_RELAXED);
     uint32_t u = 0, g = 0, m = 0, fl = 0;
-    if (gpath && gpath[0] && vmeta_lookup(gpath, &u, &g, &m, &fl)) {
+    uint64_t hl_ino = 0, hl_nlink = 0;
+    if (gpath && gpath[0] && vmeta_lookup_ext(gpath, &u, &g, &m, &fl, &hl_ino, &hl_nlink)) {
         if (fl & VMETA_HAS_UID)  st->st_uid  = (uid_t)u;
         if (fl & VMETA_HAS_GID)  st->st_gid  = (gid_t)g;
         if (fl & VMETA_HAS_MODE) st->st_mode = (st->st_mode & (mode_t)S_IFMT) | (mode_t)(m & 07777U);
+        if (fl & VMETA_HAS_HL) {
+            if (hl_ino != 0) st->st_ino = (ino_t)hl_ino;
+            if (hl_nlink > 0) st->st_nlink = (nlink_t)hl_nlink;
+        }
     }
 }
 
@@ -278,11 +283,28 @@ static void apply_vmeta_statx(const char *gpath, struct statx *sx) {
     sx->stx_uid = __atomic_load_n(&g_virt_euid, __ATOMIC_RELAXED);
     sx->stx_gid = __atomic_load_n(&g_virt_egid, __ATOMIC_RELAXED);
     uint32_t u = 0, g = 0, m = 0, fl = 0;
-    if (gpath && gpath[0] && vmeta_lookup(gpath, &u, &g, &m, &fl)) {
+    uint64_t hl_ino = 0, hl_nlink = 0;
+    if (gpath && gpath[0] && vmeta_lookup_ext(gpath, &u, &g, &m, &fl, &hl_ino, &hl_nlink)) {
         if (fl & VMETA_HAS_UID)  sx->stx_uid  = u;
         if (fl & VMETA_HAS_GID)  sx->stx_gid  = g;
         if (fl & VMETA_HAS_MODE) sx->stx_mode = (uint16_t)((sx->stx_mode & S_IFMT) | (m & 07777U));
+        if (fl & VMETA_HAS_HL) {
+            if (hl_ino != 0) sx->stx_ino = hl_ino;
+            if (hl_nlink > 0) sx->stx_nlink = (uint32_t)hl_nlink;
+        }
     }
+}
+
+static __attribute__((noinline)) uint64_t vk_hl_dirent_ino(const char *dir_gpath, const char *name) {
+    if (!dir_gpath || !name || !name[0]) return 0;
+    char child_g[MAX_PATH];
+    k_strlcpy(child_g, dir_gpath, sizeof(child_g));
+    size_t cl = k_strlen(child_g);
+    while (cl > 1 && child_g[cl - 1] == '/') cl--;
+    child_g[cl] = '\0';
+    if (cl > 1 && cl + 1 < sizeof(child_g)) { child_g[cl++] = '/'; child_g[cl] = '\0'; }
+    k_strlcpy(child_g + cl, name, sizeof(child_g) - cl);
+    return vmeta_hl_lookup_path(child_g);
 }
 
 static __attribute__((noinline)) long vk_handle_getdents64(long a0, long a1, long a2) {
@@ -361,6 +383,10 @@ static __attribute__((noinline)) long vk_handle_getdents64(long a0, long a1, lon
                     ovl_seen_add(slot, d->d_name);
                     if (out_pos + d->d_reclen <= out_cap) {
                         k_memcpy(out_buf + out_pos, d, d->d_reclen);
+                        if (vmeta_has_hl() && (d->d_type == 8 /* DT_REG */ || d->d_type == 0 /* DT_UNKNOWN */)) {
+                            uint64_t hl_ino = vk_hl_dirent_ino(slot->guest_path, d->d_name);
+                            if (hl_ino != 0) ((struct v_dirent64 *)(out_buf + out_pos))->d_ino = hl_ino;
+                        }
                         out_pos += d->d_reclen;
                     }
                 }
@@ -938,6 +964,154 @@ static __attribute__((noinline)) long vk_linkat_copy_fallback(const char *p1, co
         svc_no_eintr3(__NR_unlinkat, AT_FDCWD, (long)p2, 0);
         return copy_err;
     }
+    return 0;
+}
+
+static __attribute__((noinline)) void vk_unlink_vhl_blob(uint64_t hl_ino) {
+    if (hl_ino == 0 || g_upper_len == 0) return;
+    char blob[MAX_PATH];
+    ovl_hl_backing_path(hl_ino, blob, sizeof(blob));
+    svc_no_eintr3(__NR_unlinkat, AT_FDCWD, (long)blob, 0);
+}
+
+static __attribute__((noinline)) long vk_linkat_virtual(
+    const char *g1, const char *g2, const char *p1, const char *p2, int follow
+) {
+    char blob[MAX_PATH];
+    struct stat st;
+    uint64_t sm = vmeta_hl_lock_enter();
+    uint64_t existing_ino = vmeta_hl_lookup_path_locked(g1);
+    if (!vmeta_hl_path_ok(g1) || !vmeta_hl_path_ok(g2)) {
+        if (existing_ino != 0) {
+            ovl_hl_backing_path(existing_ino, blob, sizeof(blob));
+            vmeta_hl_lock_exit(sm);
+            long cr = vk_linkat_copy_fallback(blob, p2, 1);
+            if (cr == 0) {
+                ovl_clear_whiteout(g2);
+                ovl_bump_gen();
+            }
+            return cr;
+        }
+        vmeta_hl_lock_exit(sm);
+        long cr = vk_linkat_copy_fallback(p1, p2, follow);
+        if (cr == 0) {
+            ovl_clear_whiteout(g2);
+            ovl_bump_gen();
+        }
+        return cr;
+    }
+    if (existing_ino == 0) {
+        int st_flags = follow ? 0 : AT_SYMLINK_NOFOLLOW;
+        long sr = svc_no_eintr4(__NR_newfstatat, AT_FDCWD, (long)p1, (long)&st, st_flags);
+        if (sr < 0) {
+            vmeta_hl_lock_exit(sm);
+            return sr;
+        }
+        if (!follow && S_ISLNK(st.st_mode)) {
+            vmeta_hl_lock_exit(sm);
+            long cr = vk_linkat_copy_fallback(p1, p2, 0);
+            if (cr == 0) {
+                ovl_clear_whiteout(g2);
+                ovl_bump_gen();
+            }
+            return cr;
+        }
+        if (S_ISDIR(st.st_mode)) {
+            vmeta_hl_lock_exit(sm);
+            return -EPERM;
+        }
+        if (!S_ISREG(st.st_mode)) {
+            vmeta_hl_lock_exit(sm);
+            return -EACCES;
+        }
+    }
+
+    int rsv = vmeta_hl_reserve_slots_locked(existing_ino != 0 ? 1U : 3U);
+    if (rsv < 0) {
+        vmeta_hl_lock_exit(sm);
+        return rsv;
+    }
+
+    ovl_join(g_upper, g_upper_len, "/.vroot_hl", blob, sizeof(blob));
+    long mkr = svc_no_eintr3(__NR_mkdirat, AT_FDCWD, (long)blob, 0700);
+    if (mkr < 0 && mkr != -EEXIST) {
+        vmeta_hl_lock_exit(sm);
+        return mkr;
+    }
+
+    // Atomically claim destination stub so concurrent O_EXCL / linkat races yield strict 1 winner!
+    int fd2 = (int)svc4(__NR_openat, AT_FDCWD, (long)p2,
+                        O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd2 < 0) {
+        vmeta_hl_lock_exit(sm);
+        return fd2;
+    }
+    svc1(__NR_close, fd2);
+
+    if (existing_ino != 0) {
+        int ar = vmeta_hl_add_link_locked(g2, existing_ino);
+        if (ar < 0) {
+            svc_no_eintr3(__NR_unlinkat, AT_FDCWD, (long)p2, 0);
+            vmeta_hl_lock_exit(sm);
+            return ar;
+        }
+    } else {
+        uint64_t new_ino = vmeta_hl_alloc_ino_locked();
+        if (new_ino == 0) {
+            svc_no_eintr3(__NR_unlinkat, AT_FDCWD, (long)p2, 0);
+            vmeta_hl_lock_exit(sm);
+            return -EIO;
+        }
+        ovl_hl_backing_path(new_ino, blob, sizeof(blob));
+        int stub_fd = (int)svc4(__NR_openat, AT_FDCWD, (long)blob,
+                                O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (stub_fd < 0) {
+            svc_no_eintr3(__NR_unlinkat, AT_FDCWD, (long)p2, 0);
+            vmeta_hl_lock_exit(sm);
+            return stub_fd;
+        }
+        svc1(__NR_close, stub_fd);
+        // Atomic RENAME_EXCHANGE keeps stub at p1 continuously present (0-ns disappearance window
+        // under concurrent --sandbox-strict ptrace/USER_NOTIF races on shared source paths!).
+        long rr = svc_no_eintr5(__NR_renameat2, AT_FDCWD, (long)p1, AT_FDCWD, (long)blob, 2 /* RENAME_EXCHANGE */);
+        if (rr == -EINVAL || rr == -ENOSYS || rr == -EOPNOTSUPP) {
+            svc_no_eintr3(__NR_unlinkat, AT_FDCWD, (long)blob, 0);
+            rr = svc_no_eintr5(__NR_renameat2, AT_FDCWD, (long)p1, AT_FDCWD, (long)blob, 0);
+            if (rr >= 0) {
+                int fd1 = (int)svc4(__NR_openat, AT_FDCWD, (long)p1,
+                                    O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+                if (fd1 < 0) {
+                    (void)svc_no_eintr5(__NR_renameat2, AT_FDCWD, (long)blob, AT_FDCWD, (long)p1, 0);
+                    rr = fd1;
+                } else {
+                    svc1(__NR_close, fd1);
+                }
+            }
+        } else if (rr < 0) {
+            svc_no_eintr3(__NR_unlinkat, AT_FDCWD, (long)blob, 0);
+        }
+        if (rr < 0) {
+            svc_no_eintr3(__NR_unlinkat, AT_FDCWD, (long)p2, 0);
+            vmeta_hl_lock_exit(sm);
+            return rr;
+        }
+        int pr = vmeta_hl_promote_and_link_locked(g1, g2, new_ino);
+        if (pr < 0) {
+            if (svc_no_eintr5(__NR_renameat2, AT_FDCWD, (long)blob, AT_FDCWD, (long)p1, 2 /* RENAME_EXCHANGE */) == 0) {
+                svc_no_eintr3(__NR_unlinkat, AT_FDCWD, (long)blob, 0);
+            } else {
+                svc_no_eintr3(__NR_unlinkat, AT_FDCWD, (long)p1, 0);
+                (void)svc_no_eintr5(__NR_renameat2, AT_FDCWD, (long)blob, AT_FDCWD, (long)p1, 0);
+            }
+            svc_no_eintr3(__NR_unlinkat, AT_FDCWD, (long)p2, 0);
+            vmeta_hl_lock_exit(sm);
+            return pr;
+        }
+    }
+
+    ovl_clear_whiteout(g2);
+    ovl_bump_gen();
+    vmeta_hl_lock_exit(sm);
     return 0;
 }
 
@@ -1534,6 +1708,9 @@ static __attribute__((noinline)) int vk_ops_fs_read_fd(
                         if (!ovl_parent_exists(gpath)) { ret = -ENOENT; break; }
                         ovl_mkdir_parents(up);
                     }
+                } else if (vmeta_has_hl()) {
+                    uint64_t hl_ino = vmeta_hl_lookup_path(gpath);
+                    if (hl_ino != 0) ovl_hl_backing_path(hl_ino, up, sizeof(up));
                 }
                 ret = svc4(__NR_openat, AT_FDCWD, (long)up, a2, a3);
                 if (ret >= 0 && !up_ex) {
@@ -1685,6 +1862,7 @@ static __attribute__((noinline)) int vk_ops_fs_read_fd(
         int follow = (nr == __NR_faccessat2) ? !((a3 & AT_SYMLINK_NOFOLLOW) != 0) : 1;
         char gpath[MAX_PATH];
         int rc = resolve_path((int)a0, (const char *)a1, p1, sizeof(p1), gpath, sizeof(gpath), follow);
+        if (rc == 0 && is_vroot_hl_path(gpath)) { ret = -EACCES; break; }
         if (rc == 0) rc = vproc_check_guest_path(gpath);
         ret = (rc < 0) ? rc : svc_no_eintr3(__NR_faccessat, AT_FDCWD, (long)p1, a2);
         if (ret == -EACCES && k_strcmp(gpath, "/proc/stat") == 0 && (a2 & (W_OK | X_OK)) == 0) {
@@ -1699,13 +1877,14 @@ static __attribute__((noinline)) int vk_ops_fs_read_fd(
             ret = svc_no_eintr4(__NR_newfstatat, a0, a1, a2, a3);
             if (ret == 0 && a2) {
                 struct stat *st = (struct stat *)a2;
-                if (vmeta_has_entries() || (S_ISREG(st->st_mode) && st->st_size == 0)) {
+                if (vmeta_has_entries() || vmeta_ever_had_hl() || (S_ISREG(st->st_mode) && st->st_size == 0)) {
                     (void)get_dirfd_guest_path((int)a0, gpath, sizeof(gpath));
                 }
             }
         } else {
             int follow = !((a3 & AT_SYMLINK_NOFOLLOW) != 0);
             int rc = resolve_path((int)a0, (const char *)a1, p1, sizeof(p1), gpath, sizeof(gpath), follow);
+            if (rc == 0 && is_vroot_hl_path(gpath)) { ret = -EACCES; break; }
             if (rc == 0) rc = vproc_check_guest_path(gpath);
             ret = (rc < 0) ? rc : svc_no_eintr4(__NR_newfstatat, AT_FDCWD, (long)p1, a2, a3);
         }
@@ -1732,7 +1911,7 @@ static __attribute__((noinline)) int vk_ops_fs_read_fd(
             struct stat *st = (struct stat *)a1;
             char gpath[MAX_PATH];
             gpath[0] = '\0';
-            if (vmeta_has_entries() || (S_ISREG(st->st_mode) && st->st_size == 0)) {
+            if (vmeta_has_entries() || vmeta_ever_had_hl() || (S_ISREG(st->st_mode) && st->st_size == 0)) {
                 (void)get_dirfd_guest_path((int)a0, gpath, sizeof(gpath));
             }
             apply_vmeta_stat(gpath, st);
@@ -1748,13 +1927,14 @@ static __attribute__((noinline)) int vk_ops_fs_read_fd(
             ret = svc_no_eintr5(__NR_statx, a0, a1, a2, a3, a4);
             if (ret == 0 && a4) {
                 struct statx *sx = (struct statx *)a4;
-                if (vmeta_has_entries() || (S_ISREG(sx->stx_mode) && sx->stx_size == 0)) {
+                if (vmeta_has_entries() || vmeta_ever_had_hl() || (S_ISREG(sx->stx_mode) && sx->stx_size == 0)) {
                     (void)get_dirfd_guest_path((int)a0, gpath, sizeof(gpath));
                 }
             }
         } else {
             int follow = !((a2 & AT_SYMLINK_NOFOLLOW) != 0);
             int rc = resolve_path((int)a0, (const char *)a1, p1, sizeof(p1), gpath, sizeof(gpath), follow);
+            if (rc == 0 && is_vroot_hl_path(gpath)) { ret = -EACCES; break; }
             if (rc == 0) rc = vproc_check_guest_path(gpath);
             ret = (rc < 0) ? rc : svc_no_eintr5(__NR_statx, AT_FDCWD, (long)p1, a2, a3, a4);
         }
@@ -1795,6 +1975,7 @@ static __attribute__((noinline)) int vk_ops_fs_read_fd(
         }
         char gpath[MAX_PATH];
         int rc = resolve_path((int)a0, in, p1, sizeof(p1), gpath, sizeof(gpath), 0);
+        if (rc == 0 && is_vroot_hl_path(gpath)) { ret = -EACCES; break; }
         if (rc == 0) rc = vproc_check_guest_path(gpath);
         if (rc < 0) { ret = rc; break; }
         char tmp[MAX_PATH];
@@ -1811,12 +1992,16 @@ static __attribute__((noinline)) int vk_ops_fs_read_fd(
     }
 
     case __NR_statfs: {
-        int rc = resolve_path(AT_FDCWD, (const char *)a0, p1, sizeof(p1), NULL, 0, 1);
+        char gpath[MAX_PATH];
+        int rc = resolve_path(AT_FDCWD, (const char *)a0, p1, sizeof(p1), gpath, sizeof(gpath), 1);
+        if (rc == 0 && is_vroot_hl_path(gpath)) { ret = -EACCES; break; }
         ret = (rc < 0) ? rc : svc_no_eintr2(__NR_statfs, (long)p1, a1);
         break;
     }
     case __NR_chdir: {
-        int rc = resolve_path(AT_FDCWD, (const char *)a0, p1, sizeof(p1), NULL, 0, 1);
+        char gpath[MAX_PATH];
+        int rc = resolve_path(AT_FDCWD, (const char *)a0, p1, sizeof(p1), gpath, sizeof(gpath), 1);
+        if (rc == 0 && is_vroot_hl_path(gpath)) { ret = -EACCES; break; }
         ret = (rc < 0) ? rc : k_chdir_path(p1);
         break;
     }
@@ -1988,6 +2173,22 @@ static __attribute__((noinline)) int vk_ops_fs_mutate(
             } else {
                 int is_dir = up_ex ? S_ISDIR(ust.st_mode) : S_ISDIR(lst.st_mode);
                 if (is_dir) { ret = -EISDIR; break; }
+                if (up_ex && vmeta_has_hl()) {
+                    uint64_t sm = vmeta_hl_lock_enter();
+                    long r2 = svc_no_eintr3(__NR_unlinkat, AT_FDCWD, (long)up, 0);
+                    if (r2 < 0) {
+                        vmeta_hl_lock_exit(sm);
+                        ret = r2;
+                        break;
+                    }
+                    uint64_t drop_ino = vmeta_hl_unlink_locked(gpath);
+                    if (drop_ino != 0) vk_unlink_vhl_blob(drop_ino);
+                    if (lo_ex || ovl_lstat_exists(lo, NULL)) ovl_create_whiteout(gpath);
+                    else ovl_bump_gen();
+                    vmeta_hl_lock_exit(sm);
+                    ret = 0;
+                    break;
+                }
                 if (up_ex) {
                     long r2 = svc_no_eintr3(__NR_unlinkat, AT_FDCWD, (long)up, 0);
                     if (r2 < 0) { ret = r2; break; }
@@ -2097,9 +2298,14 @@ static __attribute__((noinline)) int vk_ops_fs_mutate(
             break;
         }
         if (g_upper_len > 0 && is_overlay_path(gpath)) {
-            int cu = ovl_copy_up(gpath, 0);
-            if (cu < 0) { ret = cu; break; }
-            ovl_join(g_upper, g_upper_len, gpath, p1, sizeof(p1));
+            uint64_t hl_ino = vmeta_has_hl() ? vmeta_hl_lookup_path(gpath) : 0;
+            if (hl_ino != 0) {
+                ovl_hl_backing_path(hl_ino, p1, sizeof(p1));
+            } else {
+                int cu = ovl_copy_up(gpath, 0);
+                if (cu < 0) { ret = cu; break; }
+                ovl_join(g_upper, g_upper_len, gpath, p1, sizeof(p1));
+            }
         }
         if (nr == __NR_setxattr || nr == __NR_lsetxattr) {
             ret = svc5(nr, (long)p1, a1, a2, a3, a4);
@@ -2179,12 +2385,14 @@ static __attribute__((noinline)) int vk_ops_fs_mutate(
         if (vk_is_ro_guest(g1) || vk_is_ro_guest(g2)) { ret = -EROFS; break; }
         // C-02: Copy up lower overlay source before hardlinking so linkat() NEVER shares an inode
         // with the read-only OCI base image!
-        if (g_upper_len > 0 && is_overlay_path(g1)) {
+        int link_src_ovl = (g_upper_len > 0 && is_overlay_path(g1));
+        int link_dst_ovl = (g_upper_len > 0 && is_overlay_path(g2));
+        uint64_t existing_src_hl = (link_src_ovl && vmeta_has_hl()) ? vmeta_hl_lookup_path(g1) : 0;
+        if (link_src_ovl && existing_src_hl == 0) {
             int crc = ovl_copy_up(g1, 0);
             if (crc < 0) { ret = crc; break; }
             ovl_join(g_upper, g_upper_len, g1, p1, sizeof(p1));
         }
-        int link_dst_ovl = (g_upper_len > 0 && is_overlay_path(g2));
         if (link_dst_ovl) {
             char up2[MAX_PATH], lo2[MAX_PATH];
             ovl_join(g_upper, g_upper_len, g2, up2, sizeof(up2));
@@ -2197,11 +2405,23 @@ static __attribute__((noinline)) int vk_ops_fs_mutate(
             ovl_mkdir_parents(up2);
             k_strlcpy(p2, up2, sizeof(p2));
         }
-        // Strip AT_SYMLINK_FOLLOW since resolve_path() already dereferenced container symlinks!
-        ret = svc_no_eintr5(__NR_linkat, AT_FDCWD, (long)p1, AT_FDCWD, (long)p2, a4 & ~AT_SYMLINK_FOLLOW);
-        // Android SELinux blocks hardlinks (EACCES/EPERM) -> fallback to copy (or symlink clone)!
-        if (ret == -EACCES || ret == -EPERM) {
-            ret = vk_linkat_copy_fallback(p1, p2, follow);
+        if (link_src_ovl && link_dst_ovl) {
+            int force_vhl = (g_vstate && g_vstate->force_vhl);
+            ret = -EACCES;
+            if (existing_src_hl == 0 && !force_vhl) {
+                ret = svc_no_eintr5(__NR_linkat, AT_FDCWD, (long)p1, AT_FDCWD, (long)p2, a4 & ~AT_SYMLINK_FOLLOW);
+            }
+            if (existing_src_hl != 0 || force_vhl || ret == -EACCES || ret == -EPERM) {
+                ret = vk_linkat_virtual(g1, g2, p1, p2, follow);
+                break;
+            }
+        } else {
+            // Strip AT_SYMLINK_FOLLOW since resolve_path() already dereferenced container symlinks!
+            ret = svc_no_eintr5(__NR_linkat, AT_FDCWD, (long)p1, AT_FDCWD, (long)p2, a4 & ~AT_SYMLINK_FOLLOW);
+            // Android SELinux blocks hardlinks (EACCES/EPERM) -> fallback to copy (or symlink clone)!
+            if (ret == -EACCES || ret == -EPERM) {
+                ret = vk_linkat_copy_fallback(p1, p2, follow);
+            }
         }
         if (ret == 0) {
             if (link_dst_ovl) ovl_clear_whiteout(g2);
@@ -2237,6 +2457,13 @@ static __attribute__((noinline)) int vk_ops_fs_mutate(
             int dst_ovl = is_overlay_path(g2);
             int src_lo_ex = 0;
             struct stat st1;
+            if (vmeta_has_hl() && (src_ovl != dst_ovl)) {
+                if ((src_ovl && vmeta_hl_lookup_path(g1) != 0) ||
+                    (dst_ovl && vmeta_hl_lookup_path(g2) != 0)) {
+                    ret = -EXDEV;
+                    break;
+                }
+            }
             if (dst_ovl && is_noreplace) {
                 char up2_chk[MAX_PATH], lo2_chk[MAX_PATH];
                 ovl_join(g_upper, g_upper_len, g2, up2_chk, sizeof(up2_chk));
@@ -2295,6 +2522,40 @@ static __attribute__((noinline)) int vk_ops_fs_mutate(
                 }
                 k_strlcpy(p2, up2, sizeof(p2));
             }
+            if (vmeta_has_hl()) {
+                uint64_t sm = vmeta_hl_lock_enter();
+                if (!is_exchange) {
+                    uint64_t hl1 = src_ovl ? vmeta_hl_lookup_path_locked(g1) : 0;
+                    uint64_t hl2 = dst_ovl ? vmeta_hl_lookup_path_locked(g2) : 0;
+                    if (hl1 != 0 && hl1 == hl2) {
+                        vmeta_hl_lock_exit(sm);
+                        ret = 0;
+                        break;
+                    }
+                }
+                int cr = vmeta_hl_can_rename_locked(g1, g2, is_exchange);
+                if (cr < 0) {
+                    vmeta_hl_lock_exit(sm);
+                    ret = cr;
+                    break;
+                }
+                ret = svc_no_eintr5(nr, AT_FDCWD, (long)p1, AT_FDCWD, (long)p2, a4);
+                if (ret == 0) {
+                    if (is_exchange) {
+                        vmeta_swap_locked(g1, g2);
+                    } else {
+                        if (dst_ovl) ovl_clear_whiteout(g2);
+                        if (src_ovl && src_lo_ex) ovl_create_whiteout(g1);
+                        if (dst_ovl && dst_lo_dir && S_ISDIR(st1.st_mode)) ovl_mark_opaque(g2);
+                        uint64_t drop_ino = vmeta_rename_hl_locked(g1, g2);
+                        if (drop_ino != 0) vk_unlink_vhl_blob(drop_ino);
+                    }
+                    vunix_rename_or_swap(g1, g2, is_exchange);
+                    ovl_bump_gen();
+                }
+                vmeta_hl_lock_exit(sm);
+                break;
+            }
             ret = svc_no_eintr5(nr, AT_FDCWD, (long)p1, AT_FDCWD, (long)p2, a4);
             if (ret == 0) {
                 if (is_exchange) {
@@ -2338,6 +2599,7 @@ static __attribute__((noinline)) int vk_ops_fs_mutate(
         char gpath[MAX_PATH];
         int rc = resolve_path((int)a0, (const char *)a1, p1, sizeof(p1), gpath, sizeof(gpath), !nofollow);
         if (rc < 0) { ret = rc; break; }
+        if (is_vroot_hl_path(gpath)) { ret = -EACCES; break; }
         if (nofollow) {
             struct stat cst;
             long sr = svc_no_eintr4(__NR_newfstatat, AT_FDCWD, (long)p1, (long)&cst, AT_SYMLINK_NOFOLLOW);
@@ -2346,9 +2608,14 @@ static __attribute__((noinline)) int vk_ops_fs_mutate(
         }
         if (vk_is_ro_guest(gpath)) { ret = -EROFS; break; }
         if (g_upper_len > 0 && is_overlay_path(gpath)) {
-            int cu = ovl_copy_up(gpath, 0);
-            if (cu < 0) { ret = cu; break; }
-            ovl_join(g_upper, g_upper_len, gpath, p1, sizeof(p1));
+            uint64_t hl_ino = vmeta_has_hl() ? vmeta_hl_lookup_path(gpath) : 0;
+            if (hl_ino != 0) {
+                ovl_hl_backing_path(hl_ino, p1, sizeof(p1));
+            } else {
+                int cu = ovl_copy_up(gpath, 0);
+                if (cu < 0) { ret = cu; break; }
+                ovl_join(g_upper, g_upper_len, gpath, p1, sizeof(p1));
+            }
         }
         long mode = (a2 & 0777) | 0600;
         ret = svc_no_eintr4(__NR_fchmodat, AT_FDCWD, (long)p1, mode, 0);
@@ -2373,6 +2640,7 @@ static __attribute__((noinline)) int vk_ops_fs_mutate(
         }
         int rc = resolve_path((int)a0, (const char *)a1, p1, sizeof(p1), gpath, sizeof(gpath), follow);
         if (rc < 0) { ret = rc; break; }
+        if (is_vroot_hl_path(gpath)) { ret = -EACCES; break; }
         if (vk_is_ro_guest(gpath)) { ret = -EROFS; break; }
         struct stat cst;
         if (svc_no_eintr4(__NR_newfstatat, AT_FDCWD, (long)p1, (long)&cst, follow ? 0 : AT_SYMLINK_NOFOLLOW) != 0) {
@@ -2400,11 +2668,17 @@ static __attribute__((noinline)) int vk_ops_fs_mutate(
             char gpath[MAX_PATH];
             int rc = resolve_path((int)a0, (const char *)a1, p1, sizeof(p1), gpath, sizeof(gpath), follow);
             if (rc < 0) { ret = rc; break; }
+            if (is_vroot_hl_path(gpath)) { ret = -EACCES; break; }
             if (vk_is_ro_guest(gpath)) { ret = -EROFS; break; }
             if (g_upper_len > 0 && is_overlay_path(gpath)) {
-                int cu = ovl_copy_up(gpath, 0);
-                if (cu < 0) { ret = cu; break; }
-                ovl_join(g_upper, g_upper_len, gpath, p1, sizeof(p1));
+                uint64_t hl_ino = vmeta_has_hl() ? vmeta_hl_lookup_path(gpath) : 0;
+                if (hl_ino != 0) {
+                    ovl_hl_backing_path(hl_ino, p1, sizeof(p1));
+                } else {
+                    int cu = ovl_copy_up(gpath, 0);
+                    if (cu < 0) { ret = cu; break; }
+                    ovl_join(g_upper, g_upper_len, gpath, p1, sizeof(p1));
+                }
             }
             ret = svc_no_eintr4(__NR_utimensat, AT_FDCWD, (long)p1, a2, a3);
         }
@@ -2417,9 +2691,14 @@ static __attribute__((noinline)) int vk_ops_fs_mutate(
         if (is_vroot_internal_sidecar(gpath)) { ret = -EACCES; break; }
         if (vk_is_ro_guest(gpath)) { ret = -EROFS; break; }
         if (g_upper_len > 0 && is_overlay_path(gpath)) {
-            int cu = ovl_copy_up(gpath, (a1 == 0));
-            if (cu < 0) { ret = cu; break; }
-            ovl_join(g_upper, g_upper_len, gpath, p1, sizeof(p1));
+            uint64_t hl_ino = vmeta_has_hl() ? vmeta_hl_lookup_path(gpath) : 0;
+            if (hl_ino != 0) {
+                ovl_hl_backing_path(hl_ino, p1, sizeof(p1));
+            } else {
+                int cu = ovl_copy_up(gpath, (a1 == 0));
+                if (cu < 0) { ret = cu; break; }
+                ovl_join(g_upper, g_upper_len, gpath, p1, sizeof(p1));
+            }
         }
         ret = svc2(__NR_truncate, (long)p1, a1);
         break;

@@ -70,7 +70,8 @@ static int ovl_scan_for_whiteouts(const char *dir_path, int depth) {
         while (pos < n) {
             struct v_dirent64 *d = (struct v_dirent64 *)(buf + pos);
             if (k_strcmp(d->d_name, ".") != 0 && k_strcmp(d->d_name, "..") != 0 &&
-                k_strcmp(d->d_name, ".wh..wh..shm") != 0) {
+                k_strcmp(d->d_name, ".wh..wh..shm") != 0 &&
+                k_strncmp(d->d_name, ".vroot_", 7) != 0) {
                 if (k_strncmp(d->d_name, ".wh.", 4) == 0) {
                     found = 1;
                     break;
@@ -207,7 +208,8 @@ static void ovl_upper_top_refresh_locked(uint64_t cur_gen) {
             struct v_dirent64 *d = (struct v_dirent64 *)(buf + pos);
             const char *nm = d->d_name;
             if (k_strcmp(nm, ".") != 0 && k_strcmp(nm, "..") != 0 &&
-                k_strcmp(nm, ".wh..wh..shm") != 0) {
+                k_strcmp(nm, ".wh..wh..shm") != 0 &&
+                k_strncmp(nm, ".vroot_", 7) != 0) {
                 if (k_strcmp(nm, ".wh..wh..opq") == 0) {
                     g_upper_top.has_root_opq = 1;
                 } else if (g_upper_top.count < OVL_UPPER_TOP_MAX) {
@@ -297,14 +299,34 @@ int is_overlay_path(const char *guest) {
     return is_rootfs_guest_path(guest);
 }
 
+int is_vroot_hl_path(const char *gpath) {
+    if (!gpath) return 0;
+    return (k_strcmp(gpath, "/.vroot_hl") == 0 || k_strncmp(gpath, "/.vroot_hl/", 11) == 0);
+}
+
 int is_vroot_internal_sidecar(const char *gpath) {
     if (!gpath) return 0;
-    if (k_strcmp(gpath, "/.vroot_meta") == 0 || k_strcmp(gpath, "/.wh..wh..shm") == 0) return 1;
+    if (k_strcmp(gpath, "/.vroot_meta") == 0 || k_strcmp(gpath, "/.wh..wh..shm") == 0 ||
+        is_vroot_hl_path(gpath)) return 1;
     const char *base = gpath;
     for (const char *p = gpath; *p; p++) {
         if (*p == '/') base = p + 1;
     }
     return (k_strncmp(base, ".wh.", 4) == 0);
+}
+
+void ovl_hl_backing_path(uint64_t hl_ino, char *out, size_t osz) {
+    static const char hex[] = "0123456789abcdef";
+    char tail[32];
+    k_memcpy(tail, "/.vroot_hl/", 11);
+    for (int i = 15; i >= 0; i--) {
+        tail[11 + (15 - i)] = hex[(hl_ino >> (i * 4)) & 0xf];
+    }
+    tail[27] = '\0';
+    size_t bl = g_upper_len;
+    if (bl >= osz) bl = osz - 1;
+    k_memcpy(out, g_upper, bl);
+    k_strlcpy(out + bl, tail, osz - bl);
 }
 
 void ovl_join(const char *base, size_t blen, const char *guest, char *out, size_t osz) {
@@ -875,7 +897,8 @@ int ovl_dir_is_empty(const char *guest_dir) {
             while (pos < n) {
                 struct v_dirent64 *d = (struct v_dirent64 *)(buf + pos);
                 if (k_strcmp(d->d_name, ".") != 0 && k_strcmp(d->d_name, "..") != 0 &&
-                    k_strncmp(d->d_name, ".wh.", 4) != 0) {
+                    k_strncmp(d->d_name, ".wh.", 4) != 0 &&
+                    k_strncmp(d->d_name, ".vroot_", 7) != 0) {
                     svc1(__NR_close, ufd);
                     return 0;
                 }
@@ -1113,7 +1136,18 @@ static int guest_to_host_checked_depth(const char *guest, char *host, size_t hsz
     if (g_upper_len > 0 && ovl_upper_may_contain(guest)) {
         char up[MAX_PATH];
         ovl_join(g_upper, g_upper_len, guest, up, sizeof(up));
-        if (ovl_lstat_exists(up, NULL) || ovl_is_hidden_lower(guest)) {
+        if (ovl_lstat_exists(up, NULL)) {
+            if (vmeta_has_hl()) {
+                uint64_t hl_ino = vmeta_hl_lookup_path(guest);
+                if (hl_ino != 0) {
+                    ovl_hl_backing_path(hl_ino, host, hsz);
+                    return 0;
+                }
+            }
+            k_strlcpy(host, up, hsz);
+            return 0;
+        }
+        if (ovl_is_hidden_lower(guest)) {
             k_strlcpy(host, up, hsz);
             return 0;
         }
