@@ -43,6 +43,15 @@ long real_svc_maps6(long nr, long a0, long a1, long a2, long a3, long a4, long a
 }
 char real_svc_maps_start[1];
 char real_svc_maps_end[1];
+long real_svc_ckpt6(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
+    return syscall(nr, a0, a1, a2, a3, a4, a5);
+}
+char real_svc_ckpt_start[1];
+char real_svc_ckpt_end[1];
+void vroot_ckpt_call_on_stack(ucontext_t *uc, uintptr_t sp_top, void (*fn)(ucontext_t *)) {
+    (void)sp_top;
+    fn(uc);
+}
 void vroot_rewriter_bridge(void) {}
 int vroot_rw_island_count(void) { return 0; }
 uint32_t vroot_rw_island_size(void) { return 65536; }

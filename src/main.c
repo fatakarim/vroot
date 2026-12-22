@@ -522,7 +522,7 @@ int main(int argc, char **argv) {
         struct sigaction csa;
         memset(&csa, 0, sizeof(csa));
         csa.sa_sigaction = vroot_ckpt_signal_handler;
-        csa.sa_flags = SA_SIGINFO | SA_RESTART;
+        csa.sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK;
         sigfillset(&csa.sa_mask);
         sigdelset(&csa.sa_mask, SIGSEGV);
         sigdelset(&csa.sa_mask, SIGBUS);

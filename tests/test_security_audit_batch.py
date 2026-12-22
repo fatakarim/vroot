@@ -928,6 +928,8 @@ long real_svc_maps6(long nr, long a0, long a1, long a2, long a3, long a4, long a
 uint8_t real_svc_maps_space[16];
 char real_svc_maps_start[1];
 char real_svc_maps_end[1];
+char real_svc_ckpt_start[1];
+char real_svc_ckpt_end[1];
 
 #include "{REPO_ROOT / 'src' / 'sandbox.c'}"
 

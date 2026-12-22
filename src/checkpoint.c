@@ -83,6 +83,11 @@ static uint32_t ckpt_crc32_update(uint32_t crc, const uint8_t *buf, size_t n) {
 #define MAX_PIPE_BUF         65536
 #define MAX_CKPT_THREADS     64
 #define RESTORE_TSTACK_SZ    16384
+#define CKPT_COORD_STACK_SZ  65536U
+
+#ifndef RLIMIT_NOFILE
+#define RLIMIT_NOFILE 7
+#endif
 
 #ifndef __NR_pread64
 #define __NR_pread64 67
@@ -303,7 +308,14 @@ struct ckpt_itimerspec {
     } it_interval, it_value;
 };
 
+struct ckpt_rlimit {
+    uint64_t rlim_cur;
+    uint64_t rlim_max;
+};
+
 static uint8_t g_pipe_scratch[MAX_PIPE_BUF];
+static uint8_t __attribute__((aligned(16))) g_ckpt_coord_stack[CKPT_COORD_STACK_SZ];
+static volatile int g_ctl_done_lock = 0;
 
 static struct vma_range g_host_vmas[MAX_HOST_VMAS];
 static int g_host_vma_count = 0;
@@ -319,15 +331,18 @@ enum {
     MT_CAPTURE = 2,
     MT_RELEASE = 3,
     MT_ABORT = 4,
+    MT_DRAINING = 5,
 };
 
 struct mt_ckpt_state {
-    volatile int32_t phase;
-    volatile int32_t dirty_retry;
-    volatile int32_t coord_tid;
-    volatile int32_t next_slot;
-    volatile int32_t captured_siblings;
-    volatile int32_t parked_siblings;
+    volatile int32_t  phase;
+    volatile int32_t  dirty_retry;
+    volatile int32_t  coord_tid;
+    volatile int32_t  next_slot;
+    volatile int32_t  captured_siblings;
+    volatile int32_t  parked_siblings;
+    volatile uint64_t epoch;
+    volatile int32_t  captured_tids[MAX_CKPT_THREADS];
 };
 
 struct ckpt_timespec {
@@ -563,15 +578,17 @@ static struct fpsimd_context *find_fpsimd_ctx(ucontext_t *uc) {
 
 static void write_ctl_status(const char *status) {
     if (!g_ckpt_ctl_path[0]) return;
+    if (!k_trylock(&g_ctl_done_lock)) return;
     static char done_path[MAX_PATH];
     k_strlcpy(done_path, g_ckpt_ctl_path, sizeof(done_path));
     size_t l = k_strlen(done_path);
     k_strlcpy(done_path + l, ".done", sizeof(done_path) - l);
-    int fd = (int)svc4(__NR_openat, AT_FDCWD, (long)done_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+    int fd = (int)svc_ckpt_open(done_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd >= 0) {
         write_all_svc(fd, status, k_strlen(status));
         svc1(__NR_close, fd);
     }
+    k_unlock(&g_ctl_done_lock);
 }
 
 static int resolve_dump_pc(uint64_t raw_pc, uint64_t *out_pc) {
@@ -663,6 +680,63 @@ static int emit_guest_vma_subtracted(uint64_t lo, uint64_t hi, uint32_t pr, cons
     return 0;
 }
 
+static int emit_vma_with_islands(uint64_t lo, uint64_t hi, uint32_t pr, const char *mpath,
+                                 struct ckpt_vma_desc *vmas, uint32_t *vma_cnt,
+                                 uint32_t *isl_cnt, int n_isl, uint32_t isz) {
+    if (n_isl <= 0 || isz == 0) {
+        return emit_guest_vma_subtracted(lo, hi, pr, mpath, vmas, vma_cnt);
+    }
+    struct vma_range segs[32];
+    int nsegs = 1;
+    segs[0].start = (uintptr_t)lo;
+    segs[0].end = (uintptr_t)hi;
+
+    for (int k = 0; k < n_isl && nsegs > 0; k++) {
+        uintptr_t ilo = vroot_rw_island_base(k);
+        if (!ilo) continue;
+        uintptr_t ihi = ilo + isz;
+        struct vma_range next[32];
+        int nnext = 0;
+        for (int s = 0; s < nsegs; s++) {
+            uintptr_t slo = segs[s].start, shi = segs[s].end;
+            if (shi <= ilo || slo >= ihi) {
+                if (nnext < 32) next[nnext++] = segs[s];
+            } else {
+                uintptr_t ov_lo = (slo > ilo) ? slo : ilo;
+                uintptr_t ov_hi = (shi < ihi) ? shi : ihi;
+                if (ov_lo == ilo && ov_hi == ihi && pr == (PROT_READ | PROT_EXEC)) {
+                    if (slo < ilo && nnext < 32) {
+                        next[nnext].start = slo; next[nnext].end = ilo; nnext++;
+                    }
+                    if (shi > ihi && nnext < 32) {
+                        next[nnext].start = ihi; next[nnext].end = shi; nnext++;
+                    }
+                    if (*vma_cnt >= MAX_CKPT_VMAS) return -ENOSPC;
+                    struct ckpt_vma_desc *d = &vmas[(*vma_cnt)++];
+                    d->start = (uint64_t)ov_lo;
+                    d->end = (uint64_t)ov_hi;
+                    d->prot = pr;
+                    d->is_island = 1;
+                    d->data_bytes = (uint64_t)(ov_hi - ov_lo);
+                    (*isl_cnt)++;
+                } else {
+                    if (nnext < 32) next[nnext++] = segs[s];
+                }
+            }
+        }
+        nsegs = nnext;
+        for (int s = 0; s < nsegs; s++) segs[s] = next[s];
+    }
+
+    for (int s = 0; s < nsegs; s++) {
+        if (emit_guest_vma_subtracted((uint64_t)segs[s].start, (uint64_t)segs[s].end,
+                                      pr, mpath, vmas, vma_cnt) < 0) {
+            return -ENOSPC;
+        }
+    }
+    return 0;
+}
+
 static void ckpt_pause_us(long us) {
     struct ckpt_timespec ts = { .tv_sec = 0, .tv_nsec = us * 1000L };
     svc2(__NR_nanosleep, (long)&ts, 0);
@@ -672,7 +746,7 @@ static int scan_proc_tasks(int my_tid, int *sib_tids, int max_sibs, int *total_o
     int tfd = (int)svc4(__NR_openat, AT_FDCWD, (long)"/proc/self/task", O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
     if (tfd < 0) return -1;
     int total = 0, n_sib = 0;
-    char dbuf[4096];
+    static char dbuf[4096];
     for (;;) {
         long n = svc3(__NR_getdents64, tfd, (long)dbuf, sizeof(dbuf));
         if (n <= 0) break;
@@ -752,38 +826,78 @@ static int resolve_restore_slot(uintptr_t stack_addr) {
     return -1;
 }
 
+static void mt_try_drain_to_idle(void) {
+    if (__atomic_load_n(&g_mt_ckpt.parked_siblings, __ATOMIC_ACQUIRE) == 0) {
+        int32_t dr = MT_DRAINING;
+        __atomic_compare_exchange_n(&g_mt_ckpt.phase, &dr, MT_IDLE,
+                                        0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    }
+}
+
 static void mt_release_and_reset(int phase_out) {
     __atomic_store_n(&g_mt_ckpt.phase, phase_out, __ATOMIC_RELEASE);
     // H4.1: Wait cleanly for all parked siblings to leave handle_sibling_capture()
-    // before resetting phase to MT_IDLE (up to ~5s, never resetting while parked > 0!).
+    // before resetting phase to MT_IDLE (up to ~5s; hold MT_DRAINING if any sibling is still parked!).
     for (int w = 0; w < 50000 && __atomic_load_n(&g_mt_ckpt.parked_siblings, __ATOMIC_ACQUIRE) > 0; w++) {
         svc1(__NR_sched_yield, 0);
         if ((w & 63) == 63) ckpt_pause_us(100);
     }
-    // H-13: Always reset phase to MT_IDLE after waiting so a stalled sibling never wedges future checkpoints!
-    __atomic_store_n(&g_mt_ckpt.phase, MT_IDLE, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&g_mt_ckpt.parked_siblings, __ATOMIC_ACQUIRE) == 0) {
+        __atomic_store_n(&g_mt_ckpt.phase, MT_IDLE, __ATOMIC_RELEASE);
+    } else {
+        __atomic_store_n(&g_mt_ckpt.phase, MT_DRAINING, __ATOMIC_RELEASE);
+        mt_try_drain_to_idle();
+    }
 }
 
 static void handle_sibling_capture(ucontext_t *uc) {
+    uint64_t ep = __atomic_load_n(&g_mt_ckpt.epoch, __ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&g_mt_ckpt.phase, __ATOMIC_ACQUIRE) != MT_CAPTURE) return;
+
+    int32_t my_tid = (int32_t)svc1(__NR_gettid, 0);
+    for (int i = 1; i < MAX_CKPT_THREADS; i++) {
+        if (__atomic_load_n(&g_mt_ckpt.captured_tids[i], __ATOMIC_ACQUIRE) == my_tid) {
+            return; // Ignore duplicate/late SI_TKILL in the same epoch!
+        }
+    }
+
+    __atomic_fetch_add(&g_mt_ckpt.parked_siblings, 1, __ATOMIC_ACQ_REL);
+    if (__atomic_load_n(&g_mt_ckpt.phase, __ATOMIC_ACQUIRE) != MT_CAPTURE ||
+        __atomic_load_n(&g_mt_ckpt.epoch, __ATOMIC_ACQUIRE) != ep) {
+        if (__atomic_sub_fetch(&g_mt_ckpt.parked_siblings, 1, __ATOMIC_ACQ_REL) == 0) {
+            mt_try_drain_to_idle();
+        }
+        return;
+    }
+
     uint64_t clean_pc = 0;
     if (resolve_dump_pc(uc->uc_mcontext.pc, &clean_pc) != 0) {
         __atomic_store_n(&g_mt_ckpt.dirty_retry, 1, __ATOMIC_RELEASE);
+        if (__atomic_sub_fetch(&g_mt_ckpt.parked_siblings, 1, __ATOMIC_ACQ_REL) == 0) {
+            mt_try_drain_to_idle();
+        }
         return;
     }
     int slot = __atomic_fetch_add(&g_mt_ckpt.next_slot, 1, __ATOMIC_ACQ_REL);
     if (slot <= 0 || slot >= MAX_CKPT_THREADS) {
         __atomic_store_n(&g_mt_ckpt.dirty_retry, 1, __ATOMIC_RELEASE);
+        if (__atomic_sub_fetch(&g_mt_ckpt.parked_siblings, 1, __ATOMIC_ACQ_REL) == 0) {
+            mt_try_drain_to_idle();
+        }
         return;
     }
-    __atomic_fetch_add(&g_mt_ckpt.parked_siblings, 1, __ATOMIC_ACQ_REL);
+    __atomic_store_n(&g_mt_ckpt.captured_tids[slot], my_tid, __ATOMIC_RELEASE);
     capture_ucontext_to_desc(uc, clean_pc, &g_ckpt_threads[slot], 0);
     __atomic_thread_fence(__ATOMIC_RELEASE);
     __atomic_fetch_add(&g_mt_ckpt.captured_siblings, 1, __ATOMIC_ACQ_REL);
 
-    while (__atomic_load_n(&g_mt_ckpt.phase, __ATOMIC_ACQUIRE) == MT_CAPTURE) {
+    while (__atomic_load_n(&g_mt_ckpt.phase, __ATOMIC_ACQUIRE) == MT_CAPTURE &&
+           __atomic_load_n(&g_mt_ckpt.epoch, __ATOMIC_ACQUIRE) == ep) {
         svc1(__NR_sched_yield, 0);
     }
-    __atomic_fetch_sub(&g_mt_ckpt.parked_siblings, 1, __ATOMIC_ACQ_REL);
+    if (__atomic_sub_fetch(&g_mt_ckpt.parked_siblings, 1, __ATOMIC_ACQ_REL) == 0) {
+        mt_try_drain_to_idle();
+    }
 }
 
 static size_t drain_pipe_nonblock(int rfd, uint8_t *buf, size_t want) {
@@ -937,7 +1051,7 @@ static int parse_eventfd_fdinfo(const char *fd_name, uint64_t *count_out, int *s
     k_strlcpy(path + 18, fd_name, sizeof(path) - 18);
     int ifd = (int)svc4(__NR_openat, AT_FDCWD, (long)path, O_RDONLY | O_CLOEXEC, 0);
     if (ifd < 0) return -1;
-    char ibuf[512];
+    static char ibuf[512];
     long r = svc3(__NR_read, ifd, (long)ibuf, sizeof(ibuf) - 1);
     svc1(__NR_close, ifd);
     if (r <= 0) return -1;
@@ -1000,7 +1114,7 @@ static int parse_timerfd_fdinfo(const char *fd_name, struct ckpt_timerfd_desc *t
     k_strlcpy(path + 18, fd_name, sizeof(path) - 18);
     int ifd = (int)svc4(__NR_openat, AT_FDCWD, (long)path, O_RDONLY | O_CLOEXEC, 0);
     if (ifd < 0) return -1;
-    char ibuf[1024];
+    static char ibuf[1024];
     long r = svc3(__NR_read, ifd, (long)ibuf, sizeof(ibuf) - 1);
     svc1(__NR_close, ifd);
     if (r <= 0) return -1;
@@ -1325,11 +1439,13 @@ static int ckpt_restore_one_sock(const struct ckpt_sock_desc *sd) {
         }
     }
     int hi = (int)svc3(__NR_fcntl, ns, F_DUPFD_CLOEXEC, CKPT_STAGE_FD_BASE);
-    if (hi >= 0) {
+    if (hi < 0) {
+        k_write_str(2, "vroot-restore: failed to stage socket fd >= 512\n");
         svc1(__NR_close, ns);
-        return hi;
+        svc1(__NR_exit_group, 125);
     }
-    return ns;
+    svc1(__NR_close, ns);
+    return hi;
 }
 
 static int capture_socket_desc(int gfd, uint64_t ino, struct ckpt_sock_desc *sd) {
@@ -1414,11 +1530,14 @@ static __attribute__((noinline)) void perform_live_checkpoint_coord(ucontext_t *
         return;
     }
 
-    g_mt_ckpt.dirty_retry = 0;
-    g_mt_ckpt.coord_tid = my_tid;
-    g_mt_ckpt.next_slot = 1;
-    g_mt_ckpt.captured_siblings = 0;
-    g_mt_ckpt.parked_siblings = 0;
+    __atomic_add_fetch(&g_mt_ckpt.epoch, 1ULL, __ATOMIC_ACQ_REL);
+    __atomic_store_n(&g_mt_ckpt.dirty_retry, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_mt_ckpt.coord_tid, my_tid, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_mt_ckpt.next_slot, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_mt_ckpt.captured_siblings, 0, __ATOMIC_RELEASE);
+    for (int i = 0; i < MAX_CKPT_THREADS; i++) {
+        __atomic_store_n(&g_mt_ckpt.captured_tids[i], 0, __ATOMIC_RELEASE);
+    }
     __atomic_store_n(&g_mt_ckpt.phase, MT_CAPTURE, __ATOMIC_RELEASE);
 
     if (n_sib > 0) {
@@ -1454,7 +1573,7 @@ static __attribute__((noinline)) void perform_live_checkpoint_coord(ucontext_t *
     // 2. Read target checkpoint output file path from control file
     static char out_path[MAX_PATH];
     k_memset(out_path, 0, sizeof(out_path));
-    int cfd = (int)svc4(__NR_openat, AT_FDCWD, (long)g_ckpt_ctl_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC, 0);
+    int cfd = (int)svc_ckpt_open(g_ckpt_ctl_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC, 0);
     if (cfd < 0) {
         mt_release_and_reset(MT_RELEASE);
         write_ctl_status("ERR_NO_CTL\n");
@@ -1511,28 +1630,9 @@ static __attribute__((noinline)) void perform_live_checkpoint_coord(ucontext_t *
             uint32_t pr = 0;
             const char *mpath = NULL;
             if (parse_maps_line(maps_line, &lo, &hi, &pr, &mpath) && hi > lo) {
-                int is_isl = 0;
-                for (int k = 0; k < n_isl; k++) {
-                    uintptr_t ib = vroot_rw_island_base(k);
-                    if (ib && lo == (uint64_t)ib && hi == (uint64_t)(ib + isz)) {
-                        is_isl = 1;
-                        break;
-                    }
-                }
-                if (is_isl) {
-                    if (vma_cnt >= MAX_CKPT_VMAS) { vma_overflow = 1; break; }
-                    vmas[vma_cnt].start = lo;
-                    vmas[vma_cnt].end = hi;
-                    vmas[vma_cnt].prot = pr;
-                    vmas[vma_cnt].is_island = 1;
-                    vmas[vma_cnt].data_bytes = (pr & PROT_READ) ? (hi - lo) : 0;
-                    isl_cnt++;
-                    vma_cnt++;
-                } else {
-                    if (emit_guest_vma_subtracted(lo, hi, pr, mpath, vmas, &vma_cnt) < 0) {
-                        vma_overflow = 1;
-                        break;
-                    }
+                if (emit_vma_with_islands(lo, hi, pr, mpath, vmas, &vma_cnt, &isl_cnt, n_isl, isz) < 0) {
+                    vma_overflow = 1;
+                    break;
                 }
             }
         }
@@ -1546,7 +1646,7 @@ static __attribute__((noinline)) void perform_live_checkpoint_coord(ucontext_t *
 
     // 4. Open checkpoint image output file BEFORE enumerating FDs so we skip out_fd itself
     //    O_RDWR | O_NOFOLLOW allows CRC-32 hashing directly on the same FD (zero path TOCTOU!)
-    int out_fd = (int)svc4(__NR_openat, AT_FDCWD, (long)out_path, O_RDWR | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+    int out_fd = (int)svc_ckpt_open(out_path, O_RDWR | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (out_fd < 0) {
         mt_release_and_reset(MT_RELEASE);
         write_ctl_status("ERR_OPEN_OUT\n");
@@ -2013,7 +2113,18 @@ void vroot_ckpt_signal_handler(int sig, siginfo_t *info, void *uctx) {
     if (!is_self_tkill) {
         if (__atomic_compare_exchange_n(&g_mt_ckpt.phase, &expected, MT_PREPARE,
                                         0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-            perform_live_checkpoint_coord(uc);
+            vroot_ckpt_call_on_stack(uc, (uintptr_t)(g_ckpt_coord_stack + CKPT_COORD_STACK_SZ - 16),
+                                     perform_live_checkpoint_coord);
+        } else if (expected == MT_DRAINING) {
+            mt_try_drain_to_idle();
+            expected = MT_IDLE;
+            if (__atomic_compare_exchange_n(&g_mt_ckpt.phase, &expected, MT_PREPARE,
+                                            0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                vroot_ckpt_call_on_stack(uc, (uintptr_t)(g_ckpt_coord_stack + CKPT_COORD_STACK_SZ - 16),
+                                         perform_live_checkpoint_coord);
+            } else {
+                write_ctl_status("RETRY\n");
+            }
         }
         return;
     }
@@ -2033,7 +2144,7 @@ static void __attribute__((noreturn, used)) restore_sibling_entry(int slot) {
     long pid = svc1(__NR_getpid, 0);
     long tid = svc1(__NR_gettid, 0);
     svc3(__NR_tgkill, pid, tid, VROOT_CKPT_SIG);
-    svc1(__NR_exit, 124);
+    svc1(__NR_exit_group, 124);
     for (;;) {}
 }
 
@@ -2062,6 +2173,27 @@ static long spawn_restore_sibling(int slot) {
     return x0;
 }
 
+static void ckpt_ensure_stage_nofile(int img_fd) {
+    const uint64_t need = (uint64_t)CKPT_STAGE_FD_BASE + 128ULL;
+    struct ckpt_rlimit rl;
+    k_memset(&rl, 0, sizeof(rl));
+    if (svc4(__NR_prlimit64, 0, RLIMIT_NOFILE, 0, (long)&rl) == 0 && rl.rlim_cur < need) {
+        if (rl.rlim_max >= need) {
+            rl.rlim_cur = need;
+            (void)svc4(__NR_prlimit64, 0, RLIMIT_NOFILE, (long)&rl, 0);
+            k_memset(&rl, 0, sizeof(rl));
+            if (svc4(__NR_prlimit64, 0, RLIMIT_NOFILE, 0, (long)&rl) == 0 && rl.rlim_cur >= need) {
+                return;
+            }
+        }
+    } else if (rl.rlim_cur >= need) {
+        return;
+    }
+    k_write_str(2, "vroot-restore: RLIMIT_NOFILE too low for collision-free FD staging (need >= 640)\n");
+    if (img_fd >= 0) svc1(__NR_close, img_fd);
+    svc1(__NR_exit_group, 125);
+}
+
 static void __attribute__((noreturn)) restore_on_loader_stack(void) {
     int fd = g_restore_fd;
     if (fd < 0) {
@@ -2076,7 +2208,8 @@ static void __attribute__((noreturn)) restore_on_loader_stack(void) {
         g_restore_hdr.magic != VROOT_CKPT_MAGIC ||
         (g_restore_hdr.version != 5U && g_restore_hdr.version != VROOT_CKPT_VERSION) ||
         g_restore_hdr.thread_count == 0 || g_restore_hdr.thread_count > MAX_CKPT_THREADS ||
-        g_restore_hdr.vma_count > MAX_CKPT_VMAS || g_restore_hdr.fd_count > MAX_CKPT_FDS ||
+        g_restore_hdr.vma_count > MAX_CKPT_VMAS || g_restore_hdr.island_count > RW_MAX_ISLANDS ||
+        g_restore_hdr.fd_count > MAX_CKPT_FDS ||
         g_restore_hdr.pipe_count > MAX_CKPT_PIPES || g_restore_hdr.sock_count > MAX_CKPT_SOCKS ||
         g_restore_hdr.epoll_count > MAX_CKPT_EPOLLS) {
         k_write_str(2, "vroot-restore: invalid checkpoint header\n");
@@ -2215,7 +2348,12 @@ static void __attribute__((noreturn)) restore_on_loader_stack(void) {
         }
     }
 
+    // 0. Ensure RLIMIT_NOFILE >= 640 before staging pipe/memfd/socket FDs >= CKPT_STAGE_FD_BASE (512).
+    ckpt_ensure_stage_nofile(fd);
+
     // 1. Strict VMA bounds/alignment/non-overlap/data_bytes validation + full live /proc/self/maps check!
+    uint32_t seen_islands = 0;
+    const uint64_t expected_isl_sz = (uint64_t)vroot_rw_island_size();
     for (uint32_t i = 0; i < g_restore_hdr.vma_count; i++) {
         uint64_t st = vmas[i].start;
         uint64_t en = vmas[i].end;
@@ -2225,10 +2363,20 @@ static void __attribute__((noreturn)) restore_on_loader_stack(void) {
             (st & ((uint64_t)g_page_size - 1ULL)) != 0 ||
             (en & ((uint64_t)g_page_size - 1ULL)) != 0 ||
             (db != 0 && db != (en - st)) ||
-            (pr & ~(uint32_t)(PROT_READ | PROT_WRITE | PROT_EXEC)) != 0) {
+            (pr & ~(uint32_t)(PROT_READ | PROT_WRITE | PROT_EXEC)) != 0 ||
+            vmas[i].is_island > 1U) {
             k_write_str(2, "vroot-restore: invalid/corrupt vma descriptor\n");
             svc1(__NR_close, fd);
             svc1(__NR_exit_group, 125);
+        }
+        if (vmas[i].is_island == 1U) {
+            if ((en - st) != expected_isl_sz || db != (en - st) ||
+                pr != (uint32_t)(PROT_READ | PROT_EXEC) || seen_islands >= RW_MAX_ISLANDS) {
+                k_write_str(2, "vroot-restore: invalid island vma descriptor\n");
+                svc1(__NR_close, fd);
+                svc1(__NR_exit_group, 125);
+            }
+            seen_islands++;
         }
         for (uint32_t j = 0; j < i; j++) {
             if (st < vmas[j].end && en > vmas[j].start) {
@@ -2242,6 +2390,11 @@ static void __attribute__((noreturn)) restore_on_loader_stack(void) {
             svc1(__NR_close, fd);
             svc1(__NR_exit_group, 75); // EX_TEMPFAIL -> vrun restore auto-retries!
         }
+    }
+    if (seen_islands != g_restore_hdr.island_count) {
+        k_write_str(2, "vroot-restore: island count mismatch\n");
+        svc1(__NR_close, fd);
+        svc1(__NR_exit_group, 125);
     }
     // Live /proc/self/maps sweep (never truncated even if process has > MAX_HOST_VMAS mappings!)
     // H-13: Fail closed if /proc/self/maps cannot be opened!
@@ -2299,12 +2452,15 @@ static void __attribute__((noreturn)) restore_on_loader_stack(void) {
         }
         for (int k = 0; k < 2; k++) {
             int hi = (int)svc3(__NR_fcntl, tp[k], F_DUPFD_CLOEXEC, CKPT_STAGE_FD_BASE);
-            if (hi >= 0) {
-                svc1(__NR_close, tp[k]);
-                rpfd[p][k] = hi;
-            } else {
-                rpfd[p][k] = tp[k];
+            if (hi < 0) {
+                k_write_str(2, "vroot-restore: failed to stage pipe fd >= 512\n");
+                svc1(__NR_close, tp[0]);
+                svc1(__NR_close, tp[1]);
+                svc1(__NR_close, fd);
+                svc1(__NR_exit_group, 125);
             }
+            svc1(__NR_close, tp[k]);
+            rpfd[p][k] = hi;
         }
         if (pipes[p].data_bytes > 0) {
             if (read_all_svc(fd, g_pipe_scratch, pipes[p].data_bytes) != (long)pipes[p].data_bytes) {
@@ -2339,12 +2495,14 @@ static void __attribute__((noreturn)) restore_on_loader_stack(void) {
             svc1(__NR_exit_group, 125);
         }
         int hi = (int)svc3(__NR_fcntl, mfd_new, F_DUPFD_CLOEXEC, CKPT_STAGE_FD_BASE);
-        if (hi >= 0) {
+        if (hi < 0) {
+            k_write_str(2, "vroot-restore: failed to stage memfd >= 512\n");
             svc1(__NR_close, mfd_new);
-            rmfd[m] = hi;
-        } else {
-            rmfd[m] = mfd_new;
+            svc1(__NR_close, fd);
+            svc1(__NR_exit_group, 125);
         }
+        svc1(__NR_close, mfd_new);
+        rmfd[m] = hi;
         uint32_t rem = mbytes;
         while (rem > 0) {
             size_t chunk = (rem > sizeof(g_pipe_scratch)) ? sizeof(g_pipe_scratch) : (size_t)rem;
@@ -2379,14 +2537,21 @@ static void __attribute__((noreturn)) restore_on_loader_stack(void) {
                           MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
             if (m == -EEXIST) {
                 k_write_str(2, "vroot-restore: EADDRINUSE MAP_FIXED_NOREPLACE collision (retry restore)\n");
+                svc1(__NR_close, fd);
                 svc1(__NR_exit_group, 75);
             }
             if (m == -EINVAL || m == -EOPNOTSUPP) {
                 m = svc6(__NR_mmap, (long)lo, (long)len, (long)prot,
                          MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+            } else if (!(m < 0 && m > -4096) && (uintptr_t)m != lo) {
+                svc2(__NR_munmap, m, (long)len);
+                k_write_str(2, "vroot-restore: EADDRINUSE mmap address mismatch (retry restore)\n");
+                svc1(__NR_close, fd);
+                svc1(__NR_exit_group, 75);
             }
-            if (m < 0 && m > -4096) {
+            if ((m < 0 && m > -4096) || (uintptr_t)m != lo) {
                 k_write_str(2, "vroot-restore: mmap PROT_NONE failed\n");
+                svc1(__NR_close, fd);
                 svc1(__NR_exit_group, 125);
             }
             continue;
@@ -2396,18 +2561,26 @@ static void __attribute__((noreturn)) restore_on_loader_stack(void) {
                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
         if (m == -EEXIST) {
             k_write_str(2, "vroot-restore: EADDRINUSE MAP_FIXED_NOREPLACE collision (retry restore)\n");
+            svc1(__NR_close, fd);
             svc1(__NR_exit_group, 75);
         }
         if (m == -EINVAL || m == -EOPNOTSUPP) {
             m = svc6(__NR_mmap, (long)lo, (long)len, PROT_READ | PROT_WRITE,
                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+        } else if (!(m < 0 && m > -4096) && (uintptr_t)m != lo) {
+            svc2(__NR_munmap, m, (long)len);
+            k_write_str(2, "vroot-restore: EADDRINUSE mmap address mismatch (retry restore)\n");
+            svc1(__NR_close, fd);
+            svc1(__NR_exit_group, 75);
         }
-        if (m < 0 && m > -4096) {
+        if ((m < 0 && m > -4096) || (uintptr_t)m != lo) {
             k_write_str(2, "vroot-restore: mmap MAP_FIXED failed\n");
+            svc1(__NR_close, fd);
             svc1(__NR_exit_group, 125);
         }
         if (read_all_svc(fd, (void *)lo, (size_t)vmas[i].data_bytes) != (long)vmas[i].data_bytes) {
             k_write_str(2, "vroot-restore: truncated vma pages\n");
+            svc1(__NR_close, fd);
             svc1(__NR_exit_group, 125);
         }
 
@@ -2422,7 +2595,11 @@ static void __attribute__((noreturn)) restore_on_loader_stack(void) {
             __builtin___clear_cache((char *)lo, (char *)(lo + len));
         }
         if (prot != (PROT_READ | PROT_WRITE)) {
-            svc3(__NR_mprotect, (long)lo, (long)len, (long)prot);
+            if (svc3(__NR_mprotect, (long)lo, (long)len, (long)prot) != 0) {
+                k_write_str(2, "vroot-restore: mprotect failed\n");
+                svc1(__NR_close, fd);
+                svc1(__NR_exit_group, 125);
+            }
         }
     }
     svc1(__NR_close, fd);
@@ -2641,8 +2818,18 @@ static void __attribute__((noreturn)) restore_on_loader_stack(void) {
             svc1(__NR_exit_group, 124);
         }
     }
-    while (__atomic_load_n(&g_restore_ready_cnt, __ATOMIC_ACQUIRE) < (int32_t)(n_threads - 1)) {
+    int ready_ok = 0;
+    for (int w = 0; w < 50000; w++) {
+        if (__atomic_load_n(&g_restore_ready_cnt, __ATOMIC_ACQUIRE) >= (int32_t)(n_threads - 1)) {
+            ready_ok = 1;
+            break;
+        }
         svc1(__NR_sched_yield, 0);
+        if (w >= 256) ckpt_pause_us(100);
+    }
+    if (!ready_ok) {
+        k_write_str(2, "vroot-restore: sibling thread arming timeout\n");
+        svc1(__NR_exit_group, 124);
     }
 
     long pid = svc1(__NR_getpid, 0);
@@ -2669,4 +2856,7 @@ void __attribute__((noreturn)) in_process_restore_trampoline(void) {
 
 void vroot_ckpt_reset_on_exec(void) {
     __atomic_store_n(&g_mt_ckpt.phase, MT_IDLE, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_mt_ckpt.parked_siblings, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_mt_ckpt.captured_siblings, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_mt_ckpt.dirty_retry, 0, __ATOMIC_RELEASE);
 }

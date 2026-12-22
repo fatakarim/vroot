@@ -325,6 +325,8 @@ struct sandbox_policy {
     int own_pts_count;
     // Supervisor-mediated one-shot live checkpoint authorization (Mini-CRIU v6)
     int ckpt_active;
+    int ckpt_ctl_used;
+    int ckpt_out_used;
     uint64_t ckpt_armed_ms;
     char ckpt_ctl_path[MAX_PATH];
     char ckpt_done_path[MAX_PATH];
@@ -424,33 +426,61 @@ static void sup_arm_and_forward_ckpt(struct sandbox_policy *pol) {
         }
     }
     pol->ckpt_active = 1;
+    pol->ckpt_ctl_used = 0;
+    pol->ckpt_out_used = 0;
     pol->ckpt_armed_ms = sup_now_ms();
     (void)kill(pol->root_child_pid, VROOT_CKPT_SIG);
 }
 
 static int sup_is_ckpt_allowed_open(struct sandbox_policy *pol, pid_t rpid,
-                                    const char *canon, int flags, int *ckpt_kind_out) {
+                                    const char *canon, uint64_t ip, uint64_t lr,
+                                    int flags, int *ckpt_kind_out) {
     if (ckpt_kind_out) *ckpt_kind_out = 0;
     if (!pol || !pol->ckpt_active || !canon) return 0;
     if (sup_now_ms() - pol->ckpt_armed_ms > 30000ULL) {
         pol->ckpt_active = 0;
+        pol->ckpt_ctl_used = 1;
+        pol->ckpt_out_used = 1;
         pol->ckpt_out_path[0] = '\0';
         return 0;
     }
+    uint64_t lo = (uint64_t)(uintptr_t)real_svc_ckpt_start;
+    uint64_t hi = (uint64_t)(uintptr_t)real_svc_ckpt_end;
+    if (ip < lo || ip > hi) return 0;
+    if (pol->backend == SUP_BACKEND_PTRACE) {
+        if (!lr || !g_self_lo || !g_self_hi || lr < g_self_lo || lr >= g_self_hi) return 0;
+    } else if (lr != 0) {
+        if (!g_self_lo || !g_self_hi || lr < g_self_lo || lr >= g_self_hi) return 0;
+    }
     if ((flags & O_NOFOLLOW) == 0) return 0;
     if (!sup_tid_in_root_tgid(pol, rpid)) return 0;
-    int want_write = (flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND)) != 0;
-    if (!want_write && pol->ckpt_ctl_path[0] && strcmp(canon, pol->ckpt_ctl_path) == 0) {
+
+    if (!pol->ckpt_ctl_used && pol->ckpt_ctl_path[0] && strcmp(canon, pol->ckpt_ctl_path) == 0) {
+        if ((flags & O_ACCMODE) != O_RDONLY) return 0;
+        if ((flags & (O_NOFOLLOW | O_CLOEXEC)) != (O_NOFOLLOW | O_CLOEXEC)) return 0;
+        if ((flags & ~(O_ACCMODE | O_NOFOLLOW | O_CLOEXEC)) != 0) return 0;
+        pol->ckpt_ctl_used = 1;
         if (ckpt_kind_out) *ckpt_kind_out = 1;
         return 1;
     }
-    if (pol->ckpt_out_path[0] && strcmp(canon, pol->ckpt_out_path) == 0) {
+    if (!pol->ckpt_out_used && pol->ckpt_out_path[0] && strcmp(canon, pol->ckpt_out_path) == 0) {
+        if ((flags & O_ACCMODE) != O_RDWR) return 0;
+        if ((flags & (O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC)) !=
+            (O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC)) return 0;
+        if ((flags & ~(O_ACCMODE | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC)) != 0) return 0;
+        pol->ckpt_out_used = 1;
         if (ckpt_kind_out) *ckpt_kind_out = 2;
         return 1;
     }
-    if (want_write && pol->ckpt_done_path[0] && strcmp(canon, pol->ckpt_done_path) == 0) {
+    if (pol->ckpt_done_path[0] && strcmp(canon, pol->ckpt_done_path) == 0) {
+        if ((flags & O_ACCMODE) != O_WRONLY) return 0;
+        if ((flags & (O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC)) !=
+            (O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC)) return 0;
+        if ((flags & ~(O_ACCMODE | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC)) != 0) return 0;
         if (ckpt_kind_out) *ckpt_kind_out = 3;
         pol->ckpt_active = 0;
+        pol->ckpt_ctl_used = 1;
+        pol->ckpt_out_used = 1;
         pol->ckpt_out_path[0] = '\0';
         return 1;
     }
@@ -3014,7 +3044,9 @@ static int supervisor_loop(int nfd, struct sandbox_policy *pol, int *reaped_stat
             int ckpt_open = 0;
             int internal_maps = 0;
             if (al == 0 && sup_is_vmeta_grow_open(pol, canon, flags)) al = 1;
-            if (al == 0 && sup_is_ckpt_allowed_open(pol, rpid, canon, flags, &ckpt_open)) al = 1;
+            if (al == 0 && sup_is_ckpt_allowed_open(pol, rpid, canon,
+                                                  req.data.instruction_pointer, 0,
+                                                  flags, &ckpt_open)) al = 1;
             if (al == 0 && sup_is_internal_maps_open(pol, rpid, canon,
                                                      req.data.instruction_pointer, 0,
                                                      want_write, flags)) {
@@ -4601,7 +4633,9 @@ static void pt_handle_seccomp_stop(struct sandbox_policy *pol, struct pt_task_ta
         int ckpt_open = 0;
         int internal_maps = 0;
         if (al == 0 && sup_is_vmeta_grow_open(pol, canon, flags)) al = 1;
-        if (al == 0 && sup_is_ckpt_allowed_open(pol, tid, canon, flags, &ckpt_open)) al = 1;
+        if (al == 0 && sup_is_ckpt_allowed_open(pol, tid, canon,
+                                              regs.pc, regs.regs[30],
+                                              flags, &ckpt_open)) al = 1;
         if (al == 0 && sup_is_internal_maps_open(pol, tid, canon,
                                                  regs.pc, regs.regs[30],
                                                  want_write, flags)) {

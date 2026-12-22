@@ -40,6 +40,11 @@ long real_svc_maps6(long nr, long a0, long a1, long a2, long a3, long a4, long a
 }
 char real_svc_maps_start[1];
 char real_svc_maps_end[1];
+long real_svc_ckpt6(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
+    return syscall(nr, a0, a1, a2, a3, a4, a5);
+}
+char real_svc_ckpt_start[1];
+char real_svc_ckpt_end[1];
 
 #include "../src/sandbox.c"
 
@@ -225,40 +230,87 @@ int main(void) {
         snprintf(pol.ckpt_ctl_path, sizeof(pol.ckpt_ctl_path), "/var/vroot/c1/ckpt.ctl");
         snprintf(pol.ckpt_done_path, sizeof(pol.ckpt_done_path), "/var/vroot/c1/ckpt.ctl.done");
         snprintf(pol.ckpt_out_path, sizeof(pol.ckpt_out_path), "/var/vroot/ckpts/s1/ckpt.img");
+        uint64_t ck_ip = (uint64_t)(uintptr_t)real_svc_ckpt_start;
+        uint64_t ck_lr = (uint64_t)g_self_lo + 0x100ULL;
         pol.ckpt_active = 0;
+        pol.ckpt_ctl_used = 0;
+        pol.ckpt_out_used = 0;
         int ck = 0;
-        if (sup_is_ckpt_allowed_open(&pol, me, pol.ckpt_ctl_path, O_RDONLY | O_NOFOLLOW, &ck) != 0) {
+        if (sup_is_ckpt_allowed_open(&pol, me, pol.ckpt_ctl_path, ck_ip, ck_lr,
+                                     O_RDONLY | O_NOFOLLOW | O_CLOEXEC, &ck) != 0) {
             fprintf(stderr, "FAIL: ckpt.ctl allowed while disarmed\n"); return 1;
         }
         pol.ckpt_active = 1;
+        pol.ckpt_ctl_used = 0;
+        pol.ckpt_out_used = 0;
         pol.ckpt_armed_ms = sup_now_ms();
-        // Missing O_NOFOLLOW, write to ctl, wrong PID, or arbitrary sibling file MUST be denied!
-        if (sup_is_ckpt_allowed_open(&pol, me, pol.ckpt_ctl_path, O_RDONLY, &ck) != 0) {
+        // Caller IP outside real_svc_ckpt_start..end, bad LR, lr==0 under ptrace, missing O_NOFOLLOW/O_CLOEXEC,
+        // wrong flags on out, wrong PID, or arbitrary sibling file MUST be denied!
+        if (sup_is_ckpt_allowed_open(&pol, me, pol.ckpt_ctl_path, ck_ip + 4096ULL, ck_lr,
+                                     O_RDONLY | O_NOFOLLOW | O_CLOEXEC, &ck) != 0) {
+            fprintf(stderr, "FAIL: ckpt.ctl allowed from untrusted caller IP\n"); return 1;
+        }
+        if (sup_is_ckpt_allowed_open(&pol, me, pol.ckpt_ctl_path, ck_ip, 0x7000001000ULL,
+                                     O_RDONLY | O_NOFOLLOW | O_CLOEXEC, &ck) != 0) {
+            fprintf(stderr, "FAIL: ckpt.ctl allowed from guest LR\n"); return 1;
+        }
+        pol.backend = SUP_BACKEND_PTRACE;
+        if (sup_is_ckpt_allowed_open(&pol, me, pol.ckpt_ctl_path, ck_ip, 0,
+                                     O_RDONLY | O_NOFOLLOW | O_CLOEXEC, &ck) != 0) {
+            fprintf(stderr, "FAIL: ckpt.ctl allowed with lr==0 under ptrace\n"); return 1;
+        }
+        pol.backend = SUP_BACKEND_UNOTIF;
+        if (sup_is_ckpt_allowed_open(&pol, me, pol.ckpt_ctl_path, ck_ip, ck_lr,
+                                     O_RDONLY | O_CLOEXEC, &ck) != 0) {
             fprintf(stderr, "FAIL: ckpt.ctl allowed without O_NOFOLLOW\n"); return 1;
         }
-        if (sup_is_ckpt_allowed_open(&pol, me, pol.ckpt_ctl_path, O_RDWR | O_NOFOLLOW, &ck) != 0) {
+        if (sup_is_ckpt_allowed_open(&pol, me, pol.ckpt_ctl_path, ck_ip, ck_lr,
+                                     O_RDWR | O_NOFOLLOW | O_CLOEXEC, &ck) != 0) {
             fprintf(stderr, "FAIL: ckpt.ctl write allowed\n"); return 1;
         }
-        if (sup_is_ckpt_allowed_open(&pol, 1, pol.ckpt_ctl_path, O_RDONLY | O_NOFOLLOW, &ck) != 0) {
+        if (sup_is_ckpt_allowed_open(&pol, me, pol.ckpt_out_path, ck_ip, ck_lr,
+                                     O_RDONLY | O_NOFOLLOW | O_CLOEXEC, &ck) != 0) {
+            fprintf(stderr, "FAIL: ckpt.img read-only open allowed\n"); return 1;
+        }
+        if (sup_is_ckpt_allowed_open(&pol, me, pol.ckpt_out_path, ck_ip, ck_lr,
+                                     O_RDWR | O_NOFOLLOW | O_CLOEXEC, &ck) != 0) {
+            fprintf(stderr, "FAIL: ckpt.img missing O_CREAT|O_TRUNC allowed\n"); return 1;
+        }
+        if (sup_is_ckpt_allowed_open(&pol, 1, pol.ckpt_ctl_path, ck_ip, ck_lr,
+                                     O_RDONLY | O_NOFOLLOW | O_CLOEXEC, &ck) != 0) {
             fprintf(stderr, "FAIL: ckpt.ctl allowed for non-root-child PID\n"); return 1;
         }
-        if (sup_is_ckpt_allowed_open(&pol, me, "/var/vroot/c1/state.json", O_RDONLY | O_NOFOLLOW, &ck) != 0) {
+        if (sup_is_ckpt_allowed_open(&pol, me, "/var/vroot/c1/state.json", ck_ip, ck_lr,
+                                     O_RDONLY | O_NOFOLLOW | O_CLOEXEC, &ck) != 0) {
             fprintf(stderr, "FAIL: sibling state.json allowed during ckpt window\n"); return 1;
         }
-        // Exact ctl (RO), exact out (RW|O_NOFOLLOW), and exact done (WO|O_NOFOLLOW -> auto-disarm!)
-        if (sup_is_ckpt_allowed_open(&pol, me, pol.ckpt_ctl_path, O_RDONLY | O_NOFOLLOW, &ck) != 1 || ck != 1) {
+        // Strict one-shot ctl (RO), strict one-shot out (RW|CREAT|TRUNC|NOFOLLOW|CLOEXEC), and done (WO|... -> disarm)
+        if (sup_is_ckpt_allowed_open(&pol, me, pol.ckpt_ctl_path, ck_ip, ck_lr,
+                                     O_RDONLY | O_NOFOLLOW | O_CLOEXEC, &ck) != 1 || ck != 1) {
             fprintf(stderr, "FAIL: armed ckpt.ctl denied\n"); return 1;
         }
-        if (sup_is_ckpt_allowed_open(&pol, me, pol.ckpt_out_path, O_RDWR | O_CREAT | O_TRUNC | O_NOFOLLOW, &ck) != 1 || ck != 2) {
+        if (sup_is_ckpt_allowed_open(&pol, me, pol.ckpt_ctl_path, ck_ip, ck_lr,
+                                     O_RDONLY | O_NOFOLLOW | O_CLOEXEC, &ck) != 0) {
+            fprintf(stderr, "FAIL: ckpt.ctl second open was not rejected (one-shot failed)\n"); return 1;
+        }
+        if (sup_is_ckpt_allowed_open(&pol, me, pol.ckpt_out_path, ck_ip, ck_lr,
+                                     O_RDWR | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, &ck) != 1 || ck != 2) {
             fprintf(stderr, "FAIL: armed ckpt.img denied\n"); return 1;
         }
-        if (sup_is_ckpt_allowed_open(&pol, me, pol.ckpt_done_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, &ck) != 1 || ck != 3) {
+        if (sup_is_ckpt_allowed_open(&pol, me, pol.ckpt_out_path, ck_ip, ck_lr,
+                                     O_RDWR | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, &ck) != 0) {
+            fprintf(stderr, "FAIL: ckpt.img second open was not rejected (one-shot failed)\n"); return 1;
+        }
+        if (sup_is_ckpt_allowed_open(&pol, me, pol.ckpt_done_path, ck_ip, ck_lr,
+                                     O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, &ck) != 1 || ck != 3) {
             fprintf(stderr, "FAIL: armed ckpt.ctl.done denied\n"); return 1;
         }
         // Must auto-disarm immediately after ckpt.ctl.done open!
         if (pol.ckpt_active != 0 ||
-            sup_is_ckpt_allowed_open(&pol, me, pol.ckpt_ctl_path, O_RDONLY | O_NOFOLLOW, &ck) != 0 ||
-            sup_is_ckpt_allowed_open(&pol, me, "/var/vroot/ckpts/s1/ckpt.img", O_RDWR | O_NOFOLLOW, &ck) != 0) {
+            sup_is_ckpt_allowed_open(&pol, me, pol.ckpt_ctl_path, ck_ip, ck_lr,
+                                     O_RDONLY | O_NOFOLLOW | O_CLOEXEC, &ck) != 0 ||
+            sup_is_ckpt_allowed_open(&pol, me, "/var/vroot/ckpts/s1/ckpt.img", ck_ip, ck_lr,
+                                     O_RDWR | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, &ck) != 0) {
             fprintf(stderr, "FAIL: ckpt window did not auto-disarm after .done open\n"); return 1;
         }
     }
