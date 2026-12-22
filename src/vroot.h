@@ -44,10 +44,17 @@ long real_svc_clone_thread(long flags, long stack, long ptid, long tls, long cti
                            const uint64_t *regs32, volatile int *done);
 extern char real_svc_start[];
 extern char real_svc_end[];
+extern long real_svc_ckpt6(long nr, long a0, long a1, long a2, long a3, long a4, long a5);
+extern char real_svc_ckpt_start[];
+extern char real_svc_ckpt_end[];
 extern long real_svc_maps6(long nr, long a0, long a1, long a2, long a3, long a4, long a5);
 extern char real_svc_maps_start[];
 extern char real_svc_maps_end[];
 extern void jump_to_guest(uintptr_t entry, uintptr_t guest_sp) __attribute__((noreturn));
+
+static inline long svc_ckpt_open(const char *path, long flags, long mode) {
+    return real_svc_ckpt6(__NR_openat, AT_FDCWD, (long)path, flags, mode, 0, 0);
+}
 
 static inline long svc_maps_open(const char *path, long flags) {
     return real_svc_maps6(__NR_openat, AT_FDCWD, (long)path, flags, 0, 0, 0);
@@ -364,7 +371,7 @@ static inline void k_hex64(uint64_t v, char *buf) {
 #endif
 
 // --- Virtual Kernel Constants & State ---
-#define VROOT_VERSION "4.2.2"
+#define VROOT_VERSION "4.2.3"
 #define MAX_PATH 4096
 #define CKPT_MAX_PATH 1024
 #define MAX_VPROC_CMDS 64
@@ -513,6 +520,8 @@ struct ovl_dir_slot {
     int seen_count;
     int seen_cap;
     uint64_t *seen_ext;
+    uintptr_t seen_ext_lo;
+    uintptr_t seen_ext_hi;
     uint64_t seen_hashes[MAX_OVL_SEEN];
 };
 
@@ -693,6 +702,10 @@ void vroot_sigsys_handler(int sig, siginfo_t *info, void *uctx);
 void vroot_sigsys_handler_c(int sig, siginfo_t *info, void *uctx);
 int install_vroot_seccomp(void);
 void vkernel_on_exec_devfull(void);
+int vkernel_is_devfull_fd(int fd);
+long vkernel_open_virtual_devfull(long flags);
+void vkernel_mark_devfull_fd(int fd);
+void vkernel_clear_devfull_fd(int fd);
 void vkernel_detach_shm_on_exec(void);
 void vkernel_install_vseccomp_trap(void);
 void vroot_ckpt_reset_on_exec(void);
@@ -734,6 +747,7 @@ int vseccomp_check(long nr, long a0, long a1, long a2, long a3, long a4, long a5
 #define RW_VK_STACK_SLOTS     64
 #define RW_VK_STACK_USABLE    262144U
 #define RW_VK_STACK_SZ        262144U
+#define RW_MAX_ISLANDS        64
 #define RW_CLASS_FALLBACK     0
 #define RW_CLASS_FAST         1
 #define RW_CLASS_LEAF         2
@@ -780,6 +794,7 @@ extern char g_restore_img_path[MAX_PATH];
 extern int g_restore_fd;
 void vroot_snapshot_host_vmas(void);
 void vroot_ckpt_signal_handler(int sig, siginfo_t *info, void *uctx);
+void vroot_ckpt_call_on_stack(ucontext_t *uc, uintptr_t sp_top, void (*fn)(ucontext_t *));
 void __attribute__((noreturn)) in_process_restore_trampoline(void);
 
 #endif // VROOT_H

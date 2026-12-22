@@ -20,7 +20,9 @@
 #define RW_ISLAND_HDR_SZ      32U
 #define RW_STUB_SZ            32U
 #define RW_MAX_STUBS_PER_ISL  ((RW_ISLAND_SZ - RW_ISLAND_HDR_SZ) / RW_STUB_SZ) // 2047 stubs
+#ifndef RW_MAX_ISLANDS
 #define RW_MAX_ISLANDS        64
+#endif
 // RW_VK_STACK_SLOTS (64) and RW_VK_STACK_SZ (131072U) are defined in vroot.h.
 
 uint8_t g_syscall_class[512];

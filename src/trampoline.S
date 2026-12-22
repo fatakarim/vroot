@@ -14,6 +14,9 @@
 .global real_svc6
 .global real_svc_start
 .global real_svc_end
+.global real_svc_ckpt6
+.global real_svc_ckpt_start
+.global real_svc_ckpt_end
 .global real_svc_maps6
 .global real_svc_maps_start
 .global real_svc_maps_end
@@ -28,6 +31,21 @@ real_svc6:
 real_svc_start:
     svc #0
     ret
+
+// long real_svc_ckpt6(long nr, long a0, long a1, long a2, long a3, long a4, long a5)
+// Dedicated internal syscall site for supervisor-authorized checkpoint ctl/out/done opens ONLY.
+real_svc_ckpt6:
+    mov x8, x0
+    mov x0, x1
+    mov x1, x2
+    mov x2, x3
+    mov x3, x4
+    mov x4, x5
+    mov x5, x6
+real_svc_ckpt_start:
+    svc #0
+    ret
+real_svc_ckpt_end:
 
 // long real_svc_clone_thread(long flags, long stack, long ptid, long tls, long ctid,
 //                            const uint64_t *regs32, volatile int *done)
@@ -367,6 +385,23 @@ vroot_sigsys_handler:
     bl   vroot_sigsys_handler_c
     mov  sp, x19
     stlrb wzr, [x20]
+    ldp  x19, x20, [sp, #16]
+    ldp  x29, x30, [sp], #32
+    ret
+
+// void vroot_ckpt_call_on_stack(ucontext_t *uc, uintptr_t sp_top, void (*fn)(ucontext_t *))
+// Pivots only the checkpoint coordinator onto a private static dump stack after winning CAS.
+.balign 16
+.global vroot_ckpt_call_on_stack
+vroot_ckpt_call_on_stack:
+    stp  x29, x30, [sp, #-32]!
+    stp  x19, x20, [sp, #16]
+    mov  x19, sp
+    and  x1,  x1, #-16
+    mov  sp,  x1
+    mov  x29, #0
+    blr  x2
+    mov  sp,  x19
     ldp  x19, x20, [sp, #16]
     ldp  x29, x30, [sp], #32
     ret

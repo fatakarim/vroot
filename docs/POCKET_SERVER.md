@@ -87,7 +87,24 @@ If network transfer or remote resurrection fails (for example, wrong token or pe
 
 ---
 
-## 5. Remote Access (No Port-Forwarding Required)
+## 5. Pocket AI Server (`vrun wake --image --gpu`) & Web Control Panel (`vrun ui`)
+
+Launch on-demand Vulkan-accelerated LLM servers (CRIU-free scale-to-zero using native `vwake`) with `--health-path /health` so `vwake` waits past `503 Loading model` until the backend returns `2xx`:
+
+```bash
+vrun wake --image pocket-llama:demo --port 8082 --backend-port 18082 --guest-port 8080 --idle 60 --health-path /health --gpu --sandbox \
+  -v ~/models:/models -- /usr/bin/llama server -m /models/model.gguf --host 127.0.0.1 --port 8080 -ngl 99
+```
+
+Start the Web Control Panel (binds `127.0.0.1:9000` by default; non-loopback `--host` fails closed unless `--token` or `VRUN_UI_TOKEN` is set):
+
+```bash
+vrun ui --host 0.0.0.0 --port 9000 --token "$(head -c 24 /dev/urandom | base64)"
+```
+
+---
+
+## 6. Remote Access (No Port-Forwarding Required)
 
 On Android/Termux, expose local `vrun` ports safely to your private devices or the internet using:
 - **Private mesh VPN**: Tailscale or WireGuard (recommended for admin panels, SSH, and databases).

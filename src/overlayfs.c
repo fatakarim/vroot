@@ -570,11 +570,24 @@ int ovl_copy_up(const char *guest, int skip_file_contents) {
     return r_cu;
 }
 
+static inline void ovl_dir_set_ext_snap(struct ovl_dir_slot *s, void *ptr, int cap) {
+    if (ptr && cap > 0) {
+        uintptr_t lo = (uintptr_t)ptr;
+        uintptr_t hi = lo + (uintptr_t)k_page_up((uintptr_t)cap * sizeof(uint64_t));
+        __atomic_store_n(&s->seen_ext_lo, lo, __ATOMIC_RELEASE);
+        __atomic_store_n(&s->seen_ext_hi, hi, __ATOMIC_RELEASE);
+    } else {
+        __atomic_store_n(&s->seen_ext_hi, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&s->seen_ext_lo, 0, __ATOMIC_RELEASE);
+    }
+}
+
 static void ovl_dir_close_slot_locked(int fd) {
     if (g_ovl_dir_active <= 0) return;
     for (int i = 0; i < MAX_OVL_DIRS; i++) {
         if (g_ovl_dirs[i].in_use && g_ovl_dirs[i].fd == fd) {
             if (g_ovl_dirs[i].lower_fd >= 0) svc1(__NR_close, g_ovl_dirs[i].lower_fd);
+            ovl_dir_set_ext_snap(&g_ovl_dirs[i], NULL, 0);
             if (g_ovl_dirs[i].seen_ext && g_ovl_dirs[i].seen_cap > 0) {
                 size_t msz = (size_t)k_page_up((uintptr_t)g_ovl_dirs[i].seen_cap * sizeof(uint64_t));
                 svc2(__NR_munmap, (long)g_ovl_dirs[i].seen_ext, (long)msz);
@@ -627,6 +640,7 @@ void ovl_dir_dup_slot(int oldfd, int newfd) {
                 dst->seen_count = src->seen_count;
                 dst->seen_cap = 0;
                 dst->seen_ext = NULL;
+                ovl_dir_set_ext_snap(dst, NULL, 0);
                 if (src->seen_ext && src->seen_cap > 0) {
                     size_t msz = (size_t)k_page_up((uintptr_t)src->seen_cap * sizeof(uint64_t));
                     long m = svc6(__NR_mmap, 0, (long)msz, PROT_READ | PROT_WRITE,
@@ -635,6 +649,7 @@ void ovl_dir_dup_slot(int oldfd, int newfd) {
                         k_memcpy((void *)m, src->seen_ext, (size_t)src->seen_cap * sizeof(uint64_t));
                         dst->seen_ext = (uint64_t *)m;
                         dst->seen_cap = src->seen_cap;
+                        ovl_dir_set_ext_snap(dst, dst->seen_ext, dst->seen_cap);
                     } else {
                         dst->seen_count = 0;
                     }
@@ -693,6 +708,7 @@ void ovl_dir_track(int fd, const char *guest, int open_lower) {
             g_ovl_dirs[i].seen_count = 0;
             g_ovl_dirs[i].seen_cap = 0;
             g_ovl_dirs[i].seen_ext = NULL;
+            ovl_dir_set_ext_snap(&g_ovl_dirs[i], NULL, 0);
             __atomic_add_fetch(&g_ovl_dir_active, 1, __ATOMIC_RELEASE);
             break;
         }
@@ -717,6 +733,7 @@ static int ovl_seen_grow_ext(struct ovl_dir_slot *s, int new_cap) {
             while (nt[idx]) idx = (idx + 1U) & mask;
             nt[idx] = h;
         }
+        ovl_dir_set_ext_snap(s, NULL, 0);
         size_t old_sz = (size_t)k_page_up((uintptr_t)s->seen_cap * sizeof(uint64_t));
         svc2(__NR_munmap, (long)s->seen_ext, (long)old_sz);
     } else {
@@ -730,6 +747,7 @@ static int ovl_seen_grow_ext(struct ovl_dir_slot *s, int new_cap) {
     }
     s->seen_ext = nt;
     s->seen_cap = new_cap;
+    ovl_dir_set_ext_snap(s, nt, new_cap);
     return 0;
 }
 

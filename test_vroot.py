@@ -541,10 +541,12 @@ def main():
     tmp = Path(tempfile.mkdtemp(prefix="vtest-", dir=str(STORE_DIR)))
     results = {}
     kp_early = json.loads(run_cmd([str(VROOT_BIN), "--probe-kernel"]).stdout.strip())
-    has_sandbox = bool(
+    has_unotif = bool(
         kp_early.get("user_notif") and kp_early.get("pidfd_open")
         and kp_early.get("pidfd_getfd") and kp_early.get("addfd")
     )
+    has_ptrace_sbx = bool(kp_early.get("ptrace_seccomp"))
+    has_sandbox = has_unotif or has_ptrace_sbx
     sbx_flag = ["--sandbox"] if has_sandbox else []
     try:
         bin_path = tmp / "vtorture"
@@ -857,11 +859,15 @@ __asm__(".global _start\n_start:\n  mov x0, sp\n  bl _start_c\n");
         print("  PASS: Guest userspace cBPF seccomp() + SECCOMP_RET_TRAP SIGSYS delivery + stacked filters + AT_PAGESZ verified in Fast + --sandbox!")
 
         # Adversarial Parser Fuzz Gate: 50,000 cBPF programs + malformed ELFs + corrupted/forged-CRC checkpoints!
-        fuzz_bin = tmp / "fuzz_vroot"
-        run_cmd(["clang", "-O2", "-Wall", "-Wextra", "-I", str(BASE_DIR / "src"),
-                 str(BASE_DIR / "tests" / "fuzz_vroot.c"), "-o", str(fuzz_bin)])
-        fz_out = run_cmd([str(fuzz_bin)]).stdout.strip()
-        assert "FUZZ_CBPF_OK total=50000" in fz_out, fz_out
+        fuzz_src = BASE_DIR / "tests" / "fuzz_vroot.c"
+        if (BASE_DIR / "src").is_dir() and fuzz_src.is_file():
+            fuzz_bin = tmp / "fuzz_vroot"
+            run_cmd(["clang", "-O2", "-Wall", "-Wextra", "-I", str(BASE_DIR / "src"),
+                     str(fuzz_src), "-o", str(fuzz_bin)])
+            fz_out = run_cmd([str(fuzz_bin)]).stdout.strip()
+            assert "FUZZ_CBPF_OK total=50000" in fz_out, fz_out
+        else:
+            print("  [SKIP] Source tree (src/, tests/fuzz_vroot.c) unavailable in binary package; skipping source fuzzer compile.")
 
         # Malformed ELF vectors -> must exit cleanly (never SIGSEGV/SIGBUS/SIGABRT!)
         import zlib
@@ -1732,13 +1738,21 @@ __asm__(".global _start\n_start:\n  mov x0, sp\n  bl _start_c\n");
                     print("  PASS: --sandbox loopback hardening (host 127.0.0.1 blocked -EACCES, --allow-loopback & self-bind allowed)!")
                 finally:
                     lb_srv.close()
+                if not has_unotif and has_ptrace_sbx:
+                    ff_u = subprocess.run(
+                        [str(VROOT_BIN), "--sandbox", "--upper", str(up_sbx), str(NGINX_RF), "/bin/true"],
+                        env=dict(os.environ, VROOT_SANDBOX_BACKEND="user_notif"),
+                        capture_output=True, text=True, timeout=10,
+                    )
+                    assert ff_u.returncode == 125, f"Expected explicit USER_NOTIF fail-fast rc=125 on <5.9 kernel, got {ff_u.returncode}: {ff_u.stderr}"
+                    print("  PASS: --sandbox auto-fallback via ptrace + explicit VROOT_SANDBOX_BACKEND=user_notif fail-fast (rc=125) on <5.9 kernel!")
             else:
                 ff_r = subprocess.run(
                     [str(VROOT_BIN), "--sandbox", "--upper", str(up_sbx), str(NGINX_RF), "/bin/true"],
                     capture_output=True, text=True, timeout=10,
                 )
-                assert ff_r.returncode == 125, f"Expected --sandbox fail-fast rc=125 on <5.9 kernel, got {ff_r.returncode}: {ff_r.stderr}"
-                print("  PASS: --sandbox clean fail-fast (rc=125) on <5.9 kernel; USER_NOTIF Red-Team skipped.")
+                assert ff_r.returncode == 125, f"Expected --sandbox fail-fast rc=125 on kernel without USER_NOTIF/ptrace_seccomp, got {ff_r.returncode}: {ff_r.stderr}"
+                print("  PASS: --sandbox clean fail-fast (rc=125) on kernel without USER_NOTIF or ptrace_seccomp; Red-Team skipped.")
 
             # Verify --read-only rootfs (-EROFS on rootfs/upper, RW on explicit --bind & /dev/null)
             # and --pids-limit (EAGAIN on excess forks + zero-drift recovery after SIGKILL) in Fast + --sandbox!
@@ -2820,16 +2834,19 @@ int main(int argc, char **argv) {
     pfn_gipa gipa = (pfn_gipa)dlsym(h, "vk_icdGetInstanceProcAddr");
     if (!gipa) return 11;
     int32_t (*ci)(const void *, const void *, void **) = gipa(NULL, "vkCreateInstance");
-    void (*di)(void *, const void *) = gipa(NULL, "vkDestroyInstance");
     struct { uint32_t sType; void *pNext; uint32_t flags; void *app; uint32_t lc; void *ln; uint32_t ec; void *en; } ici = {1,0,0,0,0,0,0,0};
     void *inst = NULL;
     int32_t r = ci(&ici, NULL, &inst);
     if (mode == 1) {
-        if (r == 0) di(inst, NULL);
+        if (r == 0 && inst) {
+            void (*di)(void *, const void *) = gipa(inst, "vkDestroyInstance");
+            if (di) di(inst, NULL);
+        }
         return (r == 0) ? 0 : 1;
     }
-    if (r != 0) return 12;
+    if (r != 0 || !inst) return 12;
     int32_t (*epd)(void *, uint32_t *, void **) = gipa(inst, "vkEnumeratePhysicalDevices");
+    void (*gpdp)(void *, void *) = gipa(inst, "vkGetPhysicalDeviceProperties");
     void (*gpmp)(void *, void *) = gipa(inst, "vkGetPhysicalDeviceMemoryProperties");
     int32_t (*cd)(void *, const void *, const void *, void **) = gipa(inst, "vkCreateDevice");
     void (*gdq)(void *, uint32_t, uint32_t, void **) = gipa(inst, "vkGetDeviceQueue");
@@ -2871,17 +2888,28 @@ int main(int argc, char **argv) {
     if (cd(phys, &dci, NULL, &dev) != 0 || !dev) return 14;
     void *q = NULL; gdq(dev, 0, 0, &q);
 
-    // 1. Per-session VRAM quota (--max-vram-mb 4): 3 MiB OK, +2 MiB -> OOM (-2), free -> 2 MiB OK
+    // 1. Per-session VRAM quota (--max-vram-mb 8, Path-3 2x aware):
+    //    3 MiB (3 MiB 1x / 6 MiB 2x) OK, +6 MiB -> OOM (-2), free -> 3 MiB OK
     struct { uint32_t sType; void *pNext; uint64_t sz; uint32_t mt, _p; } mai = {5,0,3ULL*1024*1024,mt,0};
     uint64_t m1 = 0, m2 = 0;
     if (am(dev, &mai, NULL, &m1) != 0) return 20;
-    mai.sz = 2ULL * 1024 * 1024;
+    mai.sz = 6ULL * 1024 * 1024;
     if (am(dev, &mai, NULL, &m2) != -2) return 21;
     fm(dev, m1, NULL);
+    mai.sz = 3ULL * 1024 * 1024;
     if (am(dev, &mai, NULL, &m2) != 0) return 22;
     fm(dev, m2, NULL);
 
     // 2. Runaway compute shader fence timeout cap (--max-fence-ms 400 vs guest UINT64_MAX)
+    //    Only run infinite-loop shader on software CPU Vulkan (llvmpipe, deviceType==4) to avoid vendor HW GPU hangs.
+    uint8_t pprops[1024];
+    memset(pprops, 0, sizeof(pprops));
+    if (gpdp) gpdp(phys, pprops);
+    uint32_t dev_type = *(uint32_t *)(pprops + 16);
+    if (dev_type != 4U) {
+        printf("VGPUD_HARDEN_OK vram_quota=ok fence_timeout=SKIP_HW_GPU\n");
+        return 0;
+    }
     static const uint32_t spv[] = {
         0x07230203, 0x00010000, 0, 26, 0,
         (2<<16)|17, 1, (3<<16)|14, 0, 1,
@@ -2958,7 +2986,7 @@ int main(int argc, char **argv) {
                 run_cmd(["clang", "-O2", str(h_c), "-ldl", "-o", str(h_bin)])
                 vg_h = subprocess.Popen(
                     [str(vgpud_bin), "--socket", str(h_sock), "--token-file", str(h_tok),
-                     "--max-vram-mb", "4", "--max-fence-ms", "400"],
+                     "--max-vram-mb", "8", "--max-fence-ms", "400"],
                     env=dict(os.environ, VGPU_FORCE_SW="1"),
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 )
@@ -2987,7 +3015,7 @@ int main(int argc, char **argv) {
                             capture_output=True, text=True, timeout=10,
                         )
                         assert r_ok.returncode == 0 and "VGPUD_HARDEN_OK" in r_ok.stdout, r_ok.stdout + r_ok.stderr
-                        print(f"  PASS: v4.0.1 vgpud hardening (token auth + 4 MiB VRAM quota + runaway shader fence timeout): {r_ok.stdout.strip()}!")
+                        print(f"  PASS: v4.0.1 vgpud hardening (token auth + 8 MiB VRAM quota + fence timeout/HW-safe guard): {r_ok.stdout.strip()}!")
                     else:
                         print("  SKIP: llvmpipe not available on this host for runaway-shader fence timeout test.")
                 finally:

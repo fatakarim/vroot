@@ -325,6 +325,8 @@ struct sandbox_policy {
     int own_pts_count;
     // Supervisor-mediated one-shot live checkpoint authorization (Mini-CRIU v6)
     int ckpt_active;
+    int ckpt_ctl_used;
+    int ckpt_out_used;
     uint64_t ckpt_armed_ms;
     char ckpt_ctl_path[MAX_PATH];
     char ckpt_done_path[MAX_PATH];
@@ -424,33 +426,61 @@ static void sup_arm_and_forward_ckpt(struct sandbox_policy *pol) {
         }
     }
     pol->ckpt_active = 1;
+    pol->ckpt_ctl_used = 0;
+    pol->ckpt_out_used = 0;
     pol->ckpt_armed_ms = sup_now_ms();
     (void)kill(pol->root_child_pid, VROOT_CKPT_SIG);
 }
 
 static int sup_is_ckpt_allowed_open(struct sandbox_policy *pol, pid_t rpid,
-                                    const char *canon, int flags, int *ckpt_kind_out) {
+                                    const char *canon, uint64_t ip, uint64_t lr,
+                                    int flags, int *ckpt_kind_out) {
     if (ckpt_kind_out) *ckpt_kind_out = 0;
     if (!pol || !pol->ckpt_active || !canon) return 0;
     if (sup_now_ms() - pol->ckpt_armed_ms > 30000ULL) {
         pol->ckpt_active = 0;
+        pol->ckpt_ctl_used = 1;
+        pol->ckpt_out_used = 1;
         pol->ckpt_out_path[0] = '\0';
         return 0;
     }
+    uint64_t lo = (uint64_t)(uintptr_t)real_svc_ckpt_start;
+    uint64_t hi = (uint64_t)(uintptr_t)real_svc_ckpt_end;
+    if (ip < lo || ip > hi) return 0;
+    if (pol->backend == SUP_BACKEND_PTRACE) {
+        if (!lr || !g_self_lo || !g_self_hi || lr < g_self_lo || lr >= g_self_hi) return 0;
+    } else if (lr != 0) {
+        if (!g_self_lo || !g_self_hi || lr < g_self_lo || lr >= g_self_hi) return 0;
+    }
     if ((flags & O_NOFOLLOW) == 0) return 0;
     if (!sup_tid_in_root_tgid(pol, rpid)) return 0;
-    int want_write = (flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND)) != 0;
-    if (!want_write && pol->ckpt_ctl_path[0] && strcmp(canon, pol->ckpt_ctl_path) == 0) {
+
+    if (!pol->ckpt_ctl_used && pol->ckpt_ctl_path[0] && strcmp(canon, pol->ckpt_ctl_path) == 0) {
+        if ((flags & O_ACCMODE) != O_RDONLY) return 0;
+        if ((flags & (O_NOFOLLOW | O_CLOEXEC)) != (O_NOFOLLOW | O_CLOEXEC)) return 0;
+        if ((flags & ~(O_ACCMODE | O_NOFOLLOW | O_CLOEXEC)) != 0) return 0;
+        pol->ckpt_ctl_used = 1;
         if (ckpt_kind_out) *ckpt_kind_out = 1;
         return 1;
     }
-    if (pol->ckpt_out_path[0] && strcmp(canon, pol->ckpt_out_path) == 0) {
+    if (!pol->ckpt_out_used && pol->ckpt_out_path[0] && strcmp(canon, pol->ckpt_out_path) == 0) {
+        if ((flags & O_ACCMODE) != O_RDWR) return 0;
+        if ((flags & (O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC)) !=
+            (O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC)) return 0;
+        if ((flags & ~(O_ACCMODE | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC)) != 0) return 0;
+        pol->ckpt_out_used = 1;
         if (ckpt_kind_out) *ckpt_kind_out = 2;
         return 1;
     }
-    if (want_write && pol->ckpt_done_path[0] && strcmp(canon, pol->ckpt_done_path) == 0) {
+    if (pol->ckpt_done_path[0] && strcmp(canon, pol->ckpt_done_path) == 0) {
+        if ((flags & O_ACCMODE) != O_WRONLY) return 0;
+        if ((flags & (O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC)) !=
+            (O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC)) return 0;
+        if ((flags & ~(O_ACCMODE | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC)) != 0) return 0;
         if (ckpt_kind_out) *ckpt_kind_out = 3;
         pol->ckpt_active = 0;
+        pol->ckpt_ctl_used = 1;
+        pol->ckpt_out_used = 1;
         pol->ckpt_out_path[0] = '\0';
         return 1;
     }
@@ -2749,7 +2779,8 @@ static __attribute__((noinline)) int sup_eval_proc_sig(
     case __NR_prlimit64:
     case __NR_sched_setaffinity:
     case __NR_sched_setparam:
-    case __NR_sched_setscheduler: {
+    case __NR_sched_setscheduler:
+    case __NR_sched_setattr: {
         // H-02: Prevent same-UID cross-process resource/scheduler DoS against host/supervisor!
         pid_t target = (pid_t)a[0];
         if (target == 0 || target == rpid || sup_pid_in_sandbox(pol, target)) {
@@ -2778,6 +2809,31 @@ static __attribute__((noinline)) int sup_eval_proc_sig(
         char nb[40];
         snprintf(nb, sizeof(nb), "which=%d who=%d", which, (int)who);
         supervisor_log_block(pol, rpid, "setpriority", nb);
+        out->err = -EPERM;
+        return 1;
+    }
+    case __NR_ioprio_set: {
+        int which = (int)a[0];
+        pid_t who = (pid_t)a[1];
+        int allow = 0;
+        if (which == 1 /* IOPRIO_WHO_PROCESS */) {
+            allow = (who == 0 || who == rpid || sup_pid_in_sandbox(pol, who));
+        } else if (which == 2 /* IOPRIO_WHO_PGRP */) {
+            if (who == 0) {
+                pid_t pg = getpgid(rpid);
+                allow = (pg > 0 && (pg == pol->root_child_pid || sup_pid_in_sandbox(pol, pg)));
+            } else if (who > 0) {
+                allow = (who == pol->root_child_pid || sup_pid_in_sandbox(pol, who));
+            }
+        }
+        // IOPRIO_WHO_USER (3) and unknown `which` are unconditionally denied!
+        if (allow) {
+            out->kind = SUP_VERDICT_CONTINUE;
+            return 1;
+        }
+        char nb[40];
+        snprintf(nb, sizeof(nb), "which=%d who=%d", which, (int)who);
+        supervisor_log_block(pol, rpid, "ioprio_set", nb);
         out->err = -EPERM;
         return 1;
     }
@@ -2988,7 +3044,9 @@ static int supervisor_loop(int nfd, struct sandbox_policy *pol, int *reaped_stat
             int ckpt_open = 0;
             int internal_maps = 0;
             if (al == 0 && sup_is_vmeta_grow_open(pol, canon, flags)) al = 1;
-            if (al == 0 && sup_is_ckpt_allowed_open(pol, rpid, canon, flags, &ckpt_open)) al = 1;
+            if (al == 0 && sup_is_ckpt_allowed_open(pol, rpid, canon,
+                                                  req.data.instruction_pointer, 0,
+                                                  flags, &ckpt_open)) al = 1;
             if (al == 0 && sup_is_internal_maps_open(pol, rpid, canon,
                                                      req.data.instruction_pointer, 0,
                                                      want_write, flags)) {
@@ -3664,13 +3722,35 @@ static int bpf_emit_bsearch_table(struct sock_filter *f, size_t *idx, size_t cap
 #define __NR_semop 193
 #endif
 
+#ifndef AF_NETLINK
+#define AF_NETLINK 16
+#endif
+#ifndef NETLINK_ROUTE
+#define NETLINK_ROUTE 0
+#endif
+#ifndef __NR_ioprio_set
+#define __NR_ioprio_set 30
+#endif
+#ifndef __NR_get_robust_list
+#define __NR_get_robust_list 100
+#endif
+#ifndef __NR_migrate_pages
+#define __NR_migrate_pages 238
+#endif
+#ifndef __NR_move_pages
+#define __NR_move_pages 239
+#endif
+#ifndef __NR_sched_setattr
+#define __NR_sched_setattr 274
+#endif
+
 // Shared dangerous escape/host-inspection/cross-process syscalls hard-denied in kernel
 // for BOTH --sandbox (5.9+/4.14+) and Hardened Fast Mode (--hardened / --no-net).
 static const uint32_t g_sandbox_deny_syscalls[] = {
     __NR_ptrace, __NR_process_vm_readv, __NR_process_vm_writev,
     __NR_bpf, __NR_kexec_load, __NR_init_module, __NR_finit_module,
     __NR_delete_module, __NR_perf_event_open, __NR_open_by_handle_at,
-    __NR_userfaultfd, __NR_openat2,
+    __NR_userfaultfd,
     __NR_mount, __NR_umount2, __NR_pivot_root, __NR_chroot,
     __NR_setns, __NR_unshare,
     __NR_execve, __NR_execveat, __NR_chdir,
@@ -3681,6 +3761,7 @@ static const uint32_t g_sandbox_deny_syscalls[] = {
     __NR_keyctl, __NR_add_key, __NR_request_key, __NR_kcmp,
     __NR_reboot, __NR_swapon, __NR_swapoff,
     __NR_pidfd_getfd, __NR_pidfd_send_signal, __NR_process_madvise,
+    __NR_migrate_pages, __NR_move_pages,
     __NR_setxattr, __NR_lsetxattr, __NR_getxattr, __NR_lgetxattr,
     __NR_listxattr, __NR_llistxattr, __NR_removexattr, __NR_lremovexattr,
     __NR_fchownat,
@@ -3718,8 +3799,11 @@ int install_hardened_fast_filter(int no_net) {
     f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS);
 
     f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
-    // H-05: Block clone3 (-> ENOSYS), CLONE_PARENT/NEW*, dangerous prctl, and TIOCSTI/TIOCLINUX!
+    // H-05: Block clone3 & openat2 (-> ENOSYS so libc/Go/Rust fall back to clone & openat),
+    // CLONE_PARENT/NEW*, dangerous prctl, and TIOCSTI/TIOCLINUX!
     f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_clone3, 0, 1);
+    f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ENOSYS);
+    f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_openat2, 0, 1);
     f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ENOSYS);
     f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_clone, 0, 4);
     f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0]));
@@ -3756,15 +3840,37 @@ int install_hardened_fast_filter(int no_net) {
     f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
     f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM);
     if (no_net) {
-        // Air-gap allowlist: permit ONLY AF_UNIX (local IPC + vgpud) and AF_NETLINK (getifaddrs);
-        // deny AF_INET, AF_INET6, AF_PACKET, AF_VSOCK, AF_BLUETOOTH, AF_ALG, etc. with EACCES!
-        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_socket, 0, 5);
+        // Air-gap allowlist: permit ONLY AF_UNIX and AF_NETLINK (NETLINK_ROUTE only);
+        // deny AF_INET, AF_INET6, AF_PACKET, AF_VSOCK, AF_ALG, other netlink protocols with EACCES!
+        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_socket, 0, 7);
         f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0]));
-        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_UNIX, 1, 0);
-        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_NETLINK, 0, 1);
-        f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_UNIX, 4, 0);
+        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_NETLINK, 0, 2);
+        f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[2]));
+        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, NETLINK_ROUTE, 1, 0);
         f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EACCES);
+        f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
+    } else {
+        // Restrict socket domains to AF_UNIX, AF_INET, AF_INET6, and AF_NETLINK (NETLINK_ROUTE only).
+        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_socket, 0, 9);
+        f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0]));
+        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_UNIX, 6, 0);
+        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_INET, 5, 0);
+        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_INET6, 4, 0);
+        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_NETLINK, 0, 2);
+        f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[2]));
+        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, NETLINK_ROUTE, 1, 0);
+        f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM);
+        f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
     }
+    // Lock get_robust_list() to self only (arg0 == 0); deny cross-PID robust_list inspection with EPERM!
+    f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_get_robust_list, 0, 6);
+    f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0]));
+    f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0U, 0, 2);
+    f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0]) + 4);
+    f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0U, 1, 0);
+    f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM);
+    f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
     if (bpf_emit_bsearch_table(f, &idx, f_cap, g_sandbox_deny_syscalls,
                                sizeof(g_sandbox_deny_syscalls) / sizeof(g_sandbox_deny_syscalls[0]),
                                SECCOMP_RET_ERRNO | EPERM) != 0) {
@@ -3796,7 +3902,8 @@ static int build_sandbox_bpf_filter(struct sock_filter *f, size_t f_cap,
         __NR_newfstatat, __NR_statx, __NR_faccessat, __NR_faccessat2, __NR_readlinkat, __NR_statfs,
         __NR_connect, __NR_bind, __NR_sendmsg, __NR_sendmmsg,
         __NR_kill, __NR_tgkill,
-        __NR_prlimit64, __NR_setpriority, __NR_sched_setaffinity, __NR_sched_setparam, __NR_sched_setscheduler,
+        __NR_prlimit64, __NR_setpriority, __NR_ioprio_set,
+        __NR_sched_setaffinity, __NR_sched_setparam, __NR_sched_setscheduler, __NR_sched_setattr,
         __NR_inotify_add_watch,
     };
     // Default-deny allowlist for --sandbox-strict (and baseline for --sandbox-audit).
@@ -3863,19 +3970,44 @@ static int build_sandbox_bpf_filter(struct sock_filter *f, size_t f_cap,
     f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS);
 
     f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
-    // Return ENOSYS for raw clone3 so glibc/musl/Go cleanly fall back to clone!
+    // Return ENOSYS for raw clone3 & openat2 so glibc/musl/Go/Rust cleanly fall back to clone & openat!
     f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_clone3, 0, 1);
     f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ENOSYS);
-    // Optional air-gap mode (--no-net): socket-domain allowlist (AF_UNIX + AF_NETLINK only;
-    // AF_INET, AF_INET6, AF_PACKET, AF_VSOCK, AF_ALG, etc. hard-blocked with EACCES in kernel!).
+    f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_openat2, 0, 1);
+    f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ENOSYS);
+    // Socket domain allowlist:
+    // - Air-gap (--no-net): allow ONLY AF_UNIX and AF_NETLINK (NETLINK_ROUTE only); deny rest with EACCES.
+    // - Normal sandbox: allow ONLY AF_UNIX, AF_INET, AF_INET6, and AF_NETLINK (NETLINK_ROUTE only); deny rest with EPERM.
+    // Reload nr instead of returning ALLOW directly so ptrace socket() exit-tracking still runs!
     if (no_net) {
-        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_socket, 0, 5);
+        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_socket, 0, 7);
         f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0]));
-        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_UNIX, 1, 0);
-        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_NETLINK, 0, 1);
-        f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_UNIX, 4, 0);
+        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_NETLINK, 0, 2);
+        f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[2]));
+        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, NETLINK_ROUTE, 1, 0);
         f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EACCES);
+        f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
+    } else {
+        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_socket, 0, 9);
+        f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0]));
+        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_UNIX, 6, 0);
+        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_INET, 5, 0);
+        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_INET6, 4, 0);
+        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_NETLINK, 0, 2);
+        f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[2]));
+        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, NETLINK_ROUTE, 1, 0);
+        f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM);
+        f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
     }
+    // Lock get_robust_list() to self only (arg0 == 0); deny cross-PID robust_list inspection with EPERM!
+    f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_get_robust_list, 0, 6);
+    f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0]));
+    f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0U, 0, 2);
+    f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0]) + 4);
+    f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0U, 1, 0);
+    f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM);
+    f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
     // Fast-path connected sendto(fd, buf, len, flags, NULL, 0) in kernel; route any non-NULL
     // dest_addr (args[4]) to supervisor so unconnected UDP/AF_UNIX obeys loopback & @abstract policy!
     f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_sendto, 0, 6);
@@ -4501,7 +4633,9 @@ static void pt_handle_seccomp_stop(struct sandbox_policy *pol, struct pt_task_ta
         int ckpt_open = 0;
         int internal_maps = 0;
         if (al == 0 && sup_is_vmeta_grow_open(pol, canon, flags)) al = 1;
-        if (al == 0 && sup_is_ckpt_allowed_open(pol, tid, canon, flags, &ckpt_open)) al = 1;
+        if (al == 0 && sup_is_ckpt_allowed_open(pol, tid, canon,
+                                              regs.pc, regs.regs[30],
+                                              flags, &ckpt_open)) al = 1;
         if (al == 0 && sup_is_internal_maps_open(pol, tid, canon,
                                                  regs.pc, regs.regs[30],
                                                  want_write, flags)) {
@@ -5060,7 +5194,7 @@ static enum sup_backend_kind select_sandbox_backend(void) {
         }
         return SUP_BACKEND_PTRACE;
     }
-    if (env && strcmp(env, "unotif") == 0) {
+    if (env && (strcmp(env, "unotif") == 0 || strcmp(env, "user_notif") == 0)) {
         if (!sandbox_unotif_supported()) {
             fprintf(stderr,
                     "[vroot --sandbox] VROOT_SANDBOX_BACKEND=unotif requested, but host kernel lacks "
@@ -5110,7 +5244,7 @@ static enum sup_backend_kind select_sandbox_backend(void) {
 
 int sandbox_kernel_supported(void) {
     const char *env = getenv("VROOT_SANDBOX_BACKEND");
-    if (env && strcmp(env, "unotif") == 0) return sandbox_unotif_supported();
+    if (env && (strcmp(env, "unotif") == 0 || strcmp(env, "user_notif") == 0)) return sandbox_unotif_supported();
     if (env && strcmp(env, "ptrace") == 0) return probe_isolated(probe_ptrace_seccomp_fn);
     if (env && env[0] != '\0' && strcmp(env, "auto") != 0) {
         fprintf(stderr,
