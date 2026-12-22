@@ -60,6 +60,7 @@ typedef int i32;
 #define O_RDWR   2
 #define O_CREAT  0100
 #define O_TRUNC  01000
+#define O_APPEND 02000
 #define O_DIRECTORY 040000
 #define O_NOFOLLOW 0400000
 #define O_CLOEXEC  02000000
@@ -498,6 +499,36 @@ int run_main(int argc, char **argv) {
             sleep_ms(10);
         }
         return 102;
+    }
+
+    if (streq(mode, "std_alias_ckpt")) {
+        i64 fd_out = sc4(NR_openat, AT_FDCWD, (i64)"/dev/stdout", O_WRONLY | O_APPEND, 0);
+        i64 fd_err = sc4(NR_openat, AT_FDCWD, (i64)"/dev/stderr", O_WRONLY | O_APPEND, 0);
+        i64 fd_null = sc4(NR_openat, AT_FDCWD, (i64)"/dev/null", O_RDWR, 0);
+        if (fd_out < 3 || fd_err < 3 || fd_null < 3) return 110;
+        (void)sc3(NR_write, fd_out, (i64)"PRE_OUT\n", 8);
+        (void)sc3(NR_write, fd_err, (i64)"PRE_ERR\n", 8);
+        signal_file("/tmp/h_ready");
+        for (int i = 0; i < 600; i++) {
+            if (check_file("/tmp/h_go")) {
+                (void)sc3(NR_write, fd_out, (i64)"POST_STDOUT_ALIAS_OK\n", 21);
+                (void)sc3(NR_write, fd_err, (i64)"POST_STDERR_ALIAS_OK\n", 21);
+                char nbuf[16];
+                i64 nr = sc3(NR_read, fd_null, (i64)nbuf, sizeof(nbuf));
+                i64 nw = sc3(NR_write, fd_null, (i64)"X", 1);
+                if (nr == 0 && nw == 1) {
+                    (void)sc3(NR_write, fd_out, (i64)"NULL_FD_OK=1\n", 13);
+                } else {
+                    (void)sc3(NR_write, fd_out, (i64)"NULL_FD_OK=0\n", 13);
+                }
+                (void)sc1(NR_close, fd_out);
+                (void)sc1(NR_close, fd_err);
+                (void)sc1(NR_close, fd_null);
+                return 0;
+            }
+            sleep_ms(10);
+        }
+        return 111;
     }
 
     return 3;
@@ -1167,6 +1198,99 @@ class CheckpointHardeningTests(unittest.TestCase):
         self.assertIn("added.txt", names, rest.stdout)
         self.assertNotIn("deleted.txt", names, rest.stdout)
         self.assertFalse(any(n.startswith(".wh.") or n.startswith(".vroot_") for n in names), names)
+
+    def test_restore_std_alias_fds_rebind_and_devnull_isolated(self):
+        if not self.probe_bin:
+            self.skipTest("vroot binary or compiler unavailable")
+        self._clean_markers()
+        cont_a = self.td / "cont_a"
+        shutil.rmtree(cont_a, ignore_errors=True)
+        (cont_a / "upper" / "tmp").mkdir(parents=True)
+        log_a = cont_a / "container.log"
+        ctl = self.td / "std_alias.ctl"
+        done = Path(str(ctl) + ".done")
+        img = self.td / "std_alias.img"
+        for p in (ctl, done, img):
+            p.unlink(missing_ok=True)
+        ctl.write_text("placeholder\n", encoding="utf-8")
+
+        with open(log_a, "wb") as log_af:
+            proc = subprocess.Popen(
+                [str(VROOT_BIN), "--upper", str(cont_a / "upper"), "--ckpt-ctl", str(ctl),
+                 str(self.rootfs), "/probe", "std_alias_ckpt"],
+                stdin=subprocess.DEVNULL, stdout=log_af, stderr=log_af,
+            )
+            ready = cont_a / "upper" / "tmp" / "h_ready"
+            try:
+                deadline = time.monotonic() + 5.0
+                while not ready.exists() and time.monotonic() < deadline:
+                    if proc.poll() is not None:
+                        self.fail(f"std_alias_ckpt exited early rc={proc.returncode} log={log_a.read_text(errors='replace')!r}")
+                    time.sleep(0.01)
+                self.assertTrue(ready.exists(), "std_alias_ckpt never signaled ready")
+                status = _trigger_checkpoint(proc.pid, ctl, img)
+                self.assertTrue(status.startswith("OK"), f"std_alias_ckpt failed: {status!r}")
+            finally:
+                proc.kill()
+                proc.wait(timeout=3)
+
+        # Verify FD table recorded /dev/stdout (or /dev/stderr) + /dev/null and NEVER misclassified /dev/null as /dev/stdin!
+        raw = img.read_bytes()
+        fd_off, fd_c, _vma_off, _vma_c, _isl_c = _locate_tables_offsets(raw)
+        saved_paths = []
+        for idx in range(fd_c):
+            _fd, _ofl, _fdfl, _idir, kind, _pidx, _off, gp = struct.unpack_from(
+                "<iiiiIiq1024s", raw, fd_off + idx * vrun.CKPT_V5_FD_SZ
+            )
+            if kind == 0:
+                saved_paths.append(gp.split(b"\x00", 1)[0].decode("utf-8", errors="replace"))
+        self.assertTrue(
+            any(p in ("/dev/stdout", "/dev/stderr") for p in saved_paths),
+            f"expected /dev/stdout or /dev/stderr alias in FD table, got: {saved_paths!r}",
+        )
+        self.assertIn("/dev/null", saved_paths, f"expected /dev/null preserved, got: {saved_paths!r}")
+        self.assertNotIn("/dev/stdin", saved_paths, f"/dev/null must not be misclassified as /dev/stdin: {saved_paths!r}")
+
+        # Delete container A completely (including its old container.log) before restoring to container B!
+        shutil.rmtree(cont_a)
+        self.assertFalse(log_a.exists())
+
+        probe_k = subprocess.run([str(VROOT_BIN), "--probe-kernel"], capture_output=True, text=True, timeout=10)
+        info = json.loads(probe_k.stdout)
+        backends = []
+        if info.get("user_notif") and info.get("addfd") and info.get("pidfd_getfd"):
+            backends.append("unotif")
+        if info.get("ptrace_seccomp"):
+            backends.append("ptrace")
+        if not backends:
+            self.skipTest("--sandbox not supported on this kernel")
+
+        for bk in backends:
+            with self.subTest(backend=bk):
+                cont_b = self.td / f"cont_b_{bk}"
+                shutil.rmtree(cont_b, ignore_errors=True)
+                (cont_b / "upper" / "tmp").mkdir(parents=True)
+                (cont_b / "upper" / "tmp" / "h_go").write_text("1\n", encoding="utf-8")
+                log_b = cont_b / "container.log"
+                env = os.environ.copy()
+                env["VROOT_SANDBOX_BACKEND"] = bk
+                rest = None
+                for _ in range(10):
+                    with open(log_b, "wb") as log_bf:
+                        rest = subprocess.run(
+                            [str(VROOT_BIN), "--sandbox-strict", "--upper", str(cont_b / "upper"),
+                             "--restore", str(img), str(self.rootfs), "/probe", "std_alias_ckpt"],
+                            input=b"STDIN_DATA_NOT_NULL\n",
+                            stdout=log_bf, stderr=log_bf, timeout=12, env=env,
+                        )
+                    if rest.returncode != 75:
+                        break
+                self.assertIsNotNone(rest)
+                out_txt = log_b.read_text(encoding="utf-8", errors="replace")
+                self.assertEqual(rest.returncode, 0, f"[{bk}] restore rc={rest.returncode} log={out_txt!r}")
+                self.assertIn("POST_STDOUT_ALIAS_OK", out_txt)
+                self.assertIn("POST_STDERR_ALIAS_OK", out_txt)
+                self.assertIn("NULL_FD_OK=1", out_txt)
 
 
 if __name__ == "__main__":

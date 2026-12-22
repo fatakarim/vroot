@@ -1712,6 +1712,39 @@ static int capture_socket_desc(int gfd, uint64_t ino, struct ckpt_sock_desc *sd)
     return 0;
 }
 
+static int ckpt_is_std_pseudo_dev(const char *path) {
+    if (!path) return 0;
+    return (k_strcmp(path, "/dev/null") == 0 ||
+            k_strcmp(path, "/dev/zero") == 0 ||
+            k_strcmp(path, "/dev/full") == 0 ||
+            k_strcmp(path, "/dev/urandom") == 0 ||
+            k_strcmp(path, "/dev/random") == 0);
+}
+
+static const char *ckpt_match_stdio_alias(const struct stat *fst, long fl,
+                                          const struct stat std_st[3],
+                                          const int std_ok[3],
+                                          const long std_fl[3]) {
+    static const char *const std_names[3] = { "/dev/stdin", "/dev/stdout", "/dev/stderr" };
+    int acc = (fl >= 0) ? (int)(fl & O_ACCMODE) : O_RDONLY;
+    int want_wr = (acc == O_WRONLY || acc == O_RDWR);
+    const int order_wr[3] = { 1, 2, 0 };
+    const int order_rd[3] = { 0, 1, 2 };
+    const int *ord = want_wr ? order_wr : order_rd;
+    for (int k = 0; k < 3; k++) {
+        int s = ord[k];
+        if (!std_ok[s]) continue;
+        if (std_st[s].st_dev == fst->st_dev && std_st[s].st_ino == fst->st_ino) {
+            if (S_ISFIFO(fst->st_mode)) {
+                int sacc = (std_fl[s] >= 0) ? (int)(std_fl[s] & O_ACCMODE) : O_RDONLY;
+                if (acc != sacc) continue;
+            }
+            return std_names[s];
+        }
+    }
+    return NULL;
+}
+
 static __attribute__((noinline)) void perform_live_checkpoint_coord(ucontext_t *uc) {
     if (!g_ckpt_ctl_path[0]) {
         __atomic_store_n(&g_mt_ckpt.phase, MT_IDLE, __ATOMIC_RELEASE);
@@ -1918,6 +1951,15 @@ static __attribute__((noinline)) void perform_live_checkpoint_coord(ucontext_t *
         }
     }
 
+    static struct stat std_st[3];
+    static int std_ok[3];
+    static long std_fl[3];
+    for (int s = 0; s < 3; s++) {
+        k_memset(&std_st[s], 0, sizeof(std_st[s]));
+        std_ok[s] = (svc2(__NR_fstat, s, (long)&std_st[s]) == 0) ? 1 : 0;
+        std_fl[s] = std_ok[s] ? svc2(__NR_fcntl, s, F_GETFL) : -1;
+    }
+
     int dfd = (int)svc4(__NR_openat, AT_FDCWD, (long)"/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
     if (dfd < 0) {
         svc1(__NR_close, out_fd);
@@ -2016,11 +2058,33 @@ static __attribute__((noinline)) void perform_live_checkpoint_coord(ucontext_t *
                                     if (S_ISCHR(fst.st_mode) && vkernel_is_devfull_fd(gfd)) {
                                         k_strlcpy(ent->guest_path, "/dev/full", sizeof(ent->guest_path));
                                     } else {
-                                        host_to_guest(htarget, ent->guest_path, sizeof(ent->guest_path));
+                                        int mapped = host_to_guest(htarget, ent->guest_path, sizeof(ent->guest_path));
+                                        if (!mapped && !S_ISDIR(fst.st_mode) && !ckpt_is_std_pseudo_dev(htarget)) {
+                                            const char *alias = ckpt_match_stdio_alias(&fst, fl, std_st, std_ok, std_fl);
+                                            if (alias) {
+                                                k_strlcpy(ent->guest_path, alias, sizeof(ent->guest_path));
+                                                ent->offset = 0;
+                                            }
+                                        }
                                     }
                                 } else if (S_ISFIFO(fst.st_mode) && k_strncmp(htarget, "pipe:[", 6) == 0) {
                                     long fl = svc2(__NR_fcntl, gfd, F_GETFL);
                                     long fdfl = svc2(__NR_fcntl, gfd, F_GETFD);
+                                    const char *fifo_alias = ckpt_match_stdio_alias(&fst, fl, std_st, std_ok, std_fl);
+                                    if (fifo_alias) {
+                                        struct ckpt_fd_desc *ent = &fds[fd_cnt++];
+                                        k_memset(ent, 0, sizeof(*ent));
+                                        ent->fd = gfd;
+                                        ent->open_flags = (int32_t)(fl >= 0 ? fl : O_RDONLY);
+                                        ent->fd_flags = (int32_t)(fdfl >= 0 ? fdfl : 0);
+                                        ent->is_dir = 0;
+                                        ent->kind = CKPT_FD_FILE;
+                                        ent->pipe_idx = -1;
+                                        ent->offset = 0;
+                                        k_strlcpy(ent->guest_path, fifo_alias, sizeof(ent->guest_path));
+                                        pos += d->d_reclen;
+                                        continue;
+                                    }
                                     int acc = (fl >= 0) ? (int)(fl & O_ACCMODE) : O_RDONLY;
                                     int pidx = -1;
                                     for (uint32_t p = 0; p < pipe_cnt; p++) {
@@ -3509,6 +3573,20 @@ static void __attribute__((noreturn)) restore_on_loader_stack(void) {
                 svc1(__NR_exit_group, 125);
             }
             continue;
+        }
+        {
+            int std_alias = -1;
+            if (k_strcmp(fds[i].guest_path, "/dev/stdin") == 0) std_alias = 0;
+            else if (k_strcmp(fds[i].guest_path, "/dev/stdout") == 0) std_alias = 1;
+            else if (k_strcmp(fds[i].guest_path, "/dev/stderr") == 0) std_alias = 2;
+            if (std_alias >= 0) {
+                int dflags = (fds[i].fd_flags & FD_CLOEXEC) ? O_CLOEXEC : 0;
+                if (svc3(__NR_dup3, std_alias, fds[i].fd, dflags) < 0) {
+                    k_write_str(2, "vroot-restore: stdio alias dup3 failed\n");
+                    svc1(__NR_exit_group, 125);
+                }
+                continue;
+            }
         }
         static char hpath[MAX_PATH], gpath[MAX_PATH];
         if (resolve_path(AT_FDCWD, fds[i].guest_path, hpath, sizeof(hpath), gpath, sizeof(gpath), 1) != 0 ||
