@@ -18,11 +18,11 @@
 | **Binary Rewriter (`RW_CLASS_LEAF`)** | `src/rewriter.c` (`leaf_syscalls[]`) | **10** | Pure ASM/C fast-path leaf syscalls without full signal/frame pivot |
 | **Binary Rewriter (`RW_CLASS_FAST`)** | `src/rewriter.c` (`fast_syscalls[]` + 4 FD hooks) | **71** (+4 hooks) | Rewritten in-place to 256 KiB stack pool (`0` `SIGSYS` round-trips) |
 | **`--no-rewrite` Inner Seccomp** | `src/vkernel.c` (`trapped_syscalls[]` + cond.) | **95** (+cond.) | Baseline `SECCOMP_RET_TRAP` path |
-| **`--sandbox` / `--hardened` Hard-Denied** | `src/sandbox.c` (`g_sandbox_deny_syscalls[]`) | **80** | Blocked unconditionally in kernel cBPF (`-EPERM`, zero userspace race) |
-| **`--sandbox` Supervisor-Mediated** | `src/sandbox.c` (`notif_syscalls[]`) | **31** | Out-of-process `USER_NOTIF` (`5.9+`) or `SECCOMP_RET_TRACE` (`4.14–5.8`) mediation |
+| **`--sandbox` / `--hardened` Hard-Denied** | `src/sandbox.c` (`g_sandbox_deny_syscalls[]`) | **82** | Blocked unconditionally in kernel cBPF (`-EPERM`, zero userspace race) |
+| **`--sandbox` Supervisor-Mediated** | `src/sandbox.c` (`notif_syscalls[]`) | **33** | Out-of-process `USER_NOTIF` (`5.9+`) or `SECCOMP_RET_TRACE` (`4.14–5.8`) mediation |
 | **`--sandbox-strict` Allowlist** | `src/sandbox.c` (`strict_allow_syscalls[]`) | **139** | Explicitly permitted native passthrough & in-process syscalls (`ENOSYS` on misses) |
-| **`--sandbox-strict` Outer BPF Total** | `src/sandbox.c` (`build_sandbox_bpf_filter()`) | **252** | Union of `80` denied + `31` mediated + `139` allowed + `2` inline (`clone3, sendto`) |
-| **All Explicit Engine Tables (Union)** | `src/vkernel.c` + `src/rewriter.c` + `src/sandbox.c` | **268** | Total distinct ARM64 syscalls enumerated across all `vroot` virtualizer, rewriter & sandbox tables |
+| **`--sandbox-strict` Outer BPF Total** | `src/sandbox.c` (`build_sandbox_bpf_filter()`) | **256** | Union of `82` denied + `33` mediated + `139` allowed + `2` inline (`clone3, sendto`) |
+| **All Explicit Engine Tables (Union)** | `src/vkernel.c` + `src/rewriter.c` + `src/sandbox.c` | **272** | Total distinct ARM64 syscalls enumerated across all `vroot` virtualizer, rewriter & sandbox tables |
 
 ## 2. Category A — Virtualized & Rewritten Syscalls (`src/vkernel.c` + `src/rewriter.c`)
 
@@ -146,7 +146,7 @@ All **113** syscalls dispatched by `vroot_dispatch_core()` across its 5 `noinlin
 
 ## 3. Category B — Strict-Allow / Native Passthrough (`--sandbox-strict`)
 
-Under default **Fast Mode** and standard **`--sandbox`**, any standard Linux syscall not listed in `g_sandbox_deny_syscalls[]` runs directly on the host kernel. Under opt-in **`--sandbox-strict`**, only the **139** syscalls in `strict_allow_syscalls[]` (plus **31** mediated `notif_syscalls[]`, inline `clone3 -> ENOSYS`, and conditional `sendto`) are allowed; any other ARM64 syscall returns `-ENOSYS` so libc/Go/Node fall back cleanly instead of crashing.
+Under default **Fast Mode** and standard **`--sandbox`**, any standard Linux syscall not listed in `g_sandbox_deny_syscalls[]` runs directly on the host kernel. Under opt-in **`--sandbox-strict`**, only the **139** syscalls in `strict_allow_syscalls[]` (plus **33** mediated `notif_syscalls[]`, inline `clone3 -> ENOSYS`, and conditional `sendto`) are allowed; any other ARM64 syscall returns `-ENOSYS` so libc/Go/Node fall back cleanly instead of crashing.
 
 | Functional Area | Count | Strict-Allow Syscalls (`*` = also has `vkernel.c` hook) |
 |---|---:|---|
@@ -157,15 +157,15 @@ Under default **Fast Mode** and standard **`--sandbox`**, any standard Linux sys
 | **Signals, Process Info, Random & Limits** | 31 | `capget*`, `getegid*`, `geteuid*`, `getgid*`, `getgroups*`, `getpgid*`, `getpid*`, `getppid*`, `getpriority`, `getrandom`, `getresgid*`, `getresuid*`, `getrlimit`, `getrusage`, `getsid*`, `gettid`, `getuid*`, `prctl*`, `rt_sigaction*`, `rt_sigpending`, `rt_sigprocmask*`, `rt_sigreturn`, `rt_sigsuspend`, `rt_sigtimedwait`, `seccomp*`, `setpgid*`, `setrlimit`, `setsid`, `sigaltstack`, `sysinfo`, `uname*` |
 | **Sockets & Networking (Control / Stream I/O)** | 13 | `accept*`, `accept4`, `getpeername*`, `getsockname*`, `getsockopt`, `listen`, `recvfrom*`, `recvmmsg*`, `recvmsg*`, `setsockopt`, `shutdown`, `socket`, `socketpair` |
 
-> **Conditional Inline BPF Rules (`build_sandbox_bpf_filter`):** `clone3` (`-ENOSYS`), `clone` (blocks `0x7e028000U`, gates `CLONE_THREAD` on `--pids-limit`), `prctl` (blocks `PR_SET_MM`/`PR_SET_PTRACER` and non-fatal `PR_SET_PDEATHSIG`), `ioctl` (blocks `TIOCSTI`/`TIOCLINUX`, traps `TIOCGPTN` on `ptrace`), `mknodat` (`S_IFIFO` allowed, device nodes `-EPERM`), `sendto` (`args[4] != 0` mediated), `socket` (`--no-net` allows `AF_UNIX`+`AF_NETLINK` only), and `mmap`/`mprotect`/`munmap`/`mremap` (`ptrace` scratch protection).
+> **Conditional Inline BPF Rules (`build_sandbox_bpf_filter`):** `clone3` (`-ENOSYS`), `clone` (blocks `0x7e028000U`, gates `CLONE_THREAD` on `--pids-limit`), `prctl` (blocks `PR_SET_MM`/`PR_SET_PTRACER` and non-fatal `PR_SET_PDEATHSIG`), `ioctl` (blocks `TIOCSTI`/`TIOCLINUX`, traps `TIOCGPTN` on `ptrace`), `mknodat` (`S_IFIFO` allowed, device nodes `-EPERM`), `sendto` (`args[4] != 0` mediated), `socket` (allows `AF_UNIX`/`AF_INET`/`AF_INET6`/`AF_NETLINK`+`NETLINK_ROUTE` only; `--no-net` drops `AF_INET`/`AF_INET6` with `-EACCES`), `get_robust_list` (`arg0 == 0` self-only, `-EPERM` otherwise), and `mmap`/`mprotect`/`munmap`/`mremap` (`ptrace` scratch protection).
 
 ## 4. Category C — Hard-Denied in Sandbox & Hardened Fast Mode (`g_sandbox_deny_syscalls[]`)
 
-These **80** syscalls are rejected immediately inside kernel cBPF (`SECCOMP_RET_ERRNO | EPERM`) in `--sandbox`, `--sandbox-strict`, and `--hardened` (`--no-net` fallback) with **zero userspace race window**:
+These **82** syscalls are rejected immediately inside kernel cBPF (`SECCOMP_RET_ERRNO | EPERM`) in `--sandbox`, `--sandbox-strict`, and `--hardened` (`--no-net` fallback) with **zero userspace race window**:
 
 | Risk Group | Action / Note | Syscalls (`__NR_*`) |
 |---|---|---|
-| **Process Inspection, Kernel Modules & Tracing** | `-EPERM` (blocks cross-process memory/fd reading, BPF, perf, userfaultfd) | `bpf`, `delete_module`, `finit_module`, `init_module`, `kcmp`, `kexec_load`, `name_to_handle_at`, `open_by_handle_at`, `openat2`, `perf_event_open`, `pidfd_getfd`, `pidfd_send_signal`, `process_madvise`, `process_vm_readv`, `process_vm_writev`, `ptrace`, `userfaultfd` |
+| **Process Inspection, Kernel Modules & Tracing** | `-EPERM` (blocks cross-process memory/fd reading, BPF, perf, userfaultfd) | `bpf`, `delete_module`, `finit_module`, `init_module`, `kcmp`, `kexec_load`, `migrate_pages`, `move_pages`, `name_to_handle_at`, `open_by_handle_at`, `openat2`, `perf_event_open`, `pidfd_getfd`, `pidfd_send_signal`, `process_madvise`, `process_vm_readv`, `process_vm_writev`, `ptrace`, `userfaultfd` |
 | **Mount, Namespace & Rootfs Escapes** | `-EPERM` (blocks host namespace/mount manipulation and raw host chdir) | `chdir`, `chroot`, `fsconfig`, `fsmount`, `fsopen`, `fspick`, `listmount`, `mount`, `mount_setattr`, `move_mount`, `open_tree`, `pivot_root`, `setns`, `statmount`, `umount2`, `unshare` |
 | **In-Process-Only Exec, Host IPC & Async Rings** | `-EPERM` (guest exec runs in `elf_loader.c`; SysV SHM runs in `vshm`; `io_uring` bypasses seccomp) | `execve`, `execveat`, `io_uring_enter`, `io_uring_register`, `io_uring_setup`, `mq_open`, `mq_unlink`, `msgctl`, `msgget`, `msgrcv`, `msgsnd`, `semctl`, `semget`, `semop`, `semtimedop`, `shmat`, `shmctl`, `shmdt`, `shmget` |
 | **Extended Attributes, Host Ownership, Fanotify & Privileged Admin** | `-EPERM` (blocks host xattrs, raw `fchownat`, fanotify, keyrings, quotas, reboots) | `acct`, `add_key`, `fanotify_init`, `fanotify_mark`, `fchownat`, `file_getattr`, `file_setattr`, `getxattr`, `getxattrat`, `keyctl`, `lgetxattr`, `listxattr`, `listxattrat`, `llistxattr`, `lremovexattr`, `lsetxattr`, `quotactl`, `reboot`, `removexattr`, `removexattrat`, `request_key`, `rt_sigqueueinfo`, `rt_tgsigqueueinfo`, `setxattr`, `setxattrat`, `swapoff`, `swapon`, `tkill` |

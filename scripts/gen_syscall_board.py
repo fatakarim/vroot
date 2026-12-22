@@ -191,7 +191,9 @@ def classify_sandbox(nr: str, data: dict) -> str:
         elif nr == "ioctl":
             notes.append("`TIOCSTI`/`TIOCLINUX` denied")
         elif nr == "socket":
-            notes.append("`--no-net` allows `AF_UNIX`+`AF_NETLINK` only")
+            notes.append("`AF_UNIX`/`AF_INET`/`AF_INET6`/`AF_NETLINK`(`NETLINK_ROUTE`); `--no-net` blocks `AF_INET`/`AF_INET6`")
+        elif nr == "get_robust_list":
+            notes.append("`args[0] == 0` self-only")
         elif nr in {"mmap", "mprotect", "munmap", "mremap"}:
             notes.append("`ptrace` guards scratch pool")
         suffix = f" ({'; '.join(notes)})" if notes else ""
@@ -271,6 +273,7 @@ def group_deny_syscalls(deny_list: list[str]) -> list[tuple[str, str, list[str]]
                 "init_module", "finit_module", "delete_module", "perf_event_open",
                 "open_by_handle_at", "name_to_handle_at", "userfaultfd", "openat2",
                 "pidfd_getfd", "pidfd_send_signal", "process_madvise", "kcmp",
+                "migrate_pages", "move_pages",
             },
         ),
         (
@@ -379,7 +382,7 @@ def render_markdown(data: dict) -> str:
         formatted = ", ".join(f"`{nr}*`" if nr in vk_set else f"`{nr}`" for nr in members)
         lines.append(f"| **{title}** | {len(members)} | {formatted} |")
     lines.append("")
-    lines.append("> **Conditional Inline BPF Rules (`build_sandbox_bpf_filter`):** `clone3` (`-ENOSYS`), `clone` (blocks `0x7e028000U`, gates `CLONE_THREAD` on `--pids-limit`), `prctl` (blocks `PR_SET_MM`/`PR_SET_PTRACER` and non-fatal `PR_SET_PDEATHSIG`), `ioctl` (blocks `TIOCSTI`/`TIOCLINUX`, traps `TIOCGPTN` on `ptrace`), `mknodat` (`S_IFIFO` allowed, device nodes `-EPERM`), `sendto` (`args[4] != 0` mediated), `socket` (`--no-net` allows `AF_UNIX`+`AF_NETLINK` only), and `mmap`/`mprotect`/`munmap`/`mremap` (`ptrace` scratch protection).")
+    lines.append("> **Conditional Inline BPF Rules (`build_sandbox_bpf_filter`):** `clone3` (`-ENOSYS`), `clone` (blocks `0x7e028000U`, gates `CLONE_THREAD` on `--pids-limit`), `prctl` (blocks `PR_SET_MM`/`PR_SET_PTRACER` and non-fatal `PR_SET_PDEATHSIG`), `ioctl` (blocks `TIOCSTI`/`TIOCLINUX`, traps `TIOCGPTN` on `ptrace`), `mknodat` (`S_IFIFO` allowed, device nodes `-EPERM`), `sendto` (`args[4] != 0` mediated), `socket` (allows `AF_UNIX`/`AF_INET`/`AF_INET6`/`AF_NETLINK`+`NETLINK_ROUTE` only; `--no-net` drops `AF_INET`/`AF_INET6` with `-EACCES`), `get_robust_list` (`arg0 == 0` self-only, `-EPERM` otherwise), and `mmap`/`mprotect`/`munmap`/`mremap` (`ptrace` scratch protection).")
     lines.append("")
     lines.append("## 4. Category C — Hard-Denied in Sandbox & Hardened Fast Mode (`g_sandbox_deny_syscalls[]`)")
     lines.append("")
