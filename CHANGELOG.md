@@ -2,6 +2,16 @@
 
 All notable changes to `vroot` / `vrun` are documented in this file.
 
+## [4.2.2] — 2026-12-22
+### Added
+- **Multi-Device Diagnostics (`vrun.py doctor [--json]`, PR #18, `tests/test_doctor.py`)**:
+  - Added non-PII diagnostic command reporting Android release/API level, kernel version, architecture, page size (`4096` vs `16384`), SELinux state, runtime context (`untrusted_app` vs UID `2000`), Vulkan ICD/GPU info, ELF alignment & `vroot`/`vgpud`/`vwake`/`libvulkan_vroot.so` binary checks, kernel capability probes (`seccomp USER_NOTIF` vs `ptrace`, `pidfd_open`/`pidfd_getfd`, `copy_file_range` `#285`, `memfd_create`), and fast `<15s` in-memory ELF smoke tests using two embedded 64K-aligned AArch64 `ET_DYN` binaries without needing `clang` or an external rootfs.
+  - Added strict non-PII sanitization (`_doctor_sanitize_text()`, including lookaround redaction for Android app UIDs `u\d+_a\d+` adjacent to underscores) and resilient per-probe exception handling so partial probe errors never crash `doctor`.
+
+### Performance
+- **Fast OverlayFS Copy-Up via Raw `copy_file_range` `#285` (`src/overlayfs.c`, PR #17, `tests/test_overlayfs_copy_file_range.py`)**:
+  - Replaced userspace read/write copy loops in `ovl_copy_fd_data()` (`ovl_copy_up()` and `linkat()` copy-fallback) with raw syscall `svc6(__NR_copy_file_range, ...)` (`#285`) paired with 5 multi-device safety guards: zero post-API-26 Bionic strong symbol imports (Fortress Gate #5), `S_ISREG` regular-file check, partial-copy & `-EINTR` loop with `loff_t` advance, mid-copy offset-synchronized `read`/`write` fallback for older `< 5.3` kernels (`EINVAL`/`EOPNOTSUPP`/`EPERM`/`EXDEV`/`ENOSYS`/short-zero EOF), and atomic `tmp_up` + `renameat()` + cleanup.
+
 ## [4.2.1] — 2026-12-20
 ### Security
 - **PR #15 Static Security Audit Hardening Batch (`fix/security-audit-hardening`, `tests/test_security_audit_batch.py`, expanding `make test-security` to `155/155` on both `USER_NOTIF` and `ptrace`)**:

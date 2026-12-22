@@ -3,7 +3,7 @@
 [![CI](https://github.com/fatakarim/vroot/actions/workflows/ci.yml/badge.svg)](https://github.com/fatakarim/vroot/actions/workflows/ci.yml)
 ![Arch](https://img.shields.io/badge/arch-ARM64%20(aarch64)-blue)
 ![License](https://img.shields.io/badge/license-MPL--2.0-green)
-![Release](https://img.shields.io/badge/release-v4.2.1-blue)
+![Release](https://img.shields.io/badge/release-v4.2.2-blue)
 
 > **100% Non-Root — NOT a VM, NOT QEMU, NOT PRoot `ptrace`.**
 > Run ARM64 Linux OCI containers (`debian`, `ubuntu`, `postgres`, `redis`, `nginx`, `node`, `traefik`) on unrooted Android/Termux or unprivileged Linux without root, Magisk, kernel namespaces, or emulation.
@@ -16,7 +16,7 @@
 <p align="center">
   <img src="docs/assets/demo.gif" alt="vroot running sandboxed nginx:alpine on non-root Android Termux" width="680">
   <br>
-  <sub><em>Live capture on unrooted Android 16 Termux (ARM64, recorded on v3.2.0; current GA is <strong>v4.2.1</strong>): <code>vrun doctor</code>, sandboxed <code>nginx:alpine</code> (HTTP 200), <code>vrun top</code>, and out-of-process <code>--sandbox</code> blocking <code>/proc/self/mem</code>.</em></sub>
+  <sub><em>Live capture on unrooted Android 16 Termux (ARM64, recorded on v3.2.0; current GA is <strong>v4.2.2</strong>): <code>vrun doctor</code>, sandboxed <code>nginx:alpine</code> (HTTP 200), <code>vrun top</code>, and out-of-process <code>--sandbox</code> blocking <code>/proc/self/mem</code>.</em></sub>
 </p>
 
 `vroot` is a ~27.4k LOC C + ARM64 assembly userspace ELF loader and virtual kernel paired with a zero-dependency Python 3 stdlib OCI runner (`vrun`). To set clear maintenance expectations for a single-maintainer project, features are explicitly split into **Core Stable** and **Experimental / Tech Preview**:
@@ -36,7 +36,7 @@
 > - **Full / Strict Sandbox (`--sandbox` / `--sandbox-strict`)**: **Best-effort defense-in-depth confinement** using an out-of-process supervisor (`SECCOMP_RET_USER_NOTIF` on Linux **`>= 5.9`**, automatic `SECCOMP_RET_TRACE` + `PTRACE_SEIZE` fallback on Linux **`4.14–5.8`**; fails fast with `rc=125` if neither backend is available). **Not formally audited, not guaranteed immune to escape** (see [SECURITY.md](SECURITY.md)).
 > - **GPU Isolation (`--sandbox --gpu`)**: **`vrun run --sandbox --gpu`** keeps `/dev/kgsl-3d0` and `/dev/mali0` **blocked (`-EACCES`)** (reduced-surface default) and routes Vulkan Compute over an isolated per-container `/run/vgpu.sock` + `/run/vgpu.token` RPC v2 bridge (`libvulkan_vroot.so`) with per-session VRAM quotas (`VGPU_MAX_VRAM_MB`, default `min(2048 MiB, 25% host RAM)`) and fence timeout caps (`VGPU_MAX_FENCE_MS`, default `10000 ms`; raise e.g. `VGPU_MAX_FENCE_MS=60000` for long LLM prefills). Raw `/dev/kgsl-3d0` is **only** opened when `--gui` is also passed (for 3D Turnip+Zink graphics) or when invoking low-level `vroot --gpu --sandbox` directly — do not pass `--gui --gpu` to untrusted workloads.
 
-### Isolation Levels at a Glance (`v4.2.1`)
+### Isolation Levels at a Glance (`v4.2.2`)
 
 | Mode | Kernel Requirement | Filesystem Isolation | Syscall / Network Filter | Performance Profile |
 |---|---|---|---|---|
@@ -45,7 +45,7 @@
 | **Full Sandbox** (`--sandbox`) | Linux `5.9+` (`USER_NOTIF`) / `4.14–5.8` (`SECCOMP_RET_TRACE` + `PTRACE_SEIZE`) | Out-of-process `O_NOFOLLOW` + `ADDFD` / `ptrace` syscall mediation (`openat2(RESOLVE_IN_ROOT)` on native Linux) + `--read-only` | `80` hard-denies (`EPERM`), host loopback isolation, `--pids-limit`, `/proc/*/maps` anti-recon, `--no-net` socket allowlist | `~18.3×` native `stat` on `USER_NOTIF` (`ptrace` fallback slower on path-heavy ops); native CPU/GPU |
 | **Strict Sandbox** (`--sandbox-strict`, opt-in) | Same as Full Sandbox | Same as Full Sandbox | **Default-deny cBPF binary-search allowlist** (`139` allowed + `31` mediated + `80` hard-denied; unknown syscalls → `ENOSYS`; `--sandbox-audit` logs misses) | Nearly identical to `--sandbox` (`~18.9×` native `stat`) |
 
-> **Notes on Networking & Web UI Defaults (`v4.2.1`):**
+> **Notes on Networking & Web UI Defaults (`v4.2.2`):**
 > - **Published ports (`-p`) now default to `127.0.0.1`:** `-p 8080:80` binds **`127.0.0.1:8080`** (loopback only, safe on public Wi-Fi). To expose a port on LAN interfaces, pass the bind address explicitly: **`-p 0.0.0.0:8080:80`**.
 > - **`--no-net` allowlist note:** Permits `AF_UNIX` (local IPC & `vgpud`) and `AF_NETLINK` (so glibc/Go/Node interface probes do not crash; this allows reading host interface metadata but blocks all external network packets).
 > - **Web UI (`vrun ui`):** Defaults to `127.0.0.1:9000` and **fails closed** (refuses to start) if bound to any non-loopback `--host` without `--token <secret>` or `VRUN_UI_TOKEN`.
@@ -61,7 +61,7 @@
 
 ## At a Glance: `vroot` vs PRoot vs Docker
 
-| Capability | **`vroot` (v4.2.1)** | **PRoot / `proot-distro`** | **Docker / `runc`** |
+| Capability | **`vroot` (v4.2.2)** | **PRoot / `proot-distro`** | **Docker / `runc`** |
 |---|---|---|---|
 | **Works on 100% Non-Root Android (Termux)** | **Yes** (no root, no namespaces, no VM) | **Yes** | No (requires root & kernel namespaces) |
 | **Syscall interception** | In-process `SECCOMP_RET_TRAP` + ARM64 `svc #0` binary rewriting | Out-of-process `ptrace` (2 context switches/syscall) | Native kernel namespaces |
@@ -73,11 +73,11 @@
 
 ## Quickstart (ARM64 Android Termux or Linux)
 
-### Option A: Prebuilt Release (`v4.2.1`, Verified with `SHA256SUMS` & SLSA Attestation)
+### Option A: Prebuilt Release (`v4.2.2`, Verified with `SHA256SUMS` & SLSA Attestation)
 
 **Android / Termux ARM64 (`.deb`, Bionic NDK API 26, 16 KiB ELF aligned; Fast Mode targets Android 8.0+, `--sandbox` works on `5.9+` `USER_NOTIF` & `4.14–5.8` `SECCOMP_RET_TRACE`):**
 ```bash
-TAG="v4.2.1"
+TAG="v4.2.2"
 BASE="https://github.com/fatakarim/vroot/releases/download/${TAG}"
 curl -fsSLO "${BASE}/vroot-${TAG}-termux-aarch64.deb"
 curl -fsSLO "${BASE}/SHA256SUMS"
@@ -95,7 +95,7 @@ vrun run -d --name web -p 8080:80 nginx:alpine && curl -sI http://127.0.0.1:8080
 
 **Linux ARM64 (`.tar.gz`, `-static-pie` musl `vroot` & `vwake` + zero-libc `libvulkan_vroot.so`, 64 KiB ELF aligned — zero glibc dependency; `vgpud` remains dynamic for `dlopen("libvulkan.so")`):**
 ```bash
-TAG="v4.2.1"
+TAG="v4.2.2"
 BASE="https://github.com/fatakarim/vroot/releases/download/${TAG}"
 curl -fsSLO "${BASE}/vroot-${TAG}-linux-aarch64.tar.gz"
 curl -fsSLO "${BASE}/SHA256SUMS"
@@ -117,7 +117,7 @@ vrun exec web ps -o pid,ppid,comm                                      # Virtual
 vrun bench --markdown                                                  # Reproduce Native vs vroot benchmark locally
 ```
 
-### Advanced Workflows (`v4.2.1`)
+### Advanced Workflows (`v4.2.2`)
 
 ```bash
 # Zero-SIGSYS binary rewriting + strict default-deny allowlist (--sandbox-strict) & hardened controls
