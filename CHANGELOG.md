@@ -2,6 +2,23 @@
 
 All notable changes to `vroot` / `vrun` are documented in this file.
 
+## [4.2.3] — 2026-12-23
+### Security
+- **Seccomp Sandbox Hardening (`src/sandbox.c`, `SECURITY.md`, `tests/test_security_audit_batch.py`)**:
+  - Restricted `socket()` to `AF_UNIX`, `AF_INET`, `AF_INET6`, and `AF_NETLINK` (`NETLINK_ROUTE` only), while documenting the transparent `--no-net` `NETLINK_ROUTE` tradeoff for `getifaddrs()`, Go runtime, and libc compatibility.
+  - Hard-denied risky cross-PID syscalls (`move_pages`, `migrate_pages`, `sched_setattr`, `ioprio_set`) and enforced self-only `get_robust_list(arg0 == 0)` (`arg0 != 0` returns `-EPERM`).
+  - Returned `-ENOSYS` for `openat2` in the seccomp filter so glibc, musl, Go, and Rust fall back cleanly to `openat`.
+- **Mini-CRIU v6 Hardening & Fuzzer Expansion (`src/checkpoint.c`, `src/overlayfs.c`, `src/vroot.h`, `tests/fuzz_checkpoint.c`, `tests/test_checkpoint_hardening.py`)**:
+  - **Batch 1:** Caller-IP/LR and one-shot checkpoint open authorization, multithread stack/epoch synchronization, strict island VMA validation, and `RLIMIT_NOFILE >= 640` staging.
+  - **Batch 2:** Enforced RO/`--read-only`/bind `:ro` checks and automatic `ovl_copy_up()` on writable lower-layer reopen (`O_TMPFILE`/`O_NOCTTY` masked); added `ovl_dir_track()`/`vproc_dir_track()` and `/dev/full` tracking on restore; required `g_upper_len == 0` plus parent-dirfd `O_NOFOLLOW` `unlinkat` in `ckpt_restore_one_sock()`; failed closed on active guest `vseccomp` (`ERR_VSECCOMP`), pipe buffers `> 64 KiB`, memfd read failures, and duplicate FD numbers; switched `parse_epoll_fdinfo()` to line-by-line streaming; restored full 64-bit `eventfd` counters; added `memfd_create` fallback via `g_sock_dir/vr-mfd-*`; fixed `parse_maps_line()` OOB, `parse_dec_i64()` overflow, lock-free `seen_ext` VMA exclusion, EOF flush, and `MAX_HOST_VMAS` fail-closed; extracted pure `.vckpt v6` validators and expanded `tests/fuzz_checkpoint.c`; and documented `.vckpt v6` deferred v7 limits in `SECURITY.md` and `docs/ARCHITECTURE.md`.
+
+### Fixed
+- **Aliased `/dev/std*` FD Preservation Across Container Restore (`src/checkpoint.c`, `tests/test_checkpoint_hardening.py`)**: Aliased FDs `>= 3` matching FD `0/1/2` `(st_dev, st_ino)` (excluding `/dev/{null,zero,full,urandom,random}`) to `/dev/std{in,out,err}` on dump and restored them via `dup3` without `lseek()`, resolving `nginx:alpine` log FD loss across container restore.
+- **Mali GPU & Legacy 4.19 Alignment (`src/libvulkan_vroot.c`, `vrun.py`, `test_vroot.py`)**: Flushed only the unmapped partial range in `vkUnmapMemory` on Mali GPUs and aligned `vrun doctor` and `test_vroot.py` checks for legacy Linux `4.19` / Mali hardware.
+
+### Changed
+- **Documentation Streamlining (`README.md`, `docs/COMPATIBILITY_AND_BENCHMARKS.md`, `docs/ARCHITECTURE.md`, `docs/POCKET_SERVER.md`)**: Streamlined `README.md`, organized compatibility matrices, detailed benchmarks, source maps, and Pocket AI guides into `docs/`, and synced security test coverage counts to `179+`.
+
 ## [4.2.2] — 2026-12-22
 ### Added
 - **Multi-Device Diagnostics (`vrun.py doctor [--json]`, PR #18, `tests/test_doctor.py`)**:
