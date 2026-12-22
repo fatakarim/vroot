@@ -116,6 +116,15 @@ static inline long sc6(long n, long a0, long a1, long a2, long a3, long a4, long
 #ifndef __NR_sched_setattr
 #define __NR_sched_setattr 274
 #endif
+#ifndef __NR_openat2
+#define __NR_openat2 437
+#endif
+
+struct k_open_how {
+    uint64_t flags;
+    uint64_t mode;
+    uint64_t resolve;
+};
 
 struct k_sched_attr {
     uint32_t size;
@@ -204,9 +213,12 @@ int probe_main(int argc, char **argv) {
         sc6(__NR_close, sp_fds[1], 0, 0, 0, 0, 0);
     }
 
-    // 2. move_pages / migrate_pages hard-denied
+    // 2. move_pages / migrate_pages hard-denied; openat2 returns -ENOSYS (never -EPERM)
     long r_movep = sc6(__NR_move_pages, 0, 0, 0, 0, 0, 0);
     long r_migp = sc6(__NR_migrate_pages, 0, 0, 0, 0, 0, 0);
+    struct k_open_how oh;
+    k_bzero(&oh, sizeof(oh));
+    long r_oa2 = sc6(__NR_openat2, -100, (long)"/", (long)&oh, sizeof(oh), 0, 0);
 
     // 3. get_robust_list self-only (arg0 == 0 allowed; arg0 != 0 -> -EPERM)
     long self_pid = sc6(__NR_getpid, 0, 0, 0, 0, 0, 0);
@@ -275,6 +287,7 @@ int probe_main(int argc, char **argv) {
     put_kv("spair", r_spair);
     put_kv("movep", r_movep);
     put_kv("migp", r_migp);
+    put_kv("oa2", r_oa2);
     put_kv("rl0", r_rl0);
     put_kv("rl1", r_rl1);
     put_kv("rl_self", r_rl_self);
@@ -423,6 +436,8 @@ class TestSandboxSyscallHardening(unittest.TestCase):
             self.assertIn(kv["migp"], (-1, -38), kv)
         else:
             self.assertEqual(kv["migp"], -1, kv)
+        # openat2 MUST return -ENOSYS (-38), NEVER -EPERM (-1), so libc/Go/Rust fall back to openat()
+        self.assertEqual(kv["oa2"], -38, kv)
         # Supervisor-mediated target-PID checks (sched_setattr & ioprio_set) only
         # apply under --sandbox / --sandbox-strict, not pure-cBPF --hardened Fast Mode.
         if check_supervisor:

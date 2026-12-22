@@ -3718,7 +3718,7 @@ static const uint32_t g_sandbox_deny_syscalls[] = {
     __NR_ptrace, __NR_process_vm_readv, __NR_process_vm_writev,
     __NR_bpf, __NR_kexec_load, __NR_init_module, __NR_finit_module,
     __NR_delete_module, __NR_perf_event_open, __NR_open_by_handle_at,
-    __NR_userfaultfd, __NR_openat2,
+    __NR_userfaultfd,
     __NR_mount, __NR_umount2, __NR_pivot_root, __NR_chroot,
     __NR_setns, __NR_unshare,
     __NR_execve, __NR_execveat, __NR_chdir,
@@ -3767,8 +3767,11 @@ int install_hardened_fast_filter(int no_net) {
     f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS);
 
     f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
-    // H-05: Block clone3 (-> ENOSYS), CLONE_PARENT/NEW*, dangerous prctl, and TIOCSTI/TIOCLINUX!
+    // H-05: Block clone3 & openat2 (-> ENOSYS so libc/Go/Rust fall back to clone & openat),
+    // CLONE_PARENT/NEW*, dangerous prctl, and TIOCSTI/TIOCLINUX!
     f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_clone3, 0, 1);
+    f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ENOSYS);
+    f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_openat2, 0, 1);
     f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ENOSYS);
     f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_clone, 0, 4);
     f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0]));
@@ -3935,8 +3938,10 @@ static int build_sandbox_bpf_filter(struct sock_filter *f, size_t f_cap,
     f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS);
 
     f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
-    // Return ENOSYS for raw clone3 so glibc/musl/Go cleanly fall back to clone!
+    // Return ENOSYS for raw clone3 & openat2 so glibc/musl/Go/Rust cleanly fall back to clone & openat!
     f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_clone3, 0, 1);
+    f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ENOSYS);
+    f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_openat2, 0, 1);
     f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ENOSYS);
     // Socket domain allowlist:
     // - Air-gap (--no-net): allow ONLY AF_UNIX and AF_NETLINK (NETLINK_ROUTE only); deny rest with EACCES.
@@ -5155,7 +5160,7 @@ static enum sup_backend_kind select_sandbox_backend(void) {
         }
         return SUP_BACKEND_PTRACE;
     }
-    if (env && strcmp(env, "unotif") == 0) {
+    if (env && (strcmp(env, "unotif") == 0 || strcmp(env, "user_notif") == 0)) {
         if (!sandbox_unotif_supported()) {
             fprintf(stderr,
                     "[vroot --sandbox] VROOT_SANDBOX_BACKEND=unotif requested, but host kernel lacks "
@@ -5205,7 +5210,7 @@ static enum sup_backend_kind select_sandbox_backend(void) {
 
 int sandbox_kernel_supported(void) {
     const char *env = getenv("VROOT_SANDBOX_BACKEND");
-    if (env && strcmp(env, "unotif") == 0) return sandbox_unotif_supported();
+    if (env && (strcmp(env, "unotif") == 0 || strcmp(env, "user_notif") == 0)) return sandbox_unotif_supported();
     if (env && strcmp(env, "ptrace") == 0) return probe_isolated(probe_ptrace_seccomp_fn);
     if (env && env[0] != '\0' && strcmp(env, "auto") != 0) {
         fprintf(stderr,

@@ -129,7 +129,8 @@ class TestMultiDeviceDoctor(unittest.TestCase):
             rep = vrun.collect_doctor_report()
             txt = vrun.format_doctor_report(rep)
         self.assertEqual(rep["kernel"]["sandbox_status"], "FALLBACK")
-        self.assertTrue(any("VROOT_SANDBOX_BACKEND=ptrace" in r for r in rep["recommendations"]))
+        self.assertTrue(any("auto-falls back to ptrace" in r and "VROOT_SANDBOX_BACKEND=ptrace" in r for r in rep["recommendations"]))
+        self.assertIn("auto-falls back to ptrace", txt)
         self.assertIn("VROOT_SANDBOX_BACKEND=ptrace", txt)
 
     def test_doctor_no_sandbox_kernel_recommendation(self):

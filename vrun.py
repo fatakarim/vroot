@@ -3343,7 +3343,7 @@ def _doctor_run_smoke(env_info, kernel_info, binaries_info):
 def _doctor_build_recommendations(env_info, binaries_info, kernel_info, smoke_info):
     recs = []
     if kernel_info.get("sandbox_status") == "FALLBACK":
-        recs.append("Kernel lacks USER_NOTIF+ADDFD; export VROOT_SANDBOX_BACKEND=ptrace for --sandbox")
+        recs.append("Kernel lacks USER_NOTIF+ADDFD; --sandbox auto-falls back to ptrace (optional: VROOT_SANDBOX_BACKEND=ptrace)")
     elif kernel_info.get("sandbox_status") == "UNSUPPORTED":
         recs.append("No kernel --sandbox backend; use --hardened / Fast Mode")
     if binaries_info.get("status") != "PASS":

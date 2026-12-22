@@ -93,11 +93,11 @@ curl -sI http://127.0.0.1:8080/ | head -n 1                                     
 | Mode | Kernel Requirement | Filesystem Isolation | Syscall / Network Filter | Performance Profile |
 |---|---|---|---|---|
 | **Fast Mode** *(default)* | Linux `4.14+` | None (in-process virtualizer) | `AUDIT_ARCH_AARCH64` only | Fastest (`~1.08–1.13×` native `stat`, `~1.0×` CPU) |
-| **Hardened Fast Mode** (`--hardened`) | Linux `4.14+` | **None** (explicitly warned) | `82` kernel hard-denies (`EPERM`); `--no-net` allows `AF_UNIX` + `AF_NETLINK`(`NETLINK_ROUTE`) only | Fast Mode speed (`~1.1×` native) |
-| **Full Sandbox** (`--sandbox`) | Linux `5.9+` (`USER_NOTIF`) / `4.14–5.8` (`ptrace`) | Out-of-process `O_NOFOLLOW` + `ADDFD` / `ptrace` mediation + `--read-only` | `82` hard-denies, `socket()` domain/`NETLINK_ROUTE` & `get_robust_list` guards, loopback isolation, `--pids-limit`, `--no-net` | `~18.3×` native `stat` on `USER_NOTIF` (`ptrace` slower on path-heavy ops) |
-| **Strict Sandbox** (`--sandbox-strict`) | Same as Full Sandbox | Same as Full Sandbox | **Default-deny cBPF allowlist** (`139` allowed + `33` mediated + `82` hard-denied; unknown → `ENOSYS`; `--sandbox-audit` logs misses) | Nearly identical to `--sandbox` (`~18.9×` native `stat`) |
+| **Hardened Fast Mode** (`--hardened`) | Linux `4.14+` | **None** (explicitly warned) | `81` kernel hard-denies (`EPERM`); `--no-net` allows `AF_UNIX` + `AF_NETLINK`(`NETLINK_ROUTE`) only | Fast Mode speed (`~1.1×` native) |
+| **Full Sandbox** (`--sandbox`) | Linux `5.9+` (`USER_NOTIF`) / `4.14–5.8` (`ptrace`) | Out-of-process `O_NOFOLLOW` + `ADDFD` / `ptrace` mediation + `--read-only` | `81` hard-denies, `openat2`/`clone3` `ENOSYS`, `socket()` domain/`NETLINK_ROUTE` & `get_robust_list` guards, loopback isolation, `--pids-limit`, `--no-net` | `~18.3×` native `stat` on `USER_NOTIF` (`ptrace` slower on path-heavy ops) |
+| **Strict Sandbox** (`--sandbox-strict`) | Same as Full Sandbox | Same as Full Sandbox | **Default-deny cBPF allowlist** (`139` allowed + `33` mediated + `81` hard-denied; unknown → `ENOSYS`; `--sandbox-audit` logs misses) | Nearly identical to `--sandbox` (`~18.9×` native `stat`) |
 
-- **Live Syscall Accounting:** **82** kernel hard-denied syscalls + **33** supervisor-mediated syscalls + **139**-syscall `--sandbox-strict` allowlist + `clone3` & `sendto` inline rules = **256** `--sandbox-strict` BPF syscalls; **272** unique across all `vroot` tables — see [docs/SYSCALL_COVERAGE.md](docs/SYSCALL_COVERAGE.md).
+- **Live Syscall Accounting:** **81** kernel hard-denied syscalls + **33** supervisor-mediated syscalls + **139**-syscall `--sandbox-strict` allowlist + `clone3`, `openat2` & `sendto` inline rules = **256** `--sandbox-strict` BPF syscalls; **272** unique across all `vroot` tables — see [docs/SYSCALL_COVERAGE.md](docs/SYSCALL_COVERAGE.md).
 - **Safe Defaults (`v4.2.2`):** `-p 8080:80` binds `127.0.0.1:8080` by default (pass `-p 0.0.0.0:8080:80` for LAN); `vrun run --sandbox --gpu` keeps raw `/dev/kgsl-3d0` and `/dev/mali0` blocked (`-EACCES`); `vrun ui` defaults to `127.0.0.1:9000` and fails closed on non-loopback `--host` without `--token`.
 
 ---

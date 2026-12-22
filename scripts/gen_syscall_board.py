@@ -201,6 +201,8 @@ def classify_sandbox(nr: str, data: dict) -> str:
     if nr in data["sb_inline_extra"]:
         if nr == "clone3":
             return "`INLINE_ENOSYS` (triggers glibc/Go `clone` fallback)"
+        if nr == "openat2":
+            return "`INLINE_ENOSYS` (triggers libc/Go/Rust `openat` fallback)"
         if nr == "sendto":
             return "`INLINE_CONDITIONAL` (non-NULL `dest_addr` mediated)"
         return "`INLINE_BPF`"
@@ -271,7 +273,7 @@ def group_deny_syscalls(deny_list: list[str]) -> list[tuple[str, str, list[str]]
             {
                 "ptrace", "process_vm_readv", "process_vm_writev", "bpf", "kexec_load",
                 "init_module", "finit_module", "delete_module", "perf_event_open",
-                "open_by_handle_at", "name_to_handle_at", "userfaultfd", "openat2",
+                "open_by_handle_at", "name_to_handle_at", "userfaultfd",
                 "pidfd_getfd", "pidfd_send_signal", "process_madvise", "kcmp",
                 "migrate_pages", "move_pages",
             },
@@ -374,7 +376,7 @@ def render_markdown(data: dict) -> str:
     lines.append("")
     lines.append("## 3. Category B — Strict-Allow / Native Passthrough (`--sandbox-strict`)")
     lines.append("")
-    lines.append(f"Under default **Fast Mode** and standard **`--sandbox`**, any standard Linux syscall not listed in `g_sandbox_deny_syscalls[]` runs directly on the host kernel. Under opt-in **`--sandbox-strict`**, only the **{allow_count}** syscalls in `strict_allow_syscalls[]` (plus **{notif_count}** mediated `notif_syscalls[]`, inline `clone3 -> ENOSYS`, and conditional `sendto`) are allowed; any other ARM64 syscall returns `-ENOSYS` so libc/Go/Node fall back cleanly instead of crashing.")
+    lines.append(f"Under default **Fast Mode** and standard **`--sandbox`**, any standard Linux syscall not listed in `g_sandbox_deny_syscalls[]` runs directly on the host kernel. Under opt-in **`--sandbox-strict`**, only the **{allow_count}** syscalls in `strict_allow_syscalls[]` (plus **{notif_count}** mediated `notif_syscalls[]`, inline `clone3 -> ENOSYS`, inline `openat2 -> ENOSYS`, and conditional `sendto`) are allowed; any other ARM64 syscall returns `-ENOSYS` so libc/Go/Node fall back cleanly instead of crashing.")
     lines.append("")
     lines.append("| Functional Area | Count | Strict-Allow Syscalls (`*` = also has `vkernel.c` hook) |")
     lines.append("|---|---:|---|")
@@ -382,7 +384,7 @@ def render_markdown(data: dict) -> str:
         formatted = ", ".join(f"`{nr}*`" if nr in vk_set else f"`{nr}`" for nr in members)
         lines.append(f"| **{title}** | {len(members)} | {formatted} |")
     lines.append("")
-    lines.append("> **Conditional Inline BPF Rules (`build_sandbox_bpf_filter`):** `clone3` (`-ENOSYS`), `clone` (blocks `0x7e028000U`, gates `CLONE_THREAD` on `--pids-limit`), `prctl` (blocks `PR_SET_MM`/`PR_SET_PTRACER` and non-fatal `PR_SET_PDEATHSIG`), `ioctl` (blocks `TIOCSTI`/`TIOCLINUX`, traps `TIOCGPTN` on `ptrace`), `mknodat` (`S_IFIFO` allowed, device nodes `-EPERM`), `sendto` (`args[4] != 0` mediated), `socket` (allows `AF_UNIX`/`AF_INET`/`AF_INET6`/`AF_NETLINK`+`NETLINK_ROUTE` only; `--no-net` drops `AF_INET`/`AF_INET6` with `-EACCES`), `get_robust_list` (`arg0 == 0` self-only, `-EPERM` otherwise), and `mmap`/`mprotect`/`munmap`/`mremap` (`ptrace` scratch protection).")
+    lines.append("> **Conditional Inline BPF Rules (`build_sandbox_bpf_filter`):** `clone3` (`-ENOSYS`), `openat2` (`-ENOSYS`), `clone` (blocks `0x7e028000U`, gates `CLONE_THREAD` on `--pids-limit`), `prctl` (blocks `PR_SET_MM`/`PR_SET_PTRACER` and non-fatal `PR_SET_PDEATHSIG`), `ioctl` (blocks `TIOCSTI`/`TIOCLINUX`, traps `TIOCGPTN` on `ptrace`), `mknodat` (`S_IFIFO` allowed, device nodes `-EPERM`), `sendto` (`args[4] != 0` mediated), `socket` (allows `AF_UNIX`/`AF_INET`/`AF_INET6`/`AF_NETLINK`+`NETLINK_ROUTE` only; `--no-net` drops `AF_INET`/`AF_INET6` with `-EACCES`), `get_robust_list` (`arg0 == 0` self-only, `-EPERM` otherwise), and `mmap`/`mprotect`/`munmap`/`mremap` (`ptrace` scratch protection).")
     lines.append("")
     lines.append("## 4. Category C — Hard-Denied in Sandbox & Hardened Fast Mode (`g_sandbox_deny_syscalls[]`)")
     lines.append("")
@@ -444,7 +446,7 @@ def check_readme_sync(data: dict) -> list[str]:
 
     line26_pat = (
         rf"\*\*{deny_n}\*\* kernel hard-denied syscalls \+ \*\*{notif_n}\*\* supervisor-mediated syscalls "
-        rf"\+ \*\*{allow_n}\*\*-syscall `--sandbox-strict` allowlist \+ `clone3` & `sendto` inline rules = "
+        rf"\+ \*\*{allow_n}\*\*-syscall `--sandbox-strict` allowlist \+ `clone3`, `openat2` & `sendto` inline rules = "
         rf"\*\*{strict_n}\*\* `--sandbox-strict` BPF syscalls; \*\*{union_n}\*\* unique across all `vroot` tables"
     )
     if not re.search(line26_pat, readme):

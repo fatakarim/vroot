@@ -1116,16 +1116,18 @@ struct vroot_vk_memory {
     uint64_t host_id;
     uint64_t alloc_size;
     uint64_t mapped_size;
+    uint64_t map_offset;
+    uint64_t map_size;
     uint32_t mem_flags;
     int      fd;
     void    *base_ptr;
     struct vroot_vk_mem_slab *slab;
     uint32_t slab_idx;
-    uint32_t _pad;
+    uint32_t is_mapped;
 };
 
 #define VROOT_MEM_SLAB_BYTES 65536UL
-#define VROOT_MEM_SLAB_CAP   960U
+#define VROOT_MEM_SLAB_CAP   896U
 struct vroot_vk_mem_slab {
     struct vroot_vk_mem_slab *next;
     uint32_t used_count;
@@ -1133,6 +1135,7 @@ struct vroot_vk_mem_slab {
     uint8_t  used[VROOT_MEM_SLAB_CAP];
     struct vroot_vk_memory slots[VROOT_MEM_SLAB_CAP];
 };
+_Static_assert(sizeof(struct vroot_vk_mem_slab) <= VROOT_MEM_SLAB_BYTES, "vroot_vk_mem_slab exceeds 64K slab");
 
 static struct vroot_vk_memory *icd_alloc_mem_wrapper(struct vroot_vk_device *dev) {
     icd_lock(&dev->mem_slab_lock);
@@ -1555,7 +1558,7 @@ static int32_t vroot_vkBindBufferMemory2(struct vroot_vk_device *dev, uint32_t b
 
 static int32_t vroot_vkMapMemory(struct vroot_vk_device *dev, uint64_t memory,
                                  uint64_t offset, uint64_t size, uint32_t flags, void **ppData) {
-    (void)dev; (void)size; (void)flags;
+    (void)dev; (void)flags;
     if (!memory || !ppData) return VGPU_VK_ERROR_INITIALIZATION_FAILED;
     struct vroot_vk_memory *mem = (struct vroot_vk_memory *)(uintptr_t)memory;
     if (mem->fd < 0 || mem->mapped_size == 0 || offset >= mem->mapped_size) {
@@ -1567,6 +1570,14 @@ static int32_t vroot_vkMapMemory(struct vroot_vk_device *dev, uint64_t memory,
         if (m < 0 && m > -4096) return VGPU_VK_ERROR_OUT_OF_HOST_MEMORY;
         mem->base_ptr = (void *)(uintptr_t)m;
     }
+    uint64_t eff_limit = (mem->alloc_size > 0 && mem->alloc_size <= mem->mapped_size)
+                             ? mem->alloc_size
+                             : mem->mapped_size;
+    uint64_t avail = (offset < eff_limit) ? (eff_limit - offset) : (mem->mapped_size - offset);
+    uint64_t actual_size = (size == UINT64_MAX || size > avail) ? avail : size;
+    mem->map_offset = offset;
+    mem->map_size = actual_size;
+    mem->is_mapped = 1;
     *ppData = (uint8_t *)mem->base_ptr + offset;
     return VGPU_VK_SUCCESS;
 }
@@ -1574,13 +1585,13 @@ static int32_t vroot_vkMapMemory(struct vroot_vk_device *dev, uint64_t memory,
 static void vroot_vkUnmapMemory(struct vroot_vk_device *dev, uint64_t memory) {
     if (!dev || !dev->inst || !memory) return;
     struct vroot_vk_memory *mem = (struct vroot_vk_memory *)(uintptr_t)memory;
-    // Auto-flush staged memfd -> host GPU on Unmap so HOST_COHERENT Map->Write->Unmap apps stay coherent!
-    if (mem->base_ptr && !(mem->mem_flags & VGPU_MEM_FLAG_ZERO_COPY)) {
+    // Auto-flush ONLY the actively mapped [map_offset, map_size] range on staged memfd (Path 3)!
+    if (mem->base_ptr && mem->is_mapped && mem->map_size > 0 && !(mem->mem_flags & VGPU_MEM_FLAG_ZERO_COPY)) {
         struct vgpu_vk_mem_range_req q = {
             .device_id = dev->host_id,
             .mem_id = mem->host_id,
-            .offset = 0,
-            .size = UINT64_MAX,
+            .offset = mem->map_offset,
+            .size = mem->map_size,
         };
         uint32_t rlen = 0;
         int32_t st = 0;
@@ -1588,6 +1599,9 @@ static void vroot_vkUnmapMemory(struct vroot_vk_device *dev, uint64_t memory) {
         (void)icd_rpc_call(dev->inst->sock_fd, VGPU_VK_OP_FLUSH_MEMORY, &q, sizeof(q), NULL, 0, &rlen, &st);
         icd_unlock(&dev->inst->lock);
     }
+    mem->map_offset = 0;
+    mem->map_size = 0;
+    mem->is_mapped = 0;
 }
 
 static int32_t vroot_vkFlushMappedMemoryRanges(struct vroot_vk_device *dev, uint32_t count,

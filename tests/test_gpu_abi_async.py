@@ -81,6 +81,7 @@ static int count_vmas(void) {
 
 int main(int argc, char **argv) {
     if (argc < 2) return 2;
+    int force_staged = (argc >= 3 && strcmp(argv[2], "1") == 0) ? 1 : 0;
     void *lib = dlopen(argv[1], RTLD_NOW);
     if (!lib) {
         fprintf(stderr, "dlopen failed: %s\n", dlerror());
@@ -205,6 +206,7 @@ int main(int argc, char **argv) {
     int32_t (*pBindBuf)(void *, uint64_t, uint64_t, uint64_t) = pGetDevProc(dev, "vkBindBufferMemory");
     int32_t (*pMapMem)(void *, uint64_t, uint64_t, uint64_t, uint32_t, void **) = pGetDevProc(dev, "vkMapMemory");
     void (*pUnmapMem)(void *, uint64_t) = pGetDevProc(dev, "vkUnmapMemory");
+    int32_t (*pInvalMem)(void *, uint32_t, const void *) = pGetDevProc(dev, "vkInvalidateMappedMemoryRanges");
     int32_t (*pCreateSM)(void *, const void *, const void *, uint64_t *) = pGetDevProc(dev, "vkCreateShaderModule");
     void (*pDestroySM)(void *, uint64_t, const void *) = pGetDevProc(dev, "vkDestroyShaderModule");
     int32_t (*pCreateDSL)(void *, const void *, const void *, uint64_t *) = pGetDevProc(dev, "vkCreateDescriptorSetLayout");
@@ -479,6 +481,57 @@ int main(int argc, char **argv) {
     }
 
     pDevWaitIdle(dev);
+
+    /* --- 9. Partial vkMapMemory/vkUnmapMemory range flush (Path 3 / Mali coherence) --- */
+    uint64_t pmem = 0;
+    struct { uint32_t sType; const void *pNext; uint64_t sz; uint32_t mti; uint32_t pad; } pmai = { 5, NULL, 16384, hv_type, 0 };
+    if (pAllocMem(dev, &pmai, NULL, &pmem) != 0) return 57;
+    void *pmp = NULL;
+    if (pMapMem(dev, pmem, 0, UINT64_MAX, 0, &pmp) != 0) return 58;
+    memset(pmp, 0xAA, 16384);
+    pUnmapMem(dev, pmem);
+
+    void *pmid = NULL;
+    if (pMapMem(dev, pmem, 4096, 4096, 0, &pmid) != 0) return 59;
+    memset(pmid, 0xBB, 4096);
+    if (force_staged) {
+        /* Poison local staging bytes outside [4096..8192); partial Unmap flush MUST NOT push them! */
+        memset((uint8_t *)pmid - 4096, 0xCC, 4096);
+        memset((uint8_t *)pmid + 4096, 0xCC, 4096);
+    }
+    pUnmapMem(dev, pmem);
+
+    struct { uint32_t sType; const void *pNext; uint64_t memory; uint64_t offset; uint64_t size; } inv_rng = {
+        6, NULL, pmem, 0, UINT64_MAX
+    };
+    if (pInvalMem && pInvalMem(dev, 1, &inv_rng) != 0) return 60;
+    if (pMapMem(dev, pmem, 0, UINT64_MAX, 0, &pmp) != 0) return 61;
+    const uint8_t *pb = (const uint8_t *)pmp;
+    for (size_t i = 0; i < 4096; i++) {
+        if (pb[i] != 0xAA) { fprintf(stderr, "PARTIAL_FLUSH_UNDERFLOW at %zu: 0x%02x\n", i, pb[i]); return 62; }
+    }
+    for (size_t i = 4096; i < 8192; i++) {
+        if (pb[i] != 0xBB) { fprintf(stderr, "PARTIAL_FLUSH_MISS at %zu: 0x%02x\n", i, pb[i]); return 63; }
+    }
+    for (size_t i = 8192; i < 16384; i++) {
+        if (pb[i] != 0xAA) { fprintf(stderr, "PARTIAL_FLUSH_OVERFLOW at %zu: 0x%02x\n", i, pb[i]); return 64; }
+    }
+    pUnmapMem(dev, pmem);
+
+    /* Test VK_WHOLE_SIZE from non-zero offset [8192..16384) */
+    if (pMapMem(dev, pmem, 8192, UINT64_MAX, 0, &pmid) != 0) return 65;
+    memset(pmid, 0xDD, 8192);
+    pUnmapMem(dev, pmem);
+    if (pInvalMem && pInvalMem(dev, 1, &inv_rng) != 0) return 66;
+    if (pMapMem(dev, pmem, 0, UINT64_MAX, 0, &pmp) != 0) return 67;
+    pb = (const uint8_t *)pmp;
+    if (pb[4095] != 0xAA || pb[4096] != 0xBB || pb[8192] != 0xDD || pb[16383] != 0xDD) {
+        fprintf(stderr, "PARTIAL_WHOLE_SIZE_FAIL %02x %02x %02x %02x\n", pb[4095], pb[4096], pb[8192], pb[16383]);
+        return 68;
+    }
+    pUnmapMem(dev, pmem);
+    pFreeMem(dev, pmem, NULL);
+
     pDestroyDP(dev, dpool, NULL); pDestroyPipe(dev, pipe, NULL);
     pDestroyPL(dev, play, NULL); pDestroyDSL(dev, dsl, NULL); pDestroySM(dev, smod, NULL);
     for (int i = 0; i < 4; i++) pDestroyBuf(dev, sbufs[i], NULL);
@@ -537,7 +590,7 @@ class GpuAbiAsyncTests(unittest.TestCase):
             self.assertTrue(sock.exists(), f"vgpud failed to start: {vg.stderr.read() if vg.poll() is not None else ''}")
             cenv = env.copy()
             cenv["VROOT_VGPU_SOCK"] = str(sock)
-            res = subprocess.run([str(self.bin), str(ICD_SO)], capture_output=True, text=True, timeout=30, env=cenv)
+            res = subprocess.run([str(self.bin), str(ICD_SO), "1" if force_staged else "0"], capture_output=True, text=True, timeout=30, env=cenv)
             self.assertEqual(res.returncode, 0, msg=f"force_staged={force_staged} stdout={res.stdout} stderr={res.stderr}")
             self.assertIn("GPU_ABI_ASYNC_OK", res.stdout, res.stdout)
         finally:
