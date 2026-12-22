@@ -2567,11 +2567,19 @@ def _doctor_sanitize_text(val, max_len=64):
         pass
     for tok in sorted(set(sensitive), key=len, reverse=True):
         s = s.replace(tok, "<redacted>")
+    user_tokens = set()
     for uk in ("USER", "LOGNAME"):
         uv = os.environ.get(uk, "")
-        if uv and len(uv) >= 3:
-            s = re.sub(r"\b" + re.escape(uv) + r"\b", "<user>", s)
-    s = re.sub(r"\bu\d+_a\d+\b", "app_uid", s)
+        if uv:
+            user_tokens.add(uv)
+    try:
+        user_tokens.add(getpass.getuser())
+    except Exception:
+        pass
+    for uv in sorted(user_tokens, key=len, reverse=True):
+        if len(uv) >= 3 and uv not in ("root", "shell", "user", "app", "bin", "sys"):
+            s = re.sub(r"(?<![A-Za-z0-9])" + re.escape(uv) + r"(?![A-Za-z0-9])", "<user>", s)
+    s = re.sub(r"(?<![A-Za-z0-9])u\d+_a\d+(?![A-Za-z0-9])", "app_uid", s)
     s = re.sub(r"/data/(?:data|user/\d+)/[^\s,;:\"']+", "<app_dir>", s)
     s = re.sub(r"/home/[^\s,;:\"']+", "<home_dir>", s)
     if len(s) > max_len:

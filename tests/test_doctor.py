@@ -174,6 +174,21 @@ class TestMultiDeviceDoctor(unittest.TestCase):
         self.assertNotIn(getpass.getuser(), txt)
         self.assertNotIn("u0_a999", txt)
 
+    def test_doctor_sanitize_text_underscore_adjacent_uid_and_user(self):
+        for sample, bad in (
+            ("<redacted>/boom_u0_a999", "u0_a999"),
+            ("/tmp/boom_u0_a999_tail", "u0_a999"),
+            ("err_u10_a42", "u10_a42"),
+        ):
+            out = vrun._doctor_sanitize_text(sample, 96)
+            self.assertNotIn(bad, out)
+            self.assertIn("app_uid", out)
+        with mock.patch.dict(os.environ, {"USER": "testrunner", "LOGNAME": "testrunner"}):
+            out_u = vrun._doctor_sanitize_text("/tmp/prefix_testrunner_suffix", 96)
+        self.assertNotIn("testrunner", out_u)
+        self.assertIn("<user>", out_u)
+        self.assertEqual(vrun._doctor_sanitize_text("menu0_a1", 96), "menu0_a1")
+
     def test_doctor_elf_alignment_parser(self):
         with tempfile.TemporaryDirectory(prefix="vdoc_elf_") as td_s:
             td = Path(td_s)
