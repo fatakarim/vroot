@@ -602,6 +602,23 @@ static __attribute__((noinline)) long vk_open_virtual_devfull(long flags) {
     return fd;
 }
 
+int vkernel_is_devfull_fd(int fd) {
+    return devfull_fd_is_set(fd);
+}
+
+long vkernel_open_virtual_devfull(long flags) {
+    return vk_open_virtual_devfull(flags);
+}
+
+void vkernel_mark_devfull_fd(int fd) {
+    vk_devfull_install_filter();
+    devfull_fd_set(fd);
+}
+
+void vkernel_clear_devfull_fd(int fd) {
+    devfull_fd_clear(fd);
+}
+
 // --- AF_UNIX Path Mapping & Reverse-Mapping (for sendto/sendmsg + getsockname/getpeername/recvfrom/recvmsg) ---
 static void vunix_record_map(const char *host_sock, const char *guest_sock, int is_bound) {
     if (!g_vstate || !host_sock || !guest_sock || !host_sock[0] || !guest_sock[0]) return;

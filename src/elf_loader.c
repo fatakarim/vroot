@@ -706,6 +706,8 @@ void __attribute__((noreturn)) in_process_execve_trampoline(void) {
     vroot_ckpt_reset_on_exec();
     __atomic_store_n(&g_ovl_dir_active, 0, __ATOMIC_RELEASE);
     for (int i = 0; i < MAX_OVL_DIRS; i++) {
+        __atomic_store_n(&g_ovl_dirs[i].seen_ext_hi, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_ovl_dirs[i].seen_ext_lo, 0, __ATOMIC_RELEASE);
         if (g_ovl_dirs[i].in_use && g_ovl_dirs[i].seen_ext && g_ovl_dirs[i].seen_cap > 0) {
             size_t msz = (size_t)k_page_up((uintptr_t)g_ovl_dirs[i].seen_cap * sizeof(uint64_t));
             svc2(__NR_munmap, (long)g_ovl_dirs[i].seen_ext, (long)msz);

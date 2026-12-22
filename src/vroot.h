@@ -520,6 +520,8 @@ struct ovl_dir_slot {
     int seen_count;
     int seen_cap;
     uint64_t *seen_ext;
+    uintptr_t seen_ext_lo;
+    uintptr_t seen_ext_hi;
     uint64_t seen_hashes[MAX_OVL_SEEN];
 };
 
@@ -700,6 +702,10 @@ void vroot_sigsys_handler(int sig, siginfo_t *info, void *uctx);
 void vroot_sigsys_handler_c(int sig, siginfo_t *info, void *uctx);
 int install_vroot_seccomp(void);
 void vkernel_on_exec_devfull(void);
+int vkernel_is_devfull_fd(int fd);
+long vkernel_open_virtual_devfull(long flags);
+void vkernel_mark_devfull_fd(int fd);
+void vkernel_clear_devfull_fd(int fd);
 void vkernel_detach_shm_on_exec(void);
 void vkernel_install_vseccomp_trap(void);
 void vroot_ckpt_reset_on_exec(void);

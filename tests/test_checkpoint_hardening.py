@@ -34,16 +34,22 @@ typedef long i64;
 typedef unsigned int u32;
 typedef int i32;
 
+#define NR_fcntl        25
+#define NR_unlinkat     35
 #define NR_close        57
 #define NR_openat       56
 #define NR_pipe2        59
+#define NR_getdents64   61
 #define NR_lseek        62
 #define NR_read         63
 #define NR_write        64
 #define NR_nanosleep    101
 #define NR_sigaltstack  132
+#define NR_prctl        167
+#define NR_eventfd2     19
 #define NR_clone        220
 #define NR_mmap         222
+#define NR_seccomp      277
 #define NR_memfd_create 279
 #define NR_exit         93
 #define NR_exit_group   94
@@ -54,8 +60,19 @@ typedef int i32;
 #define O_RDWR   2
 #define O_CREAT  0100
 #define O_TRUNC  01000
+#define O_DIRECTORY 040000
 #define O_NOFOLLOW 0400000
 #define O_CLOEXEC  02000000
+#define O_NONBLOCK 04000
+#define F_SETPIPE_SZ 1031
+#define PR_SET_NO_NEW_PRIVS 38
+#define SECCOMP_SET_MODE_FILTER 1
+#define SECCOMP_RET_ALLOW 0x7fff0000U
+#define EFD_CLOEXEC 02000000
+
+struct k_sock_filter { unsigned short code; unsigned char jt; unsigned char jf; unsigned int k; };
+struct k_sock_fprog { unsigned short len; struct k_sock_filter *filter; };
+struct k_dirent64 { u64 d_ino; i64 d_off; unsigned short d_reclen; unsigned char d_type; char d_name[]; };
 
 #define PROT_READ  1
 #define PROT_WRITE 2
@@ -345,6 +362,144 @@ int run_main(int argc, char **argv) {
         return 45;
     }
 
+    if (streq(mode, "lower_ordwr")) {
+        if (argc < 3) return 50;
+        i64 fd = sc4(NR_openat, AT_FDCWD, (i64)argv[2], O_RDWR, 0);
+        if (fd < 0) return 51;
+        if (sc3(NR_lseek, fd, 6, 0) != 6) return 52;
+        signal_file("/tmp/h_ready");
+        for (int i = 0; i < 600; i++) {
+            if (check_file("/tmp/h_go")) {
+                i64 nw = sc3(NR_write, fd, (i64)"MUTATED_", 8);
+                (void)sc1(NR_close, fd);
+                put_str("wrote="); put_i64(nw == 8 ? 1 : 0); put_str("\n");
+                return 0;
+            }
+            sleep_ms(10);
+        }
+        return 53;
+    }
+
+    if (streq(mode, "vseccomp_active")) {
+        if (sc4(NR_prctl, PR_SET_NO_NEW_PRIVS, 1, 0, 0) != 0) return 60;
+        struct k_sock_filter flt[1] = { { 0x06, 0, 0, SECCOMP_RET_ALLOW } };
+        struct k_sock_fprog prog = { 1, flt };
+        if (sc3(NR_seccomp, SECCOMP_SET_MODE_FILTER, 0, (i64)&prog) != 0) return 61;
+        signal_file("/tmp/h_ready");
+        for (int i = 0; i < 600; i++) {
+            if (check_file("/tmp/h_done")) return 0;
+            sleep_ms(10);
+        }
+        return 0;
+    }
+
+    if (streq(mode, "dup_fd_ckpt")) {
+        i64 f1 = sc4(NR_openat, AT_FDCWD, (i64)"/tmp/dup_a", O_RDWR | O_CREAT | O_TRUNC, 0644);
+        i64 f2 = sc4(NR_openat, AT_FDCWD, (i64)"/tmp/dup_b", O_RDWR | O_CREAT | O_TRUNC, 0644);
+        if (f1 < 0 || f2 < 0) return 70;
+        signal_file("/tmp/h_ready");
+        for (int i = 0; i < 600; i++) {
+            if (check_file("/tmp/h_go")) {
+                (void)sc1(NR_close, f1);
+                (void)sc1(NR_close, f2);
+                return 0;
+            }
+            sleep_ms(10);
+        }
+        return 71;
+    }
+
+    if (streq(mode, "pipe_over_64k")) {
+        int pfd[2] = { -1, -1 };
+        if (sc2(NR_pipe2, (i64)pfd, O_CLOEXEC) != 0) return 80;
+        if (sc3(NR_fcntl, pfd[1], F_SETPIPE_SZ, 131072) < 70000) {
+            put_str("setpipe_failed=1\n");
+            return 81;
+        }
+        static unsigned char pat[70000];
+        for (int i = 0; i < 70000; i++) pat[i] = (unsigned char)((i * 31 + 7) & 0xff);
+        int off = 0;
+        while (off < 70000) {
+            i64 w = sc3(NR_write, pfd[1], (i64)(pat + off), 70000 - off);
+            if (w <= 0) return 82;
+            off += (int)w;
+        }
+        signal_file("/tmp/h_ready");
+        for (int i = 0; i < 800; i++) {
+            if (check_file("/tmp/h_done")) break;
+            sleep_ms(10);
+        }
+        static unsigned char got[70000];
+        int roff = 0;
+        while (roff < 70000) {
+            i64 r = sc3(NR_read, pfd[0], (i64)(got + roff), 70000 - roff);
+            if (r <= 0) break;
+            roff += (int)r;
+        }
+        int intact = (roff == 70000);
+        for (int i = 0; intact && i < 70000; i++) {
+            if (got[i] != pat[i]) intact = 0;
+        }
+        put_str("pipe_intact="); put_i64(intact);
+        put_str(" total="); put_i64(roff);
+        put_str("\n");
+        return 0;
+    }
+
+    if (streq(mode, "eventfd64")) {
+        i64 efd = sc2(NR_eventfd2, 0, EFD_CLOEXEC);
+        if (efd < 0) return 90;
+        u64 v = 0x000000010000002aULL;
+        if (sc3(NR_write, efd, (i64)&v, 8) != 8) return 91;
+        signal_file("/tmp/h_ready");
+        for (int i = 0; i < 600; i++) {
+            if (check_file("/tmp/h_go")) {
+                u64 outv = 0;
+                i64 r = sc3(NR_read, efd, (i64)&outv, 8);
+                put_str("efd_read="); put_i64(r);
+                put_str(" efd_val="); put_u64(outv);
+                put_str("\n");
+                return 0;
+            }
+            sleep_ms(10);
+        }
+        return 92;
+    }
+
+    if (streq(mode, "ovl_dir_fd")) {
+        (void)sc3(NR_unlinkat, AT_FDCWD, (i64)"/ovltest/deleted.txt", 0);
+        i64 afd = sc4(NR_openat, AT_FDCWD, (i64)"/ovltest/added.txt", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (afd < 0) return 100;
+        (void)sc1(NR_close, afd);
+        i64 dfd = sc4(NR_openat, AT_FDCWD, (i64)"/ovltest", O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+        if (dfd < 0) return 101;
+        signal_file("/tmp/h_ready");
+        for (int i = 0; i < 600; i++) {
+            if (check_file("/tmp/h_go")) {
+                char dbuf[4096];
+                put_str("names=");
+                int first = 1;
+                for (;;) {
+                    i64 n = sc3(NR_getdents64, dfd, (i64)dbuf, sizeof(dbuf));
+                    if (n <= 0) break;
+                    i64 pos = 0;
+                    while (pos < n) {
+                        struct k_dirent64 *d = (struct k_dirent64 *)(dbuf + pos);
+                        if (!first) put_str(",");
+                        first = 0;
+                        put_str(d->d_name);
+                        pos += d->d_reclen;
+                    }
+                }
+                put_str("\n");
+                (void)sc1(NR_close, dfd);
+                return 0;
+            }
+            sleep_ms(10);
+        }
+        return 102;
+    }
+
     return 3;
 }
 
@@ -419,7 +574,7 @@ def _recompute_ckpt_crc(raw: bytearray) -> None:
     struct.pack_into("<I", raw, CKPT_CRC_OFF, crc)
 
 
-def _locate_vma_table_offset(raw: bytes):
+def _locate_tables_offsets(raw: bytes):
     hdr = struct.unpack_from(vrun.CKPT_V5_HDR_FMT, raw, 0)
     _magic, ver, thr_c, vma_c, isl_c, fd_c, pipe_c, sock_c, epoll_c = hdr[:9]
     off = vrun.CKPT_V5_HDR_SZ
@@ -429,8 +584,14 @@ def _locate_vma_table_offset(raw: bytes):
     off += pipe_c * vrun.CKPT_V5_PIPE_SZ
     off += sock_c * vrun.CKPT_V5_SOCK_SZ
     off += epoll_c * vrun.CKPT_V5_EPOLL_SZ
+    fd_off = off
     off += fd_c * vrun.CKPT_V5_FD_SZ
-    return off, vma_c, isl_c
+    return fd_off, fd_c, off, vma_c, isl_c
+
+
+def _locate_vma_table_offset(raw: bytes):
+    _fd_off, _fd_c, vma_off, vma_c, isl_c = _locate_tables_offsets(raw)
+    return vma_off, vma_c, isl_c
 
 
 class CheckpointHardeningTests(unittest.TestCase):
@@ -663,6 +824,349 @@ class CheckpointHardeningTests(unittest.TestCase):
         kv = _parse_kv(rest.stdout)
         self.assertGreater(int(kv.get("w1_b", 0)), int(kv.get("w1_a", 0)), rest.stdout)
         self.assertGreater(int(kv.get("w2_b", 0)), int(kv.get("w2_a", 0)), rest.stdout)
+
+    def test_restore_lower_layer_ordwr_copy_up_and_ro_reject(self):
+        if not self.probe_bin:
+            self.skipTest("vroot binary or compiler unavailable")
+        self._clean_markers()
+        lower_file = self.rootfs / "lower_ro.txt"
+        orig_txt = "LOWER_ORIGINAL_CONTENT\n"
+        lower_file.write_text(orig_txt, encoding="utf-8")
+
+        up1 = self.td / "up_lower_1"
+        up2 = self.td / "up_lower_2"
+        up3 = self.td / "up_lower_3"
+        for up in (up1, up2, up3):
+            shutil.rmtree(up, ignore_errors=True)
+            (up / "tmp").mkdir(parents=True)
+
+        ctl = self.td / "lower_ordwr.ctl"
+        done = Path(str(ctl) + ".done")
+        img = self.td / "lower_ordwr.img"
+        for p in (ctl, done, img):
+            p.unlink(missing_ok=True)
+        ctl.write_text("placeholder\n", encoding="utf-8")
+
+        proc = subprocess.Popen(
+            [str(VROOT_BIN), "--upper", str(up1), "--ckpt-ctl", str(ctl),
+             str(self.rootfs), "/probe", "lower_ordwr", "/lower_ro.txt"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        ready = up1 / "tmp" / "h_ready"
+        try:
+            deadline = time.monotonic() + 5.0
+            while not ready.exists() and time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    out, err = proc.communicate(timeout=2)
+                    self.fail(f"lower_ordwr exited early rc={proc.returncode} out={out!r} err={err!r}")
+                time.sleep(0.01)
+            self.assertTrue(ready.exists(), "lower_ordwr never signaled ready")
+            status = _trigger_checkpoint(proc.pid, ctl, img)
+            self.assertTrue(status.startswith("OK"), f"lower_ordwr ckpt failed: {status!r}")
+        finally:
+            proc.kill()
+            proc.wait(timeout=3)
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
+
+        # 1. Restore onto fresh empty up2 (Fast Mode) -> must copy-up lower_ro.txt without touching lower image
+        (up2 / "tmp" / "h_go").write_text("1\n", encoding="utf-8")
+        rest = None
+        for _ in range(10):
+            rest = subprocess.run(
+                [str(VROOT_BIN), "--upper", str(up2), "--restore", str(img),
+                 str(self.rootfs), "/probe", "lower_ordwr", "/lower_ro.txt"],
+                capture_output=True, text=True, timeout=12,
+            )
+            if rest.returncode != 75:
+                break
+        self.assertIsNotNone(rest)
+        self.assertEqual(rest.returncode, 0, f"lower_ordwr restore rc={rest.returncode} err={rest.stderr!r}")
+        self.assertEqual(_parse_kv(rest.stdout).get("wrote"), "1", rest.stdout)
+        self.assertEqual(lower_file.read_text(encoding="utf-8"), orig_txt)
+        self.assertEqual((up2 / "lower_ro.txt").read_text(encoding="utf-8"), "LOWER_MUTATED__CONTENT\n")
+
+        # 2. Same check under --sandbox-strict when supported
+        probe_k = subprocess.run([str(VROOT_BIN), "--probe-kernel"], capture_output=True, text=True, timeout=10)
+        info = json.loads(probe_k.stdout)
+        if (info.get("user_notif") and info.get("addfd") and info.get("pidfd_getfd")) or info.get("ptrace_seccomp"):
+            (up3 / "tmp" / "h_go").write_text("1\n", encoding="utf-8")
+            srest = None
+            for _ in range(10):
+                srest = subprocess.run(
+                    [str(VROOT_BIN), "--sandbox-strict", "--upper", str(up3), "--restore", str(img),
+                     str(self.rootfs), "/probe", "lower_ordwr", "/lower_ro.txt"],
+                    capture_output=True, text=True, timeout=12,
+                )
+                if srest.returncode != 75:
+                    break
+            self.assertIsNotNone(srest)
+            self.assertEqual(srest.returncode, 0, f"sandbox lower_ordwr restore rc={srest.returncode} err={srest.stderr!r}")
+            self.assertEqual(lower_file.read_text(encoding="utf-8"), orig_txt)
+            self.assertEqual((up3 / "lower_ro.txt").read_text(encoding="utf-8"), "LOWER_MUTATED__CONTENT\n")
+
+        # 3. Restore under --read-only -> must fail closed (rc=125) without modifying lower image
+        ro_go = self.rootfs / "tmp" / "h_go"
+        ro_go.write_text("1\n", encoding="utf-8")
+        try:
+            ro_res = None
+            for _ in range(10):
+                ro_res = subprocess.run(
+                    [str(VROOT_BIN), "--read-only", "--restore", str(img),
+                     str(self.rootfs), "/probe", "lower_ordwr", "/lower_ro.txt"],
+                    capture_output=True, text=True, timeout=12,
+                )
+                if ro_res.returncode != 75:
+                    break
+            self.assertIsNotNone(ro_res)
+            self.assertEqual(ro_res.returncode, 125, f"expected --read-only fail-closed rc=125: err={ro_res.stderr!r}")
+            self.assertIn("read-only", ro_res.stderr)
+            self.assertEqual(lower_file.read_text(encoding="utf-8"), orig_txt)
+        finally:
+            ro_go.unlink(missing_ok=True)
+            lower_file.unlink(missing_ok=True)
+
+        # 4. Dump O_RDWR on :rw bind mount, restore with :ro bind mount -> must fail closed (rc=125)
+        bdir = self.td / "bind_ro_dir"
+        shutil.rmtree(bdir, ignore_errors=True)
+        bdir.mkdir(parents=True)
+        bfile = bdir / "f.txt"
+        bfile.write_text("BIND_ORIGINAL_CONTENT\n", encoding="utf-8")
+        b_img = self.td / "bind_ordwr.img"
+        b_ctl = self.td / "bind_ordwr.ctl"
+        b_done = Path(str(b_ctl) + ".done")
+        for p in (b_ctl, b_done, b_img):
+            p.unlink(missing_ok=True)
+        b_ctl.write_text("placeholder\n", encoding="utf-8")
+        self._clean_markers()
+        bproc = subprocess.Popen(
+            [str(VROOT_BIN), "--bind", f"{bdir}:/robind:rw", "--ckpt-ctl", str(b_ctl),
+             str(self.rootfs), "/probe", "lower_ordwr", "/robind/f.txt"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        bready = self.rootfs / "tmp" / "h_ready"
+        try:
+            deadline = time.monotonic() + 5.0
+            while not bready.exists() and time.monotonic() < deadline:
+                if bproc.poll() is not None:
+                    out, err = bproc.communicate(timeout=2)
+                    self.fail(f"bind lower_ordwr exited early rc={bproc.returncode} out={out!r} err={err!r}")
+                time.sleep(0.01)
+            self.assertTrue(bready.exists(), "bind lower_ordwr never signaled ready")
+            bst = _trigger_checkpoint(bproc.pid, b_ctl, b_img)
+            self.assertTrue(bst.startswith("OK"), f"bind lower_ordwr ckpt failed: {bst!r}")
+        finally:
+            bproc.kill()
+            bproc.wait(timeout=3)
+            if bproc.stdout:
+                bproc.stdout.close()
+            if bproc.stderr:
+                bproc.stderr.close()
+
+        (self.rootfs / "tmp" / "h_go").write_text("1\n", encoding="utf-8")
+        bro_res = None
+        for _ in range(10):
+            bro_res = subprocess.run(
+                [str(VROOT_BIN), "--bind", f"{bdir}:/robind:ro", "--restore", str(b_img),
+                 str(self.rootfs), "/probe", "lower_ordwr", "/robind/f.txt"],
+                capture_output=True, text=True, timeout=12,
+            )
+            if bro_res.returncode != 75:
+                break
+        self.assertIsNotNone(bro_res)
+        self.assertEqual(bro_res.returncode, 125, f"expected :ro bind fail-closed rc=125: err={bro_res.stderr!r}")
+        self.assertIn("read-only", bro_res.stderr)
+        self.assertEqual(bfile.read_text(encoding="utf-8"), "BIND_ORIGINAL_CONTENT\n")
+        self._clean_markers()
+
+    def test_dump_rejects_active_vseccomp(self):
+        if not self.probe_bin:
+            self.skipTest("vroot binary or compiler unavailable")
+        self._clean_markers()
+        ctl = self.td / "vseccomp.ctl"
+        done = Path(str(ctl) + ".done")
+        img = self.td / "vseccomp.img"
+        for p in (ctl, done, img):
+            p.unlink(missing_ok=True)
+        ctl.write_text("placeholder\n", encoding="utf-8")
+        proc = subprocess.Popen(
+            [str(VROOT_BIN), "--ckpt-ctl", str(ctl), str(self.rootfs), "/probe", "vseccomp_active"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        ready = self.rootfs / "tmp" / "h_ready"
+        try:
+            deadline = time.monotonic() + 5.0
+            while not ready.exists() and time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    out, err = proc.communicate(timeout=2)
+                    self.fail(f"vseccomp_active exited early rc={proc.returncode} out={out!r} err={err!r}")
+                time.sleep(0.01)
+            self.assertTrue(ready.exists(), "vseccomp_active never signaled ready")
+            status = _trigger_checkpoint(proc.pid, ctl, img)
+            self.assertEqual(status, "ERR_VSECCOMP", f"expected ERR_VSECCOMP, got {status!r}")
+            (self.rootfs / "tmp" / "h_done").write_text("1\n", encoding="utf-8")
+            proc.communicate(timeout=5)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=3)
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
+
+    def test_restore_rejects_duplicate_fd_in_vckpt(self):
+        if not self.probe_bin:
+            self.skipTest("vroot binary or compiler unavailable")
+        _st, img = self._capture_live_ckpt("dup_fd_ckpt")
+        orig = img.read_bytes()
+        fd_off, fd_c, _vma_off, _vma_c, _isl_c = _locate_tables_offsets(orig)
+        self.assertGreaterEqual(fd_c, 2, "expected at least 2 captured FDs")
+        fd0 = struct.unpack_from("<i", orig, fd_off)[0]
+        mut = bytearray(orig)
+        struct.pack_into("<i", mut, fd_off + vrun.CKPT_V5_FD_SZ, fd0)
+        _recompute_ckpt_crc(mut)
+        bad_img = self.td / "dup_fd.img"
+        bad_img.write_bytes(mut)
+        (self.rootfs / "tmp" / "h_go").write_text("1\n", encoding="utf-8")
+        res = None
+        for _ in range(10):
+            res = subprocess.run(
+                [str(VROOT_BIN), "--restore", str(bad_img), str(self.rootfs), "/probe", "dup_fd_ckpt"],
+                capture_output=True, text=True, timeout=10,
+            )
+            if res.returncode != 75:
+                break
+        self.assertIsNotNone(res)
+        self.assertEqual(res.returncode, 125, f"duplicate FD not rejected fail-closed! rc={res.returncode} err={res.stderr!r}")
+        self.assertIn("duplicate fd", res.stderr.lower())
+
+    def test_dump_pipe_over_64k_fails_closed_without_scrambling(self):
+        if not self.probe_bin:
+            self.skipTest("vroot binary or compiler unavailable")
+        self._clean_markers()
+        ctl = self.td / "pipe_big.ctl"
+        done = Path(str(ctl) + ".done")
+        img = self.td / "pipe_big.img"
+        for p in (ctl, done, img):
+            p.unlink(missing_ok=True)
+        ctl.write_text("placeholder\n", encoding="utf-8")
+        proc = subprocess.Popen(
+            [str(VROOT_BIN), "--ckpt-ctl", str(ctl), str(self.rootfs), "/probe", "pipe_over_64k"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        ready = self.rootfs / "tmp" / "h_ready"
+        try:
+            deadline = time.monotonic() + 5.0
+            while not ready.exists() and time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    out, err = proc.communicate(timeout=2)
+                    if "setpipe_failed=1" in out:
+                        self.skipTest("kernel disallowed F_SETPIPE_SZ=131072")
+                    self.fail(f"pipe_over_64k exited early rc={proc.returncode} out={out!r} err={err!r}")
+                time.sleep(0.01)
+            self.assertTrue(ready.exists(), "pipe_over_64k never signaled ready")
+            status = _trigger_checkpoint(proc.pid, ctl, img)
+            self.assertEqual(status, "ERR_PIPE_TOO_LARGE", f"expected ERR_PIPE_TOO_LARGE, got {status!r}")
+            (self.rootfs / "tmp" / "h_done").write_text("1\n", encoding="utf-8")
+            out, err = proc.communicate(timeout=5)
+            self.assertEqual(proc.returncode, 0, f"pipe_over_64k rc={proc.returncode} out={out!r} err={err!r}")
+            kv = _parse_kv(out)
+            self.assertEqual(int(kv.get("pipe_intact", 0)), 1, out)
+            self.assertEqual(int(kv.get("total", 0)), 70000, out)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=3)
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
+
+    def test_restore_eventfd_64bit_over_u32_max(self):
+        if not self.probe_bin:
+            self.skipTest("vroot binary or compiler unavailable")
+        _st, img = self._capture_live_ckpt("eventfd64")
+        (self.rootfs / "tmp" / "h_go").write_text("1\n", encoding="utf-8")
+        rest = None
+        for _ in range(10):
+            rest = subprocess.run(
+                [str(VROOT_BIN), "--restore", str(img), str(self.rootfs), "/probe", "eventfd64"],
+                capture_output=True, text=True, timeout=10,
+            )
+            if rest.returncode != 75:
+                break
+        self.assertIsNotNone(rest)
+        self.assertEqual(rest.returncode, 0, f"eventfd64 restore rc={rest.returncode} err={rest.stderr!r}")
+        kv = _parse_kv(rest.stdout)
+        self.assertEqual(int(kv.get("efd_read", 0)), 8, rest.stdout)
+        self.assertEqual(int(kv.get("efd_val", 0)), 0x000000010000002A, rest.stdout)
+
+    def test_restore_overlayfs_dir_fd_hides_whiteouts(self):
+        if not self.probe_bin:
+            self.skipTest("vroot binary or compiler unavailable")
+        self._clean_markers()
+        ovl_lower = self.rootfs / "ovltest"
+        ovl_lower.mkdir(exist_ok=True)
+        (ovl_lower / "keep.txt").write_text("k", encoding="utf-8")
+        (ovl_lower / "deleted.txt").write_text("d", encoding="utf-8")
+
+        up = self.td / "up_ovl_dir"
+        shutil.rmtree(up, ignore_errors=True)
+        (up / "tmp").mkdir(parents=True)
+
+        ctl = self.td / "ovl_dir.ctl"
+        done = Path(str(ctl) + ".done")
+        img = self.td / "ovl_dir.img"
+        for p in (ctl, done, img):
+            p.unlink(missing_ok=True)
+        ctl.write_text("placeholder\n", encoding="utf-8")
+
+        proc = subprocess.Popen(
+            [str(VROOT_BIN), "--upper", str(up), "--ckpt-ctl", str(ctl),
+             str(self.rootfs), "/probe", "ovl_dir_fd"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        ready = up / "tmp" / "h_ready"
+        try:
+            deadline = time.monotonic() + 5.0
+            while not ready.exists() and time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    out, err = proc.communicate(timeout=2)
+                    self.fail(f"ovl_dir_fd exited early rc={proc.returncode} out={out!r} err={err!r}")
+                time.sleep(0.01)
+            self.assertTrue(ready.exists(), "ovl_dir_fd never signaled ready")
+            status = _trigger_checkpoint(proc.pid, ctl, img)
+            self.assertTrue(status.startswith("OK"), f"ovl_dir_fd ckpt failed: {status!r}")
+        finally:
+            proc.kill()
+            proc.wait(timeout=3)
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
+
+        self.assertTrue((up / "ovltest" / ".wh.deleted.txt").exists(), "expected whiteout file in upper/")
+        (up / "tmp" / "h_go").write_text("1\n", encoding="utf-8")
+        rest = None
+        for _ in range(10):
+            rest = subprocess.run(
+                [str(VROOT_BIN), "--upper", str(up), "--restore", str(img),
+                 str(self.rootfs), "/probe", "ovl_dir_fd"],
+                capture_output=True, text=True, timeout=10,
+            )
+            if rest.returncode != 75:
+                break
+        self.assertIsNotNone(rest)
+        self.assertEqual(rest.returncode, 0, f"ovl_dir_fd restore rc={rest.returncode} err={rest.stderr!r}")
+        kv = _parse_kv(rest.stdout)
+        names = [n for n in kv.get("names", "").split(",") if n]
+        self.assertIn("keep.txt", names, rest.stdout)
+        self.assertIn("added.txt", names, rest.stdout)
+        self.assertNotIn("deleted.txt", names, rest.stdout)
+        self.assertFalse(any(n.startswith(".wh.") or n.startswith(".vroot_") for n in names), names)
 
 
 if __name__ == "__main__":
