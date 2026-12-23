@@ -18,6 +18,7 @@ import ipaddress
 import json
 import os
 import platform
+import re
 import shlex
 import socketserver
 import subprocess
@@ -145,6 +146,60 @@ def _is_safe_name(name: str) -> bool:
     if name.startswith("-") or "/" in name or "\\" in name or ".." in name or "\x00" in name:
         return False
     return all(32 < ord(c) < 127 for c in name)
+
+
+def _is_safe_ref(ref: str) -> bool:
+    if not isinstance(ref, str) or not ref or len(ref) > 256:
+        return False
+    if ref.startswith("-") or "\x00" in ref:
+        return False
+    return all(32 < ord(c) < 127 for c in ref)
+
+
+def _is_safe_port_spec(spec: str) -> bool:
+    if not isinstance(spec, str) or not spec or len(spec) > 64:
+        return False
+    m = re.fullmatch(r"(?:(\d{1,3}(?:\.\d{1,3}){3}):)?(\d{1,5}):(\d{1,5})", spec)
+    if not m:
+        return False
+    return (1 <= int(m.group(2)) <= 65535) and (1 <= int(m.group(3)) <= 65535)
+
+
+def _is_safe_volume_spec(spec: str) -> bool:
+    if not isinstance(spec, str) or len(spec) < 3 or len(spec) > 512:
+        return False
+    if spec.startswith("-") or ":" not in spec or "\x00" in spec:
+        return False
+    return all(32 <= ord(c) < 127 for c in spec)
+
+
+def _is_safe_note(note: str) -> bool:
+    if not isinstance(note, str) or len(note) > 256:
+        return False
+    if note.startswith("-") or "\x00" in note:
+        return False
+    return all(32 <= ord(c) < 127 for c in note)
+
+
+def _resolve_safe_build_context(raw_ctx: str) -> Path | None:
+    if raw_ctx is not None and not isinstance(raw_ctx, str):
+        return None
+    raw = (raw_ctx or "").strip()
+    base = BASE_DIR.resolve()
+    if not raw:
+        cand = base / "demo-app"
+    else:
+        if "\x00" in raw or raw.startswith("-"):
+            return None
+        expanded = Path(os.path.expanduser(raw))
+        cand = expanded if expanded.is_absolute() else (base / expanded)
+    try:
+        resolved = cand.resolve()
+    except OSError:
+        return None
+    if not resolved.is_relative_to(base) or ".git" in resolved.parts:
+        return None
+    return resolved
 
 
 def host_info():
@@ -434,8 +489,8 @@ pre{background:#070a10;border:1px solid var(--border);border-radius:10px;padding
 
 <script>
 const $ = id => document.getElementById(id);
-const escHtml = s => String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
-const escJs = s => String(s ?? '').replace(/\\/g,'\\\\').replace(/'/g,"\\'").replace(/"/g,'&quot;');
+const escHtml = s => String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
+const escJs = s => String(s ?? '').replace(/\\/g,'\\\\').replace(/'/g,"\\'").replace(/"/g,'&quot;').replace(/</g,'\\x3c').replace(/>/g,'\\x3e').replace(/\r/g,'').replace(/\n/g,' ');
 function toast(msg){ const t=$('toast'); t.textContent=msg; t.style.display='block'; clearTimeout(t._tm); t._tm=setTimeout(()=>t.style.display='none',3000); }
 async function api(path, body){
   const opts = body ? {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)} : {};
@@ -450,9 +505,9 @@ async function refresh(){
     const d = await api('/api/state');
     const h = d.host;
     $('hostPills').innerHTML =
-      `<span class="pill">Device: <b>${h.model}</b> (Android ${h.android})</span>`+
-      `<span class="pill">Kernel: <b>${h.kernel.split('-')[0]}</b></span>`+
-      `<span class="pill">UID: <b>${h.uid} (non-root)</b></span>`;
+      `<span class="pill">Device: <b>${escHtml(h.model)}</b> (Android ${escHtml(h.android)})</span>`+
+      `<span class="pill">Kernel: <b>${escHtml(String(h.kernel||'').split('-')[0])}</b></span>`+
+      `<span class="pill">UID: <b>${escHtml(h.uid)} (non-root)</b></span>`;
     const up = d.containers.filter(c=>c.alive || c.status.startsWith('Up'));
     const cram = up.reduce((s,c)=>s+c.rss_mb,0);
     $('stUp').textContent = `${up.length} / ${d.containers.length}`;
@@ -585,12 +640,12 @@ async function stackAction(act){
 }
 async function viewLogs(name){
   const r = await api('/api/logs?name=' + encodeURIComponent(name));
-  openModal(`Logs: ${name}`, `<button class="btn sm" onclick="viewLogs('${name}')">Refresh</button><pre>${(r.logs||'(kosong)').replace(/</g,'&lt;')}</pre>`);
+  openModal(`Logs: ${escHtml(name)}`, `<button class="btn sm" onclick="viewLogs('${escJs(name)}')">Refresh</button><pre>${escHtml(r.logs||'(kosong)')}</pre>`);
 }
 function openExec(name){
   const def = name==='db' ? 'psql -U postgres -d vrootdb -c "SELECT version();"' : 'id && uname -a && ls -la /';
-  openModal(`Exec in ${name}`,
-    `<div class="row"><input id="exCmd" value='${def}'><button class="btn primary" onclick="runExec('${name}')">Run</button></div><pre id="exOut">Siap menjalankan perintah di dalam ${name}...</pre>`);
+  openModal(`Exec in ${escHtml(name)}`,
+    `<div class="row"><input id="exCmd" value='${escHtml(def)}'><button class="btn primary" onclick="runExec('${escJs(name)}')">Run</button></div><pre id="exOut">Siap menjalankan perintah di dalam ${escHtml(name)}...</pre>`);
 }
 async function runExec(name){
   $('exOut').textContent = 'Running...';
@@ -602,12 +657,12 @@ async function pullImage(){
   if(!ref) return;
   toast(`Pulling ${ref}...`);
   const r = await api('/api/pull', {image: ref});
-  openModal(`Pull: ${ref}`, `<pre>${(r.output||'').replace(/</g,'&lt;')}</pre>`);
+  openModal(`Pull: ${escHtml(ref)}`, `<pre>${escHtml(r.output||'')}</pre>`);
   refresh();
 }
 function openDeploy(img='nginx:alpine'){
   openModal('Run Container', `
-    <div class="row"><input id="dImg" value="${img}" placeholder="Image (e.g. nginx:alpine)"><input id="dName" placeholder="Name (optional)"></div>
+    <div class="row"><input id="dImg" value="${escHtml(img)}" placeholder="Image (e.g. nginx:alpine)"><input id="dName" placeholder="Name (optional)"></div>
     <div class="row"><input id="dPort" placeholder="Port -p (e.g. 8081:80)"><input id="dVol" placeholder="Volume -v (e.g. ~/web:/usr/share/nginx/html)"></div>
     <div class="row"><input id="dCmd" placeholder="Custom command (optional)"></div>
     <button class="btn green" onclick="doDeploy()">Launch Container</button>
@@ -635,9 +690,9 @@ async function doBuild(){
   refresh();
 }
 function openSnap(name){
-  openModal(`Snapshot: ${name}`, `
+  openModal(`Snapshot: ${escHtml(name)}`, `
     <div class="row"><input id="sName" placeholder="Snapshot name (opsional, auto timestamp)"><input id="sNote" placeholder="Catatan (opsional)"></div>
-    <button class="btn green" onclick="doSnap('${name}')">Create Instant Snapshot</button>
+    <button class="btn green" onclick="doSnap('${escJs(name)}')">Create Instant Snapshot</button>
     <pre id="sOut" style="display:none"></pre>`);
 }
 async function doSnap(name){
@@ -659,9 +714,9 @@ async function rmSnap(snap){
   refresh();
 }
 function openClone(src){
-  openModal(`Clone Container: ${src}`, `
-    <div class="row"><input id="clDst" value="${src}-clone" placeholder="Nama container baru"><input id="clPort" placeholder="Port baru -p (opsional, e.g. 8082:80)"></div>
-    <button class="btn green" onclick="doClone('${src}')">Clone &amp; Start Now</button>
+  openModal(`Clone Container: ${escHtml(src)}`, `
+    <div class="row"><input id="clDst" value="${escHtml(src)}-clone" placeholder="Nama container baru"><input id="clPort" placeholder="Port baru -p (opsional, e.g. 8082:80)"></div>
+    <button class="btn green" onclick="doClone('${escJs(src)}')">Clone &amp; Start Now</button>
     <pre id="clOut" style="display:none"></pre>`);
 }
 async function doClone(src){
@@ -672,9 +727,9 @@ async function doClone(src){
   refresh();
 }
 function openCommit(name){
-  openModal(`Commit Container -> Image: ${name}`, `
-    <div class="row"><input id="cmTag" value="${name}-img:v1" placeholder="Image tag baru (e.g. myapp:v2)"></div>
-    <button class="btn green" onclick="doCommit('${name}')">Commit to OCI Image</button>
+  openModal(`Commit Container -> Image: ${escHtml(name)}`, `
+    <div class="row"><input id="cmTag" value="${escHtml(name)}-img:v1" placeholder="Image tag baru (e.g. myapp:v2)"></div>
+    <button class="btn green" onclick="doCommit('${escJs(name)}')">Commit to OCI Image</button>
     <pre id="cmOut" style="display:none"></pre>`);
 }
 async function doCommit(name){
@@ -836,18 +891,27 @@ class UIHandler(http.server.BaseHTTPRequestHandler):
             self._reject_unauthorized()
             return
         body = self.read_json()
-        if self.path == "/api/container/stop":
-            rc, out = run_vrun(["stop", body["name"]])
-            self.send_json({"ok": rc == 0, "output": out})
-        elif self.path == "/api/container/start":
-            rc, out = run_vrun(["start", body["name"]])
-            self.send_json({"ok": rc == 0, "output": out})
-        elif self.path == "/api/container/rm":
-            rc, out = run_vrun(["rm", "-f", body["name"]])
+        if self.path in ("/api/container/stop", "/api/container/start", "/api/container/rm"):
+            name = (body.get("name") or "").strip()
+            if not _is_safe_name(name):
+                self.send_json({"ok": False, "output": "invalid container name"}, 400)
+                return
+            if self.path == "/api/container/stop":
+                rc, out = run_vrun(["stop", name])
+            elif self.path == "/api/container/start":
+                rc, out = run_vrun(["start", name])
+            else:
+                rc, out = run_vrun(["rm", "-f", name])
             self.send_json({"ok": rc == 0, "output": out})
         elif self.path == "/api/stack":
-            act = body.get("action", "up")
-            rc, out = run_vrun(["stack", act, str(DEFAULT_STACK)])
+            act = (body.get("action") or "up").strip()
+            if act == "up":
+                rc, out = run_vrun(["stack", "up", str(DEFAULT_STACK)])
+            elif act == "down":
+                rc, out = run_vrun(["stack", "down", str(DEFAULT_STACK)])
+            else:
+                self.send_json({"ok": False, "output": "invalid stack action"}, 400)
+                return
             self.send_json({"ok": rc == 0, "output": out})
         elif self.path == "/api/exec":
             name = (body.get("name") or "").strip()
@@ -869,60 +933,137 @@ class UIHandler(http.server.BaseHTTPRequestHandler):
                 }, 409)
                 return
             cmd_str = body.get("cmd", "id")
+            if not isinstance(cmd_str, str) or "\x00" in cmd_str:
+                self.send_json({"ok": False, "output": "invalid command"}, 400)
+                return
             rc, out = run_vrun(["exec", name, "/bin/sh", "-c", cmd_str], timeout=30)
             self.send_json({"ok": rc == 0, "output": out})
         elif self.path == "/api/pull":
-            rc, out = run_vrun(["pull", body["image"]], timeout=300)
+            image = (body.get("image") or "").strip()
+            if not _is_safe_ref(image):
+                self.send_json({"ok": False, "output": "invalid image reference"}, 400)
+                return
+            rc, out = run_vrun(["pull", image], timeout=300)
             self.send_json({"ok": rc == 0, "output": out})
         elif self.path == "/api/run":
+            image = (body.get("image") or "").strip()
+            if not _is_safe_ref(image):
+                self.send_json({"ok": False, "output": "invalid image reference"}, 400)
+                return
+            name = (body.get("name") or "").strip()
+            if name and not _is_safe_name(name):
+                self.send_json({"ok": False, "output": "invalid container name"}, 400)
+                return
+            port = (body.get("port") or "").strip()
+            if port and not _is_safe_port_spec(port):
+                self.send_json({"ok": False, "output": "invalid port mapping"}, 400)
+                return
+            volume = (body.get("volume") or "").strip()
+            if volume and not _is_safe_volume_spec(volume):
+                self.send_json({"ok": False, "output": "invalid volume mapping"}, 400)
+                return
+            raw_cmd = body.get("cmd") or ""
+            if not isinstance(raw_cmd, str) or "\x00" in raw_cmd:
+                self.send_json({"ok": False, "output": "invalid command"}, 400)
+                return
+            cmd_parts = []
+            if raw_cmd.strip():
+                try:
+                    cmd_parts = shlex.split(raw_cmd)
+                except ValueError:
+                    self.send_json({"ok": False, "output": "invalid command quoting"}, 400)
+                    return
             argv = ["run", "-d"]
-            if body.get("name"):
-                argv += ["--name", body["name"].strip()]
-            if body.get("port"):
-                argv += ["-p", body["port"].strip()]
-            if body.get("volume"):
-                argv += ["-v", body["volume"].strip()]
-            argv.append(body["image"].strip())
-            if body.get("cmd"):
-                argv += shlex.split(body["cmd"])
+            if name:
+                argv += ["--name", name]
+            if port:
+                argv += ["-p", port]
+            if volume:
+                argv += ["-v", volume]
+            argv += ["--", image]
+            if cmd_parts:
+                argv += cmd_parts
             rc, out = run_vrun(argv, timeout=180)
             self.send_json({"ok": rc == 0, "output": out})
         elif self.path == "/api/build":
-            ctx = Path(os.path.expanduser(body.get("context") or str(BASE_DIR / "demo-app")))
+            tag = (body.get("tag") or "").strip()
+            if not _is_safe_ref(tag):
+                self.send_json({"ok": False, "output": "invalid image tag"}, 400)
+                return
+            ctx = _resolve_safe_build_context(body.get("context") or "")
+            if ctx is None or not ctx.is_relative_to(BASE_DIR.resolve()):
+                self.send_json({"ok": False, "output": "build context must stay inside workspace"}, 400)
+                return
             ctx.mkdir(parents=True, exist_ok=True)
             df = ctx / "Dockerfile"
-            if body.get("dockerfile"):
-                df.write_text(body["dockerfile"], encoding="utf-8")
-            rc, out = run_vrun(["build", "-t", body["tag"].strip(), str(ctx)], timeout=300)
+            dockerfile = body.get("dockerfile")
+            if isinstance(dockerfile, str) and dockerfile:
+                df.write_text(dockerfile, encoding="utf-8")
+            rc, out = run_vrun(["build", "-t", tag, str(ctx)], timeout=300)
             self.send_json({"ok": rc == 0, "output": out})
         elif self.path == "/api/snapshot/create":
-            argv = ["snapshot", "create", body["container"]]
-            if body.get("name"):
-                argv.append(body["name"])
-            if body.get("note"):
-                argv += ["-m", body["note"]]
+            container = (body.get("container") or "").strip()
+            if not _is_safe_name(container):
+                self.send_json({"ok": False, "output": "invalid container name"}, 400)
+                return
+            snap_name = (body.get("name") or "").strip()
+            if snap_name and not _is_safe_name(snap_name):
+                self.send_json({"ok": False, "output": "invalid snapshot name"}, 400)
+                return
+            note = (body.get("note") or "").strip()
+            if note and not _is_safe_note(note):
+                self.send_json({"ok": False, "output": "invalid snapshot note"}, 400)
+                return
+            argv = ["snapshot", "create", container]
+            if snap_name:
+                argv.append(snap_name)
+            if note:
+                argv += ["-m", note]
             rc, out = run_vrun(argv)
             self.send_json({"ok": rc == 0, "output": out})
         elif self.path == "/api/snapshot/restore":
-            rc, out = run_vrun(["snapshot", "restore", body["container"], body["snap"]])
+            container = (body.get("container") or "").strip()
+            snap = (body.get("snap") or "").strip()
+            if not _is_safe_name(container) or not _is_safe_name(snap):
+                self.send_json({"ok": False, "output": "invalid container or snapshot name"}, 400)
+                return
+            rc, out = run_vrun(["snapshot", "restore", container, snap])
             self.send_json({"ok": rc == 0, "output": out})
         elif self.path == "/api/snapshot/rm":
-            rc, out = run_vrun(["snapshot", "rm", body["snap"]])
+            snap = (body.get("snap") or "").strip()
+            if not _is_safe_name(snap):
+                self.send_json({"ok": False, "output": "invalid snapshot name"}, 400)
+                return
+            rc, out = run_vrun(["snapshot", "rm", snap])
             self.send_json({"ok": rc == 0, "output": out})
         elif self.path == "/api/clone":
-            argv = ["clone", body["source"], body["target"]]
-            if body.get("port"):
-                argv += ["-p", body["port"]]
+            source = (body.get("source") or "").strip()
+            target = (body.get("target") or "").strip()
+            if not _is_safe_name(source) or not _is_safe_name(target):
+                self.send_json({"ok": False, "output": "invalid container name"}, 400)
+                return
+            port = (body.get("port") or "").strip()
+            if port and not _is_safe_port_spec(port):
+                self.send_json({"ok": False, "output": "invalid port mapping"}, 400)
+                return
+            argv = ["clone", source, target]
+            if port:
+                argv += ["-p", port]
             if body.get("start"):
                 argv.append("--start")
             rc, out = run_vrun(argv)
             self.send_json({"ok": rc == 0, "output": out})
         elif self.path == "/api/commit":
-            rc, out = run_vrun(["commit", body["container"], body["image"]], timeout=180)
+            container = (body.get("container") or "").strip()
+            image = (body.get("image") or "").strip()
+            if not _is_safe_name(container) or not _is_safe_ref(image):
+                self.send_json({"ok": False, "output": "invalid container or image reference"}, 400)
+                return
+            rc, out = run_vrun(["commit", container, image], timeout=180)
             self.send_json({"ok": rc == 0, "output": out})
         elif self.path == "/api/image/rm":
             ref = (body.get("image") or "").strip()
-            if not ref or ref.startswith("-") or "\x00" in ref:
+            if not _is_safe_ref(ref):
                 self.send_json({"ok": False, "output": "invalid image reference"}, 400)
                 return
             rc, out = run_vrun(["rmi", ref])
@@ -934,12 +1075,38 @@ class UIHandler(http.server.BaseHTTPRequestHandler):
             rc, out = run_vrun(["swarm", "leave"])
             self.send_json({"ok": rc == 0, "output": out})
         elif self.path == "/api/swarm/deploy":
-            argv = ["swarm", "deploy", "--name", body["name"], "--replicas", str(body.get("replicas", 1))]
-            if body.get("port"):
-                argv += ["-p", body["port"]]
-            if body.get("lb_port"):
-                argv += ["--lb-port", str(body["lb_port"])]
-            argv.append(body["image"])
+            name = (body.get("name") or "").strip()
+            image = (body.get("image") or "").strip()
+            if not _is_safe_name(name) or not _is_safe_ref(image):
+                self.send_json({"ok": False, "output": "invalid service name or image"}, 400)
+                return
+            try:
+                replicas = int(body.get("replicas", 1))
+            except (TypeError, ValueError):
+                replicas = -1
+            if not (1 <= replicas <= 16):
+                self.send_json({"ok": False, "output": "invalid replicas"}, 400)
+                return
+            port = (body.get("port") or "").strip()
+            if port and not _is_safe_port_spec(port):
+                self.send_json({"ok": False, "output": "invalid port mapping"}, 400)
+                return
+            lb_port_raw = body.get("lb_port")
+            lb_port = 0
+            if lb_port_raw not in (None, "", 0):
+                try:
+                    lb_port = int(lb_port_raw)
+                except (TypeError, ValueError):
+                    lb_port = -1
+                if not (1 <= lb_port <= 65535):
+                    self.send_json({"ok": False, "output": "invalid lb_port"}, 400)
+                    return
+            argv = ["swarm", "deploy", "--name", name, "--replicas", str(replicas)]
+            if port:
+                argv += ["-p", port]
+            if lb_port:
+                argv += ["--lb-port", str(lb_port)]
+            argv += ["--", image]
             rc, out = run_vrun(argv, timeout=300)
             self.send_json({"ok": rc == 0, "output": out})
         else:
