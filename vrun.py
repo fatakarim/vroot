@@ -14,6 +14,7 @@ import argparse
 import base64
 import getpass
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -80,6 +81,29 @@ def _normalize_registry(reg: str) -> str:
     r = r.strip("/").lower()
     if not r or r in ("docker.io", "index.docker.io", "registry-1.docker.io", "registry.hub.docker.com"):
         return DEFAULT_REGISTRY
+    if any(ch in r for ch in "@?#\\/ \t\r\n") or any(ord(ch) < 32 or ord(ch) == 127 for ch in r) or ".." in r:
+        raise ValueError(f"vrun: invalid registry host {reg!r}")
+    host_part = r
+    if r.startswith("["):
+        end_br = r.find("]")
+        if end_br < 0:
+            raise ValueError(f"vrun: invalid registry host {reg!r}")
+        ip_str = r[1:end_br]
+        try:
+            ipaddress.ip_address(ip_str)
+        except ValueError as exc:
+            raise ValueError(f"vrun: invalid registry host {reg!r}") from exc
+        rest = r[end_br + 1:]
+        if rest:
+            if not rest.startswith(":") or not rest[1:].isdigit() or not (1 <= int(rest[1:]) <= 65535):
+                raise ValueError(f"vrun: invalid registry port in {reg!r}")
+        return r
+    if ":" in r:
+        host_part, port_str = r.rsplit(":", 1)
+        if not port_str.isdigit() or not (1 <= int(port_str) <= 65535):
+            raise ValueError(f"vrun: invalid registry port in {reg!r}")
+    if not host_part or not re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?", host_part):
+        raise ValueError(f"vrun: invalid registry host {reg!r}")
     return r
 
 
@@ -202,6 +226,29 @@ def http_json(url: str, headers=None):
     return json.loads(http_bytes(url, headers).decode("utf-8"))
 
 
+def _is_private_or_loopback_host(host: str) -> bool:
+    h = (host or "").strip().strip("[]").lower()
+    if not h:
+        return False
+    if h == "localhost" or h.endswith(".localhost"):
+        return True
+    try:
+        ip = ipaddress.ip_address(h)
+        return ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast
+    except ValueError:
+        return False
+
+
+def _realm_allows_registry_creds(realm_host: str, reg: str) -> bool:
+    rh = (realm_host or "").strip("[]").lower()
+    reg_host = (urllib.parse.urlparse(f"https://{reg}").hostname or "").strip("[]").lower()
+    if not rh or not reg_host:
+        return False
+    if rh == reg_host or rh.endswith("." + reg_host):
+        return True
+    return reg == DEFAULT_REGISTRY and rh in {"auth.docker.io", "registry-1.docker.io"}
+
+
 def get_token(repo: str, registry: str = DEFAULT_REGISTRY, www_auth: str = "") -> str:
     reg = _normalize_registry(registry)
     creds = _get_registry_creds(reg)
@@ -215,13 +262,18 @@ def get_token(repo: str, registry: str = DEFAULT_REGISTRY, www_auth: str = "") -
             # M9: Reject cleartext HTTP/non-HTTPS realm redirects (prevents credential leak/SSRF!)
             if rp.scheme.lower() != "https" or not rp.netloc:
                 raise RuntimeError(f"vrun: rejected insecure WWW-Authenticate realm {realm!r} (must use https://)")
+            realm_host = (rp.hostname or "").lower()
+            reg_host = (urllib.parse.urlparse(f"https://{reg}").hostname or "").lower()
+            if _is_private_or_loopback_host(realm_host) and realm_host != reg_host:
+                raise RuntimeError(f"vrun: rejected private/loopback WWW-Authenticate realm {realm!r}")
+            realm_hdrs = auth_hdrs if (rp.hostname == reg_host or _realm_allows_registry_creds(realm_host, reg)) else {}
             q = {}
             if params.get("service"):
                 q["service"] = params["service"]
             q["scope"] = params.get("scope") or f"repository:{repo}:pull"
             sep = "&" if "?" in realm else "?"
             url = realm + sep + urllib.parse.urlencode(q)
-            data = http_json(url, auth_hdrs)
+            data = http_json(url, realm_hdrs)
             return data.get("token") or data.get("access_token") or ""
         if scheme.lower() == "basic":
             return ""
@@ -232,8 +284,9 @@ def get_token(repo: str, registry: str = DEFAULT_REGISTRY, www_auth: str = "") -
         return data.get("token") or data.get("access_token") or ""
 
     # Discover WWW-Authenticate challenge from custom OCI registry
+    probe_req = urllib.request.Request(f"https://{reg}/v2/")
     try:
-        urllib.request.urlopen(urllib.request.Request(f"https://{reg}/v2/"), timeout=15)
+        _SAFE_URL_OPENER.open(probe_req, timeout=15)
         return ""
     except urllib.error.HTTPError as e:
         chal = e.headers.get("WWW-Authenticate", "") if e.headers else ""
