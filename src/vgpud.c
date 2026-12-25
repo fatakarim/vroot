@@ -1582,6 +1582,7 @@ struct vgpu_ds_binding {
     uint64_t range;
     uint32_t binding;
     uint32_t elem;
+    uint8_t  whole_size;
 };
 
 #define VGPU_DSL_MAX_BINDINGS     64
@@ -2961,6 +2962,15 @@ static __attribute__((noinline)) int vgpu_vk_handle_pipeline_exec(
                 break;
             }
             dmeta.count = q.binding_count;
+            for (uint32_t i = 1; i < dmeta.count; i++) {
+                struct vgpu_dsl_schema_ent key = dmeta.ents[i];
+                uint32_t j = i;
+                while (j > 0 && dmeta.ents[j - 1].binding > key.binding) {
+                    dmeta.ents[j] = dmeta.ents[j - 1];
+                    j--;
+                }
+                dmeta.ents[j] = key;
+            }
             VkDescriptorSetLayoutCreateInfo ci = {
                 .sType = 32, .pNext = NULL, .flags = q.flags,
                 .bindingCount = q.binding_count, .pBindings = q.binding_count ? bds : NULL,
@@ -3375,6 +3385,7 @@ static __attribute__((noinline)) int vgpu_vk_handle_pipeline_exec(
                 uint64_t rsz;
                 uint32_t binding;
                 uint32_t elem;
+                uint8_t  whole_size;
             } track_ops[128];
             uint32_t nw = 0;
             int ds_overflow_reject = 0;
@@ -3480,6 +3491,7 @@ static __attribute__((noinline)) int vgpu_vk_handle_pipeline_exec(
                 track_ops[nw].rsz = (gw.range == UINT64_MAX) ? (bo->size - gw.offset) : gw.range;
                 track_ops[nw].binding = gw.dst_binding;
                 track_ops[nw].elem = gw.dst_array_elem;
+                track_ops[nw].whole_size = (gw.range == UINT64_MAX) ? 1U : 0U;
                 nw++;
             }
             if (ds_overflow_reject) {
@@ -3497,6 +3509,7 @@ static __attribute__((noinline)) int vgpu_vk_handle_pipeline_exec(
                             dm->ents[j].buf_id = track_ops[t].buf_id;
                             dm->ents[j].offset = track_ops[t].offset;
                             dm->ents[j].range = track_ops[t].rsz;
+                            dm->ents[j].whole_size = track_ops[t].whole_size;
                             replaced = 1;
                             break;
                         }
@@ -3508,6 +3521,7 @@ static __attribute__((noinline)) int vgpu_vk_handle_pipeline_exec(
                         be->range = track_ops[t].rsz;
                         be->binding = track_ops[t].binding;
                         be->elem = track_ops[t].elem;
+                        be->whole_size = track_ops[t].whole_size;
                     }
                 }
             }
@@ -3767,6 +3781,8 @@ static __attribute__((noinline)) int vgpu_vk_handle_pipeline_exec(
                         break;
                     }
                     VkDescriptorSet hds[VGPU_PL_MAX_SETS];
+                    ptrdiff_t set_idxs[VGPU_PL_MAX_SETS];
+                    ptrdiff_t set_dsl_idxs[VGPU_PL_MAX_SETS];
                     uint32_t doffs[64];
                     uint32_t expected_dyn = 0;
                     const uint8_t *cur = pkt + sizeof(c);
@@ -3789,6 +3805,8 @@ static __attribute__((noinline)) int vgpu_vk_handle_pipeline_exec(
                             }
                         }
                         hds[i] = so->handle;
+                        set_idxs[i] = sidx;
+                        set_dsl_idxs[i] = dslo - sess->dsls;
                         has_mem_ops = 1;
                         if (dm->overflow) { replay_ok = 0; break; }
                         for (uint32_t j = 0; j < dm->count; j++) {
@@ -3813,7 +3831,45 @@ static __attribute__((noinline)) int vgpu_vk_handle_pipeline_exec(
                         if (!replay_ok) break;
                     }
                     if (!replay_ok || c.dyn_offset_count != expected_dyn) { replay_ok = 0; break; }
-                    if (c.dyn_offset_count > 0) memcpy(doffs, cur, (size_t)c.dyn_offset_count * sizeof(uint32_t));
+                    if (c.dyn_offset_count > 0) {
+                        memcpy(doffs, cur, (size_t)c.dyn_offset_count * sizeof(uint32_t));
+                        uint32_t dyn_idx = 0;
+                        for (uint32_t i = 0; i < c.set_count && replay_ok; i++) {
+                            const struct vgpu_sess_ds_meta *dm = &sess->ds_meta[set_idxs[i]];
+                            const struct vgpu_sess_dsl_meta *dsm = &sess->dsl_meta[set_dsl_idxs[i]];
+                            for (uint32_t bi = 0; bi < dsm->count && replay_ok; bi++) {
+                                if (dsm->ents[bi].descriptor_type != 8U && dsm->ents[bi].descriptor_type != 9U) {
+                                    continue;
+                                }
+                                for (uint32_t ae = 0; ae < dsm->ents[bi].descriptor_count; ae++) {
+                                    if (dyn_idx >= c.dyn_offset_count) { replay_ok = 0; break; }
+                                    uint32_t dyn_off = doffs[dyn_idx++];
+                                    const struct vgpu_ds_binding *be = NULL;
+                                    for (uint32_t j = 0; j < dm->count; j++) {
+                                        if (dm->ents[j].binding == dsm->ents[bi].binding && dm->ents[j].elem == ae) {
+                                            be = &dm->ents[j];
+                                            break;
+                                        }
+                                    }
+                                    if (!be || be->buf_id == UINT64_MAX) { replay_ok = 0; break; }
+                                    struct vgpu_sess_buf *bo = sess_find_buf(sess, d->id, be->buf_id);
+                                    if (!bo || !bo->buf || bo->mem_id == 0 ||
+                                        be->offset > bo->size || (uint64_t)dyn_off > bo->size - be->offset) {
+                                        replay_ok = 0;
+                                        break;
+                                    }
+                                    uint64_t eff_off = be->offset + (uint64_t)dyn_off;
+                                    if (be->whole_size) {
+                                        if (eff_off >= bo->size) { replay_ok = 0; break; }
+                                    } else if (be->range == 0 || be->range > bo->size - eff_off) {
+                                        replay_ok = 0;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if (!replay_ok) break;
+                    }
                     vk.CmdBindDescriptorSets(hcb, c.bind_point, lo->handle, c.first_set,
                                              c.set_count, hds, c.dyn_offset_count,
                                              c.dyn_offset_count ? doffs : NULL);

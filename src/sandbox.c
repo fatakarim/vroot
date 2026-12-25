@@ -3044,6 +3044,78 @@ static __attribute__((noinline)) int sup_eval_proc_sig(
     }
 }
 
+static __attribute__((noinline)) ssize_t sup_send_one_msg(
+    int nfd, uint64_t id, pid_t rpid, int sfd,
+    const struct msghdr *gmsg, const uint8_t *payload, size_t plen,
+    struct sockaddr *dst_ptr, socklen_t dst_len, int flags)
+{
+    if (gmsg->msg_control && gmsg->msg_controllen > 0) {
+        if (gmsg->msg_controllen > 4096) return -EINVAL;
+        union {
+            struct cmsghdr align;
+            uint8_t buf[4096];
+        } cb;
+        memset(cb.buf, 0, sizeof(cb.buf));
+        int crc = read_guest_mem(nfd, id, rpid, (uint64_t)(uintptr_t)gmsg->msg_control,
+                                 cb.buf, gmsg->msg_controllen);
+        if (crc < 0) return crc;
+        struct iovec iov = { payload ? (void *)(uintptr_t)payload : (void *)"", plen };
+        struct msghdr sm;
+        memset(&sm, 0, sizeof(sm));
+        sm.msg_name = dst_ptr;
+        sm.msg_namelen = dst_len;
+        sm.msg_iov = &iov;
+        sm.msg_iovlen = 1;
+        sm.msg_control = cb.buf;
+        sm.msg_controllen = gmsg->msg_controllen;
+        int dup_fds[128];
+        int n_dup = 0;
+        int cmsg_err = 0;
+        size_t c_off = 0;
+        size_t c_tot = (size_t)gmsg->msg_controllen;
+        while (c_off + sizeof(struct cmsghdr) <= c_tot) {
+            struct cmsghdr *cm = (struct cmsghdr *)(cb.buf + c_off);
+            size_t clen = (size_t)cm->cmsg_len;
+            if (clen < sizeof(struct cmsghdr) || clen > c_tot - c_off) {
+                cmsg_err = -EINVAL;
+                break;
+            }
+            if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) {
+                if (clen < CMSG_LEN(0)) {
+                    cmsg_err = -EINVAL;
+                    break;
+                }
+                size_t dlen = clen - CMSG_LEN(0);
+                size_t nfds = dlen / sizeof(int);
+                int *farr = (int *)CMSG_DATA(cm);
+                for (size_t fi = 0; fi < nfds; fi++) {
+                    if (n_dup >= 128) { cmsg_err = -EMFILE; break; }
+                    int bfd = dup_guest_fd(nfd, id, rpid, farr[fi], 0);
+                    if (bfd < 0) { cmsg_err = bfd; break; }
+                    dup_fds[n_dup++] = bfd;
+                    farr[fi] = bfd;
+                }
+                if (cmsg_err) break;
+            }
+            size_t step = CMSG_ALIGN(clen);
+            if (step < sizeof(struct cmsghdr) || step > c_tot - c_off) break;
+            c_off += step;
+        }
+        ssize_t ret;
+        if (cmsg_err) {
+            ret = cmsg_err;
+        } else {
+            ssize_t sn = sendmsg(sfd, &sm, flags);
+            ret = (sn < 0) ? -errno : sn;
+        }
+        for (int fi = 0; fi < n_dup; fi++) close(dup_fds[fi]);
+        return ret;
+    }
+    ssize_t sn = sendto(sfd, payload ? (const void *)payload : (const void *)"", plen,
+                        flags, dst_ptr, dst_len);
+    return (sn < 0) ? -errno : sn;
+}
+
 static int sup_dispatch_common_syscall(struct sandbox_policy *pol, int nfd, uint64_t id,
                                        pid_t rpid, long nr, const uint64_t a[6],
                                        struct sup_verdict *out) {
@@ -3543,72 +3615,10 @@ static int supervisor_loop(int nfd, struct sandbox_policy *pol, int *reaped_stat
                                              (uint64_t)(uintptr_t)gmsg.msg_iov, gmsg.msg_iovlen,
                                              &payload, 262144);
             if (plen < 0) { if (pin_fd >= 0) close(pin_fd); close(sfd); resp.error = (int)plen; break; }
-            if (gmsg.msg_control && gmsg.msg_controllen > 0) {
-                if (gmsg.msg_controllen > 4096) { free(payload); if (pin_fd >= 0) close(pin_fd); close(sfd); resp.error = -EINVAL; break; }
-                union {
-                    struct cmsghdr align;
-                    uint8_t buf[4096];
-                } cb;
-                memset(cb.buf, 0, sizeof(cb.buf));
-                int crc = read_guest_mem(nfd, req.id, rpid, (uint64_t)(uintptr_t)gmsg.msg_control,
-                                         cb.buf, gmsg.msg_controllen);
-                if (crc < 0) { free(payload); if (pin_fd >= 0) close(pin_fd); close(sfd); resp.error = crc; break; }
-                struct iovec iov = { payload ? (void *)payload : (void *)"", (size_t)plen };
-                struct msghdr sm;
-                memset(&sm, 0, sizeof(sm));
-                sm.msg_name = dst_ptr;
-                sm.msg_namelen = dst_len;
-                sm.msg_iov = &iov;
-                sm.msg_iovlen = 1;
-                sm.msg_control = cb.buf;
-                sm.msg_controllen = gmsg.msg_controllen;
-                int dup_fds[128];
-                int n_dup = 0;
-                int cmsg_err = 0;
-                size_t c_off = 0;
-                size_t c_tot = (size_t)gmsg.msg_controllen;
-                while (c_off + sizeof(struct cmsghdr) <= c_tot) {
-                    struct cmsghdr *cm = (struct cmsghdr *)(cb.buf + c_off);
-                    size_t clen = (size_t)cm->cmsg_len;
-                    if (clen < sizeof(struct cmsghdr) || clen > c_tot - c_off) {
-                        cmsg_err = -EINVAL;
-                        break;
-                    }
-                    if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) {
-                        if (clen < CMSG_LEN(0)) {
-                            cmsg_err = -EINVAL;
-                            break;
-                        }
-                        size_t dlen = clen - CMSG_LEN(0);
-                        size_t nfds = dlen / sizeof(int);
-                        int *farr = (int *)CMSG_DATA(cm);
-                        for (size_t fi = 0; fi < nfds; fi++) {
-                            if (n_dup >= 128) { cmsg_err = -EMFILE; break; }
-                            int bfd = dup_guest_fd(nfd, req.id, rpid, farr[fi], 0);
-                            if (bfd < 0) { cmsg_err = bfd; break; }
-                            dup_fds[n_dup++] = bfd;
-                            farr[fi] = bfd;
-                        }
-                        if (cmsg_err) break;
-                    }
-                    size_t step = CMSG_ALIGN(clen);
-                    if (step < sizeof(struct cmsghdr) || step > c_tot - c_off) break;
-                    c_off += step;
-                }
-                if (cmsg_err) {
-                    resp.error = cmsg_err;
-                } else {
-                    ssize_t sn = sendmsg(sfd, &sm, (int)a[2]);
-                    if (sn < 0) resp.error = -errno;
-                    else resp.val = (int64_t)sn;
-                }
-                for (int fi = 0; fi < n_dup; fi++) close(dup_fds[fi]);
-            } else {
-                ssize_t sn = sendto(sfd, payload ? (const void *)payload : (const void *)"", (size_t)plen,
-                                    (int)a[2], dst_ptr, dst_len);
-                if (sn < 0) resp.error = -errno;
-                else resp.val = (int64_t)sn;
-            }
+            ssize_t sn = sup_send_one_msg(nfd, req.id, rpid, sfd, &gmsg, payload, (size_t)plen,
+                                          dst_ptr, dst_len, (int)a[2]);
+            if (sn < 0) resp.error = (int)sn;
+            else resp.val = (int64_t)sn;
             free(payload);
             if (pin_fd >= 0) close(pin_fd);
             close(sfd);
@@ -3650,11 +3660,11 @@ static int supervisor_loop(int nfd, struct sandbox_policy *pol, int *reaped_stat
                                                  (uint64_t)(uintptr_t)gm->msg_iov, gm->msg_iovlen,
                                                  &payload, 262144);
                 if (plen < 0) { if (pin_fd >= 0) close(pin_fd); first_err = (int)plen; break; }
-                ssize_t sn = sendto(sfd, payload ? (const void *)payload : (const void *)"", (size_t)plen,
-                                    (int)a[3], dst_ptr, dst_len);
+                ssize_t sn = sup_send_one_msg(nfd, req.id, rpid, sfd, gm, payload, (size_t)plen,
+                                              dst_ptr, dst_len, (int)a[3]);
                 free(payload);
                 if (pin_fd >= 0) close(pin_fd);
-                if (sn < 0) { first_err = -errno; break; }
+                if (sn < 0) { first_err = (int)sn; break; }
                 unsigned int ulen = (unsigned int)sn;
                 uint64_t dst_off = a[1] + (uint64_t)k * sizeof(struct mmsghdr) + offsetof(struct mmsghdr, msg_len);
                 write_guest_mem(nfd, req.id, rpid, dst_off, &ulen, sizeof(ulen));
