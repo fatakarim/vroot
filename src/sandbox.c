@@ -378,6 +378,27 @@ static int sup_is_upper_sidecar(const struct sandbox_policy *pol, const char *ca
     return (strcmp(tail, "/.vroot_meta") == 0 || strcmp(tail, "/.wh..wh..shm") == 0);
 }
 
+static int sup_is_vroot_hl_dir(const struct sandbox_policy *pol, const char *canon) {
+    if (!pol || pol->upper_len == 0 || !canon) return 0;
+    if (strncmp(canon, pol->upper, pol->upper_len) != 0) return 0;
+    return strcmp(canon + pol->upper_len, "/.vroot_hl") == 0;
+}
+
+static int sup_is_vroot_hl_any(const struct sandbox_policy *pol, const char *canon) {
+    if (!pol || pol->upper_len == 0 || !canon) return 0;
+    if (strncmp(canon, pol->upper, pol->upper_len) != 0) return 0;
+    const char *tail = canon + pol->upper_len;
+    return (strcmp(tail, "/.vroot_hl") == 0 || strncmp(tail, "/.vroot_hl/", 11) == 0);
+}
+
+static int sup_path_is_reg_nofollow(int pdir, const char *leaf) {
+    uint8_t kbuf[K_STAT_SZ];
+    if (syscall(__NR_newfstatat, pdir, leaf, kbuf, AT_SYMLINK_NOFOLLOW) != 0) return 0;
+    uint32_t st_mode = 0;
+    memcpy(&st_mode, kbuf + 16, sizeof(st_mode));
+    return S_ISREG(st_mode) ? 1 : 0;
+}
+
 static int sup_is_vmeta_grow_open(const struct sandbox_policy *pol, const char *canon, int flags) {
     // Allow ONLY in-process vmeta_open_backing_svc(O_RDWR) on <meta_dir>/.vroot_meta for >2048 auto-grow
     // (never O_CREAT, never O_TRUNC, never O_EXCL, always O_NOFOLLOW, never when --read-only, never .wh..wh..shm!)
@@ -2562,7 +2583,7 @@ static __attribute__((noinline)) int sup_eval_fs_mutate(
         int crc = canonicalize_host_path(pol, nfd, id, rpid, (int)a[0], raw, 0, canon, sizeof(canon));
         if (crc < 0) { out->err = crc; return 1; }
         int al = sandbox_path_allowed(pol, rpid, canon, 1);
-        if (al == 1 && sup_is_upper_sidecar(pol, canon)) al = 0;
+        if (al == 1 && (sup_is_upper_sidecar(pol, canon) || sup_is_vroot_hl_dir(pol, canon))) al = 0;
         if (al != 1) {
             if (al == 0 || pol->debug) supervisor_log_block(pol, rpid, "unlinkat", canon);
             out->err = (al < 0) ? al : -EACCES;
@@ -2592,6 +2613,7 @@ static __attribute__((noinline)) int sup_eval_fs_mutate(
         int crc = canonicalize_host_path(pol, nfd, id, rpid, (int)a[0], raw, 0, canon, sizeof(canon));
         if (crc < 0) { out->err = crc; return 1; }
         int al = sandbox_path_allowed(pol, rpid, canon, 1);
+        if (al == 1 && (sup_is_upper_sidecar(pol, canon) || sup_is_vroot_hl_any(pol, canon))) al = 0;
         if (al != 1) {
             if (al == 0 || pol->debug) supervisor_log_block(pol, rpid, "mknodat", canon);
             out->err = (al < 0) ? al : -EACCES;
@@ -2615,6 +2637,10 @@ static __attribute__((noinline)) int sup_eval_fs_mutate(
         int crc = canonicalize_host_path(pol, nfd, id, rpid, (int)a[0], raw, 0, canon, sizeof(canon));
         if (crc < 0) { out->err = crc; return 1; }
         int al = sandbox_path_allowed(pol, rpid, canon, 1);
+        if (al == 1 && (sup_is_upper_sidecar(pol, canon) ||
+                         (sup_is_vroot_hl_any(pol, canon) && !sup_is_vroot_hl_dir(pol, canon)))) {
+            al = 0;
+        }
         if (al != 1) {
             if (al == 0 || pol->debug) supervisor_log_block(pol, rpid, "mkdirat", canon);
             out->err = (al < 0) ? al : -EACCES;
@@ -2641,10 +2667,10 @@ static __attribute__((noinline)) int sup_eval_fs_mutate(
         int crc = canonicalize_host_path(pol, nfd, id, rpid, (int)a[1], raw, 0, canon, sizeof(canon));
         if (crc < 0) { out->err = crc; return 1; }
         int al = sandbox_path_allowed(pol, rpid, canon, 1);
-        // C-01 & C-05: Never allow creating symlinks inside isolated sock_dir or over upper sidecars!
+        // C-01 & C-05: Never allow creating symlinks inside isolated sock_dir or over upper sidecars / .vroot_hl!
         if (al == 1 &&
             ((pol->sock_dir_len > 0 && is_under_prefix(canon, pol->sock_dir, pol->sock_dir_len)) ||
-             sup_is_upper_sidecar(pol, canon))) {
+             sup_is_upper_sidecar(pol, canon) || sup_is_vroot_hl_any(pol, canon))) {
             al = 0;
         }
         if (al != 1) {
@@ -2676,8 +2702,8 @@ static __attribute__((noinline)) int sup_eval_fs_mutate(
         if (rc2 < 0) { out->err = rc2; return 1; }
         int al1 = sandbox_path_allowed(pol, rpid, c1, 1);
         int al2 = sandbox_path_allowed(pol, rpid, c2, 1);
-        if (al1 == 1 && sup_is_upper_sidecar(pol, c1)) al1 = 0;
-        if (al2 == 1 && sup_is_upper_sidecar(pol, c2)) al2 = 0;
+        if (al1 == 1 && (sup_is_upper_sidecar(pol, c1) || sup_is_vroot_hl_dir(pol, c1))) al1 = 0;
+        if (al2 == 1 && (sup_is_upper_sidecar(pol, c2) || sup_is_vroot_hl_dir(pol, c2))) al2 = 0;
         if (al1 != 1 || al2 != 1) {
             int err = (al1 == 0 || al2 == 0) ? -EACCES : ((al1 < 0) ? al1 : al2);
             if (err == -EACCES || pol->debug) supervisor_log_block(pol, rpid, "renameat", c1);
@@ -2695,6 +2721,17 @@ static __attribute__((noinline)) int sup_eval_fs_mutate(
             out->err = rsc2;
             return 1;
         }
+        // Only regular files may ever enter <upper>/.vroot_hl/* (never move/exchange symlinks, dirs, or special files in).
+        if ((sup_is_vroot_hl_any(pol, c2) && sup_path_is_reg_nofollow(pdir1, leaf1) != 1) ||
+            (sup_is_vroot_hl_any(pol, c1) && nr == __NR_renameat2 &&
+             ((unsigned int)a[4] & 2U /* RENAME_EXCHANGE */) &&
+             sup_path_is_reg_nofollow(pdir2, leaf2) != 1)) {
+            if (pdir1_owned) close(pdir1);
+            if (pdir2_owned) close(pdir2);
+            if (pol->debug) supervisor_log_block(pol, rpid, "renameat", c2);
+            out->err = -EACCES;
+            return 1;
+        }
         long r = (nr == __NR_renameat2)
                      ? syscall(__NR_renameat2, pdir1, leaf1, pdir2, leaf2, (unsigned int)a[4])
                      : syscall(__NR_renameat, pdir1, leaf1, pdir2, leaf2);
@@ -2709,7 +2746,7 @@ static __attribute__((noinline)) int sup_eval_fs_mutate(
         int crc = canonicalize_host_path(pol, nfd, id, rpid, AT_FDCWD, raw, 1, canon, sizeof(canon));
         if (crc < 0) { out->err = crc; return 1; }
         int al = sandbox_path_allowed(pol, rpid, canon, 1);
-        if (al == 1 && sup_is_upper_sidecar(pol, canon)) al = 0;
+        if (al == 1 && (sup_is_upper_sidecar(pol, canon) || sup_is_vroot_hl_dir(pol, canon))) al = 0;
         if (al != 1) {
             if (al == 0 || pol->debug) supervisor_log_block(pol, rpid, "truncate", canon);
             out->err = (al < 0) ? al : -EACCES;
@@ -2759,6 +2796,7 @@ static __attribute__((noinline)) int sup_eval_fs_mutate(
         int crc = canonicalize_host_path(pol, nfd, id, rpid, (int)a[0], raw, follow, canon, sizeof(canon));
         if (crc < 0) { out->err = crc; return 1; }
         int al = sandbox_path_allowed(pol, rpid, canon, 1);
+        if (al == 1 && (sup_is_upper_sidecar(pol, canon) || sup_is_vroot_hl_dir(pol, canon))) al = 0;
         if (al != 1) {
             if (al == 0 || pol->debug) supervisor_log_block(pol, rpid, nr == __NR_fchmodat2 ? "fchmodat2" : "fchmodat", canon);
             out->err = (al < 0) ? al : -EACCES;
@@ -2821,9 +2859,9 @@ static __attribute__((noinline)) int sup_eval_fs_mutate(
         // and destination; reject sock_dir and upper sidecars.
         int al1 = sandbox_path_allowed(pol, rpid, c1, 1);
         int al2 = sandbox_path_allowed(pol, rpid, c2, 1);
-        if (al1 == 1 && (sup_is_upper_sidecar(pol, c1) ||
+        if (al1 == 1 && (sup_is_upper_sidecar(pol, c1) || sup_is_vroot_hl_any(pol, c1) ||
                          (pol->sock_dir_len > 0 && is_under_prefix(c1, pol->sock_dir, pol->sock_dir_len)))) al1 = 0;
-        if (al2 == 1 && (sup_is_upper_sidecar(pol, c2) ||
+        if (al2 == 1 && (sup_is_upper_sidecar(pol, c2) || sup_is_vroot_hl_any(pol, c2) ||
                          (pol->sock_dir_len > 0 && is_under_prefix(c2, pol->sock_dir, pol->sock_dir_len)))) al2 = 0;
         if (al1 != 1 || al2 != 1) {
             int err = (al1 == 0 || al2 == 0) ? -EACCES : ((al2 < 0) ? al2 : al1);
@@ -2905,6 +2943,7 @@ static __attribute__((noinline)) int sup_eval_fs_mutate(
         int crc = canonicalize_host_path(pol, nfd, id, rpid, (int)a[0], raw, follow, canon, sizeof(canon));
         if (crc < 0) { out->err = crc; return 1; }
         int al = sandbox_path_allowed(pol, rpid, canon, 1);
+        if (al == 1 && (sup_is_upper_sidecar(pol, canon) || sup_is_vroot_hl_dir(pol, canon))) al = 0;
         if (al != 1) {
             if (al == 0 || pol->debug) supervisor_log_block(pol, rpid, "utimensat", canon);
             out->err = (al < 0) ? al : -EACCES;

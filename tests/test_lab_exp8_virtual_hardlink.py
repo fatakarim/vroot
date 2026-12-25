@@ -4,6 +4,7 @@
 #
 # Lab Exp #8: Virtual Hardlink (link/linkat SELinux bypass via vmeta v3) E2E tests.
 # Run with: python3 -m unittest tests/test_lab_exp8_virtual_hardlink.py -v
+import errno
 import json
 import os
 import shutil
@@ -128,6 +129,12 @@ static inline long sc6(long n, long a0, long a1, long a2, long a3, long a4, long
 #endif
 #ifndef __NR_mkdirat
 #define __NR_mkdirat 34
+#endif
+#ifndef __NR_mknodat
+#define __NR_mknodat 33
+#endif
+#ifndef __NR_symlinkat
+#define __NR_symlinkat 36
 #endif
 #ifndef __NR_exit
 #define __NR_exit 93
@@ -693,6 +700,34 @@ int probe_main(int argc, char **argv) {
         return 0;
     }
 
+    if (streq(cmd, "vhl_sup_attack") && argc >= 3) {
+        // argv[2] = existing blob path under /host_upper/.vroot_hl/<hex> (bound to host <upper>)
+        const char *blob_p = argv[2];
+        long r_sym_sub = sc6(__NR_symlinkat, (long)"/etc/passwd", AT_FDCWD, (long)"/host_upper/.vroot_hl/evil_sym", 0, 0, 0);
+        long r_sym_dir = sc6(__NR_symlinkat, (long)"/etc/passwd", AT_FDCWD, (long)"/host_upper/.vroot_hl", 0, 0, 0);
+        long r_mkn = sc6(__NR_mknodat, AT_FDCWD, (long)"/host_upper/.vroot_hl/evil_fifo", S_IFIFO | 0600, 0, 0, 0);
+        long r_unl = sc6(__NR_unlinkat, AT_FDCWD, (long)"/host_upper/.vroot_hl", AT_REMOVEDIR, 0, 0, 0);
+        long r_rn_dir1 = sc6(__NR_renameat2, AT_FDCWD, (long)"/host_upper/.vroot_hl", AT_FDCWD, (long)"/host_upper/hl_moved", 0, 0);
+        long r_rn_dir2 = sc6(__NR_renameat2, AT_FDCWD, (long)"/host_upper/ext_file", AT_FDCWD, (long)"/host_upper/.vroot_hl", 0, 0);
+        long r_rn_sym = sc6(__NR_renameat2, AT_FDCWD, (long)"/host_upper/ext_sym", AT_FDCWD, (long)"/host_upper/.vroot_hl/evil_moved_sym", 0, 0);
+        long r_rn_ex = sc6(__NR_renameat2, AT_FDCWD, (long)blob_p, AT_FDCWD, (long)"/host_upper/ext_sym", 2 /* RENAME_EXCHANGE */, 0);
+        long r_lnk_in = sc6(__NR_linkat, AT_FDCWD, (long)"/host_upper/ext_file", AT_FDCWD, (long)"/host_upper/.vroot_hl/evil_hl", 0, 0);
+        long r_lnk_out = sc6(__NR_linkat, AT_FDCWD, (long)blob_p, AT_FDCWD, (long)"/host_upper/leaked_hl", 0, 0);
+
+        put_kv_i64("sym_sub", r_sym_sub);
+        put_kv_i64("sym_dir", r_sym_dir);
+        put_kv_i64("mkn", r_mkn);
+        put_kv_i64("unl", r_unl);
+        put_kv_i64("rn_dir1", r_rn_dir1);
+        put_kv_i64("rn_dir2", r_rn_dir2);
+        put_kv_i64("rn_sym", r_rn_sym);
+        put_kv_i64("rn_ex", r_rn_ex);
+        put_kv_i64("lnk_in", r_lnk_in);
+        put_kv_i64("lnk_out", r_lnk_out);
+        put_str("\n");
+        return 0;
+    }
+
     return 3;
 }
 
@@ -1050,6 +1085,48 @@ class TestLabExp8VirtualHardlink(unittest.TestCase):
             shutil.rmtree(up, ignore_errors=True)
             shutil.rmtree(md, ignore_errors=True)
 
+    def _verify_supervisor_vhl_abuse_blocked(self, backend):
+        up = Path(tempfile.mkdtemp(dir=str(self.td), prefix=f"up_sup_{backend}_"))
+        md = Path(tempfile.mkdtemp(dir=str(self.td), prefix=f"md_sup_{backend}_"))
+        try:
+            r_init, _, _ = self._run_case(
+                f"sup_init_{backend}", "basic", ["--sandbox-strict"], backend, True,
+                keep_dirs=True, upper=up, meta=md,
+            )
+            self.assertEqual(r_init.returncode, 0, r_init.stderr)
+            blobs = list((up / ".vroot_hl").iterdir())
+            self.assertGreaterEqual(len(blobs), 1, "expected .vroot_hl blob from basic hardlink")
+            (up / "ext_file").write_bytes(b"EXT")
+            (up / "ext_sym").symlink_to("/etc/passwd")
+
+            env = dict(os.environ)
+            env["VROOT_SANDBOX_BACKEND"] = backend
+            env["VROOT_FORCE_VHL"] = "1"
+            cmd = [
+                str(VROOT_BIN),
+                "--upper", str(up),
+                "--meta-dir", str(md),
+                "--sandbox-strict",
+                "--bind", f"{up}:/host_upper",
+                str(self.rootfs),
+                "/probe", "vhl_sup_attack", f"/host_upper/.vroot_hl/{blobs[0].name}",
+            ]
+            r = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=20)
+            self.assertEqual(r.returncode, 0, f"vhl_sup_attack failed ({backend}): {r.stderr}")
+            kv = _parse_kv(r.stdout)
+            for k in ("sym_sub", "sym_dir", "mkn", "unl", "rn_dir1", "rn_dir2", "rn_sym", "rn_ex", "lnk_in", "lnk_out"):
+                self.assertEqual(int(kv[k]), -errno.EACCES, f"{backend} {k}={kv.get(k)} stdout={r.stdout}")
+            self.assertTrue((up / ".vroot_hl").is_dir())
+            self.assertTrue(blobs[0].is_file() and not blobs[0].is_symlink())
+            self.assertFalse((up / ".vroot_hl" / "evil_sym").exists())
+            self.assertFalse((up / ".vroot_hl" / "evil_fifo").exists())
+            self.assertFalse((up / ".vroot_hl" / "evil_moved_sym").exists())
+            self.assertFalse((up / ".vroot_hl" / "evil_hl").exists())
+            self.assertFalse((up / "leaked_hl").exists())
+        finally:
+            shutil.rmtree(up, ignore_errors=True)
+            shutil.rmtree(md, ignore_errors=True)
+
     def test_sandbox_strict_backends(self):
         backends = _sandbox_backends()
         if not backends:
@@ -1058,6 +1135,7 @@ class TestLabExp8VirtualHardlink(unittest.TestCase):
             with self.subTest(backend=be):
                 self._verify_all_checks(f"sandbox_{be}", ["--sandbox-strict"], be, False)
                 self._verify_all_checks(f"sandbox_{be}_force", ["--sandbox-strict"], be, True)
+                self._verify_supervisor_vhl_abuse_blocked(be)
 
 
 if __name__ == "__main__":

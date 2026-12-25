@@ -2419,7 +2419,8 @@ static __attribute__((noinline)) int vk_ops_fs_mutate(
             // Strip AT_SYMLINK_FOLLOW since resolve_path() already dereferenced container symlinks!
             ret = svc_no_eintr5(__NR_linkat, AT_FDCWD, (long)p1, AT_FDCWD, (long)p2, a4 & ~AT_SYMLINK_FOLLOW);
             // Android SELinux blocks hardlinks (EACCES/EPERM) -> fallback to copy (or symlink clone)!
-            if (ret == -EACCES || ret == -EPERM) {
+            if ((ret == -EACCES || ret == -EPERM) &&
+                !ovl_is_host_vhl_path(p1) && !ovl_is_host_vhl_path(p2)) {
                 ret = vk_linkat_copy_fallback(p1, p2, follow);
             }
         }

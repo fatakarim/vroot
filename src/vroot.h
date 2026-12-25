@@ -640,6 +640,7 @@ int host_to_guest(const char *host, char *guest, size_t gsz);
 int is_rootfs_guest_path(const char *guest);
 int is_overlay_path(const char *guest);
 int is_vroot_hl_path(const char *gpath);
+int ovl_is_host_vhl_path(const char *hpath);
 int is_vroot_internal_sidecar(const char *gpath);
 void ovl_hl_backing_path(uint64_t hl_ino, char *out, size_t osz);
 void ovl_join(const char *base, size_t blen, const char *guest, char *out, size_t osz);

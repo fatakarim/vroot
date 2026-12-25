@@ -304,6 +304,13 @@ int is_vroot_hl_path(const char *gpath) {
     return (k_strcmp(gpath, "/.vroot_hl") == 0 || k_strncmp(gpath, "/.vroot_hl/", 11) == 0);
 }
 
+int ovl_is_host_vhl_path(const char *hpath) {
+    if (!hpath || g_upper_len == 0) return 0;
+    if (k_strncmp(hpath, g_upper, g_upper_len) != 0) return 0;
+    const char *tail = hpath + g_upper_len;
+    return (k_strcmp(tail, "/.vroot_hl") == 0 || k_strncmp(tail, "/.vroot_hl/", 11) == 0);
+}
+
 int is_vroot_internal_sidecar(const char *gpath) {
     if (!gpath) return 0;
     if (k_strcmp(gpath, "/.vroot_meta") == 0 || k_strcmp(gpath, "/.wh..wh..shm") == 0 ||
