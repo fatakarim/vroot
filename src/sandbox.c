@@ -143,6 +143,7 @@ enum sup_verdict_kind {
     SUP_VERDICT_UNHANDLED = 0,
     SUP_VERDICT_REPLY     = 1,
     SUP_VERDICT_CONTINUE  = 2,
+    SUP_VERDICT_PIN_EMPTY = 3,
 };
 
 struct sup_verdict {
@@ -2182,8 +2183,9 @@ static __attribute__((noinline)) int sup_eval_fs_stat(
         long r = -1;
         if (empty) {
             if (nfd < 0) {
-                // PTRACE backend: AT_EMPTY_PATH operates strictly on an already-authorized guest FD.
-                out->kind = SUP_VERDICT_CONTINUE;
+                // PTRACE backend: AT_EMPTY_PATH operates strictly on an already-authorized guest FD;
+                // pin non-NULL x1 to an immutable NUL byte in pt_scratch so kernel cannot race-reread!
+                out->kind = a[1] ? SUP_VERDICT_PIN_EMPTY : SUP_VERDICT_CONTINUE;
                 return 1;
             }
             int sfd = dup_guest_fd(nfd, id, rpid, (int)a[0], 1);
@@ -2237,7 +2239,7 @@ static __attribute__((noinline)) int sup_eval_fs_stat(
         long r = -1;
         if (empty) {
             if (nfd < 0) {
-                out->kind = SUP_VERDICT_CONTINUE;
+                out->kind = a[1] ? SUP_VERDICT_PIN_EMPTY : SUP_VERDICT_CONTINUE;
                 return 1;
             }
             int sfd = dup_guest_fd(nfd, id, rpid, (int)a[0], 1);
@@ -2290,7 +2292,7 @@ static __attribute__((noinline)) int sup_eval_fs_stat(
         }
         if (empty) {
             if (nfd < 0) {
-                out->kind = SUP_VERDICT_CONTINUE;
+                out->kind = a[1] ? SUP_VERDICT_PIN_EMPTY : SUP_VERDICT_CONTINUE;
                 return 1;
             }
             uint8_t kbuf[K_STAT_SZ];
@@ -2354,7 +2356,7 @@ static __attribute__((noinline)) int sup_eval_fs_stat(
         long n = -1;
         if (raw[0] == '\0') {
             if (nfd < 0) {
-                out->kind = SUP_VERDICT_CONTINUE;
+                out->kind = a[1] ? SUP_VERDICT_PIN_EMPTY : SUP_VERDICT_CONTINUE;
                 return 1;
             }
             int sfd = dup_guest_fd(nfd, id, rpid, (int)a[0], 0);
@@ -4610,6 +4612,34 @@ static void pt_handle_seccomp_stop(struct sandbox_policy *pol, struct pt_task_ta
     // 1) Shared Category A (supervisor-emulated FS/metadata) & Category B (clone/kill/tgkill)
     struct sup_verdict cv;
     if (sup_dispatch_common_syscall(pol, -1, 0, tid, nr, a, &cv)) {
+        if (cv.kind == SUP_VERDICT_PIN_EMPTY) {
+            if (!e) {
+                (void)pt_skip_syscall(tid, &regs, -EAGAIN);
+                (void)ptrace(PTRACE_CONT, tid, 0, 0);
+                return;
+            }
+            if (!pol->pt_scratch_lo) {
+                (void)pt_skip_syscall(tid, &regs, -EFAULT);
+                (void)ptrace(PTRACE_CONT, tid, 0, 0);
+                return;
+            }
+            int slot = pt_alloc_slot(tbl);
+            if (slot < 0) {
+                pt_enqueue_slot_waiter(tbl, e);
+                return;
+            }
+            uint64_t slot_addr = pol->pt_scratch_lo + ((uint64_t)slot * PT_SCRATCH_SLOT_SZ);
+            if (pt_poke_mem(tid, slot_addr, "", 1) != 0) {
+                pt_free_slot(tbl, slot);
+                (void)pt_skip_syscall(tid, &regs, -EFAULT);
+                (void)ptrace(PTRACE_CONT, tid, 0, 0);
+                return;
+            }
+            memcpy(e->saved_x, a, sizeof(e->saved_x));
+            regs.regs[1] = slot_addr;
+            pt_enter_rewritten_syscall(tbl, e, tid, &regs, slot, 0, 0, -1, NULL);
+            return;
+        }
         if (cv.kind == SUP_VERDICT_REPLY) {
             (void)pt_skip_syscall(tid, &regs, cv.err < 0 ? (int64_t)cv.err : cv.val);
         }
@@ -4753,8 +4783,13 @@ static void pt_handle_seccomp_stop(struct sandbox_policy *pol, struct pt_task_ta
         } else if (dom == AF_UNIX) {
             struct sockaddr_un *su = (struct sockaddr_un *)&ss;
             if (alen > sizeof(struct sockaddr_un) || alen <= offsetof(struct sockaddr_un, sun_path) || su->sun_path[0] == '\0') {
-                supervisor_log_block(pol, tid, op, "@abstract");
-                (void)pt_skip_syscall(tid, &regs, -EACCES);
+                int is_x11_abs = (nr == __NR_connect &&
+                                  alen >= offsetof(struct sockaddr_un, sun_path) + 17 &&
+                                  memcmp(su->sun_path + 1, "/tmp/.X11-unix/X", 16) == 0);
+                if (!is_x11_abs || pol->debug) {
+                    supervisor_log_block(pol, tid, op, "@abstract");
+                }
+                (void)pt_skip_syscall(tid, &regs, (nr == __NR_connect) ? -ECONNREFUSED : -EACCES);
                 break;
             }
             size_t plen = alen - offsetof(struct sockaddr_un, sun_path);

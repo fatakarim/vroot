@@ -934,8 +934,10 @@ __asm__(".global _start\n_start:\n  mov x0, sp\n  bl _start_c\n");
         for k_req in ("trap", "memfd", "user_notif", "pidfd_open", "pidfd_getfd", "addfd", "addfd_send", "statx", "faccessat2", "page_size"):
             assert k_req in kp, f"Missing probe key {k_req}: {kp}"
         assert kp["trap"] == 1 and kp["memfd"] == 1, f"Unsupported kernel core features: {kp}"
-        if has_sandbox:
+        if has_unotif:
             assert kp["user_notif"] == 1 and kp["pidfd_open"] == 1 and kp["pidfd_getfd"] == 1 and kp["addfd"] == 1, f"Unsupported sandbox features: {kp}"
+        elif has_sandbox:
+            assert kp["ptrace_seccomp"] == 1, f"Unsupported ptrace sandbox features: {kp}"
         assert kp["page_size"] == os.sysconf("SC_PAGE_SIZE") and kp["page_size"] in (4096, 16384, 65536), f"Bad page_size: {kp}"
         doc = run_cmd([sys.executable, str(VRUN_PY), "doctor"])
         assert "Kernel Core/Fast Mode" in doc.stdout and "Kernel --sandbox" in doc.stdout, doc.stdout
@@ -1722,7 +1724,7 @@ __asm__(".global _start\n_start:\n  mov x0, sp\n  bl _start_c\n");
                         capture_output=True, text=True,
                     )
                     assert lb_blk.returncode != 0 and "HOST_LB_SECRET" not in lb_blk.stdout, lb_blk.stdout + lb_blk.stderr
-                    assert "connect(loopback)" in lb_blk.stderr, lb_blk.stderr
+                    assert ("connect(loopback)" in lb_blk.stderr or 'connect("127.0.0.1:' in lb_blk.stderr), lb_blk.stderr
                     lb_ok = run_cmd([
                         str(VROOT_BIN), "--sandbox", "--allow-loopback", str(lb_port), "--upper", str(up_sbx),
                         str(NGINX_RF), "/bin/sh", "-c", f"nc -w 2 127.0.0.1 {lb_port}"
