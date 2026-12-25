@@ -1786,7 +1786,7 @@ static int sup_check_owned_fd_writable(const struct sandbox_policy *pol, pid_t r
     tgt[n] = '\0';
     if (tgt[0] == '/') {
         size_t tl = (size_t)n;
-        if (tl > 10 && strncmp(tgt, "/memfd:", 7) == 0 &&
+        if (tl >= 17 && strncmp(tgt, "/memfd:", 7) == 0 &&
             strcmp(tgt + tl - 10, " (deleted)") == 0) {
             struct stat mst;
             if (fstat(sfd, &mst) == 0 && S_ISREG(mst.st_mode) && mst.st_nlink == 0) {
@@ -1809,11 +1809,22 @@ static int sup_check_owned_fd_writable(const struct sandbox_policy *pol, pid_t r
 static int sup_guest_fd_is_opath(pid_t rpid, int gfd) {
     char ipath[64], ibuf[512];
     snprintf(ipath, sizeof(ipath), "/proc/%d/fdinfo/%d", (int)rpid, gfd);
-    int fd = openat(AT_FDCWD, ipath, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return 0;
-    ssize_t n = read(fd, ibuf, sizeof(ibuf) - 1);
+    int fd;
+    do {
+        fd = openat(AT_FDCWD, ipath, O_RDONLY | O_CLOEXEC);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0) {
+        int e = errno;
+        return (e == ENOENT) ? -EBADF : -e;
+    }
+    ssize_t n;
+    do {
+        n = read(fd, ibuf, sizeof(ibuf) - 1);
+    } while (n < 0 && errno == EINTR);
+    int re = errno;
     close(fd);
-    if (n <= 0) return 0;
+    if (n < 0) return (re == ENOENT) ? -EBADF : -re;
+    if (n == 0) return -EBADF;
     ibuf[n] = '\0';
     const char *p = ibuf;
     while (*p) {
@@ -1821,9 +1832,14 @@ static int sup_guest_fd_is_opath(pid_t rpid, int gfd) {
             p += 6;
             while (*p == ' ' || *p == '\t') p++;
             unsigned long fl = 0;
+            int has_digit = 0;
             while (*p >= '0' && *p <= '7') {
                 fl = (fl << 3) | (unsigned long)(*p - '0');
+                has_digit = 1;
                 p++;
+            }
+            if (!has_digit || (*p != '\n' && *p != '\0' && *p != ' ' && *p != '\t')) {
+                return -EBADF;
             }
             return ((fl & (unsigned long)O_PATH) != 0) ? 1 : 0;
         }
@@ -1831,12 +1847,13 @@ static int sup_guest_fd_is_opath(pid_t rpid, int gfd) {
         if (!nl) break;
         p = nl + 1;
     }
-    return 0;
+    return -EBADF;
 }
 
 static int sup_pin_guest_fd_opath(pid_t rpid, int gfd) {
     if (gfd < 0) return -EBADF;
-    if (sup_guest_fd_is_opath(rpid, gfd)) return -EBADF;
+    int op = sup_guest_fd_is_opath(rpid, gfd);
+    if (op != 0) return (op > 0) ? -EBADF : op;
     char ppath[64];
     snprintf(ppath, sizeof(ppath), "/proc/%d/fd/%d", (int)rpid, gfd);
     int pfd = openat(AT_FDCWD, ppath, O_PATH | O_CLOEXEC);
