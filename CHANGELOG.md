@@ -2,7 +2,7 @@
 
 All notable changes to `vroot` / `vrun` are documented in this file.
 
-## [4.2.4] — Unreleased (Security Hardening Release)
+## [4.2.4] — 2026-12-25 (Security Hardening Release)
 ### Security
 - **C Core Runtime & CI Workflows (`src/vkernel.c`, `src/rewriter.c`, `src/vseccomp.c`, `src/trampoline.S`, `src/vroot.h`, `src/elf_loader.c`, `src/overlayfs.c`, `src/vproc.c`, `src/vmeta.c`, `src/main.c`, `.github/workflows/`)**:
   - Rejected AArch64 syscalls with non-zero upper 32 bits in `x8` (`(nr >> 32) != 0 -> -ENOSYS`) cleanly in `trampoline.S`, `vroot_rewriter_dispatch()`, `vroot_dispatch_core()`, and `vseccomp_check(uint64_t nr, ...)` before `switch(nr)` or `real_svc_start` fallback.

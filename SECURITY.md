@@ -1,4 +1,4 @@
-# Security Policy & Threat Model (`v4.2.3`)
+# Security Policy & Threat Model (`v4.2.4`)
 
 `vroot` provides two execution modes (plus `--hardened` Fast Mode) with distinct trust boundaries. Because **100% non-root Android** does not grant Linux user/mount/network namespaces or cgroups v2, **neither mode should be treated as a formally audited, VM-grade sandbox for hostile untrusted binaries.**
 
