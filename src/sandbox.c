@@ -1875,6 +1875,41 @@ static int sup_pin_guest_fd_opath(pid_t rpid, int gfd) {
     return pfd;
 }
 
+static int sup_exec_fd_fchmod(const struct sandbox_policy *pol, int nfd, uint64_t id,
+                              pid_t rpid, int gfd, mode_t mode, const char *op_name) {
+    if (gfd < 0) return -EBADF;
+    if (nfd < 0) {
+        int pfd = sup_pin_guest_fd_opath(rpid, gfd);
+        if (pfd < 0) return pfd;
+        int wrc = sup_check_owned_fd_writable(pol, rpid, pfd, op_name);
+        if (wrc < 0) {
+            close(pfd);
+            return wrc;
+        }
+        char spath[64];
+        snprintf(spath, sizeof(spath), "/proc/self/fd/%d", pfd);
+        int rc = 0;
+        if (syscall(__NR_fchmodat, AT_FDCWD, spath, mode) != 0) rc = -errno;
+        close(pfd);
+        return rc;
+    }
+    int sfd = dup_guest_fd(nfd, id, rpid, gfd, 0);
+    if (sfd < 0) return sfd;
+    int wrc = sup_check_owned_fd_writable(pol, rpid, sfd, op_name);
+    if (wrc < 0) {
+        close(sfd);
+        return wrc;
+    }
+    if (check_notif_valid(nfd, id) != 0) {
+        close(sfd);
+        return -ENOENT;
+    }
+    int rc = 0;
+    if (fchmod(sfd, mode) != 0) rc = -errno;
+    close(sfd);
+    return rc;
+}
+
 static int sup_signal_deny(const struct sandbox_policy *pol, pid_t rpid,
                            const char *op, pid_t id, pid_t chk_id, int sig) {
     // Distinguish reaped/non-existent PIDs or PGIDs (-ESRCH) from live foreign processes (-EPERM);
@@ -2706,7 +2741,20 @@ static __attribute__((noinline)) int sup_eval_fs_mutate(
         int flags = (nr == __NR_fchmodat2) ? (int)a[3] : 0;
         if (flags & ~(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH)) { out->err = -EINVAL; return 1; }
         char raw[MAX_PATH], canon[MAX_PATH];
-        if (read_guest_str(nfd, id, rpid, a[1], raw, sizeof(raw)) < 0) { out->err = -EFAULT; return 1; }
+        int empty = 0;
+        if (nr == __NR_fchmodat2 && (flags & AT_EMPTY_PATH) && a[1] == 0) {
+            empty = 1;
+        } else {
+            int rrc = read_guest_str(nfd, id, rpid, a[1], raw, sizeof(raw));
+            if (rrc < 0) { out->err = rrc; return 1; }
+            if (nr == __NR_fchmodat2 && (flags & AT_EMPTY_PATH) && raw[0] == '\0') empty = 1;
+        }
+        if (empty) {
+            if ((int)a[0] < 0) { out->err = -EBADF; return 1; }
+            int rc = sup_exec_fd_fchmod(pol, nfd, id, rpid, (int)a[0], (mode_t)a[2], "fchmodat2(fd)");
+            if (rc < 0) out->err = rc;
+            return 1;
+        }
         int follow = !(flags & AT_SYMLINK_NOFOLLOW);
         int crc = canonicalize_host_path(pol, nfd, id, rpid, (int)a[0], raw, follow, canon, sizeof(canon));
         if (crc < 0) { out->err = crc; return 1; }
@@ -2721,22 +2769,38 @@ static __attribute__((noinline)) int sup_eval_fs_mutate(
         char leaf[MAX_PATH];
         int rsc = safe_resolve_confined(pol, canon, &pdir, &pdir_owned, leaf, sizeof(leaf));
         if (rsc < 0) { out->err = rsc; return 1; }
-        if ((flags & AT_SYMLINK_NOFOLLOW) || pdir != AT_FDCWD) {
-            uint8_t kbuf[K_STAT_SZ];
-            if (syscall(__NR_newfstatat, pdir, leaf, kbuf, AT_SYMLINK_NOFOLLOW) != 0) {
-                out->err = -errno;
-                if (pdir_owned) close(pdir);
-                return 1;
-            }
-            uint32_t st_mode = 0;
-            memcpy(&st_mode, kbuf + 16, sizeof(st_mode));
-            if (S_ISLNK(st_mode)) {
-                out->err = (flags & AT_SYMLINK_NOFOLLOW) ? -EOPNOTSUPP : -ELOOP;
-                if (pdir_owned) close(pdir);
-                return 1;
-            }
+        // F-01: Pin target inode via O_PATH | O_NOFOLLOW before fchmodat("/proc/self/fd/<tfd>")
+        // so concurrent shared-bind symlink swaps between check and chmod cannot hit host targets.
+        int tfd = openat(pdir, leaf, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+        if (tfd < 0) {
+            int e = errno;
+            out->err = (e == ELOOP) ? ((flags & AT_SYMLINK_NOFOLLOW) ? -EOPNOTSUPP : -ELOOP) : -e;
+            if (pdir_owned) close(pdir);
+            return 1;
         }
-        if (syscall(__NR_fchmodat, pdir, leaf, (mode_t)a[2]) != 0) out->err = -errno;
+        struct stat tst;
+        if (fstat(tfd, &tst) != 0) {
+            out->err = -errno;
+            close(tfd);
+            if (pdir_owned) close(pdir);
+            return 1;
+        }
+        if (S_ISLNK(tst.st_mode)) {
+            out->err = (flags & AT_SYMLINK_NOFOLLOW) ? -EOPNOTSUPP : -ELOOP;
+            close(tfd);
+            if (pdir_owned) close(pdir);
+            return 1;
+        }
+        if (check_notif_valid(nfd, id) != 0) {
+            close(tfd);
+            if (pdir_owned) close(pdir);
+            out->err = -ENOENT;
+            return 1;
+        }
+        char spath[64];
+        snprintf(spath, sizeof(spath), "/proc/self/fd/%d", tfd);
+        if (syscall(__NR_fchmodat, AT_FDCWD, spath, (mode_t)a[2]) != 0) out->err = -errno;
+        close(tfd);
         if (pdir_owned) close(pdir);
         return 1;
     }
@@ -2787,36 +2851,8 @@ static __attribute__((noinline)) int sup_eval_fs_mutate(
     case __NR_fchmod: {
         // H-03 & Issue #26: Block fchmod() on read-only base-image / :ro bind FDs across BOTH
         // USER_NOTIF (dup_guest_fd) and ptrace (O_PATH pinning via /proc/<tid>/fd/<gfd>).
-        if (nfd < 0) {
-            int pfd = sup_pin_guest_fd_opath(rpid, (int)a[0]);
-            if (pfd < 0) { out->err = pfd; return 1; }
-            int wrc = sup_check_owned_fd_writable(pol, rpid, pfd, "fchmod");
-            if (wrc < 0) {
-                close(pfd);
-                out->err = wrc;
-                return 1;
-            }
-            char spath[64];
-            snprintf(spath, sizeof(spath), "/proc/self/fd/%d", pfd);
-            if (syscall(__NR_fchmodat, AT_FDCWD, spath, (mode_t)a[1]) != 0) out->err = -errno;
-            close(pfd);
-            return 1;
-        }
-        int sfd = dup_guest_fd(nfd, id, rpid, (int)a[0], 0);
-        if (sfd < 0) { out->err = sfd; return 1; }
-        int wrc = sup_check_owned_fd_writable(pol, rpid, sfd, "fchmod");
-        if (wrc < 0) {
-            close(sfd);
-            out->err = wrc;
-            return 1;
-        }
-        if (check_notif_valid(nfd, id) != 0) {
-            close(sfd);
-            out->err = -ENOENT;
-            return 1;
-        }
-        if (fchmod(sfd, (mode_t)a[1]) != 0) out->err = -errno;
-        close(sfd);
+        int rc = sup_exec_fd_fchmod(pol, nfd, id, rpid, (int)a[0], (mode_t)a[1], "fchmod");
+        if (rc < 0) out->err = rc;
         return 1;
     }
     case __NR_utimensat: {

@@ -1841,6 +1841,18 @@ static __attribute__((noinline)) int vk_ops_fs_read_fd(
     return 1;
 }
 
+static __attribute__((noinline)) long vk_fd_fchmod(int fd, long raw_mode) {
+    char gpath[MAX_PATH];
+    int has_gp = get_dirfd_guest_path(fd, gpath, sizeof(gpath));
+    if (has_gp && vk_is_ro_guest(gpath)) return -EROFS;
+    long ret = svc2(__NR_fchmod, fd, (raw_mode & 0777) | 0600);
+    if (ret == -EPERM) ret = 0;
+    if (ret == 0 && has_gp) {
+        vmeta_set_mode(gpath, (uint32_t)(raw_mode & 07777));
+    }
+    return ret;
+}
+
 static __attribute__((noinline)) int vk_ops_fs_mutate(
     long nr, long a0, long a1, long a2, long a3, long a4, long a5, long *ret_out
 ) {
@@ -2251,6 +2263,11 @@ static __attribute__((noinline)) int vk_ops_fs_mutate(
         int nofollow = 0;
         if (nr == __NR_fchmodat2) {
             if (a3 & ~(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH)) { ret = -EINVAL; break; }
+            if ((a3 & AT_EMPTY_PATH) && (!a1 || ((const char *)a1)[0] == '\0')) {
+                if ((int)a0 < 0) { ret = -EBADF; break; }
+                ret = vk_fd_fchmod((int)a0, a2);
+                break;
+            }
             nofollow = (a3 & AT_SYMLINK_NOFOLLOW) != 0;
         } else {
             // Raw __NR_fchmodat takes 3 args in Linux, but glibc/apps sometimes pass AT_SYMLINK_NOFOLLOW in a3:
@@ -2279,14 +2296,7 @@ static __attribute__((noinline)) int vk_ops_fs_mutate(
         break;
     }
     case __NR_fchmod: {
-        char gpath[MAX_PATH];
-        int has_gp = get_dirfd_guest_path((int)a0, gpath, sizeof(gpath));
-        if (has_gp && vk_is_ro_guest(gpath)) { ret = -EROFS; break; }
-        ret = svc2(__NR_fchmod, a0, (a1 & 0777) | 0600);
-        if (ret == -EPERM) ret = 0;
-        if (ret == 0 && has_gp) {
-            vmeta_set_mode(gpath, (uint32_t)(a1 & 07777));
-        }
+        ret = vk_fd_fchmod((int)a0, a1);
         break;
     }
     case __NR_fchownat: {
