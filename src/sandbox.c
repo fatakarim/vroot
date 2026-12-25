@@ -3180,7 +3180,7 @@ static int supervisor_loop(int nfd, struct sandbox_policy *pol, int *reaped_stat
                                         (void)fcntl(rsfd, F_SETFL, fl & ~O_NONBLOCK);
                                 }
                                 resp.error = 0;
-                                inject_open_fd(nfd, req.id, rsfd, rflags, &resp, &already_sent);
+                                inject_open_fd(nfd, req.id, rsfd, flags, &resp, &already_sent);
                             }
                         }
                         break;
@@ -3299,7 +3299,7 @@ static int supervisor_loop(int nfd, struct sandbox_policy *pol, int *reaped_stat
                             (void)fcntl(rsfd, F_SETFL, fl & ~O_NONBLOCK);
                     }
                     resp.error = 0;
-                    inject_open_fd(nfd, req.id, rsfd, rflags | O_CLOEXEC, &resp, &already_sent);
+                    inject_open_fd(nfd, req.id, rsfd, flags, &resp, &already_sent);
                 }
             }
             break;
