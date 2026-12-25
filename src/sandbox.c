@@ -1776,16 +1776,23 @@ static int sup_sock_is_connected_stream(int sfd) {
     return (getpeername(sfd, (struct sockaddr *)&peer, &plen) == 0);
 }
 
-static int sup_validate_proc_fd_link(const struct sandbox_policy *pol, pid_t rpid,
-                                     const char *linkp, const char *op_name,
-                                     int nfd, uint64_t id, int recheck_notif) {
-    char tgt[MAX_PATH * 2];
+static int sup_check_owned_fd_writable(const struct sandbox_policy *pol, pid_t rpid,
+                                       int sfd, const char *op_name) {
+    if (sfd < 0) return -EBADF;
+    char linkp[64], tgt[MAX_PATH * 2];
+    snprintf(linkp, sizeof(linkp), "/proc/self/fd/%d", sfd);
     ssize_t n = readlink(linkp, tgt, sizeof(tgt) - 1);
     if (n <= 0) return -EBADF;
-    if (recheck_notif && check_notif_valid(nfd, id) != 0) return -ENOENT;
     tgt[n] = '\0';
     if (tgt[0] == '/') {
         size_t tl = (size_t)n;
+        if (tl >= 17 && strncmp(tgt, "/memfd:", 7) == 0 &&
+            strcmp(tgt + tl - 10, " (deleted)") == 0) {
+            struct stat mst;
+            if (fstat(sfd, &mst) == 0 && S_ISREG(mst.st_mode) && mst.st_nlink == 0) {
+                return 0;
+            }
+        }
         if (tl > 10 && strcmp(tgt + tl - 10, " (deleted)") == 0) {
             tgt[tl - 10] = '\0';
         }
@@ -1799,20 +1806,73 @@ static int sup_validate_proc_fd_link(const struct sandbox_policy *pol, pid_t rpi
     return 0;
 }
 
-static int sup_check_guest_fd_writable(const struct sandbox_policy *pol, int nfd, uint64_t id,
-                                       pid_t rpid, int gfd, const char *op_name) {
-    if (gfd < 0) return -EBADF;
-    char linkp[64];
-    snprintf(linkp, sizeof(linkp), "/proc/%d/fd/%d", (int)rpid, gfd);
-    return sup_validate_proc_fd_link(pol, rpid, linkp, op_name, nfd, id, 1);
+static int sup_guest_fd_is_opath(pid_t rpid, int gfd) {
+    char ipath[64], ibuf[512];
+    snprintf(ipath, sizeof(ipath), "/proc/%d/fdinfo/%d", (int)rpid, gfd);
+    int fd;
+    do {
+        fd = openat(AT_FDCWD, ipath, O_RDONLY | O_CLOEXEC);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0) {
+        int e = errno;
+        return (e == ENOENT) ? -EBADF : -e;
+    }
+    ssize_t n;
+    do {
+        n = read(fd, ibuf, sizeof(ibuf) - 1);
+    } while (n < 0 && errno == EINTR);
+    int re = errno;
+    close(fd);
+    if (n < 0) return (re == ENOENT) ? -EBADF : -re;
+    if (n == 0) return -EBADF;
+    ibuf[n] = '\0';
+    const char *p = ibuf;
+    while (*p) {
+        if (strncmp(p, "flags:", 6) == 0) {
+            p += 6;
+            while (*p == ' ' || *p == '\t') p++;
+            unsigned long fl = 0;
+            int has_digit = 0;
+            while (*p >= '0' && *p <= '7') {
+                fl = (fl << 3) | (unsigned long)(*p - '0');
+                has_digit = 1;
+                p++;
+            }
+            if (!has_digit || (*p != '\n' && *p != '\0' && *p != ' ' && *p != '\t')) {
+                return -EBADF;
+            }
+            return ((fl & (unsigned long)O_PATH) != 0) ? 1 : 0;
+        }
+        const char *nl = strchr(p, '\n');
+        if (!nl) break;
+        p = nl + 1;
+    }
+    return -EBADF;
 }
 
-static int sup_check_owned_fd_writable(const struct sandbox_policy *pol, pid_t rpid,
-                                       int sfd, const char *op_name) {
-    if (sfd < 0) return -EBADF;
-    char linkp[64];
-    snprintf(linkp, sizeof(linkp), "/proc/self/fd/%d", sfd);
-    return sup_validate_proc_fd_link(pol, rpid, linkp, op_name, -1, 0, 0);
+static int sup_pin_guest_fd_opath(pid_t rpid, int gfd) {
+    if (gfd < 0) return -EBADF;
+    int op = sup_guest_fd_is_opath(rpid, gfd);
+    if (op != 0) return (op > 0) ? -EBADF : op;
+    char ppath[64];
+    snprintf(ppath, sizeof(ppath), "/proc/%d/fd/%d", (int)rpid, gfd);
+    int pfd = openat(AT_FDCWD, ppath, O_PATH | O_CLOEXEC);
+    if (pfd < 0) {
+        int e = errno;
+        return (e == ENOENT) ? -EBADF : -e;
+    }
+    struct stat pst;
+    if (fstat(pfd, &pst) != 0) {
+        int e = errno;
+        close(pfd);
+        return -e;
+    }
+    // Reject O_PATH | O_NOFOLLOW symlink FDs so /proc/self/fd/<pfd> never traverses or mutates symlinks.
+    if (S_ISLNK(pst.st_mode)) {
+        close(pfd);
+        return -EBADF;
+    }
+    return pfd;
 }
 
 static int sup_signal_deny(const struct sandbox_policy *pol, pid_t rpid,
@@ -2725,11 +2785,21 @@ static __attribute__((noinline)) int sup_eval_fs_mutate(
         return 1;
     }
     case __NR_fchmod: {
-        // H-03: Block fchmod() on read-only base-image / :ro bind FDs!
+        // H-03 & Issue #26: Block fchmod() on read-only base-image / :ro bind FDs across BOTH
+        // USER_NOTIF (dup_guest_fd) and ptrace (O_PATH pinning via /proc/<tid>/fd/<gfd>).
         if (nfd < 0) {
-            int wrc = sup_check_guest_fd_writable(pol, nfd, id, rpid, (int)a[0], "fchmod");
-            if (wrc < 0) { out->err = wrc; return 1; }
-            out->kind = SUP_VERDICT_CONTINUE;
+            int pfd = sup_pin_guest_fd_opath(rpid, (int)a[0]);
+            if (pfd < 0) { out->err = pfd; return 1; }
+            int wrc = sup_check_owned_fd_writable(pol, rpid, pfd, "fchmod");
+            if (wrc < 0) {
+                close(pfd);
+                out->err = wrc;
+                return 1;
+            }
+            char spath[64];
+            snprintf(spath, sizeof(spath), "/proc/self/fd/%d", pfd);
+            if (syscall(__NR_fchmodat, AT_FDCWD, spath, (mode_t)a[1]) != 0) out->err = -errno;
+            close(pfd);
             return 1;
         }
         int sfd = dup_guest_fd(nfd, id, rpid, (int)a[0], 0);
@@ -2758,11 +2828,21 @@ static __attribute__((noinline)) int sup_eval_fs_mutate(
             tsp = ts;
         }
         if (a[1] == 0) {
-            // H-03: Validate FD target path is writable (blocks base-image / :ro bind timestamp tampering!)
+            // H-03 & Issue #26: Validate FD target path is writable (blocks base-image / :ro bind timestamp tampering!)
             if (nfd < 0) {
-                int wrc = sup_check_guest_fd_writable(pol, nfd, id, rpid, (int)a[0], "utimensat(fd)");
-                if (wrc < 0) { out->err = wrc; return 1; }
-                out->kind = SUP_VERDICT_CONTINUE;
+                if ((int)a[3] != 0) { out->err = -EINVAL; return 1; }
+                int pfd = sup_pin_guest_fd_opath(rpid, (int)a[0]);
+                if (pfd < 0) { out->err = pfd; return 1; }
+                int wrc = sup_check_owned_fd_writable(pol, rpid, pfd, "utimensat(fd)");
+                if (wrc < 0) {
+                    close(pfd);
+                    out->err = wrc;
+                    return 1;
+                }
+                char spath[64];
+                snprintf(spath, sizeof(spath), "/proc/self/fd/%d", pfd);
+                if (syscall(__NR_utimensat, AT_FDCWD, spath, tsp, 0) != 0) out->err = -errno;
+                close(pfd);
                 return 1;
             }
             int sfd = dup_guest_fd(nfd, id, rpid, (int)a[0], 0);
