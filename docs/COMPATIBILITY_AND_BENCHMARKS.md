@@ -1,4 +1,4 @@
-# Compatibility Matrix & Benchmarks (`v4.2.4`)
+# Compatibility Matrix & Benchmarks (`v4.2.5`)
 
 This document tracks the hardware/OS verification matrix, tested real-world workloads, and reproducible 5-run benchmark methodology for `vroot`. For architectural background and security boundaries, see [ARCHITECTURE.md](ARCHITECTURE.md) and [SECURITY.md](../SECURITY.md).
 

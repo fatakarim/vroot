@@ -3,7 +3,7 @@
 [![CI](https://github.com/fatakarim/vroot/actions/workflows/ci.yml/badge.svg)](https://github.com/fatakarim/vroot/actions/workflows/ci.yml)
 ![Arch](https://img.shields.io/badge/arch-ARM64%20(aarch64)-blue)
 ![License](https://img.shields.io/badge/license-MPL--2.0-green)
-![Release](https://img.shields.io/badge/release-v4.2.4-blue)
+![Release](https://img.shields.io/badge/release-v4.2.5-blue)
 
 > **100% Non-Root — NOT a VM, NOT QEMU, NOT PRoot `ptrace`.**  
 > Run ARM64 Linux OCI containers (`alpine`, `debian`, `ubuntu`, `nginx`, `postgres`, `redis`, `node`, `traefik`) on unrooted Android/Termux or unprivileged Linux without root, Magisk, kernel namespaces, or emulation.
@@ -33,7 +33,7 @@
 
 ### At a Glance: `vroot` vs. PRoot vs. Docker
 
-| Capability | **`vroot` (v4.2.4)** | **PRoot / `proot-distro`** | **Docker / `runc`** |
+| Capability | **`vroot` (v4.2.5)** | **PRoot / `proot-distro`** | **Docker / `runc`** |
 |---|---|---|---|
 | **100% Non-Root Android (Termux)** | **Yes** (no root, namespaces, or VM) | **Yes** | No (requires root & kernel namespaces) |
 | **Syscall Interception** | In-process `SECCOMP_RET_TRAP` + binary rewriting | Out-of-process `ptrace` (2 context switches/syscall) | Native kernel namespaces |
@@ -48,11 +48,11 @@
 
 ## Install & Quickstart (ARM64)
 
-### Option A: Prebuilt Release (`v4.2.4`, `SHA256SUMS` + SLSA Attestation)
+### Option A: Prebuilt Release (`v4.2.5`, `SHA256SUMS` + SLSA Attestation)
 
 **Android / Termux ARM64 (`.deb`, NDK API 26, 16 KiB aligned):**
 ```bash
-TAG="v4.2.4"
+TAG="v4.2.5"
 BASE="https://github.com/fatakarim/vroot/releases/download/${TAG}"
 curl -fsSLO "${BASE}/vroot-${TAG}-termux-aarch64.deb" && curl -fsSLO "${BASE}/SHA256SUMS"
 grep "vroot-${TAG}-termux-aarch64.deb" SHA256SUMS | sha256sum -c -
@@ -62,7 +62,7 @@ pkg install -y python && dpkg -i "vroot-${TAG}-termux-aarch64.deb"
 
 **Linux ARM64 (`.tar.gz`, `-static-pie` musl, 64 KiB aligned):**
 ```bash
-TAG="v4.2.4"
+TAG="v4.2.5"
 BASE="https://github.com/fatakarim/vroot/releases/download/${TAG}"
 curl -fsSLO "${BASE}/vroot-${TAG}-linux-aarch64.tar.gz" && curl -fsSLO "${BASE}/SHA256SUMS"
 grep "vroot-${TAG}-linux-aarch64.tar.gz" SHA256SUMS | sha256sum -c -
@@ -98,7 +98,7 @@ curl -sI http://127.0.0.1:8080/ | head -n 1                                     
 | **Strict Sandbox** (`--sandbox-strict`) | Same as Full Sandbox | Same as Full Sandbox | **Default-deny cBPF allowlist** (`139` allowed + `33` mediated + `81` hard-denied; unknown → `ENOSYS`; `--sandbox-audit` logs misses) | Nearly identical to `--sandbox` (`~18.9×` native `stat`) |
 
 - **Live Syscall Accounting:** **81** kernel hard-denied syscalls + **33** supervisor-mediated syscalls + **139**-syscall `--sandbox-strict` allowlist + `clone3`, `openat2` & `sendto` inline rules = **256** `--sandbox-strict` BPF syscalls; **272** unique across all `vroot` tables — see [docs/SYSCALL_COVERAGE.md](docs/SYSCALL_COVERAGE.md).
-- **Safe Defaults (`v4.2.4`):** `-p 8080:80` binds `127.0.0.1:8080` by default (pass `-p 0.0.0.0:8080:80` for LAN); `vrun run --sandbox --gpu` keeps raw `/dev/kgsl-3d0` and `/dev/mali0` blocked (`-EACCES`); `vrun ui` defaults to `127.0.0.1:9000` and fails closed on non-loopback `--host` without `--token`.
+- **Safe Defaults (`v4.2.5`):** `-p 8080:80` binds `127.0.0.1:8080` by default (pass `-p 0.0.0.0:8080:80` for LAN); `vrun run --sandbox --gpu` keeps raw `/dev/kgsl-3d0` and `/dev/mali0` blocked (`-EACCES`); `vrun ui` defaults to `127.0.0.1:9000` and fails closed on non-loopback `--host` without `--token`.
 
 ---
 

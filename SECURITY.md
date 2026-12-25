@@ -1,4 +1,4 @@
-# Security Policy & Threat Model (`v4.2.4`)
+# Security Policy & Threat Model (`v4.2.5`)
 
 `vroot` provides two execution modes (plus `--hardened` Fast Mode) with distinct trust boundaries. Because **100% non-root Android** does not grant Linux user/mount/network namespaces or cgroups v2, **neither mode should be treated as a formally audited, VM-grade sandbox for hostile untrusted binaries.**
 
@@ -44,7 +44,7 @@ Inspecting guest memory and replying with `CONTINUE` is vulnerable to multithrea
 3. **Remaining `SECCOMP_USER_NOTIF_FLAG_CONTINUE` Cases (Scalar PID / Quota Gates Only — Zero Guest Pointer Reads)**:
    - `kill`, `tgkill`: Scalar PID/TID targets only; `kill(-1, ...)` is **hard-blocked (`-EPERM`)**, `kill(0, ...)` and negative process groups require the target process group to belong to the isolated sandbox, and positive PIDs/TGIDs are verified in sandbox lineage via `/proc/<pid>/stat` (reaped/non-existent PIDs > 1 return `-ESRCH`; zero guest memory pointers read by kernel).
    - `clone` (ONLY when `--pids-limit <N>` is enabled): Scalar task-quota gate only — supervisor counts live processes and `CLONE_THREAD` threads inside the sandbox directly via `/proc/<tgid>/task` and returns `-EAGAIN` when `live >= limit`, or replies with `CONTINUE` when under quota (no guest memory/path pointers inspected, so no new TOCTOU surface is introduced; `clone3` remains hard-denied with `-ENOSYS`).
-   - *Residual surface note*: Bind-mounted host directories (`--bind`) shared concurrently with external host processes are still subject to normal host filesystem races outside the container's control.
+   - *Residual surface note*: Bind-mounted host directories (`--bind`) shared concurrently with external host processes are still subject to normal host filesystem races outside the container's control. On the legacy `< 5.9` `ptrace` backend (`SECCOMP_RET_TRACE`, where `pidfd_getfd()` is unavailable), `fchmod(fd)` and `utimensat(fd, NULL, ...)` validate `/proc/<tid>/fd/<fd>` before continuing guest execution and therefore retain a multithreaded `CLONE_FILES` FD-swap race (via `dup`/`dup2`/`dup3`/`fcntl(F_DUPFD*)` or `close` + reuse) against same-UID read-only base-image or `:ro` bind FDs; on `USER_NOTIF` (`5.9+`), this race is closed by borrowing the FD via `dup_guest_fd()` first and validating `/proc/self/fd/<sfd>`.
 
 ### Supply-Chain & Artifact Integrity Gates
 
