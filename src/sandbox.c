@@ -1776,14 +1776,13 @@ static int sup_sock_is_connected_stream(int sfd) {
     return (getpeername(sfd, (struct sockaddr *)&peer, &plen) == 0);
 }
 
-static int sup_check_guest_fd_writable(const struct sandbox_policy *pol, int nfd, uint64_t id,
-                                       pid_t rpid, int gfd, const char *op_name) {
-    if (gfd < 0) return -EBADF;
-    char linkp[64], tgt[MAX_PATH * 2];
-    snprintf(linkp, sizeof(linkp), "/proc/%d/fd/%d", (int)rpid, gfd);
+static int sup_validate_proc_fd_link(const struct sandbox_policy *pol, pid_t rpid,
+                                     const char *linkp, const char *op_name,
+                                     int nfd, uint64_t id, int recheck_notif) {
+    char tgt[MAX_PATH * 2];
     ssize_t n = readlink(linkp, tgt, sizeof(tgt) - 1);
     if (n <= 0) return -EBADF;
-    if (check_notif_valid(nfd, id) != 0) return -ENOENT;
+    if (recheck_notif && check_notif_valid(nfd, id) != 0) return -ENOENT;
     tgt[n] = '\0';
     if (tgt[0] == '/') {
         size_t tl = (size_t)n;
@@ -1798,6 +1797,22 @@ static int sup_check_guest_fd_writable(const struct sandbox_policy *pol, int nfd
         }
     }
     return 0;
+}
+
+static int sup_check_guest_fd_writable(const struct sandbox_policy *pol, int nfd, uint64_t id,
+                                       pid_t rpid, int gfd, const char *op_name) {
+    if (gfd < 0) return -EBADF;
+    char linkp[64];
+    snprintf(linkp, sizeof(linkp), "/proc/%d/fd/%d", (int)rpid, gfd);
+    return sup_validate_proc_fd_link(pol, rpid, linkp, op_name, nfd, id, 1);
+}
+
+static int sup_check_owned_fd_writable(const struct sandbox_policy *pol, pid_t rpid,
+                                       int sfd, const char *op_name) {
+    if (sfd < 0) return -EBADF;
+    char linkp[64];
+    snprintf(linkp, sizeof(linkp), "/proc/self/fd/%d", sfd);
+    return sup_validate_proc_fd_link(pol, rpid, linkp, op_name, -1, 0, 0);
 }
 
 static int sup_signal_deny(const struct sandbox_policy *pol, pid_t rpid,
@@ -2711,14 +2726,25 @@ static __attribute__((noinline)) int sup_eval_fs_mutate(
     }
     case __NR_fchmod: {
         // H-03: Block fchmod() on read-only base-image / :ro bind FDs!
-        int wrc = sup_check_guest_fd_writable(pol, nfd, id, rpid, (int)a[0], "fchmod");
-        if (wrc < 0) { out->err = wrc; return 1; }
         if (nfd < 0) {
+            int wrc = sup_check_guest_fd_writable(pol, nfd, id, rpid, (int)a[0], "fchmod");
+            if (wrc < 0) { out->err = wrc; return 1; }
             out->kind = SUP_VERDICT_CONTINUE;
             return 1;
         }
         int sfd = dup_guest_fd(nfd, id, rpid, (int)a[0], 0);
         if (sfd < 0) { out->err = sfd; return 1; }
+        int wrc = sup_check_owned_fd_writable(pol, rpid, sfd, "fchmod");
+        if (wrc < 0) {
+            close(sfd);
+            out->err = wrc;
+            return 1;
+        }
+        if (check_notif_valid(nfd, id) != 0) {
+            close(sfd);
+            out->err = -ENOENT;
+            return 1;
+        }
         if (fchmod(sfd, (mode_t)a[1]) != 0) out->err = -errno;
         close(sfd);
         return 1;
@@ -2733,14 +2759,25 @@ static __attribute__((noinline)) int sup_eval_fs_mutate(
         }
         if (a[1] == 0) {
             // H-03: Validate FD target path is writable (blocks base-image / :ro bind timestamp tampering!)
-            int wrc = sup_check_guest_fd_writable(pol, nfd, id, rpid, (int)a[0], "utimensat(fd)");
-            if (wrc < 0) { out->err = wrc; return 1; }
             if (nfd < 0) {
+                int wrc = sup_check_guest_fd_writable(pol, nfd, id, rpid, (int)a[0], "utimensat(fd)");
+                if (wrc < 0) { out->err = wrc; return 1; }
                 out->kind = SUP_VERDICT_CONTINUE;
                 return 1;
             }
             int sfd = dup_guest_fd(nfd, id, rpid, (int)a[0], 0);
             if (sfd < 0) { out->err = sfd; return 1; }
+            int wrc = sup_check_owned_fd_writable(pol, rpid, sfd, "utimensat(fd)");
+            if (wrc < 0) {
+                close(sfd);
+                out->err = wrc;
+                return 1;
+            }
+            if (check_notif_valid(nfd, id) != 0) {
+                close(sfd);
+                out->err = -ENOENT;
+                return 1;
+            }
             if (syscall(__NR_utimensat, sfd, 0, tsp, (int)a[3]) != 0) out->err = -errno;
             close(sfd);
             return 1;
