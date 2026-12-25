@@ -2,6 +2,19 @@
 
 All notable changes to `vroot` / `vrun` are documented in this file.
 
+## [4.2.6] — 2026-12-25 (Sandbox `O_PATH` Pinning & Audit Hardening)
+### Security
+- **Closed `< 5.9` `ptrace` `CLONE_FILES` FD-Swap TOCTOU on `fchmod` / `utimensat(fd)` (PR #27 / Issue #26, `src/sandbox.c`, `tests/test_issue26_fdswap_opath.py`)**:
+  - Added `sup_pin_guest_fd_opath()` + fail-closed `sup_guest_fd_is_opath()` (rejecting `O_PATH`/symlink guest FDs and `/proc/<tid>/fdinfo/<gfd>` read/parse errors with `-EBADF`/negative errno) and unified `sup_check_owned_fd_writable()` across both `USER_NOTIF` and `ptrace` (requiring non-overlapping `/memfd:` + `" (deleted)"` + `S_ISREG && st_nlink == 0` for anonymous memfds, blocking lower/RO/`:ro` binds and sidecars).
+  - Added multithreaded `dup3` & `close`+reopen FD-swap regression tests and edge-case coverage (`unlinked`, `O_PATH | O_NOFOLLOW` symlink, `O_PATH`, `memfd`, flags) on both `USER_NOTIF` and `ptrace`.
+- **Audit Hardening F-01..F-05 (`src/sandbox.c`, `src/vkernel.c`, `src/vgpud.c`, `tests/test_v426_audit_hardening.py`)**:
+  - **F-01 (`fchmodat`/`fchmodat2` symlink-swap TOCTOU)**: Replaced `newfstatat(..., AT_SYMLINK_NOFOLLOW)` + 3-arg `fchmodat()` with `openat(pdir, leaf, O_PATH | O_NOFOLLOW | O_CLOEXEC)` -> `fstat(!S_ISLNK)` -> `check_notif_valid()` -> `/proc/self/fd/<tfd>` execution across both `USER_NOTIF` and `ptrace`, preventing cross-process shared `--bind :rw` symlink-swap races while keeping legitimate in-`upper/` symlinks working.
+  - **F-02 (`fchmodat2` `AT_EMPTY_PATH`)**: Added FD-based `AT_EMPTY_PATH` handling (`NULL` or `""` path) in both `vkernel.c` (`vk_fd_fchmod()`) and `sandbox.c` (`sup_exec_fd_fchmod()` shared with `fchmod`), rejecting `dirfd < 0` (incl. `AT_FDCWD`) with `-EBADF`.
+  - **F-03 (Fast Mode lower-layer FD `ovl_copy_up()`)**: Added `vk_fd_prepare_lower_copyup()` for Fast Mode `fchmod`, `utimensat(fd, NULL, ...)`, and `fchmodat2(fd, "", ..., AT_EMPTY_PATH)` so lower-layer OverlayFS FDs trigger `ovl_copy_up()` into `upper/` instead of mutating shared base `rootfs/` files (`O_PATH` -> `-EBADF`, `:ro` -> `-EROFS`, whited-out/unlinked handled safely).
+  - **F-04 (`openat` `O_PATH` `ADDFD` `O_CLOEXEC`)**: Passed guest's original `flags` to `inject_open_fd()` on both Linux `5.15` `O_PATH` `ADDFD` fallback paths (`sup_ro_cache` & main handler) so `FD_CLOEXEC` is no longer forced unconditionally.
+  - **F-05 (`vgpud` dynamic offsets & `sendmmsg` parity)**: Sorted DSL bindings ascending by binding index, tracked `VK_WHOLE_SIZE`, and added overflow-safe `bo->size` bounds validation for `doffs[]` in `VGPU_CMD_BIND_DESC_SETS` (`src/vgpud.c`); extracted shared `sup_send_one_msg()` to add `SCM_RIGHTS` `msg_control` translation parity to `USER_NOTIF` `__NR_sendmmsg` (`src/sandbox.c`).
+  - Expanded security regression coverage to `205+` tests (`tests/test_v426_audit_hardening.py`).
+
 ## [4.2.5] — 2026-12-25 (`ptrace` TOCTOU & Sandbox Hotfix)
 ### Security
 - **Closed `AT_EMPTY_PATH` Pointer-Flip TOCTOU in `< 5.9` `ptrace` Backend (`src/sandbox.c`)**: Added `SUP_VERDICT_PIN_EMPTY` in `sup_eval_fs_stat()` for `newfstatat`, `statx`, `faccessat2`, and `readlinkat` when `nfd < 0` and `a[1] != 0` with empty path; `pt_handle_seccomp_stop()` now writes a `1`-byte NUL into an immutable `PROT_READ` `pt_scratch` slot, redirects `x1` via `pt_enter_rewritten_syscall()`, and restores original `x1` on syscall exit.
