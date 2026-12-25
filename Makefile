@@ -39,10 +39,13 @@ fuzz: tests/fuzz_vroot.c tests/fuzz_elf.c tests/fuzz_sandbox.c tests/fuzz_checkp
 gate: all
 	python3 scripts/ci_fortress_gate.py
 
+docs-check:
+	python3 scripts/gen_syscall_board.py --check
+
 test-security:
 	python3 -m unittest discover -s tests -p 'test_*.py' -v
 
 clean:
 	rm -f vroot vgpud vwake libvulkan_vroot.so build_fuzz_vroot build_fuzz_elf build_fuzz_sandbox build_fuzz_checkpoint build_fuzz_vproc build_fuzz_vgpud
 
-.PHONY: all fuzz gate test-security clean
+.PHONY: all fuzz gate docs-check test-security clean

@@ -44,8 +44,12 @@ jobs:
         run: |
           mkdir -p initrd/bin initrd/opt/vroot initrd/opt/alpine initrd/proc initrd/sys initrd/dev initrd/tmp
           BASE="https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/aarch64"
-          TAR_NAME="$(curl -fsSL "${BASE}/latest-releases.yaml" | grep -oE 'alpine-minirootfs-[0-9.]+-aarch64\.tar\.gz' | head -n 1)"
+          curl -fsSL "${BASE}/latest-releases.yaml" -o latest-releases.yaml
+          TAR_NAME="$(grep -oE 'alpine-minirootfs-[0-9.]+-aarch64\.tar\.gz' latest-releases.yaml | head -n 1)"
+          TAR_SHA256="$(awk -v f="${TAR_NAME}" '$1=="file:" && $2==f {found=1} found && $1=="sha256:" {print $2; exit}' latest-releases.yaml)"
+          test -n "${TAR_NAME}" && test -n "${TAR_SHA256}"
           curl -fsSL "${BASE}/${TAR_NAME}" -o alpine-minirootfs.tar.gz
+          echo "${TAR_SHA256}  alpine-minirootfs.tar.gz" | sha256sum -c -
           # Extract Alpine rootfs into /opt/alpine (read-only guest base image) AND copy static busybox for /init!
           tar -xzf alpine-minirootfs.tar.gz -C initrd/opt/alpine
           # Build a genuine 4K-aligned ELF (-z max-page-size=4096) inside /opt/alpine/usr/local/bin/test4k

@@ -522,6 +522,8 @@ static __attribute__((noinline)) int rw_rewrite_elf_shdr_exec(uintptr_t addr, si
 
 static void rewrite_mapped_exec(uintptr_t addr, size_t map_len, long prot, long flags, long fd, long offset) {
     if (!(prot & PROT_EXEC) || !(prot & PROT_READ) || map_len < 4) return;
+    // Never patch MAP_SHARED mappings in-place (would corrupt backing file or sibling processes).
+    if (flags & MAP_SHARED) return;
     int restore_prot = (int)(prot & (PROT_READ | PROT_WRITE | PROT_EXEC));
     size_t scan_len = map_len;
     int is_file = !(flags & MAP_ANONYMOUS) && fd >= 0;
@@ -558,9 +560,10 @@ static void rewrite_mapped_exec(uintptr_t addr, size_t map_len, long prot, long 
             if (base[0] == ELFMAG0 && base[1] == ELFMAG1 && base[2] == ELFMAG2 && base[3] == ELFMAG3 &&
                 base[EI_CLASS] == ELFCLASS64) {
                 const Elf64_Ehdr *eh = (const Elf64_Ehdr *)base;
+                uint64_t ph_bytes = (uint64_t)eh->e_phnum * sizeof(Elf64_Phdr);
                 if (eh->e_machine == EM_AARCH64 && eh->e_phentsize == sizeof(Elf64_Phdr) &&
                     eh->e_phnum > 0 && eh->e_phnum <= 256 &&
-                    eh->e_phoff + (uint64_t)eh->e_phnum * sizeof(Elf64_Phdr) <= scan_len) {
+                    eh->e_phoff <= scan_len && ph_bytes <= scan_len - eh->e_phoff) {
                     const Elf64_Phdr *ph = (const Elf64_Phdr *)(base + eh->e_phoff);
                     uintptr_t min_v = (uintptr_t)-1;
                     for (int i = 0; i < eh->e_phnum; i++) {
@@ -574,7 +577,8 @@ static void rewrite_mapped_exec(uintptr_t addr, size_t map_len, long prot, long 
                             if (ph[i].p_type != PT_LOAD || !(ph[i].p_flags & PF_X) || ph[i].p_filesz < 4) continue;
                             // Only scan segments whose vaddr offset matches file offset inside this initial mapping
                             uint64_t rel_v = ph[i].p_vaddr - min_v;
-                            if (rel_v == ph[i].p_offset && rel_v + ph[i].p_filesz <= scan_len) {
+                            if (rel_v == ph[i].p_offset && rel_v <= scan_len &&
+                                ph[i].p_filesz <= scan_len - rel_v) {
                                 vroot_rewrite_region_prot(addr + (uintptr_t)rel_v, (size_t)ph[i].p_filesz, restore_prot);
                             }
                         }
@@ -650,8 +654,9 @@ static __attribute__((noinline)) void rw_rewrite_mprotect_exec(uintptr_t addr, s
             if (vma_hi <= req_lo) continue;
             if (vma_lo >= req_hi) { done = 1; break; }
 
-            // Skip spaces + perms + spaces
+            // Skip spaces + perms (skip MAP_SHARED mappings) + spaces
             while (*p == ' ') p++;
+            if (p[0] && p[1] && p[2] && p[3] == 's') continue;
             while (*p && *p != ' ') p++;
             while (*p == ' ') p++;
             uintptr_t vma_off = rw_parse_hex(&p);
@@ -752,13 +757,17 @@ static inline uint64_t rw_decode_guest_ip(uintptr_t stub_ret) {
 
 long vroot_rewriter_dispatch(long nr, long a0, long a1, long a2, long a3, long a4, long a5,
                              struct rw_dispatch_ctx *ctx) {
+    if (((uint64_t)nr >> 32) != 0) {
+        ctx->need_fallback = 0;
+        return -ENOSYS;
+    }
     int *need_fallback = &ctx->need_fallback;
     // Guest-installed seccomp cBPF gate for native (otherwise untrapped) syscalls
     if (nr >= 0 && nr < 512 &&
         __atomic_load_n(&g_syscall_class[nr], __ATOMIC_ACQUIRE) == RW_CLASS_SECCOMP_GATE) {
         uint64_t gip = rw_decode_guest_ip(ctx->stub_ret);
         long sc_ret = 0;
-        if (vseccomp_check(nr, a0, a1, a2, a3, a4, a5, gip, NULL, &sc_ret)) {
+        if (vseccomp_check((uint64_t)nr, a0, a1, a2, a3, a4, a5, gip, NULL, &sc_ret)) {
             *need_fallback = 0;
             return sc_ret;
         }
@@ -778,7 +787,7 @@ long vroot_rewriter_dispatch(long nr, long a0, long a1, long a2, long a3, long a
         if (__builtin_expect(vseccomp_active(), 0)) {
             uint64_t gip = rw_decode_guest_ip(ctx->stub_ret);
             long sc_ret = 0;
-            if (vseccomp_check(nr, a0, a1, a2, a3, a4, a5, gip, NULL, &sc_ret)) {
+            if (vseccomp_check((uint64_t)nr, a0, a1, a2, a3, a4, a5, gip, NULL, &sc_ret)) {
                 *need_fallback = 0;
                 return sc_ret;
             }
@@ -794,7 +803,7 @@ long vroot_rewriter_dispatch(long nr, long a0, long a1, long a2, long a3, long a
         if (__builtin_expect(vseccomp_active(), 0)) {
             uint64_t gip = rw_decode_guest_ip(ctx->stub_ret);
             long sc_ret = 0;
-            if (vseccomp_check(nr, a0, a1, a2, a3, a4, a5, gip, NULL, &sc_ret)) {
+            if (vseccomp_check((uint64_t)nr, a0, a1, a2, a3, a4, a5, gip, NULL, &sc_ret)) {
                 *need_fallback = 0;
                 return sc_ret;
             }
@@ -811,7 +820,7 @@ long vroot_rewriter_dispatch(long nr, long a0, long a1, long a2, long a3, long a
     if (__builtin_expect(vseccomp_active(), 0)) {
         uint64_t gip = rw_decode_guest_ip(ctx->stub_ret);
         long sc_ret = 0;
-        if (vseccomp_check(nr, a0, a1, a2, a3, a4, a5, gip, NULL, &sc_ret)) {
+        if (vseccomp_check((uint64_t)nr, a0, a1, a2, a3, a4, a5, gip, NULL, &sc_ret)) {
             *need_fallback = 0;
             return sc_ret;
         }

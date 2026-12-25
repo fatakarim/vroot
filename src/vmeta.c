@@ -84,8 +84,18 @@ static void vmeta_lock(void) {
         }
         if (++spins >= 20000) {
             int32_t holder = __atomic_load_n(&g_vmeta_hdr->lock, __ATOMIC_RELAXED);
-            if (holder < 0 || (holder > 0 && holder != my_pid && svc_no_eintr2(__NR_kill, holder, 0) == -ESRCH)) {
-                // Previous lock holder died (or guest corrupted lock to negative) — recover lock instead of deadlocking!
+            int dead = (holder < 0);
+            if (!dead && holder > 0 && holder != my_pid) {
+                char pst = 0;
+                int s_rc = k_read_pid_stat(holder, &pst, NULL);
+                if (s_rc == -ENOENT || (s_rc == 0 && (pst == 'Z' || pst == 'X' || pst == 'x'))) {
+                    dead = 1;
+                } else if (svc_no_eintr2(__NR_kill, holder, 0) == -ESRCH) {
+                    dead = 1;
+                }
+            }
+            if (dead) {
+                // Previous lock holder died/zombied (or corrupted lock to negative) — recover instead of deadlocking.
                 if (__atomic_compare_exchange_n(&g_vmeta_hdr->lock, &holder, my_pid,
                                                 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
                     return;

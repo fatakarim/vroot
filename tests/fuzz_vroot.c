@@ -83,6 +83,19 @@ int main(void) {
             BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
         };
         if (validate_cbpf(bad_mem_oob, 2) == 0) { fprintf(stderr, "FAIL: mem_oob accepted\n"); return 1; }
+
+        long high_ret = 0;
+        if (vseccomp_check((1ULL << 32) | __NR_openat, 0, 0, 0, 0, 0, 0, 0, NULL, &high_ret) != 1 ||
+            high_ret != -ENOSYS) {
+            fprintf(stderr, "FAIL: high-bit openat not rejected with -ENOSYS\n");
+            return 1;
+        }
+        high_ret = 0;
+        if (vseccomp_check((1ULL << 32) | __NR_rt_sigaction, 0, 0, 0, 0, 0, 0, 0, NULL, &high_ret) != 1 ||
+            high_ret != -ENOSYS) {
+            fprintf(stderr, "FAIL: high-bit rt_sigaction not rejected with -ENOSYS\n");
+            return 1;
+        }
     }
 
     // 2. 30,000 completely random mutated programs

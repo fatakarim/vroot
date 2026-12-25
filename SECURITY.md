@@ -1,4 +1,4 @@
-# Security Policy & Threat Model (`v4.2.3`)
+# Security Policy & Threat Model (`v4.2.4`)
 
 `vroot` provides two execution modes (plus `--hardened` Fast Mode) with distinct trust boundaries. Because **100% non-root Android** does not grant Linux user/mount/network namespaces or cgroups v2, **neither mode should be treated as a formally audited, VM-grade sandbox for hostile untrusted binaries.**
 
@@ -69,7 +69,7 @@ Inspecting guest memory and replying with `CONTINUE` is vulnerable to multithrea
 
 ## Regression Testing vs Security Guarantees
 
-`make gate` (5 static/ABI/ELF Fortress gates), `make test-security` (`179+` automated security & regression tests across `tests/test_*.py`), the 11-part suite in `test_vroot.py`, and the **152,000-case ASan+UBSan CI fuzzers** (`fuzz_vroot` 50k, `fuzz_elf` 30k, `fuzz_sandbox` 30k, `fuzz_checkpoint` 20k, `fuzz_vproc` 20k, `fuzz_vgpud` 2k) are **self-authored regression suites** used to prevent accidental regressions in `src/sandbox.c`, `src/elf_loader.c`, `src/checkpoint.c`, `src/vproc.c`, and `src/vgpud.c`. Passing these tests does **not** prove the absence of undiscovered bypasses or kernel bugs.
+`make gate` (5 static/ABI/ELF Fortress gates), `make test-security` (`197+` automated security & regression tests across `tests/test_*.py`), the 11-part suite in `test_vroot.py`, and the **152,000-case ASan+UBSan CI fuzzers** (`fuzz_vroot` 50k, `fuzz_elf` 30k, `fuzz_sandbox` 30k, `fuzz_checkpoint` 20k, `fuzz_vproc` 20k, `fuzz_vgpud` 2k) are **self-authored regression suites** used to prevent accidental regressions in `src/sandbox.c`, `src/elf_loader.c`, `src/checkpoint.c`, `src/vproc.c`, and `src/vgpud.c`. Passing these tests does **not** prove the absence of undiscovered bypasses or kernel bugs.
 
 ## Reporting Vulnerabilities
 

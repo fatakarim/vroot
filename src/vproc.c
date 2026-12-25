@@ -803,6 +803,20 @@ int vproc_is_maps_path(const char *path) {
     return (len >= 11 && k_strcmp(path + len - 5, "/maps") == 0);
 }
 
+static const char *vproc_strip_task_prefix(const char *slash) {
+    if (k_strncmp(slash, "/task/", 6) == 0) {
+        const char *tp = slash + 6;
+        const char *tsl = NULL;
+        for (size_t i = 0; tp[i]; i++) {
+            if (tp[i] == '/') { tsl = tp + i; break; }
+        }
+        if (tsl && tsl > tp && vproc_is_pid_or_self_segment(tp, (size_t)(tsl - tp))) {
+            return tsl;
+        }
+    }
+    return slash;
+}
+
 int vproc_try_open_virtual(const char *guest_path, const char *host_path, long open_flags) {
     if (!guest_path) return -1;
     if ((open_flags & (O_WRONLY | O_RDWR)) != 0) return -1;
@@ -811,8 +825,8 @@ int vproc_try_open_virtual(const char *guest_path, const char *host_path, long o
         return vproc_synth_proc_stat(open_flags);
     }
 
-    // Virtualize /proc/mounts and /proc/{self,thread-self,<pid>}/{mounts,mountinfo,mountstats,cgroup}
-    // so Android host partitions, binderfs/adb mounts, and host app UID/PID cgroups never leak!
+    // Virtualize /proc/mounts and /proc/{self,thread-self,<pid>}[/task/<tid>]/{mounts,mountinfo,mountstats,cgroup,maps,cmdline}
+    // so Android host partitions, binderfs/adb mounts, host cmdline paths, and host app UID/PID cgroups never leak!
     if (k_strcmp(guest_path, "/proc/mounts") == 0) {
         return vproc_synth_mounts(open_flags);
     }
@@ -824,46 +838,21 @@ int vproc_try_open_virtual(const char *guest_path, const char *host_path, long o
             if (p[i] == '/') { slash = p + i; break; }
         }
         if (slash && vproc_is_pid_or_self_segment(p, (size_t)(slash - p))) {
-            if (k_strcmp(slash, "/mounts") == 0) return vproc_synth_mounts(open_flags);
-            if (k_strcmp(slash, "/mountinfo") == 0) return vproc_synth_mountinfo(open_flags);
-            if (k_strcmp(slash, "/mountstats") == 0) return vproc_synth_mountstats(open_flags);
-            if (k_strcmp(slash, "/cgroup") == 0) return vproc_make_memfd("0::/\n", 5, open_flags);
-            if (g_vstate && g_vstate->sandbox && host_path) {
-                const char *sub = slash;
-                if (k_strncmp(slash, "/task/", 6) == 0) {
-                    const char *tp = slash + 6;
-                    const char *tsl = NULL;
-                    for (size_t i = 0; tp[i]; i++) {
-                        if (tp[i] == '/') { tsl = tp + i; break; }
-                    }
-                    if (tsl && tsl > tp && vproc_is_pid_or_self_segment(tp, (size_t)(tsl - tp))) {
-                        sub = tsl;
-                    }
+            const char *sub = vproc_strip_task_prefix(slash);
+            if (k_strcmp(sub, "/mounts") == 0) return vproc_synth_mounts(open_flags);
+            if (k_strcmp(sub, "/mountinfo") == 0) return vproc_synth_mountinfo(open_flags);
+            if (k_strcmp(sub, "/mountstats") == 0) return vproc_synth_mountstats(open_flags);
+            if (k_strcmp(sub, "/cgroup") == 0) return vproc_make_memfd("0::/\n", 5, open_flags);
+            if (g_vstate && g_vstate->sandbox && host_path && k_strcmp(sub, "/maps") == 0) {
+                return vproc_synth_maps(host_path, open_flags);
+            }
+            if (k_strcmp(sub, "/cmdline") == 0) {
+                size_t seg_len = (size_t)(slash - p);
+                if ((seg_len == 4 && k_strncmp(p, "self", 4) == 0) ||
+                    (seg_len == 11 && k_strncmp(p, "thread-self", 11) == 0)) {
+                    return vproc_synth_cmdline(0, open_flags);
                 }
-                if (k_strcmp(sub, "/maps") == 0) return vproc_synth_maps(host_path, open_flags);
-            }
-        }
-    }
-
-    // Virtualize /proc/self/cmdline & /proc/thread-self/cmdline even when --pid1 is off!
-    if (k_strcmp(guest_path, "/proc/self/cmdline") == 0 ||
-        k_strcmp(guest_path, "/proc/thread-self/cmdline") == 0) {
-        return vproc_synth_cmdline(0, open_flags);
-    }
-
-    if (k_strncmp(guest_path, "/proc/", 6) == 0) {
-        const char *p = guest_path + 6;
-        const char *slash = NULL;
-        for (size_t i = 0; p[i]; i++) {
-            if (p[i] == '/') { slash = p + i; break; }
-        }
-        if (slash && k_strcmp(slash, "/cmdline") == 0) {
-            size_t seg_len = (size_t)(slash - p);
-            int all_dig = (seg_len > 0);
-            for (size_t i = 0; i < seg_len; i++) {
-                if (p[i] < '0' || p[i] > '9') { all_dig = 0; break; }
-            }
-            if (all_dig) {
+                if (seg_len > 10) return -1;
                 long qpid = 0;
                 for (size_t i = 0; i < seg_len; i++) qpid = qpid * 10 + (p[i] - '0');
                 if (qpid == 1 && g_vstate && g_vstate->init_pid > 0) qpid = (long)g_vstate->init_pid;

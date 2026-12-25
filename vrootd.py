@@ -257,18 +257,34 @@ def container_watcher_loop():
             pass
 
 
+def _parse_port_entry(p: str):
+    parts = str(p).strip().split(":")
+    if len(parts) == 2:
+        return "0.0.0.0", int(parts[0]), int(parts[1])
+    if len(parts) == 3:
+        return (parts[0].strip() or "0.0.0.0"), int(parts[1]), int(parts[2])
+    raise ValueError(f"invalid port spec: {p!r}")
+
+
+def _is_safe_arg(val) -> bool:
+    return isinstance(val, str) and bool(val) and not val.startswith("-") and "\x00" not in val
+
+
 def container_to_summary(st):
     alive = st["_alive"]
     ports = []
     seen = set()
     for p in st.get("ports") or []:
         if ":" in p:
-            hp, gp = p.split(":", 1)
-            seen.add(int(gp))
+            try:
+                bip, hp, gp = _parse_port_entry(p)
+            except ValueError:
+                continue
+            seen.add(gp)
             ports.append({
-                "IP": "0.0.0.0",
-                "PrivatePort": int(gp),
-                "PublicPort": int(hp),
+                "IP": bip,
+                "PrivatePort": gp,
+                "PublicPort": hp,
                 "Type": "tcp",
             })
     for ep in st.get("exposed_ports") or []:
@@ -312,10 +328,13 @@ def container_to_inspect(st):
         ports_map[key] = None
     for p in st.get("ports") or []:
         if ":" in p:
-            hp, gp = p.split(":", 1)
+            try:
+                bip, hp, gp = _parse_port_entry(p)
+            except ValueError:
+                continue
             key = f"{gp}/tcp"
-            port_bindings[key] = [{"HostIp": "0.0.0.0", "HostPort": hp}]
-            ports_map[key] = [{"HostIp": "0.0.0.0", "HostPort": hp}]
+            port_bindings[key] = [{"HostIp": bip, "HostPort": str(hp)}]
+            ports_map[key] = [{"HostIp": bip, "HostPort": str(hp)}]
             exposed[key] = {}
     return {
         "Id": st["_id"],
@@ -389,8 +408,20 @@ class DockerAPIHandler(http.server.BaseHTTPRequestHandler):
         self._send(code, json.dumps(obj).encode("utf-8"))
 
     def read_json(self):
-        n = int(self.headers.get("Content-Length", "0"))
-        return json.loads(self.rfile.read(n).decode("utf-8")) if n > 0 else {}
+        try:
+            n = int(self.headers.get("Content-Length", "0"))
+        except ValueError as e:
+            raise ValueError("invalid Content-Length") from e
+        if n < 0:
+            raise ValueError("negative Content-Length")
+        if n > 1024 * 1024:
+            raise OverflowError("payload too large")
+        if n == 0:
+            return {}
+        data = json.loads(self.rfile.read(n).decode("utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("JSON body must be an object")
+        return data
 
     def do_HEAD(self):
         u = urllib.parse.urlparse(self.path)
@@ -539,7 +570,14 @@ class DockerAPIHandler(http.server.BaseHTTPRequestHandler):
         u = urllib.parse.urlparse(self.path)
         p = strip_api_prefix(u.path)
         q = urllib.parse.parse_qs(u.query)
-        body = self.read_json()
+        try:
+            body = self.read_json()
+        except OverflowError:
+            self.send_json({"message": "vrootd: payload too large"}, 413)
+            return
+        except (ValueError, RecursionError, json.JSONDecodeError, UnicodeDecodeError) as e:
+            self.send_json({"message": f"vrootd: invalid JSON body ({e})"}, 400)
+            return
 
         if p == "/containers/create":
             name = (q.get("name") or [f"c-{int(time.time()) % 100000}"])[0]
@@ -547,19 +585,38 @@ class DockerAPIHandler(http.server.BaseHTTPRequestHandler):
                 self.send_json({"message": f"vrootd: invalid container name '{name}'"}, 400)
                 return
             image = body.get("Image", "alpine:latest")
+            if not _is_safe_arg(image):
+                self.send_json({"message": "vrootd: invalid image reference"}, 400)
+                return
             hc = body.get("HostConfig") or {}
             ports = []
             for gp_proto, bindings in (hc.get("PortBindings") or {}).items():
-                gp = gp_proto.split("/")[0]
+                gp_str = str(gp_proto).split("/")[0]
+                if not gp_str.isdigit() or not (1 <= int(gp_str) <= 65535):
+                    self.send_json({"message": "vrootd: invalid container port"}, 400)
+                    return
                 for b in bindings or []:
-                    hp = b.get("HostPort") or gp
-                    ports.append(f"{hp}:{gp}")
+                    hp_str = str(b.get("HostPort") or gp_str)
+                    if not hp_str.isdigit() or not (1 <= int(hp_str) <= 65535):
+                        self.send_json({"message": "vrootd: invalid host port"}, 400)
+                        return
+                    ports.append(f"{hp_str}:{gp_str}")
             binds = hc.get("Binds") or []
+            if not all(_is_safe_arg(b) for b in binds):
+                self.send_json({"message": "vrootd: invalid bind spec"}, 400)
+                return
             env = {}
             for kv in body.get("Env") or []:
+                if not isinstance(kv, str) or "\x00" in kv:
+                    self.send_json({"message": "vrootd: invalid env entry"}, 400)
+                    return
                 if "=" in kv:
                     k, v = kv.split("=", 1)
                     env[k] = v
+            labels = body.get("Labels") or {}
+            if not isinstance(labels, dict) or not all(_is_safe_arg(f"{k}={v}") for k, v in labels.items()):
+                self.send_json({"message": "vrootd: invalid labels"}, 400)
+                return
             cdir = CONTAINERS_DIR / name
             cdir.mkdir(parents=True, exist_ok=True)
             state = {
@@ -595,6 +652,7 @@ class DockerAPIHandler(http.server.BaseHTTPRequestHandler):
                 argv += ["-e", f"{k}={v}"]
             for k, v in (st.get("labels") or {}).items():
                 argv += ["-l", f"{k}={v}"]
+            argv.append("--")
             argv.append(st["image"])
             if st.get("cmd"):
                 argv += st["cmd"]
@@ -779,9 +837,12 @@ def main():
     dns_thr = threading.Thread(target=micro_dns_server_loop, args=("127.0.0.1", args.dns_port), daemon=True)
     dns_thr.start()
 
-    srv = ThreadingUnixHTTPServer(str(sock_path), DockerAPIHandler)
-    # Docker-API access is equivalent to controlling this user's containers;
-    # keep the socket owner-only unless a deployment explicitly relaxes it.
+    # Bind under restrictive umask so vroot.sock is never briefly world/group accessible.
+    old_umask = os.umask(0o077)
+    try:
+        srv = ThreadingUnixHTTPServer(str(sock_path), DockerAPIHandler)
+    finally:
+        os.umask(old_umask)
     os.chmod(sock_path, 0o600)
     print(f"[vrootd] Docker Engine API v{API_VERSION} (+ live /events) listening on unix://{sock_path}")
     sys.stdout.flush()

@@ -490,7 +490,7 @@ pre{background:#070a10;border:1px solid var(--border);border-radius:10px;padding
 <script>
 const $ = id => document.getElementById(id);
 const escHtml = s => String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
-const escJs = s => String(s ?? '').replace(/\\/g,'\\\\').replace(/'/g,"\\'").replace(/"/g,'&quot;').replace(/</g,'\\x3c').replace(/>/g,'\\x3e').replace(/\r/g,'').replace(/\n/g,' ');
+const escJs = s => escHtml(String(s ?? '').replace(/\\/g,'\\\\').replace(/'/g,"\\'").replace(/"/g,'\\"').replace(/</g,'\\x3c').replace(/>/g,'\\x3e').replace(/\r/g,'').replace(/\n/g,' '));
 function toast(msg){ const t=$('toast'); t.textContent=msg; t.style.display='block'; clearTimeout(t._tm); t._tm=setTimeout(()=>t.style.display='none',3000); }
 async function api(path, body){
   const opts = body ? {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)} : {};
@@ -786,6 +786,12 @@ setInterval(refresh, 2500);
 """
 
 
+_STR_BODY_FIELDS = (
+    "name", "action", "image", "port", "volume", "cmd", "tag",
+    "context", "dockerfile", "container", "snap", "note", "source", "target",
+)
+
+
 class UIHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
@@ -810,8 +816,20 @@ class UIHandler(http.server.BaseHTTPRequestHandler):
                 raise
 
     def read_json(self):
-        n = int(self.headers.get("Content-Length", "0"))
-        return json.loads(self.rfile.read(n).decode("utf-8")) if n > 0 else {}
+        try:
+            n = int(self.headers.get("Content-Length", "0"))
+        except ValueError as e:
+            raise ValueError("invalid Content-Length") from e
+        if n < 0:
+            raise ValueError("negative Content-Length")
+        if n > 1024 * 1024:
+            raise OverflowError("payload too large")
+        if n == 0:
+            return {}
+        data = json.loads(self.rfile.read(n).decode("utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("JSON body must be an object")
+        return data
 
     def _check_auth(self, query_token: str = "") -> bool:
         if not UI_TOKEN:
@@ -890,7 +908,18 @@ class UIHandler(http.server.BaseHTTPRequestHandler):
         if not self._check_auth():
             self._reject_unauthorized()
             return
-        body = self.read_json()
+        try:
+            body = self.read_json()
+        except OverflowError:
+            self.send_json({"ok": False, "output": "payload too large"}, 413)
+            return
+        except (ValueError, RecursionError, json.JSONDecodeError, UnicodeDecodeError) as e:
+            self.send_json({"ok": False, "output": f"invalid JSON body: {e}"}, 400)
+            return
+        for k in _STR_BODY_FIELDS:
+            if body.get(k) is not None and not isinstance(body.get(k), str):
+                self.send_json({"ok": False, "output": f"invalid field type: {k}"}, 400)
+                return
         if self.path in ("/api/container/stop", "/api/container/start", "/api/container/rm"):
             name = (body.get("name") or "").strip()
             if not _is_safe_name(name):
@@ -1080,10 +1109,16 @@ class UIHandler(http.server.BaseHTTPRequestHandler):
             if not _is_safe_name(name) or not _is_safe_ref(image):
                 self.send_json({"ok": False, "output": "invalid service name or image"}, 400)
                 return
-            try:
-                replicas = int(body.get("replicas", 1))
-            except (TypeError, ValueError):
+            raw_rep = body.get("replicas", 1)
+            if raw_rep in (None, ""):
+                replicas = 1
+            elif isinstance(raw_rep, bool):
                 replicas = -1
+            else:
+                try:
+                    replicas = int(raw_rep)
+                except (TypeError, ValueError):
+                    replicas = -1
             if not (1 <= replicas <= 16):
                 self.send_json({"ok": False, "output": "invalid replicas"}, 400)
                 return
@@ -1093,7 +1128,10 @@ class UIHandler(http.server.BaseHTTPRequestHandler):
                 return
             lb_port_raw = body.get("lb_port")
             lb_port = 0
-            if lb_port_raw not in (None, "", 0):
+            if isinstance(lb_port_raw, bool):
+                self.send_json({"ok": False, "output": "invalid lb_port"}, 400)
+                return
+            if lb_port_raw not in (None, "", 0, "0"):
                 try:
                     lb_port = int(lb_port_raw)
                 except (TypeError, ValueError):

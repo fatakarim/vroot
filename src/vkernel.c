@@ -3034,9 +3034,14 @@ static __attribute__((noinline)) int vk_ops_ipc_shm(
 // --- Virtual Kernel Syscall Core Router (shared by Zero-SIGSYS Rewriter & SIGSYS Fallback) ---
 long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, long a5,
                          int is_fast_path, int *need_fallback, ucontext_t *uc) {
+    // Reject non-zero upper 32 bits in x8 before seccomp/dispatch/real_svc_start fallback.
+    if (((uint64_t)nr >> 32) != 0) {
+        if (need_fallback) *need_fallback = 0;
+        return -ENOSYS;
+    }
     if (!is_fast_path && __builtin_expect(vseccomp_active(), 0)) {
         long sc_ret = 0;
-        if (vseccomp_check(nr, a0, a1, a2, a3, a4, a5, uc ? uc->uc_mcontext.pc : 0, uc, &sc_ret)) {
+        if (vseccomp_check((uint64_t)nr, a0, a1, a2, a3, a4, a5, uc ? uc->uc_mcontext.pc : 0, uc, &sc_ret)) {
             if (need_fallback) *need_fallback = 0;
             return sc_ret;
         }

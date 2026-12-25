@@ -888,9 +888,11 @@ static int run_3buf_shared_fd(const uint32_t *spv, size_t spv_words,
                               const void *pc_data, uint32_t pc_sz,
                               uint32_t gx, uint32_t gy, uint32_t gz,
                               double *gpu_ms_out, int *used_dmabuf_out) {
+    if (szA > SIZE_MAX - 4095U || szB > SIZE_MAX - 4095U || szC > SIZE_MAX - 4095U) return -1;
     size_t offB = align4k(szA);
-    size_t offC = offB + align4k(szB);
-    size_t total = offC + align4k(szC);
+    size_t offC = 0, total = 0;
+    if (__builtin_add_overflow(offB, align4k(szB), &offC)) return -1;
+    if (__builtin_add_overflow(offC, align4k(szC), &total)) return -1;
     struct stat st;
     if (fstat(shm_fd, &st) != 0 || (size_t)st.st_size < total) return -1;
 
@@ -918,6 +920,9 @@ static int run_3buf_shared_fd(const uint32_t *spv, size_t spv_words,
     munmap(base, total);
     return rc;
 }
+
+static uint32_t g_max_bound_sets    = 4U;   // Clamped to host limits.maxBoundDescriptorSets (<= 32)
+static uint32_t g_max_push_const_sz = 128U; // Clamped to host limits.maxPushConstantsSize (<= 256)
 
 static int try_open_vk_loader(const char *lib_path, int require_hw_gpu, void **lib_out) {
     void *lib = dlopen(lib_path, RTLD_NOW);
@@ -1013,6 +1018,30 @@ static int try_open_vk_loader(const char *lib_path, int require_hw_gpu, void **l
         chosen = devs[0];
     }
     g_phys = chosen;
+    {
+        struct {
+            uint32_t api_ver, drv_ver, vendor_id, device_id, device_type;
+            char device_name[256];
+            uint8_t uuid[16];
+            struct {
+                uint32_t d1, d2, d3, cube, layers, texel, ubo, sbo;
+                uint32_t max_push_const_sz, max_mem_allocs, max_sampler_allocs;
+                uint64_t buf_img_gran, sparse_addr_sz;
+                uint32_t max_bound_desc_sets;
+            } limits;
+            uint8_t _tail[640];
+        } pprops;
+        memset(&pprops, 0, sizeof(pprops));
+        vk.GetPhysicalDeviceProperties(g_phys, &pprops);
+        if (pprops.limits.max_bound_desc_sets >= 4U && pprops.limits.max_bound_desc_sets <= 1024U) {
+            uint32_t mb = pprops.limits.max_bound_desc_sets;
+            g_max_bound_sets = (mb > 32U) ? 32U : mb;
+        }
+        if (pprops.limits.max_push_const_sz >= 128U && pprops.limits.max_push_const_sz <= 4096U) {
+            uint32_t mp = pprops.limits.max_push_const_sz;
+            g_max_push_const_sz = (mp > 256U) ? 256U : mp;
+        }
+    }
     *(void **)(&vk.GetPhysicalDeviceProperties2) = vk.GetInstanceProcAddr(g_inst, "vkGetPhysicalDeviceProperties2");
     if (!vk.GetPhysicalDeviceProperties2) {
         *(void **)(&vk.GetPhysicalDeviceProperties2) = vk.GetInstanceProcAddr(g_inst, "vkGetPhysicalDeviceProperties2KHR");
@@ -1307,25 +1336,15 @@ static int vgpu_vk_ext_allowed(const char *name) {
 static int vgpu_create_shm_fd(size_t size) {
     int fd = -1;
 #ifdef __NR_memfd_create
-    // H3.1: Use MFD_ALLOW_SEALING (0x0002) and seal SHRINK|GROW|SEAL so a malicious guest
-    // calling ftruncate(fd, 0) cannot SIGBUS-crash vgpud!
+    // Use MFD_ALLOW_SEALING and seal SHRINK|GROW|SEAL so a malicious guest
+    // calling ftruncate(fd, 0) cannot SIGBUS-crash vgpud. Fail closed if unavailable.
     fd = (int)syscall(__NR_memfd_create, "vgpu_mem", 0x0003u /* MFD_CLOEXEC | MFD_ALLOW_SEALING */);
 #endif
-    int sealed_memfd = (fd >= 0);
-    if (fd < 0) {
-        char tmpl[128];
-        const char *tmp = getenv("TMPDIR");
-        if (!tmp || !tmp[0]) tmp = "/tmp";
-        snprintf(tmpl, sizeof(tmpl), "%s/.vgpu_shm_XXXXXX", tmp);
-        fd = mkstemp(tmpl);
-        if (fd >= 0) unlink(tmpl);
-    }
     if (fd < 0) return -1;
     if (ftruncate(fd, (off_t)size) != 0) {
         close(fd);
         return -1;
     }
-    if (sealed_memfd) {
 #ifndef F_ADD_SEALS
 #define F_ADD_SEALS 1033
 #endif
@@ -1334,10 +1353,9 @@ static int vgpu_create_shm_fd(size_t size) {
 #define F_SEAL_SHRINK 0x0002
 #define F_SEAL_GROW   0x0004
 #endif
-        if (fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL) != 0) {
-            close(fd);
-            return -1;
-        }
+    if (fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL) != 0) {
+        close(fd);
+        return -1;
     }
     return fd;
 }
@@ -1566,7 +1584,36 @@ struct vgpu_ds_binding {
     uint32_t elem;
 };
 
+#define VGPU_DSL_MAX_BINDINGS     64
+#define VGPU_PL_MAX_SETS          32
+#define VGPU_PL_MAX_PCRS          32
+
+struct vgpu_dsl_schema_ent {
+    uint32_t binding;
+    uint32_t descriptor_type;
+    uint32_t descriptor_count;
+};
+
+struct vgpu_sess_dsl_meta {
+    uint32_t count;
+    struct vgpu_dsl_schema_ent ents[VGPU_DSL_MAX_BINDINGS];
+};
+
+struct vgpu_pl_pcr {
+    uint32_t stage_flags;
+    uint32_t offset;
+    uint32_t size;
+};
+
+struct vgpu_sess_pl_meta {
+    uint32_t set_count;
+    uint32_t pcr_count;
+    uint64_t dsl_ids[VGPU_PL_MAX_SETS];
+    struct vgpu_pl_pcr pcrs[VGPU_PL_MAX_PCRS];
+};
+
 struct vgpu_sess_ds_meta {
+    uint64_t dsl_id;
     uint32_t count;
     uint8_t  overflow;
     struct vgpu_ds_binding ents[VGPU_DS_TRACK_MAX];
@@ -1595,6 +1642,7 @@ struct vgpu_sess_buf {
     VkDeviceSize size;
     uint64_t mem_id;
     uint64_t mem_offset;
+    uint8_t  ever_bound;
 };
 
 struct vgpu_sess_mem {
@@ -1630,7 +1678,9 @@ struct vgpu_vk_session {
     struct vgpu_sess_mem mems[VGPU_SESS_MAX_MEMS];
     struct vgpu_sess_obj shaders[VGPU_SESS_MAX_SHADERS];
     struct vgpu_sess_obj dsls[VGPU_SESS_MAX_DSLS];
+    struct vgpu_sess_dsl_meta dsl_meta[VGPU_SESS_MAX_DSLS];
     struct vgpu_sess_obj pipe_layouts[VGPU_SESS_MAX_PIPE_LAY];
+    struct vgpu_sess_pl_meta pl_meta[VGPU_SESS_MAX_PIPE_LAY];
     struct vgpu_sess_obj pipelines[VGPU_SESS_MAX_PIPES];
     struct vgpu_sess_obj desc_pools[VGPU_SESS_MAX_DESC_POOLS];
     struct vgpu_sess_obj desc_sets[VGPU_SESS_MAX_DESC_SETS];
@@ -1842,6 +1892,10 @@ static void sess_reclaim_pending_cbs(struct vgpu_vk_session *s, struct vgpu_sess
                            (d->pending_fence_ids[i] == completed_fence_id) ||
                            ((int)i < highest_null_limit && d->pending_fence_ids[i] == 0);
         if (reclaim_this) {
+            if (d->pending_fence_ids[i] != 0) {
+                struct vgpu_sess_obj *fo = sess_find_obj(s->fences, VGPU_SESS_MAX_FENCES, d->id, d->pending_fence_ids[i]);
+                if (fo && fo->parent_id == 1U) fo->parent_id = 2U;
+            }
             if (d->pending_range_overflow[i]) any_overflow = 1;
             for (uint32_t r = 0; r < d->pending_range_counts[i]; r++) {
                 sess_add_cb_range(done_ranges, &done_cnt, &done_ovf,
@@ -1890,6 +1944,15 @@ static void sess_reclaim_pending_cbs(struct vgpu_vk_session *s, struct vgpu_sess
                     sess_sync_mem_slice(d, m, done_ranges[r].offset, done_ranges[r].size, 0);
                 }
             }
+        }
+    }
+}
+
+static void sess_mark_inflight_fences_signaled(struct vgpu_vk_session *s, uint64_t dev_id) {
+    if (!s) return;
+    for (int i = 0; i < VGPU_SESS_MAX_FENCES; i++) {
+        if (s->fences[i].in_use && s->fences[i].dev_id == dev_id && s->fences[i].parent_id == 1U) {
+            s->fences[i].parent_id = 2U;
         }
     }
 }
@@ -1984,17 +2047,20 @@ static void sess_destroy_dev_slot(struct vgpu_vk_session *s, struct vgpu_sess_de
         if (s->pipe_layouts[i].in_use && s->pipe_layouts[i].dev_id == did) {
             if (d->dev && s->pipe_layouts[i].handle) vk.DestroyPipelineLayout(d->dev, s->pipe_layouts[i].handle, NULL);
             memset(&s->pipe_layouts[i], 0, sizeof(s->pipe_layouts[i]));
+            memset(&s->pl_meta[i], 0, sizeof(s->pl_meta[i]));
         }
     }
     for (int i = 0; i < VGPU_SESS_MAX_DSLS; i++) {
         if (s->dsls[i].in_use && s->dsls[i].dev_id == did) {
             if (d->dev && s->dsls[i].handle) vk.DestroyDescriptorSetLayout(d->dev, s->dsls[i].handle, NULL);
             memset(&s->dsls[i], 0, sizeof(s->dsls[i]));
+            memset(&s->dsl_meta[i], 0, sizeof(s->dsl_meta[i]));
         }
     }
     for (int i = 0; i < VGPU_SESS_MAX_SHADERS; i++) {
         if (s->shaders[i].in_use && s->shaders[i].dev_id == did) {
             if (d->dev && s->shaders[i].handle) vk.DestroyShaderModule(d->dev, s->shaders[i].handle, NULL);
+            if (s->shaders[i].parent_id > 0) vram_release(s->shaders[i].parent_id);
             memset(&s->shaders[i], 0, sizeof(s->shaders[i]));
         }
     }
@@ -2371,6 +2437,10 @@ static __attribute__((noinline)) int vgpu_vk_handle_device_mem(
                 .size = q.size, .usage = q.usage, .sharingMode = q.sharing_mode,
                 .queueFamilyIndexCount = 0, .pQueueFamilyIndices = NULL,
             };
+            if (q.size == 0 || q.usage == 0 || q.sharing_mode != 0 || q.flags != 0) {
+                s_rc = vgpu_vk_send(cfd, hdr.opcode, VGPU_VK_ERROR_INITIALIZATION_FAILED, NULL, 0);
+                break;
+            }
             VkBuffer hbuf = 0;
             VkResult vr = vk.CreateBuffer(d->dev, &bci, NULL, &hbuf);
             if (vr != 0 && ext_htypes) {
@@ -2614,6 +2684,12 @@ static __attribute__((noinline)) int vgpu_vk_handle_device_mem(
                 .mem_flags = mflags, ._pad = 0,
             };
             s_rc = vgpu_vk_send_fd(cfd, hdr.opcode, VGPU_VK_SUCCESS, &r, sizeof(r), shm_fd);
+            // Non-DMA-BUF paths already mmap'd host_shm_ptr and never touch shm_fd again;
+            // close our copy immediately to prevent host RLIMIT_NOFILE exhaustion.
+            if (!is_dmabuf && ms->shm_fd >= 0) {
+                close(ms->shm_fd);
+                ms->shm_fd = -1;
+            }
             break;
         }
         case VGPU_VK_OP_FREE_MEMORY: {
@@ -2640,8 +2716,18 @@ static __attribute__((noinline)) int vgpu_vk_handle_device_mem(
                 s_rc = vgpu_vk_send(cfd, hdr.opcode, VGPU_VK_ERROR_DEVICE_LOST, NULL, 0);
                 break;
             }
-            // H3.2: Validate memory_offset + buffer size fits inside allocated VkDeviceMemory!
-            if (q.memory_offset >= m->alloc_sz || b->size > m->alloc_sz - q.memory_offset) {
+            if (b->mem_id != 0 || b->ever_bound) {
+                s_rc = vgpu_vk_send(cfd, hdr.opcode, VGPU_VK_ERROR_INITIALIZATION_FAILED, NULL, 0);
+                break;
+            }
+            VkMemoryRequirements mr;
+            memset(&mr, 0, sizeof(mr));
+            vk.GetBufferMemoryRequirements(d->dev, b->buf, &mr);
+            if (q.memory_offset >= m->alloc_sz ||
+                b->size > m->alloc_sz - q.memory_offset ||
+                mr.size > m->alloc_sz - q.memory_offset ||
+                (mr.alignment > 0 && (q.memory_offset % mr.alignment) != 0) ||
+                (m->mem_type_idx < 32U && (mr.memoryTypeBits & (1U << m->mem_type_idx)) == 0)) {
                 s_rc = vgpu_vk_send(cfd, hdr.opcode, VGPU_VK_ERROR_INITIALIZATION_FAILED, NULL, 0);
                 break;
             }
@@ -2649,6 +2735,7 @@ static __attribute__((noinline)) int vgpu_vk_handle_device_mem(
             if (vr == 0) {
                 b->mem_id = m->id;
                 b->mem_offset = q.memory_offset;
+                b->ever_bound = 1;
             }
             s_rc = vgpu_vk_send(cfd, hdr.opcode, vr, NULL, 0);
             break;
@@ -2673,7 +2760,7 @@ static __attribute__((noinline)) int vgpu_vk_handle_device_mem(
                 uint64_t sz = (q.size == UINT64_MAX || q.size > avail) ? avail : q.size;
                 uint32_t pf = g_memprops.memoryTypes[m->mem_type_idx].propertyFlags;
                 struct { uint32_t sType; const void *pNext; VkDeviceMemory mem; VkDeviceSize off; VkDeviceSize sz; } mr = {
-                    6 /* VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE */, NULL, m->mem, q.offset, UINT64_MAX
+                    6 /* VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE */, NULL, m->mem, 0, UINT64_MAX
                 };
                 if (hdr.opcode == VGPU_VK_OP_FLUSH_MEMORY) {
                     memcpy((uint8_t *)m->gpu_mapped_ptr + q.offset, (const uint8_t *)m->host_shm_ptr + q.offset, (size_t)sz);
@@ -2700,6 +2787,7 @@ static __attribute__((noinline)) int vgpu_vk_handle_device_mem(
                     vr = vk.DeviceWaitIdle(d->dev);
                     if (vr == VGPU_VK_SUCCESS) {
                         sess_reclaim_pending_cbs(sess, d, 0, 1);
+                        sess_mark_inflight_fences_signaled(sess, d->id);
                     } else if (vr == VGPU_VK_ERROR_DEVICE_LOST) {
                         fprintf(stderr, "[vgpud] VK_ERROR_DEVICE_LOST in DeviceWaitIdle — tearing down session\n");
                         session_fatal = 1;
@@ -2719,6 +2807,7 @@ static __attribute__((noinline)) int vgpu_vk_handle_device_mem(
                     vr = vk.QueueWaitIdle(d->queue);
                     if (vr == VGPU_VK_SUCCESS) {
                         sess_reclaim_pending_cbs(sess, d, 0, 1);
+                        sess_mark_inflight_fences_signaled(sess, d->id);
                     } else if (vr == VGPU_VK_ERROR_DEVICE_LOST) {
                         fprintf(stderr, "[vgpud] VK_ERROR_DEVICE_LOST in QueueWaitIdle — tearing down session\n");
                         session_fatal = 1;
@@ -2766,8 +2855,24 @@ static __attribute__((noinline)) int vgpu_vk_handle_pipeline_exec(
                 s_rc = vgpu_vk_send(cfd, hdr.opcode, VGPU_VK_ERROR_OUT_OF_HOST_MEMORY, NULL, 0);
                 break;
             }
-            uint32_t *aligned_spv = malloc(q.code_size);
+            uint32_t *aligned_spv = NULL;
+            if (q.code_size < 20U || (q.code_size & 3U) != 0 || q.code_size > (4U * 1024U * 1024U)) {
+                s_rc = vgpu_vk_send(cfd, hdr.opcode, VGPU_VK_ERROR_INITIALIZATION_FAILED, NULL, 0);
+                break;
+            }
+            uint32_t spv_magic = 0;
+            memcpy(&spv_magic, pbuf + sizeof(q), sizeof(spv_magic));
+            if (spv_magic != 0x07230203U) {
+                s_rc = vgpu_vk_send(cfd, hdr.opcode, VGPU_VK_ERROR_INITIALIZATION_FAILED, NULL, 0);
+                break;
+            }
+            if (!vram_try_reserve(q.code_size)) {
+                s_rc = vgpu_vk_send(cfd, hdr.opcode, VGPU_VK_ERROR_OUT_OF_HOST_MEMORY, NULL, 0);
+                break;
+            }
+            aligned_spv = malloc(q.code_size);
             if (!aligned_spv) {
+                vram_release(q.code_size);
                 s_rc = vgpu_vk_send(cfd, hdr.opcode, VGPU_VK_ERROR_OUT_OF_HOST_MEMORY, NULL, 0);
                 break;
             }
@@ -2780,10 +2885,12 @@ static __attribute__((noinline)) int vgpu_vk_handle_pipeline_exec(
             VkResult vr = vk.CreateShaderModule(d->dev, &ci, NULL, &sm);
             free(aligned_spv);
             if (vr != 0 || !sm) {
+                vram_release(q.code_size);
                 s_rc = vgpu_vk_send(cfd, hdr.opcode, vr != 0 ? vr : VGPU_VK_ERROR_INITIALIZATION_FAILED, NULL, 0);
                 break;
             }
-            slot->in_use = 1; slot->id = sess->next_id++; slot->dev_id = d->id; slot->handle = sm;
+            slot->in_use = 1; slot->id = sess->next_id++; slot->dev_id = d->id;
+            slot->parent_id = q.code_size; slot->handle = sm;
             struct vgpu_vk_id_resp r = { .id = slot->id };
             s_rc = vgpu_vk_send(cfd, hdr.opcode, VGPU_VK_SUCCESS, &r, sizeof(r));
             break;
@@ -2797,6 +2904,7 @@ static __attribute__((noinline)) int vgpu_vk_handle_pipeline_exec(
                 if (d && d->dev && o) {
                     sess_wait_idle_if_pending(sess, d);
                     if (o->handle) vk.DestroyShaderModule(d->dev, o->handle, NULL);
+                    if (o->parent_id > 0) vram_release(o->parent_id);
                     memset(o, 0, sizeof(*o));
                 }
             }
@@ -2811,7 +2919,7 @@ static __attribute__((noinline)) int vgpu_vk_handle_pipeline_exec(
             struct vgpu_vk_create_dsl_req q;
             memcpy(&q, pbuf, sizeof(q));
             struct vgpu_sess_dev *d = sess_find_dev(sess, q.device_id);
-            if (!d || !d->dev || q.binding_count > 128U ||
+            if (!d || !d->dev || q.binding_count > VGPU_DSL_MAX_BINDINGS ||
                 sizeof(q) + (size_t)q.binding_count * sizeof(struct vgpu_vk_dsl_binding) > hdr.payload_len) {
                 s_rc = vgpu_vk_send(cfd, hdr.opcode, VGPU_VK_ERROR_INITIALIZATION_FAILED, NULL, 0);
                 break;
@@ -2821,17 +2929,38 @@ static __attribute__((noinline)) int vgpu_vk_handle_pipeline_exec(
                 s_rc = vgpu_vk_send(cfd, hdr.opcode, VGPU_VK_ERROR_OUT_OF_HOST_MEMORY, NULL, 0);
                 break;
             }
-            VkDescriptorSetLayoutBinding bds[128];
+            VkDescriptorSetLayoutBinding bds[VGPU_DSL_MAX_BINDINGS];
+            struct vgpu_sess_dsl_meta dmeta;
+            memset(&dmeta, 0, sizeof(dmeta));
             const uint8_t *bp = pbuf + sizeof(q);
+            int bad_dsl = 0;
+            uint64_t seen_bindings = 0;
             for (uint32_t i = 0; i < q.binding_count; i++) {
                 struct vgpu_vk_dsl_binding gb;
                 memcpy(&gb, bp + (size_t)i * sizeof(gb), sizeof(gb));
+                if (gb.binding >= VGPU_DSL_MAX_BINDINGS ||
+                    (seen_bindings & (1ULL << gb.binding)) != 0 ||
+                    gb.descriptor_count == 0 || gb.descriptor_count > 64U ||
+                    (gb.descriptor_type != 6U && gb.descriptor_type != 7U &&
+                     gb.descriptor_type != 8U && gb.descriptor_type != 9U)) {
+                    bad_dsl = 1;
+                    break;
+                }
+                seen_bindings |= (1ULL << gb.binding);
                 bds[i] = (VkDescriptorSetLayoutBinding){
                     .binding = gb.binding, .descriptorType = gb.descriptor_type,
                     .descriptorCount = gb.descriptor_count, .stageFlags = gb.stage_flags,
                     .pImmutableSamplers = NULL,
                 };
+                dmeta.ents[i].binding = gb.binding;
+                dmeta.ents[i].descriptor_type = gb.descriptor_type;
+                dmeta.ents[i].descriptor_count = gb.descriptor_count;
             }
+            if (bad_dsl) {
+                s_rc = vgpu_vk_send(cfd, hdr.opcode, VGPU_VK_ERROR_INITIALIZATION_FAILED, NULL, 0);
+                break;
+            }
+            dmeta.count = q.binding_count;
             VkDescriptorSetLayoutCreateInfo ci = {
                 .sType = 32, .pNext = NULL, .flags = q.flags,
                 .bindingCount = q.binding_count, .pBindings = q.binding_count ? bds : NULL,
@@ -2843,6 +2972,7 @@ static __attribute__((noinline)) int vgpu_vk_handle_pipeline_exec(
                 break;
             }
             slot->in_use = 1; slot->id = sess->next_id++; slot->dev_id = d->id; slot->handle = dsl;
+            sess->dsl_meta[slot - sess->dsls] = dmeta;
             struct vgpu_vk_id_resp r = { .id = slot->id };
             s_rc = vgpu_vk_send(cfd, hdr.opcode, VGPU_VK_SUCCESS, &r, sizeof(r));
             break;
@@ -2856,6 +2986,7 @@ static __attribute__((noinline)) int vgpu_vk_handle_pipeline_exec(
                 if (d && d->dev && o) {
                     sess_wait_idle_if_pending(sess, d);
                     if (o->handle) vk.DestroyDescriptorSetLayout(d->dev, o->handle, NULL);
+                    memset(&sess->dsl_meta[o - sess->dsls], 0, sizeof(sess->dsl_meta[0]));
                     memset(o, 0, sizeof(*o));
                 }
             }
@@ -2872,7 +3003,7 @@ static __attribute__((noinline)) int vgpu_vk_handle_pipeline_exec(
             struct vgpu_sess_dev *d = sess_find_dev(sess, q.device_id);
             size_t need = sizeof(q) + (size_t)q.set_layout_count * sizeof(uint64_t) +
                           (size_t)q.push_const_range_count * sizeof(struct vgpu_vk_push_const_range);
-            if (!d || !d->dev || q.set_layout_count > 32U || q.push_const_range_count > 32U ||
+            if (!d || !d->dev || q.set_layout_count > g_max_bound_sets || q.push_const_range_count > VGPU_PL_MAX_PCRS ||
                 need > hdr.payload_len) {
                 s_rc = vgpu_vk_send(cfd, hdr.opcode, VGPU_VK_ERROR_INITIALIZATION_FAILED, NULL, 0);
                 break;
@@ -2882,7 +3013,9 @@ static __attribute__((noinline)) int vgpu_vk_handle_pipeline_exec(
                 s_rc = vgpu_vk_send(cfd, hdr.opcode, VGPU_VK_ERROR_OUT_OF_HOST_MEMORY, NULL, 0);
                 break;
             }
-            VkDescriptorSetLayout hdsls[32];
+            VkDescriptorSetLayout hdsls[VGPU_PL_MAX_SETS];
+            struct vgpu_sess_pl_meta pmeta;
+            memset(&pmeta, 0, sizeof(pmeta));
             const uint8_t *cur = pbuf + sizeof(q);
             int bad = 0;
             for (uint32_t i = 0; i < q.set_layout_count; i++) {
@@ -2892,18 +3025,33 @@ static __attribute__((noinline)) int vgpu_vk_handle_pipeline_exec(
                 struct vgpu_sess_obj *lo = sess_find_obj(sess->dsls, VGPU_SESS_MAX_DSLS, d->id, did_l);
                 if (!lo) { bad = 1; break; }
                 hdsls[i] = lo->handle;
+                pmeta.dsl_ids[i] = did_l;
             }
             if (bad) {
                 s_rc = vgpu_vk_send(cfd, hdr.opcode, VGPU_VK_ERROR_INITIALIZATION_FAILED, NULL, 0);
                 break;
             }
-            VkPushConstantRange pcrs[32];
+            VkPushConstantRange pcrs[VGPU_PL_MAX_PCRS];
             for (uint32_t i = 0; i < q.push_const_range_count; i++) {
                 struct vgpu_vk_push_const_range gp;
                 memcpy(&gp, cur, sizeof(gp));
                 cur += sizeof(gp);
+                if (gp.size == 0 || (gp.offset & 3U) != 0 || (gp.size & 3U) != 0 ||
+                    gp.size > g_max_push_const_sz || gp.offset > g_max_push_const_sz - gp.size) {
+                    bad = 1;
+                    break;
+                }
                 pcrs[i] = (VkPushConstantRange){ .stageFlags = gp.stage_flags, .offset = gp.offset, .size = gp.size };
+                pmeta.pcrs[i].stage_flags = gp.stage_flags;
+                pmeta.pcrs[i].offset = gp.offset;
+                pmeta.pcrs[i].size = gp.size;
             }
+            if (bad) {
+                s_rc = vgpu_vk_send(cfd, hdr.opcode, VGPU_VK_ERROR_INITIALIZATION_FAILED, NULL, 0);
+                break;
+            }
+            pmeta.set_count = q.set_layout_count;
+            pmeta.pcr_count = q.push_const_range_count;
             VkPipelineLayoutCreateInfo ci = {
                 .sType = 30, .pNext = NULL, .flags = q.flags,
                 .setLayoutCount = q.set_layout_count, .pSetLayouts = q.set_layout_count ? hdsls : NULL,
@@ -2918,6 +3066,7 @@ static __attribute__((noinline)) int vgpu_vk_handle_pipeline_exec(
             }
             slot->in_use = 1; slot->id = sess->next_id++; slot->dev_id = d->id;
             slot->parent_id = (uint64_t)q.set_layout_count; slot->handle = pl;
+            sess->pl_meta[slot - sess->pipe_layouts] = pmeta;
             struct vgpu_vk_id_resp r = { .id = slot->id };
             s_rc = vgpu_vk_send(cfd, hdr.opcode, VGPU_VK_SUCCESS, &r, sizeof(r));
             break;
@@ -2931,6 +3080,7 @@ static __attribute__((noinline)) int vgpu_vk_handle_pipeline_exec(
                 if (d && d->dev && o) {
                     sess_wait_idle_if_pending(sess, d);
                     if (o->handle) vk.DestroyPipelineLayout(d->dev, o->handle, NULL);
+                    memset(&sess->pl_meta[o - sess->pipe_layouts], 0, sizeof(sess->pl_meta[0]));
                     memset(o, 0, sizeof(*o));
                 }
             }
@@ -3047,7 +3197,7 @@ static __attribute__((noinline)) int vgpu_vk_handle_pipeline_exec(
             }
             VkDescriptorPoolSize ps[32];
             const uint8_t *cur = pbuf + sizeof(q);
-            int bad_pool = 0;
+            int bad_pool = (q.pool_size_count == 0);
             for (uint32_t i = 0; i < q.pool_size_count; i++) {
                 struct vgpu_vk_desc_pool_size gp;
                 memcpy(&gp, cur + (size_t)i * sizeof(gp), sizeof(gp));
@@ -3069,7 +3219,8 @@ static __attribute__((noinline)) int vgpu_vk_handle_pipeline_exec(
                 s_rc = vgpu_vk_send(cfd, hdr.opcode, vr != 0 ? vr : VGPU_VK_ERROR_INITIALIZATION_FAILED, NULL, 0);
                 break;
             }
-            slot->in_use = 1; slot->id = sess->next_id++; slot->dev_id = d->id; slot->handle = dp;
+            slot->in_use = 1; slot->id = sess->next_id++; slot->dev_id = d->id;
+            slot->parent_id = (uint64_t)q.flags; slot->handle = dp;
             struct vgpu_vk_id_resp r = { .id = slot->id };
             s_rc = vgpu_vk_send(cfd, hdr.opcode, VGPU_VK_SUCCESS, &r, sizeof(r));
             break;
@@ -3117,6 +3268,7 @@ static __attribute__((noinline)) int vgpu_vk_handle_pipeline_exec(
                 break;
             }
             VkDescriptorSetLayout hdsls[64];
+            uint64_t dsl_ids[64];
             VkDescriptorSet hsets[64];
             struct vgpu_sess_obj *slots[64];
             const uint8_t *cur = pbuf + sizeof(q);
@@ -3127,6 +3279,7 @@ static __attribute__((noinline)) int vgpu_vk_handle_pipeline_exec(
                 struct vgpu_sess_obj *lo = sess_find_obj(sess->dsls, VGPU_SESS_MAX_DSLS, d->id, lid);
                 if (!lo) { bad = 1; break; }
                 hdsls[i] = lo->handle;
+                dsl_ids[i] = lid;
             }
             if (bad) {
                 s_rc = vgpu_vk_send(cfd, hdr.opcode, VGPU_VK_ERROR_INITIALIZATION_FAILED, NULL, 0);
@@ -3160,6 +3313,7 @@ static __attribute__((noinline)) int vgpu_vk_handle_pipeline_exec(
                 ptrdiff_t sidx = slots[i] - sess->desc_sets;
                 if (sidx >= 0 && sidx < VGPU_SESS_MAX_DESC_SETS) {
                     memset(&sess->ds_meta[sidx], 0, sizeof(sess->ds_meta[sidx]));
+                    sess->ds_meta[sidx].dsl_id = dsl_ids[i];
                 }
                 out_ids[i] = slots[i]->id;
             }
@@ -3173,7 +3327,7 @@ static __attribute__((noinline)) int vgpu_vk_handle_pipeline_exec(
                 memcpy(&q, pbuf, sizeof(q));
                 struct vgpu_sess_dev *d = sess_find_dev(sess, q.device_id);
                 struct vgpu_sess_obj *po = sess_find_obj(sess->desc_pools, VGPU_SESS_MAX_DESC_POOLS, q.device_id, q.pool_id);
-                if (d && d->dev && po && q.set_count <= 64U &&
+                if (d && d->dev && po && (po->parent_id & 0x1U) && q.set_count <= 64U &&
                     sizeof(q) + (size_t)q.set_count * sizeof(uint64_t) <= hdr.payload_len) {
                     VkDescriptorSet hsets[64];
                     uint32_t n = 0;
@@ -3232,19 +3386,44 @@ static __attribute__((noinline)) int vgpu_vk_handle_pipeline_exec(
                 memcpy(&gw, cur + (size_t)i * sizeof(gw), sizeof(gw));
                 struct vgpu_sess_obj *so = sess_find_obj(sess->desc_sets, VGPU_SESS_MAX_DESC_SETS, d->id, gw.dst_set_id);
                 struct vgpu_sess_buf *bo = sess_find_buf(sess, d->id, gw.buffer_id);
-                if (!so || !bo) continue;
-                // C-15: Only allow buffer descriptor types (UNIFORM/STORAGE_BUFFER[_DYNAMIC])
-                // because pImageInfo & pTexelBufferView are NULL — prevents host driver NULL deref!
+                if (!so || !bo || !bo->buf || bo->mem_id == 0) {
+                    ds_overflow_reject = 1;
+                    break;
+                }
+                // Only allow buffer descriptor types (UNIFORM/STORAGE_BUFFER[_DYNAMIC])
+                // because pImageInfo & pTexelBufferView are NULL.
                 if (gw.descriptor_type != 6U && gw.descriptor_type != 7U &&
                     gw.descriptor_type != 8U && gw.descriptor_type != 9U) {
-                    continue;
+                    ds_overflow_reject = 1;
+                    break;
                 }
-                // H3.2: Validate descriptor buffer offset & range against buffer size!
-                if (gw.offset > bo->size) continue;
-                if (gw.range != UINT64_MAX && (gw.range == 0 || gw.range > bo->size - gw.offset)) continue;
+                // Validate descriptor buffer offset & range against buffer size.
+                if (gw.offset > bo->size ||
+                    (gw.range != UINT64_MAX && (gw.range == 0 || gw.range > bo->size - gw.offset))) {
+                    ds_overflow_reject = 1;
+                    break;
+                }
                 ptrdiff_t sidx = so - sess->desc_sets;
-                if (sidx < 0 || sidx >= VGPU_SESS_MAX_DESC_SETS) continue;
+                if (sidx < 0 || sidx >= VGPU_SESS_MAX_DESC_SETS) {
+                    ds_overflow_reject = 1;
+                    break;
+                }
                 const struct vgpu_sess_ds_meta *dm = &sess->ds_meta[sidx];
+                // Validate binding index, array element, and descriptor type against the set's DSL schema.
+                struct vgpu_sess_obj *dslo = sess_find_obj(sess->dsls, VGPU_SESS_MAX_DSLS, d->id, dm->dsl_id);
+                if (!dslo) { ds_overflow_reject = 1; break; }
+                const struct vgpu_sess_dsl_meta *dsm = &sess->dsl_meta[dslo - sess->dsls];
+                int dsl_match = 0;
+                for (uint32_t bi = 0; bi < dsm->count; bi++) {
+                    if (dsm->ents[bi].binding == gw.dst_binding) {
+                        if (gw.dst_array_elem < dsm->ents[bi].descriptor_count &&
+                            gw.descriptor_type == dsm->ents[bi].descriptor_type) {
+                            dsl_match = 1;
+                        }
+                        break;
+                    }
+                }
+                if (!dsl_match) { ds_overflow_reject = 1; break; }
                 if (dm->overflow) { ds_overflow_reject = 1; break; }
                 int exists = 0;
                 for (uint32_t j = 0; j < dm->count; j++) {
@@ -3308,6 +3487,7 @@ static __attribute__((noinline)) int vgpu_vk_handle_pipeline_exec(
                 break;
             }
             if (nw > 0) {
+                sess_wait_idle_if_pending(sess, d);
                 vk.UpdateDescriptorSets(d->dev, nw, writes, 0, NULL);
                 for (uint32_t t = 0; t < nw; t++) {
                     struct vgpu_sess_ds_meta *dm = &sess->ds_meta[track_ops[t].sidx];
@@ -3358,7 +3538,8 @@ static __attribute__((noinline)) int vgpu_vk_handle_pipeline_exec(
                 s_rc = vgpu_vk_send(cfd, hdr.opcode, vr != 0 ? vr : VGPU_VK_ERROR_OUT_OF_HOST_MEMORY, NULL, 0);
                 break;
             }
-            slot->in_use = 1; slot->id = sess->next_id++; slot->dev_id = d->id; slot->handle = hf;
+            slot->in_use = 1; slot->id = sess->next_id++; slot->dev_id = d->id;
+            slot->parent_id = (q.flags & 1U) ? 2U : 0U; slot->handle = hf;
             struct vgpu_vk_id_resp r = { .id = slot->id };
             s_rc = vgpu_vk_send(cfd, hdr.opcode, VGPU_VK_SUCCESS, &r, sizeof(r));
             break;
@@ -3370,6 +3551,10 @@ static __attribute__((noinline)) int vgpu_vk_handle_pipeline_exec(
                 struct vgpu_sess_dev *d = sess_find_dev(sess, q.device_id);
                 struct vgpu_sess_obj *o = sess_find_obj(sess->fences, VGPU_SESS_MAX_FENCES, q.device_id, q.handle_id);
                 if (d && d->dev && o) {
+                    if (o->parent_id == 1U) {
+                        (void)vk.DeviceWaitIdle(d->dev);
+                        sess_mark_inflight_fences_signaled(sess, d->id);
+                    }
                     sess_wait_idle_if_pending(sess, d);
                     if (o->handle) vk.DestroyFence(d->dev, o->handle, NULL);
                     memset(o, 0, sizeof(*o));
@@ -3400,6 +3585,13 @@ static __attribute__((noinline)) int vgpu_vk_handle_pipeline_exec(
                 memcpy(&fids[i], cur + (size_t)i * sizeof(uint64_t), sizeof(uint64_t));
                 struct vgpu_sess_obj *fo = sess_find_obj(sess->fences, VGPU_SESS_MAX_FENCES, d->id, fids[i]);
                 if (!fo) { bad = 1; break; }
+                if (hdr.opcode == VGPU_VK_OP_RESET_FENCES) {
+                    if (fo->parent_id == 1U) { bad = 1; break; }
+                    for (uint32_t pi = 0; pi < d->pending_cb_count; pi++) {
+                        if (d->pending_fence_ids[pi] == fids[i]) { bad = 1; break; }
+                    }
+                    if (bad) break;
+                }
                 hfences[i] = fo->handle;
             }
             if (bad) {
@@ -3409,6 +3601,12 @@ static __attribute__((noinline)) int vgpu_vk_handle_pipeline_exec(
             VkResult vr;
             if (hdr.opcode == VGPU_VK_OP_RESET_FENCES) {
                 vr = vk.ResetFences(d->dev, q.fence_count, hfences);
+                if (vr == VGPU_VK_SUCCESS) {
+                    for (uint32_t i = 0; i < q.fence_count; i++) {
+                        struct vgpu_sess_obj *fo = sess_find_obj(sess->fences, VGPU_SESS_MAX_FENCES, d->id, fids[i]);
+                        if (fo) fo->parent_id = 0U;
+                    }
+                }
             } else {
                 uint64_t eff_timeout = q.timeout_ns;
                 if (g_max_fence_ns > 0 && eff_timeout > g_max_fence_ns) {
@@ -3418,6 +3616,8 @@ static __attribute__((noinline)) int vgpu_vk_handle_pipeline_exec(
                 if (vr == VGPU_VK_SUCCESS) {
                     for (uint32_t i = 0; i < q.fence_count; i++) {
                         if (q.wait_all || vk.GetFenceStatus(d->dev, hfences[i]) == VGPU_VK_SUCCESS) {
+                            struct vgpu_sess_obj *fo = sess_find_obj(sess->fences, VGPU_SESS_MAX_FENCES, d->id, fids[i]);
+                            if (fo) fo->parent_id = 2U;
                             sess_reclaim_pending_cbs(sess, d, fids[i], 0);
                         }
                     }
@@ -3444,6 +3644,7 @@ static __attribute__((noinline)) int vgpu_vk_handle_pipeline_exec(
             }
             VkResult vr = vk.GetFenceStatus(d->dev, fo->handle);
             if (vr == VGPU_VK_SUCCESS) {
+                fo->parent_id = 2U;
                 sess_reclaim_pending_cbs(sess, d, fo->id, 0);
             } else if (vr == VGPU_VK_ERROR_DEVICE_LOST) {
                 fprintf(stderr, "[vgpud] VK_ERROR_DEVICE_LOST in GetFenceStatus — tearing down session\n");
@@ -3466,27 +3667,30 @@ static __attribute__((noinline)) int vgpu_vk_handle_pipeline_exec(
                 break;
             }
             VkFence hfence = 0;
+            struct vgpu_sess_obj *sub_fo = NULL;
             if (q.fence_id != 0) {
                 struct vgpu_sess_obj *fo = sess_find_obj(sess->fences, VGPU_SESS_MAX_FENCES, d->id, q.fence_id);
                 if (!fo) {
                     s_rc = vgpu_vk_send(cfd, hdr.opcode, VGPU_VK_ERROR_DEVICE_LOST, NULL, 0);
                     break;
                 }
-                // M-09: Reject submitting a fence that is already in-flight on this device!
-                int fence_busy = 0;
-                for (uint32_t pi = 0; pi < d->pending_cb_count; pi++) {
+                // Reject submitting a fence that is already in-flight or already signaled.
+                int fence_busy = (fo->parent_id != 0U);
+                for (uint32_t pi = 0; !fence_busy && pi < d->pending_cb_count; pi++) {
                     if (d->pending_fence_ids[pi] == q.fence_id) { fence_busy = 1; break; }
                 }
-                if (fence_busy) {
+                if (fence_busy || vk.GetFenceStatus(d->dev, fo->handle) != 1 /* VK_NOT_READY */) {
                     s_rc = vgpu_vk_send(cfd, hdr.opcode, VGPU_VK_ERROR_DEVICE_LOST, NULL, 0);
                     break;
                 }
                 hfence = fo->handle;
+                sub_fo = fo;
             }
             if (q.stream_bytes == 0) {
                 sess_sync_all_mems(sess, d, 1, 1);
                 VkSubmitInfo si = { .sType = 4, .pNext = NULL };
                 VkResult vr = vk.QueueSubmit(d->queue, 0, &si, hfence);
+                if (vr == 0 && sub_fo) sub_fo->parent_id = 1U;
                 s_rc = vgpu_vk_send(cfd, hdr.opcode, vr, NULL, 0);
                 break;
             }
@@ -3555,8 +3759,16 @@ static __attribute__((noinline)) int vgpu_vk_handle_pipeline_exec(
                     if (c.set_count > 32U || c.dyn_offset_count > 64U || need > ch.byte_size) { replay_ok = 0; break; }
                     struct vgpu_sess_obj *lo = sess_find_obj(sess->pipe_layouts, VGPU_SESS_MAX_PIPE_LAY, d->id, c.layout_id);
                     if (!lo) { replay_ok = 0; break; }
-                    VkDescriptorSet hds[32];
+                    const struct vgpu_sess_pl_meta *pmeta = &sess->pl_meta[lo - sess->pipe_layouts];
+                    if (c.set_count == 0 || c.first_set > pmeta->set_count ||
+                        c.set_count > pmeta->set_count - c.first_set ||
+                        c.first_set + c.set_count > g_max_bound_sets) {
+                        replay_ok = 0;
+                        break;
+                    }
+                    VkDescriptorSet hds[VGPU_PL_MAX_SETS];
                     uint32_t doffs[64];
+                    uint32_t expected_dyn = 0;
                     const uint8_t *cur = pkt + sizeof(c);
                     for (uint32_t i = 0; i < c.set_count; i++) {
                         uint64_t sid = 0;
@@ -3564,36 +3776,43 @@ static __attribute__((noinline)) int vgpu_vk_handle_pipeline_exec(
                         cur += sizeof(sid);
                         struct vgpu_sess_obj *so = sess_find_obj(sess->desc_sets, VGPU_SESS_MAX_DESC_SETS, d->id, sid);
                         if (!so) { replay_ok = 0; break; }
+                        ptrdiff_t sidx = so - sess->desc_sets;
+                        if (sidx < 0 || sidx >= VGPU_SESS_MAX_DESC_SETS) { replay_ok = 0; break; }
+                        const struct vgpu_sess_ds_meta *dm = &sess->ds_meta[sidx];
+                        if (dm->dsl_id != pmeta->dsl_ids[c.first_set + i]) { replay_ok = 0; break; }
+                        struct vgpu_sess_obj *dslo = sess_find_obj(sess->dsls, VGPU_SESS_MAX_DSLS, d->id, dm->dsl_id);
+                        if (!dslo) { replay_ok = 0; break; }
+                        const struct vgpu_sess_dsl_meta *dsm = &sess->dsl_meta[dslo - sess->dsls];
+                        for (uint32_t bi = 0; bi < dsm->count; bi++) {
+                            if (dsm->ents[bi].descriptor_type == 8U || dsm->ents[bi].descriptor_type == 9U) {
+                                expected_dyn += dsm->ents[bi].descriptor_count;
+                            }
+                        }
                         hds[i] = so->handle;
                         has_mem_ops = 1;
-                        ptrdiff_t sidx = so - sess->desc_sets;
-                        if (sidx >= 0 && sidx < VGPU_SESS_MAX_DESC_SETS) {
-                            const struct vgpu_sess_ds_meta *dm = &sess->ds_meta[sidx];
-                            if (dm->overflow) { replay_ok = 0; break; }
-                            for (uint32_t j = 0; j < dm->count; j++) {
-                                if (dm->ents[j].buf_id == UINT64_MAX) {
-                                    replay_ok = 0;
-                                    break;
-                                }
-                                struct vgpu_sess_buf *bo = sess_find_buf(sess, d->id, dm->ents[j].buf_id);
-                                if (!bo || !bo->buf || bo->mem_id == 0) {
-                                    replay_ok = 0;
-                                    break;
-                                }
-                                if (c.dyn_offset_count > 0) {
-                                    sess_add_cb_range(cb_ranges, &cb_rcnt, &cb_overflow,
-                                                      bo->mem_id, bo->mem_offset, bo->size);
-                                } else {
-                                    sess_add_cb_range(cb_ranges, &cb_rcnt, &cb_overflow,
-                                                      bo->mem_id, bo->mem_offset + dm->ents[j].offset,
-                                                      dm->ents[j].range);
-                                }
+                        if (dm->overflow) { replay_ok = 0; break; }
+                        for (uint32_t j = 0; j < dm->count; j++) {
+                            if (dm->ents[j].buf_id == UINT64_MAX) {
+                                replay_ok = 0;
+                                break;
                             }
-                            if (!replay_ok) break;
+                            struct vgpu_sess_buf *bo = sess_find_buf(sess, d->id, dm->ents[j].buf_id);
+                            if (!bo || !bo->buf || bo->mem_id == 0) {
+                                replay_ok = 0;
+                                break;
+                            }
+                            if (c.dyn_offset_count > 0) {
+                                sess_add_cb_range(cb_ranges, &cb_rcnt, &cb_overflow,
+                                                  bo->mem_id, bo->mem_offset, bo->size);
+                            } else {
+                                sess_add_cb_range(cb_ranges, &cb_rcnt, &cb_overflow,
+                                                  bo->mem_id, bo->mem_offset + dm->ents[j].offset,
+                                                  dm->ents[j].range);
+                            }
                         }
+                        if (!replay_ok) break;
                     }
-                    if (!replay_ok) break;
-                    if (c.first_set > 32U || c.set_count > 32U - c.first_set) { replay_ok = 0; break; }
+                    if (!replay_ok || c.dyn_offset_count != expected_dyn) { replay_ok = 0; break; }
                     if (c.dyn_offset_count > 0) memcpy(doffs, cur, (size_t)c.dyn_offset_count * sizeof(uint32_t));
                     vk.CmdBindDescriptorSets(hcb, c.bind_point, lo->handle, c.first_set,
                                              c.set_count, hds, c.dyn_offset_count,
@@ -3608,10 +3827,22 @@ static __attribute__((noinline)) int vgpu_vk_handle_pipeline_exec(
                     struct vgpu_cmd_push_constants c;
                     memcpy(&c, pkt, sizeof(c));
                     if (c.size == 0 || (c.offset & 3U) != 0 || (c.size & 3U) != 0 ||
-                        c.size > 256U || c.offset > 256U - c.size ||
+                        c.size > g_max_push_const_sz || c.offset > g_max_push_const_sz - c.size ||
                         sizeof(c) + (size_t)c.size > ch.byte_size) { replay_ok = 0; break; }
                     struct vgpu_sess_obj *lo = sess_find_obj(sess->pipe_layouts, VGPU_SESS_MAX_PIPE_LAY, d->id, c.layout_id);
                     if (!lo) { replay_ok = 0; break; }
+                    const struct vgpu_sess_pl_meta *pmeta = &sess->pl_meta[lo - sess->pipe_layouts];
+                    int pcr_ok = 0;
+                    for (uint32_t pi = 0; pi < pmeta->pcr_count; pi++) {
+                        uint32_t po = pmeta->pcrs[pi].offset;
+                        uint32_t ps = pmeta->pcrs[pi].size;
+                        if ((pmeta->pcrs[pi].stage_flags & c.stage_flags) == c.stage_flags &&
+                            c.offset >= po && c.size <= ps && c.offset - po <= ps - c.size) {
+                            pcr_ok = 1;
+                            break;
+                        }
+                    }
+                    if (!pcr_ok) { replay_ok = 0; break; }
                     vk.CmdPushConstants(hcb, lo->handle, c.stage_flags, c.offset, c.size, pkt + sizeof(c));
                     break;
                 }
@@ -3619,8 +3850,9 @@ static __attribute__((noinline)) int vgpu_vk_handle_pipeline_exec(
                     if (ch.byte_size < sizeof(struct vgpu_cmd_dispatch)) { replay_ok = 0; break; }
                     struct vgpu_cmd_dispatch c;
                     memcpy(&c, pkt, sizeof(c));
-                    // Audit Item 8: Never dispatch without a bound compute pipeline (and descriptor set if layout uses any).
-                    if (!cb_pipe_bound || (cb_pipe_need_sets > 0 && cb_ds_bound_mask == 0)) {
+                    uint32_t req_mask = (cb_pipe_need_sets >= 32U) ? 0xFFFFFFFFU :
+                                        (cb_pipe_need_sets > 0 ? ((1U << cb_pipe_need_sets) - 1U) : 0U);
+                    if (!cb_pipe_bound || (cb_ds_bound_mask & req_mask) != req_mask) {
                         replay_ok = 0;
                         break;
                     }
@@ -3657,7 +3889,7 @@ static __attribute__((noinline)) int vgpu_vk_handle_pipeline_exec(
                         memcpy(&gb, cur, sizeof(gb));
                         cur += sizeof(gb);
                         struct vgpu_sess_buf *bo = sess_find_buf(sess, d->id, gb.buffer_id);
-                        if (!bo || gb.offset > bo->size ||
+                        if (!bo || !bo->buf || bo->mem_id == 0 || gb.offset > bo->size ||
                             (gb.size != UINT64_MAX && (gb.size == 0 || gb.size > bo->size - gb.offset))) {
                             replay_ok = 0;
                             break;
@@ -3817,6 +4049,7 @@ static __attribute__((noinline)) int vgpu_vk_handle_pipeline_exec(
                 break;
             }
             uint32_t pidx = d->pending_cb_count++;
+            if (sub_fo) sub_fo->parent_id = 1U;
             d->pending_cbs[pidx] = hcb;
             d->pending_fence_ids[pidx] = q.fence_id;
             d->pending_range_counts[pidx] = cb_rcnt;
@@ -3919,6 +4152,11 @@ static void vgpu_handle_vk_session(int cfd, const struct vgpu_vk_hdr *first_hdr)
         }
 
         if (s_rc != 0 || session_fatal) break;
+        if (pbuf_cap > 65536U) {
+            uint8_t *sb = realloc(pbuf, 65536U);
+            if (sb) { pbuf = sb; pbuf_cap = 65536U; }
+            else { free(pbuf); pbuf = NULL; pbuf_cap = 0; }
+        }
         if (read_exact(cfd, &hdr, sizeof(hdr)) != 0) break;
     }
 
@@ -4330,7 +4568,13 @@ int main(int argc, char **argv) {
         }
         int cfd = accept(sfd, NULL, NULL);
         if (cfd < 0) {
-            if (errno == EINTR) continue;
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK || errno == ECONNABORTED) {
+                continue;
+            }
+            if (errno == EMFILE || errno == ENFILE || errno == ENOBUFS || errno == ENOMEM) {
+                usleep(5000);
+                continue;
+            }
             break;
         }
         // C-15: Enforce concurrent client cap so an unauthenticated flood cannot spawn unbounded threads!

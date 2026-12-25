@@ -54,33 +54,46 @@ int g_exec_argc_cap = 0;
 int g_exec_argc = 0;
 int g_exec_envc = 0;
 
-static char *find_in_path(const char *cmd, char *buf, size_t bufsz) {
+static char *find_in_path(const char *cmd, char *buf, size_t bufsz, char **envp) {
     if (strchr(cmd, '/')) {
         snprintf(buf, bufsz, "%s", cmd);
         return buf;
     }
-    const char *path = getenv("PATH");
+    const char *path = NULL;
+    if (envp) {
+        for (size_t i = 0; envp[i]; i++) {
+            if (strncmp(envp[i], "PATH=", 5) == 0) {
+                path = envp[i] + 5;
+                break;
+            }
+        }
+    }
     if (!path) path = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
-    char copy[1024];
-    snprintf(copy, sizeof(copy), "%s", path);
-    char *save = NULL;
-    for (char *tok = strtok_r(copy, ":", &save); tok; tok = strtok_r(NULL, ":", &save)) {
-        char cand_guest[MAX_PATH], cand_host[MAX_PATH];
-        snprintf(cand_guest, sizeof(cand_guest), "%s/%s", tok, cmd);
-        if (resolve_path(AT_FDCWD, cand_guest, cand_host, sizeof(cand_host), NULL, 0, 1) == 0) {
-            struct stat st;
-            if (stat(cand_host, &st) == 0 && S_ISREG(st.st_mode)) {
-                mode_t eff_mode = st.st_mode;
-                uint32_t vu = 0, vg = 0, vm = 0, vfl = 0;
-                if (vmeta_lookup(cand_guest, &vu, &vg, &vm, &vfl) && (vfl & VMETA_HAS_MODE)) {
-                    eff_mode = (eff_mode & ~(mode_t)07777) | (mode_t)(vm & 07777);
-                }
-                if ((eff_mode & 0111) != 0) {
-                    snprintf(buf, bufsz, "%s", cand_guest);
-                    return buf;
+    const char *p = path;
+    while (*p) {
+        const char *colon = strchr(p, ':');
+        size_t tlen = colon ? (size_t)(colon - p) : strlen(p);
+        if (tlen > 0 && p[0] == '/' && tlen < MAX_PATH - 2) {
+            char cand_guest[MAX_PATH], cand_host[MAX_PATH];
+            int n = snprintf(cand_guest, sizeof(cand_guest), "%.*s/%s", (int)tlen, p, cmd);
+            if (n > 0 && (size_t)n < sizeof(cand_guest) &&
+                resolve_path(AT_FDCWD, cand_guest, cand_host, sizeof(cand_host), NULL, 0, 1) == 0) {
+                struct stat st;
+                if (stat(cand_host, &st) == 0 && S_ISREG(st.st_mode)) {
+                    mode_t eff_mode = st.st_mode;
+                    uint32_t vu = 0, vg = 0, vm = 0, vfl = 0;
+                    if (vmeta_lookup(cand_guest, &vu, &vg, &vm, &vfl) && (vfl & VMETA_HAS_MODE)) {
+                        eff_mode = (eff_mode & ~(mode_t)07777) | (mode_t)(vm & 07777);
+                    }
+                    if ((eff_mode & 0111) != 0) {
+                        snprintf(buf, bufsz, "%s", cand_guest);
+                        return buf;
+                    }
                 }
             }
         }
+        if (!colon) break;
+        p = colon + 1;
     }
     snprintf(buf, bufsz, "%s", cmd);
     return buf;
@@ -232,41 +245,64 @@ int main(int argc, char **argv) {
             // format: HOST_PATH:GUEST_PATH[:ro|:rw]
             const char *spec = argv[++i];
             const char *colon = strchr(spec, ':');
-            if (colon && bind_count < MAX_BIND_MOUNTS) {
-                char hraw[MAX_PATH], hreal[MAX_PATH], gbuf[256];
-                size_t hl = (size_t)(colon - spec);
-                if (hl >= sizeof(hraw)) hl = sizeof(hraw) - 1;
-                memcpy(hraw, spec, hl);
-                hraw[hl] = '\0';
-                const char *gp_raw = colon + 1;
-                int bind_ro = 0;
-                const char *opt = strchr(gp_raw, ':');
-                size_t gl_raw = opt ? (size_t)(opt - gp_raw) : strlen(gp_raw);
-                if (opt && strcmp(opt + 1, "ro") == 0) bind_ro = 1;
-                if (gl_raw >= sizeof(gbuf)) gl_raw = sizeof(gbuf) - 1;
-                memcpy(gbuf, gp_raw, gl_raw);
-                gbuf[gl_raw] = '\0';
-                if (realpath(hraw, hreal) && gbuf[0] == '/') {
-                    snprintf(binds[bind_count].host_prefix, sizeof(binds[bind_count].host_prefix), "%s", hreal);
-                    snprintf(binds[bind_count].guest_prefix, sizeof(binds[bind_count].guest_prefix), "%s", gbuf);
-                    size_t gl = strlen(binds[bind_count].guest_prefix);
-                    while (gl > 1 && binds[bind_count].guest_prefix[gl - 1] == '/') {
-                        binds[bind_count].guest_prefix[--gl] = '\0';
-                    }
-                    binds[bind_count].guest_len = gl;
-                    binds[bind_count].read_only = bind_ro;
-                    bind_count++;
-                    // Also alias /var/run/... <-> /run/... since Alpine/Debian symlink /var/run -> /run!
-                    if (strncmp(gbuf, "/var/run/", 9) == 0 && bind_count < MAX_BIND_MOUNTS) {
-                        snprintf(binds[bind_count].host_prefix, sizeof(binds[bind_count].host_prefix), "%s", hreal);
-                        snprintf(binds[bind_count].guest_prefix, sizeof(binds[bind_count].guest_prefix), "/run/%s", gbuf + 9);
-                        size_t al = strlen(binds[bind_count].guest_prefix);
-                        while (al > 1 && binds[bind_count].guest_prefix[al - 1] == '/') binds[bind_count].guest_prefix[--al] = '\0';
-                        binds[bind_count].guest_len = al;
-                        binds[bind_count].read_only = bind_ro;
-                        bind_count++;
-                    }
+            if (!colon) {
+                fprintf(stderr, "vroot: invalid --bind spec '%s' (expected HOST:GUEST[:ro|:rw])\n", spec);
+                return 1;
+            }
+            if (bind_count >= MAX_BIND_MOUNTS) {
+                fprintf(stderr, "vroot: too many --bind mounts (max %d)\n", MAX_BIND_MOUNTS);
+                return 1;
+            }
+            char hraw[MAX_PATH], hreal[MAX_PATH], gbuf[256];
+            size_t hl = (size_t)(colon - spec);
+            if (hl == 0 || hl >= sizeof(hraw)) {
+                fprintf(stderr, "vroot: invalid --bind host path in '%s'\n", spec);
+                return 1;
+            }
+            memcpy(hraw, spec, hl);
+            hraw[hl] = '\0';
+            const char *gp_raw = colon + 1;
+            int bind_ro = 0;
+            const char *opt = strchr(gp_raw, ':');
+            size_t gl_raw = opt ? (size_t)(opt - gp_raw) : strlen(gp_raw);
+            if (opt) {
+                if (strcmp(opt + 1, "ro") == 0) {
+                    bind_ro = 1;
+                } else if (strcmp(opt + 1, "rw") == 0) {
+                    bind_ro = 0;
+                } else {
+                    fprintf(stderr, "vroot: unrecognized --bind option '%s' (expected :ro or :rw)\n", opt + 1);
+                    return 1;
                 }
+            }
+            if (gl_raw == 0 || gl_raw >= sizeof(gbuf) || gp_raw[0] != '/') {
+                fprintf(stderr, "vroot: invalid --bind guest path in '%s'\n", spec);
+                return 1;
+            }
+            memcpy(gbuf, gp_raw, gl_raw);
+            gbuf[gl_raw] = '\0';
+            if (!realpath(hraw, hreal)) {
+                fprintf(stderr, "vroot: cannot resolve --bind host path '%s': %s\n", hraw, strerror(errno));
+                return 1;
+            }
+            snprintf(binds[bind_count].host_prefix, sizeof(binds[bind_count].host_prefix), "%s", hreal);
+            snprintf(binds[bind_count].guest_prefix, sizeof(binds[bind_count].guest_prefix), "%s", gbuf);
+            size_t gl = strlen(binds[bind_count].guest_prefix);
+            while (gl > 1 && binds[bind_count].guest_prefix[gl - 1] == '/') {
+                binds[bind_count].guest_prefix[--gl] = '\0';
+            }
+            binds[bind_count].guest_len = gl;
+            binds[bind_count].read_only = bind_ro;
+            bind_count++;
+            // Also alias /var/run/... <-> /run/... since Alpine/Debian symlink /var/run -> /run!
+            if (strncmp(gbuf, "/var/run/", 9) == 0 && bind_count < MAX_BIND_MOUNTS) {
+                snprintf(binds[bind_count].host_prefix, sizeof(binds[bind_count].host_prefix), "%s", hreal);
+                snprintf(binds[bind_count].guest_prefix, sizeof(binds[bind_count].guest_prefix), "/run/%s", gbuf + 9);
+                size_t al = strlen(binds[bind_count].guest_prefix);
+                while (al > 1 && binds[bind_count].guest_prefix[al - 1] == '/') binds[bind_count].guest_prefix[--al] = '\0';
+                binds[bind_count].guest_len = al;
+                binds[bind_count].read_only = bind_ro;
+                bind_count++;
             }
         } else if (strcmp(argv[i], "--") == 0) {
             i++;
@@ -601,7 +637,7 @@ int main(int argc, char **argv) {
 
     if (!restore_arg) {
         char resolved_cmd[MAX_PATH];
-        find_in_path(raw_cmd, resolved_cmd, sizeof(resolved_cmd));
+        find_in_path(raw_cmd, resolved_cmd, sizeof(resolved_cmd), guest_envp);
 
         if (stage_execve(resolved_cmd, guest_argv, guest_envp) != 0) {
             fprintf(stderr, "vroot: cannot stage command: %s\n", resolved_cmd);
