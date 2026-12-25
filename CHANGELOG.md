@@ -2,6 +2,15 @@
 
 All notable changes to `vroot` / `vrun` are documented in this file.
 
+## [4.2.5] — 2026-12-25 (`ptrace` TOCTOU & Sandbox Hotfix)
+### Security
+- **Closed `AT_EMPTY_PATH` Pointer-Flip TOCTOU in `< 5.9` `ptrace` Backend (`src/sandbox.c`)**: Added `SUP_VERDICT_PIN_EMPTY` in `sup_eval_fs_stat()` for `newfstatat`, `statx`, `faccessat2`, and `readlinkat` when `nfd < 0` and `a[1] != 0` with empty path; `pt_handle_seccomp_stop()` now writes a `1`-byte NUL into an immutable `PROT_READ` `pt_scratch` slot, redirects `x1` via `pt_enter_rewritten_syscall()`, and restores original `x1` on syscall exit.
+- **Closed `readlink -> pidfd_getfd` FD-Swap Window in `USER_NOTIF` `fchmod`/`utimensat` (`src/sandbox.c`)**: Updated `USER_NOTIF` handling of `__NR_fchmod` and `__NR_utimensat(fd, NULL, ...)` to borrow the FD via `dup_guest_fd()` first, then validate `/proc/self/fd/<sfd>` (`sup_check_owned_fd_writable()`) and `check_notif_valid()` before execution; documented the residual `< 5.9` `ptrace` `CLONE_FILES` FD-swap boundary transparently in `SECURITY.md`.
+
+### Fixed
+- **`ptrace` `AF_UNIX @abstract` Parity (`src/sandbox.c`)**: Returned `-ECONNREFUSED` on `connect()` to abstract Unix sockets (enabling `libxcb`/X11 filesystem socket fallback and matching `USER_NOTIF`) while keeping `-EACCES` on `bind()`/`sendto()`.
+- **`test_vroot.py` `< 5.9` / `ptrace` Assertions (Issue #23)**: Split `--probe-kernel` checks between `has_unotif` and `ptrace_seccomp`, and accepted both `"connect(loopback)"` and `'connect("127.0.0.1:'` in loopback block verification.
+
 ## [4.2.4] — 2026-12-25 (Security Hardening Release)
 ### Security
 - **C Core Runtime & CI Workflows (`src/vkernel.c`, `src/rewriter.c`, `src/vseccomp.c`, `src/trampoline.S`, `src/vroot.h`, `src/elf_loader.c`, `src/overlayfs.c`, `src/vproc.c`, `src/vmeta.c`, `src/main.c`, `.github/workflows/`)**:
