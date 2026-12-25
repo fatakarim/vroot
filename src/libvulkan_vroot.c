@@ -1828,6 +1828,8 @@ struct vroot_vk_cmdbuf {
     uintptr_t loader_magic;
     struct vroot_vk_device *dev;
     struct vroot_vk_cmdpool *pool;
+    struct vroot_vk_cmdbuf *prev;
+    struct vroot_vk_cmdbuf *next;
     uint8_t *stream;
     size_t   used;
     size_t   cap;
@@ -1835,12 +1837,11 @@ struct vroot_vk_cmdbuf {
     size_t   wrapper_sz;
 };
 
-#define VROOT_CMDPOOL_MAX_CBS 128
 struct vroot_vk_cmdpool {
     struct vroot_vk_device *dev;
     uint32_t qfam;
     size_t   alloc_sz;
-    struct vroot_vk_cmdbuf *cbs[VROOT_CMDPOOL_MAX_CBS];
+    struct vroot_vk_cmdbuf *head;
 };
 
 static uint8_t *cmdbuf_reserve(struct vroot_vk_cmdbuf *cb, size_t nbytes) {
@@ -2212,9 +2213,11 @@ static void vroot_vkUpdateDescriptorSets(struct vroot_vk_device *dev,
 static void cmdbuf_destroy_one(struct vroot_vk_cmdbuf *cb) {
     if (!cb) return;
     if (cb->pool) {
-        for (int i = 0; i < VROOT_CMDPOOL_MAX_CBS; i++) {
-            if (cb->pool->cbs[i] == cb) { cb->pool->cbs[i] = NULL; break; }
-        }
+        if (cb->prev) cb->prev->next = cb->next;
+        else if (cb->pool->head == cb) cb->pool->head = cb->next;
+        if (cb->next) cb->next->prev = cb->prev;
+        cb->prev = NULL;
+        cb->next = NULL;
     }
     if (cb->stream && cb->cap > 0) vk_svc2(SYS_munmap, (long)(uintptr_t)cb->stream, (long)cb->cap);
     size_t wsz = cb->wrapper_sz;
@@ -2241,8 +2244,8 @@ static void vroot_vkDestroyCommandPool(struct vroot_vk_device *dev, uint64_t poo
     (void)dev; (void)al;
     if (!pool) return;
     struct vroot_vk_cmdpool *p = (struct vroot_vk_cmdpool *)(uintptr_t)pool;
-    for (int i = 0; i < VROOT_CMDPOOL_MAX_CBS; i++) {
-        if (p->cbs[i]) cmdbuf_destroy_one(p->cbs[i]);
+    while (p->head) {
+        cmdbuf_destroy_one(p->head);
     }
     size_t sz = p->alloc_sz;
     vk_svc2(SYS_munmap, (long)(uintptr_t)p, (long)sz);
@@ -2252,8 +2255,9 @@ static int32_t vroot_vkResetCommandPool(struct vroot_vk_device *dev, uint64_t po
     (void)dev; (void)flags;
     if (!pool) return VGPU_VK_SUCCESS;
     struct vroot_vk_cmdpool *p = (struct vroot_vk_cmdpool *)(uintptr_t)pool;
-    for (int i = 0; i < VROOT_CMDPOOL_MAX_CBS; i++) {
-        if (p->cbs[i]) { p->cbs[i]->used = 0; p->cbs[i]->oom = 0; }
+    for (struct vroot_vk_cmdbuf *cb = p->head; cb; cb = cb->next) {
+        cb->used = 0;
+        cb->oom = 0;
     }
     return VGPU_VK_SUCCESS;
 }
@@ -2268,7 +2272,15 @@ static int32_t vroot_vkAllocateCommandBuffers(struct vroot_vk_device *dev,
     size_t wsz = (sizeof(struct vroot_vk_cmdbuf) + 65535UL) & ~65535UL;
     for (uint32_t i = 0; i < ai->commandBufferCount; i++) {
         long m = vk_svc6(SYS_mmap, 0, (long)wsz, PROT_RW_VAL, MAP_PRIV_ANON, -1, 0);
-        if (m < 0 && m > -4096) return VGPU_VK_ERROR_OUT_OF_HOST_MEMORY;
+        if (m < 0 && m > -4096) {
+            for (uint32_t j = 0; j < i; j++) {
+                if (pCommandBuffers[j]) {
+                    cmdbuf_destroy_one(pCommandBuffers[j]);
+                    pCommandBuffers[j] = NULL;
+                }
+            }
+            return VGPU_VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
         struct vroot_vk_cmdbuf *cb = (struct vroot_vk_cmdbuf *)(uintptr_t)m;
         icd_memset(cb, 0, sizeof(*cb));
         cb->loader_magic = VGPU_ICD_LOADER_MAGIC; // MANDATORY at offset 0 for Khronos Loader!
@@ -2276,9 +2288,9 @@ static int32_t vroot_vkAllocateCommandBuffers(struct vroot_vk_device *dev,
         cb->pool = pool;
         cb->wrapper_sz = wsz;
         if (pool) {
-            for (int s = 0; s < VROOT_CMDPOOL_MAX_CBS; s++) {
-                if (!pool->cbs[s]) { pool->cbs[s] = cb; break; }
-            }
+            cb->next = pool->head;
+            if (pool->head) pool->head->prev = cb;
+            pool->head = cb;
         }
         pCommandBuffers[i] = cb;
     }
