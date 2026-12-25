@@ -65,7 +65,7 @@ Run the checks matching the scope of your change:
 
 ```bash
 # Docs / Python / Tests only:
-python3 scripts/gen_syscall_board.py --check
+make docs-check
 python3 -m pyflakes *.py scripts/*.py tests/*.py && python3 -m py_compile *.py scripts/*.py tests/*.py
 make test-security
 

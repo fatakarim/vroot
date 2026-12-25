@@ -2,6 +2,20 @@
 
 All notable changes to `vroot` / `vrun` are documented in this file.
 
+## [4.2.4] — Unreleased (Security Hardening Release)
+### Security
+- **C Core Runtime & CI Workflows (`src/vkernel.c`, `src/rewriter.c`, `src/vseccomp.c`, `src/trampoline.S`, `src/vroot.h`, `src/elf_loader.c`, `src/overlayfs.c`, `src/vproc.c`, `src/vmeta.c`, `src/main.c`, `.github/workflows/`)**:
+  - Rejected AArch64 syscalls with non-zero upper 32 bits in `x8` (`(nr >> 32) != 0 -> -ENOSYS`) cleanly in `trampoline.S`, `vroot_rewriter_dispatch()`, `vroot_dispatch_core()`, and `vseccomp_check(uint64_t nr, ...)` before `switch(nr)` or `real_svc_start` fallback.
+  - Enforced ascending `PT_LOAD.p_vaddr`, `p_memsz > 0` consistency, `PT_PHDR` containment within mapped `PT_LOAD`, clamped overlap `mprotect`, and overflow-safe `e_phoff`/`PT_GNU_RELRO` math in `elf_loader.c`; added 64-bit bounds checks and `MAP_SHARED` skip in `rewriter.c`.
+  - Opened/created whiteouts and copy-up files with `O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC` (safe `-ELOOP` retry), blocked `.wh.*` basenames as internal sidecars, and reserved path headroom against silent truncation in `overlayfs.c`.
+  - Unified `/proc/{self,thread-self,<pid>}[/task/<tid>]/...` virtualization in `vproc.c`, closed `SECCOMP_SET_MODE_STRICT -> FILTER` downgrade race in `vseccomp.c`, added zombie/exited-PID recovery in `vmeta_lock()`, and failed closed on unknown/long `--bind` specs and relative `PATH` lookups in `main.c`.
+  - Tightened top-level `permissions: contents: read` in GitHub Actions workflows, pinned SHA-256 verification for `alpine-minirootfs` in `kernel-pagesize-matrix.yml`, and sanitized `${{ inputs.tag || github.ref_name }}` via `env:` + strict semver regex in `release.yml`.
+- **C Daemons & Zero-Libc Vulkan ICD (`src/vgpud.c`, `src/vwake.c`, `src/libvulkan_vroot.c`)**:
+  - Added `run_3buf_shared_fd()` overflow checks, removed unsealed `mkstemp` fallback in `vgpu_create_shm_fd()`, probed/enforced host `maxBoundDescriptorSets` & `maxPushConstantsSize`, validated DSL/pipeline layouts/dynamic offsets/push constants/`bo->mem_id != 0` & fence state machine (including `WaitIdle`/`DestroyFence` cleanup), closed non-DMA-BUF `shm_fd` after send, added resilient `accept()` error handling, replaced `cbs[128]` with an intrusive linked list + rollback in `libvulkan_vroot.c`, and fixed `vwake.c` `EPOLLHUP` 100% CPU busy-spin via `EPOLL_CTL_DEL` + I/O-gated activity timestamps.
+- **Python Control Plane, Issue #21 & Docs Guard (`vswarm.py`, `vrootd.py`, `vcompose.py`, `vrun_ui.py`, `Makefile`, `scripts/gen_syscall_board.py`, `tests/`)**:
+  - Enforced `1 MiB` (`413`) / `16 MiB` Ingress `Content-Length` caps, `RecursionError` (`400`), `_STR_BODY_FIELDS` / `bool` / `"0"` / falsy `cmd` / `replicas` checks, safe `escJs(s)` HTML+JS ordering, Ingress anti-SSRF `bind_ip` guard, `vrootd` `0o077` `umask` before Unix socket `bind()` & `--` separator, and `vcompose` `:ro,z` preservation & named-volume traversal guard.
+  - Added `make docs-check` (decoupled from `make gate`), hardened `tests/test_checkpoint_hardening.py` (`x4`/`x5` zeroing + `SC_PAGE_SIZE`), and expanded adversarial regression coverage to `197+` security tests (`tests/test_v424_security_hardening.py`, `tests/test_doc_sync_guard.py`, `tests/test_vrun_auth_ui_hardening.py`, `tests/test_ui_swarm_polish.py`).
+
 ## [4.2.3] — 2026-12-23
 ### Security
 - **Seccomp Sandbox Hardening (`src/sandbox.c`, `SECURITY.md`, `tests/test_security_audit_batch.py`)**:

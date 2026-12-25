@@ -174,6 +174,43 @@ def _is_safe_arg(val: str) -> bool:
     return isinstance(val, str) and bool(val) and not val.startswith("-") and "\x00" not in val
 
 
+def _safe_str_list(val):
+    if val is None:
+        return []
+    if not isinstance(val, list):
+        return None
+    for item in val:
+        if not isinstance(item, str) or not item or "\x00" in item:
+            return None
+    return list(val)
+
+
+def _safe_argv_list(val):
+    if not isinstance(val, list):
+        return None
+    for item in val:
+        if not isinstance(item, str) or "\x00" in item:
+            return None
+    return list(val)
+
+
+def _read_json_body(handler, max_bytes: int = 1024 * 1024) -> dict:
+    try:
+        n = int(handler.headers.get("Content-Length", "0"))
+    except ValueError as e:
+        raise ValueError("invalid Content-Length") from e
+    if n < 0:
+        raise ValueError("negative Content-Length")
+    if n > max_bytes:
+        raise OverflowError("payload too large")
+    if n == 0:
+        return {}
+    data = json.loads(handler.rfile.read(n).decode("utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("JSON body must be an object")
+    return data
+
+
 def _validate_advertise_url(url: str) -> bool:
     if not isinstance(url, str) or not url:
         return False
@@ -203,32 +240,44 @@ def _write_secret_json(path: Path, obj: dict):
 def handle_agent_post(path: str, body: dict):
     if path == "/agent/run":
         argv = ["run", "-d"]
-        if body.get("name"):
+        if body.get("name") is not None and body.get("name") != "":
             if not _is_safe_name(body["name"]):
                 return {"ok": False, "rc": 1, "output": "invalid container name"}
             argv += ["--name", body["name"]]
-        for pm in body.get("ports") or []:
-            if not _is_safe_arg(pm):
-                return {"ok": False, "rc": 1, "output": "invalid port spec"}
+        ports = _safe_str_list(body.get("ports"))
+        volumes = _safe_str_list(body.get("volumes"))
+        env = _safe_str_list(body.get("env"))
+        labels = _safe_str_list(body.get("labels"))
+        if ports is None or not all(_is_safe_arg(pm) for pm in ports):
+            return {"ok": False, "rc": 1, "output": "invalid port spec"}
+        if volumes is None or not all(_is_safe_arg(vol) for vol in volumes):
+            return {"ok": False, "rc": 1, "output": "invalid volume spec"}
+        if env is None or not all(_is_safe_arg(kv) for kv in env):
+            return {"ok": False, "rc": 1, "output": "invalid env spec"}
+        if labels is None or not all(_is_safe_arg(lb) for lb in labels):
+            return {"ok": False, "rc": 1, "output": "invalid label spec"}
+        for pm in ports:
             argv += ["-p", pm]
-        for vol in body.get("volumes") or []:
-            if not _is_safe_arg(vol):
-                return {"ok": False, "rc": 1, "output": "invalid volume spec"}
+        for vol in volumes:
             argv += ["-v", vol]
-        for kv in body.get("env") or []:
-            if not _is_safe_arg(kv):
-                return {"ok": False, "rc": 1, "output": "invalid env spec"}
+        for kv in env:
             argv += ["-e", kv]
-        for lb in body.get("labels") or []:
-            if not _is_safe_arg(lb):
-                return {"ok": False, "rc": 1, "output": "invalid label spec"}
+        for lb in labels:
             argv += ["-l", lb]
         image = body.get("image", "")
         if not _is_safe_arg(image):
             return {"ok": False, "rc": 1, "output": "invalid image reference"}
+        raw_cmd = body.get("cmd")
+        if raw_cmd in (None, []):
+            cmd_list = []
+        else:
+            cmd_list = _safe_argv_list(raw_cmd)
+            if cmd_list is None:
+                return {"ok": False, "rc": 1, "output": "invalid cmd"}
+        argv.append("--")
         argv.append(image)
-        if body.get("cmd"):
-            argv += list(body["cmd"])
+        if cmd_list:
+            argv += cmd_list
         rc, out = run_vrun(argv, timeout=300)
         return {"ok": rc == 0, "rc": rc, "output": out}
 
@@ -258,8 +307,14 @@ def handle_agent_post(path: str, body: dict):
         cname = body.get("name", "")
         if not _is_safe_name(cname):
             return {"ok": False, "rc": 1, "output": "invalid container name"}
-        cmd = body.get("cmd") or ["/bin/sh", "-c", "id"]
-        rc, out = run_vrun(["exec", cname] + list(cmd), timeout=30)
+        raw_cmd = body.get("cmd")
+        if raw_cmd in (None, []):
+            cmd = ["/bin/sh", "-c", "id"]
+        else:
+            cmd = _safe_argv_list(raw_cmd)
+            if not cmd:
+                return {"ok": False, "rc": 1, "output": "invalid cmd"}
+        rc, out = run_vrun(["exec", cname] + cmd, timeout=30)
         return {"ok": rc == 0, "rc": rc, "output": out}
 
     if path == "/agent/migrate-push":
@@ -403,12 +458,11 @@ class SwarmIngressProxy:
                             bind_ip, hp, _gp = _parse_port_spec(c["ports"][0])
                         except (ValueError, IndexError):
                             continue
-                        if bind_ip is None or bind_ip in ("127.0.0.1", "localhost", "::1"):
-                            up_host = "127.0.0.1" if is_local else addr_host
-                        elif bind_ip == "0.0.0.0":
+                        if bind_ip is None or bind_ip in ("127.0.0.1", "localhost", "::1", "0.0.0.0") or bind_ip == addr_host:
                             up_host = "127.0.0.1" if is_local else addr_host
                         else:
-                            up_host = bind_ip
+                            # Refuse arbitrary worker-reported bind_ip to prevent Ingress SSRF.
+                            continue
                         backends.append((nd["name"], c["name"], up_host, hp))
         return backends
 
@@ -429,7 +483,18 @@ class SwarmIngressProxy:
                     self.wfile.write(msg)
                     return
 
-                content_len = int(self.headers.get("Content-Length", "0"))
+                try:
+                    content_len = int(self.headers.get("Content-Length", "0"))
+                except ValueError:
+                    self.send_response(400)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if content_len < 0 or content_len > 16 * 1024 * 1024:
+                    self.send_response(413 if content_len > 0 else 400)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
                 req_body = self.rfile.read(content_len) if content_len > 0 else None
 
                 with proxy._lock:
@@ -573,8 +638,7 @@ def start_manager_daemon(args):
             return hmac.compare_digest(self.headers.get("X-Swarm-Token", ""), state.token)
 
         def _read_json(self):
-            n = int(self.headers.get("Content-Length", "0"))
-            return json.loads(self.rfile.read(n).decode("utf-8")) if n > 0 else {}
+            return _read_json_body(self)
 
         def do_GET(self):
             if not self._auth_ok():
@@ -595,7 +659,14 @@ def start_manager_daemon(args):
                 handle_migrate_receive(self, state.node_name)
                 state.refresh_self()
                 return
-            body = self._read_json()
+            try:
+                body = self._read_json()
+            except OverflowError:
+                self._send_json({"ok": False, "error": "payload too large"}, 413)
+                return
+            except (ValueError, RecursionError, json.JSONDecodeError, UnicodeDecodeError) as e:
+                self._send_json({"ok": False, "error": str(e)}, 400)
+                return
 
             if self.path in ("/swarm/register", "/swarm/heartbeat"):
                 try:
@@ -614,15 +685,55 @@ def start_manager_daemon(args):
                 return
 
             if self.path == "/swarm/deploy":
-                svc_name = body["name"]
-                image = body["image"]
-                replicas = max(1, int(body.get("replicas", 1)))
-                ports = body.get("ports") or []
-                env = body.get("env") or []
-                volumes = body.get("volumes") or []
-                cmd = body.get("cmd") or []
+                raw_name = body.get("name")
+                raw_image = body.get("image")
+                if not isinstance(raw_name, str) or not isinstance(raw_image, str):
+                    self._send_json({"ok": False, "error": "invalid service name or image"}, 400)
+                    return
+                svc_name = raw_name.strip()
+                image = raw_image.strip()
+                if not _is_safe_name(svc_name) or not _is_safe_arg(image):
+                    self._send_json({"ok": False, "error": "invalid service name or image"}, 400)
+                    return
+                raw_rep = body.get("replicas", 1)
+                if raw_rep in (None, ""):
+                    replicas = 1
+                elif isinstance(raw_rep, bool):
+                    replicas = -1
+                else:
+                    try:
+                        replicas = int(raw_rep)
+                    except (TypeError, ValueError):
+                        replicas = -1
+                if not (1 <= replicas <= 64):
+                    self._send_json({"ok": False, "error": "invalid replicas (1..64)"}, 400)
+                    return
+                ports = _safe_str_list(body.get("ports"))
+                env = _safe_str_list(body.get("env"))
+                volumes = _safe_str_list(body.get("volumes"))
+                raw_cmd = body.get("cmd")
+                cmd = [] if raw_cmd in (None, []) else _safe_argv_list(raw_cmd)
+                if (ports is None or env is None or volumes is None or cmd is None or
+                        not all(_is_safe_arg(x) for x in ports + env + volumes)):
+                    self._send_json({"ok": False, "error": "invalid port/env/volume/cmd spec"}, 400)
+                    return
                 target_node = body.get("node")
-                lb_port = body.get("lb_port")
+                if target_node is not None and not isinstance(target_node, str):
+                    self._send_json({"ok": False, "error": "invalid node"}, 400)
+                    return
+                lb_port_raw = body.get("lb_port")
+                if isinstance(lb_port_raw, bool):
+                    self._send_json({"ok": False, "error": "invalid lb_port"}, 400)
+                    return
+                lb_port = 0
+                if lb_port_raw not in (None, "", 0, "0"):
+                    try:
+                        lb_port = int(lb_port_raw)
+                    except (TypeError, ValueError):
+                        lb_port = -1
+                    if not (1 <= lb_port <= 65535):
+                        self._send_json({"ok": False, "error": "invalid lb_port"}, 400)
+                        return
 
                 ready_nodes = [n for n in state.get_nodes_snapshot() if n["ready"]]
                 if target_node:
@@ -709,8 +820,26 @@ def start_manager_daemon(args):
                 return
 
             if self.path == "/swarm/proxy":
-                svc_name = body["service"]
-                lp = int(body["port"])
+                raw_svc = body.get("service")
+                if not isinstance(raw_svc, str):
+                    self._send_json({"ok": False, "error": "invalid service name"}, 400)
+                    return
+                svc_name = raw_svc.strip()
+                if not _is_safe_name(svc_name):
+                    self._send_json({"ok": False, "error": "invalid service name"}, 400)
+                    return
+                raw_lp = body.get("port")
+                if isinstance(raw_lp, bool):
+                    self._send_json({"ok": False, "error": "invalid port"}, 400)
+                    return
+                try:
+                    lp = int(raw_lp)
+                except (TypeError, ValueError):
+                    self._send_json({"ok": False, "error": "invalid port"}, 400)
+                    return
+                if not (1 <= lp <= 65535):
+                    self._send_json({"ok": False, "error": "invalid port"}, 400)
+                    return
                 if svc_name in state.ingresses:
                     try:
                         state.ingresses[svc_name][1].stop()
@@ -723,8 +852,11 @@ def start_manager_daemon(args):
                 return
 
             if self.path == "/swarm/migrate":
-                cname = body["name"]
-                dst_node_name = body["target_node"]
+                cname = str(body.get("name") or "").strip()
+                dst_node_name = str(body.get("target_node") or "").strip()
+                if not _is_safe_name(cname) or not _is_safe_name(dst_node_name):
+                    self._send_json({"ok": False, "output": "invalid container or node name"}, 400)
+                    return
                 src_nd = state.find_container_node(cname)
                 if not src_nd:
                     self._send_json({"ok": False, "output": f"Container '{cname}' not found in cluster"}, 404)
@@ -755,7 +887,10 @@ def start_manager_daemon(args):
                 return
 
             if self.path in ("/swarm/stop", "/swarm/rm", "/swarm/logs", "/swarm/exec"):
-                cname = body["name"]
+                cname = str(body.get("name") or "").strip()
+                if not _is_safe_name(cname):
+                    self._send_json({"ok": False, "output": "invalid container name"}, 400)
+                    return
                 nd = state.find_container_node(cname)
                 if not nd:
                     self._send_json({"ok": False, "output": f"Container '{cname}' not found in cluster"}, 404)
@@ -849,8 +984,7 @@ def start_worker_daemon(args):
             return hmac.compare_digest(self.headers.get("X-Swarm-Token", ""), token)
 
         def _read_json(self):
-            n = int(self.headers.get("Content-Length", "0"))
-            return json.loads(self.rfile.read(n).decode("utf-8")) if n > 0 else {}
+            return _read_json_body(self)
 
         def do_GET(self):
             if not self._auth_ok():
@@ -868,7 +1002,14 @@ def start_worker_daemon(args):
             if self.path == "/agent/migrate-receive":
                 handle_migrate_receive(self, node_name)
                 return
-            body = self._read_json()
+            try:
+                body = self._read_json()
+            except OverflowError:
+                self._send_json({"ok": False, "error": "payload too large"}, 413)
+                return
+            except (ValueError, RecursionError, json.JSONDecodeError, UnicodeDecodeError) as e:
+                self._send_json({"ok": False, "error": str(e)}, 400)
+                return
             res = handle_agent_post(self.path, body)
             if res is not None:
                 self._send_json(res)
@@ -906,7 +1047,7 @@ def start_worker_daemon(args):
         "port": args.port,
         "pid": os.getpid(),
     }
-    wcfg_file.write_text(json.dumps(wcfg, indent=2))
+    _write_secret_json(wcfg_file, wcfg)
     print(f"[vswarm] Worker '{node_name}' joined manager {mgr_url} (agent at {adv_url})")
     sys.stdout.flush()
 

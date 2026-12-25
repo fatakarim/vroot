@@ -10,6 +10,7 @@
 import http.client
 import json
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -208,6 +209,64 @@ class VrunUiSecurityHardeningTests(unittest.TestCase):
             self.assertEqual(st, 200, data)
             called_argv = mock_run.call_args[0][0]
             self.assertEqual(called_argv, ["run", "-d", "--name", "c1", "-p", "18080:80", "--", "alpine:latest", "sh", "-c", "id"])
+
+            # Issue #21: _STR_BODY_FIELDS rejects non-string field types cleanly with 400
+            for bad_field in ({"name": 123}, {"image": ["alpine"]}, {"action": {"x": 1}}, {"cmd": ["id"]}):
+                st, data = self._post("/api/run", bad_field)
+                self.assertEqual(st, 400, (bad_field, data))
+                self.assertFalse(data["ok"])
+
+            # Issue #21: /api/swarm/deploy replicas "", bool, >16 and lb_port "0", bool
+            st, data = self._post("/api/swarm/deploy", {"name": "svc1", "image": "alpine:latest", "replicas": "", "lb_port": "0"})
+            self.assertEqual(st, 200, data)
+            for bad_dep in (
+                {"name": "svc1", "image": "alpine:latest", "replicas": True},
+                {"name": "svc1", "image": "alpine:latest", "replicas": 17},
+                {"name": "svc1", "image": "alpine:latest", "lb_port": True},
+            ):
+                st, data = self._post("/api/swarm/deploy", bad_dep)
+                self.assertEqual(st, 400, (bad_dep, data))
+
+    def test_issue21_escjs_recursion_and_oversize(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn.request("GET", "/")
+        html = conn.getresponse().read().decode("utf-8")
+        conn.close()
+        self.assertIn("const escJs = s => escHtml(", html)
+
+        if shutil.which("node"):
+            js_check = (
+                "const escHtml = s => String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;')"
+                ".replace(/>/g,'&gt;').replace(/\"/g,'&quot;').replace(/'/g,'&#39;');\n"
+                "const escJs = s => escHtml(String(s ?? '').replace(/\\\\/g,'\\\\\\\\').replace(/'/g,\"\\\\'\")"
+                ".replace(/\"/g,'\\\\\"').replace(/</g,'\\\\x3c').replace(/>/g,'\\\\x3e')"
+                ".replace(/\\r/g,'').replace(/\\n/g,' '));\n"
+                "for (const p of [\"&#39;;alert(1);//\", \"a'\\\"\\\\\", \"</script>\"]) {\n"
+                "  const attr = escJs(p);\n"
+                "  if (attr.includes('\"')) throw new Error('unencoded quote in attr: ' + attr);\n"
+                "  const decoded = attr.replace(/&quot;/g,'\"').replace(/&#39;/g,\"'\").replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&amp;/g,'&');\n"
+                "  const out = eval(\"'\" + decoded + \"'\");\n"
+                "  if (out !== p.replace(/</g,'\\x3c').replace(/>/g,'\\x3e')) throw new Error('mismatch: ' + out);\n"
+                "}\n"
+            )
+            subprocess.check_call(["node", "-e", js_check])
+
+        # Deeply nested JSON / RecursionError -> HTTP 400
+        with mock.patch("json.loads", side_effect=RecursionError("maximum recursion depth exceeded")):
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+            conn.request("POST", "/api/container/stop", body=b'{"name":"ok"}', headers={"Content-Type": "application/json", "Content-Length": "13"})
+            r = conn.getresponse()
+            r.read()
+            conn.close()
+            self.assertEqual(r.status, 400)
+
+        # Oversized Content-Length > 1 MiB -> HTTP 413
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn.request("POST", "/api/pull", body=b"{}", headers={"Content-Length": str(1024 * 1024 + 1)})
+        r = conn.getresponse()
+        r.read()
+        conn.close()
+        self.assertEqual(r.status, 413)
 
 
 if __name__ == "__main__":

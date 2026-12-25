@@ -16,11 +16,22 @@ Usage:
 import argparse
 import re
 import sys
+import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 OUT_DOC = ROOT / "docs" / "SYSCALL_COVERAGE.md"
 README_PATH = ROOT / "README.md"
+SECURITY_PATH = ROOT / "SECURITY.md"
+CONTRIBUTING_PATH = ROOT / "CONTRIBUTING.md"
+ARCH_PATH = ROOT / "docs" / "ARCHITECTURE.md"
+ROADMAP_PATH = ROOT / "docs" / "ROADMAP.md"
+COMPAT_PATH = ROOT / "docs" / "COMPATIBILITY_AND_BENCHMARKS.md"
+
+
+def count_security_tests() -> int:
+    suite = unittest.TestLoader().discover(str(ROOT / "tests"), pattern="test_*.py")
+    return suite.countTestCases()
 
 
 def strip_c_comments(text: str) -> str:
@@ -463,21 +474,56 @@ def check_readme_sync(data: dict) -> list[str]:
     return errors
 
 
+def check_docs_sync(data: dict, sec_n: int) -> list[str]:
+    errors = check_readme_sync(data)
+    sec_tok = f"{sec_n}+"
+
+    if README_PATH.exists():
+        rd = README_PATH.read_text(encoding="utf-8")
+        if f"`{sec_tok}` security tests via `make test-security`" not in rd:
+            errors.append(f"README.md out of sync: expected `{sec_tok}` security tests via `make test-security`")
+
+    for doc_path, pat_desc in (
+        (SECURITY_PATH, rf"`{re.escape(sec_tok)}` automated security & regression tests"),
+        (ARCH_PATH, rf"\*\*{re.escape(sec_tok)} automated security/regression tests\*\*"),
+        (ROADMAP_PATH, rf"make test-security` \(`{re.escape(sec_tok)}` security/regression tests\)"),
+        (COMPAT_PATH, rf"\(`{re.escape(sec_tok)}` security tests via `make test-security`"),
+    ):
+        if not doc_path.exists():
+            errors.append(f"Missing {doc_path.relative_to(ROOT)}")
+            continue
+        txt = doc_path.read_text(encoding="utf-8")
+        if not re.search(pat_desc, txt):
+            errors.append(
+                f"{doc_path.relative_to(ROOT)} out of sync: expected `{sec_tok}` security test count"
+            )
+
+    if not CONTRIBUTING_PATH.exists():
+        errors.append("Missing CONTRIBUTING.md")
+    else:
+        ct = CONTRIBUTING_PATH.read_text(encoding="utf-8")
+        if "make test-security" not in ct or "make docs-check" not in ct:
+            errors.append("CONTRIBUTING.md must reference both `make test-security` and `make docs-check`")
+
+    return errors
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Generate or verify docs/SYSCALL_COVERAGE.md from C sources")
-    ap.add_argument("--check", action="store_true", help="Fail if docs/SYSCALL_COVERAGE.md or README.md is out of sync")
+    ap = argparse.ArgumentParser(description="Generate or verify docs/SYSCALL_COVERAGE.md and doc counts from sources")
+    ap.add_argument("--check", action="store_true", help="Fail if docs/SYSCALL_COVERAGE.md or synced docs are out of sync")
     args = ap.parse_args()
 
     data = parse_sources()
     content = render_markdown(data)
 
     if args.check:
+        sec_n = count_security_tests()
         errs: list[str] = []
         if not OUT_DOC.exists():
             errs.append(f"Missing {OUT_DOC.relative_to(ROOT)} (run: python3 scripts/gen_syscall_board.py)")
         elif OUT_DOC.read_text(encoding="utf-8") != content:
             errs.append(f"{OUT_DOC.relative_to(ROOT)} is stale (run: python3 scripts/gen_syscall_board.py)")
-        errs.extend(check_readme_sync(data))
+        errs.extend(check_docs_sync(data, sec_n))
         if errs:
             for e in errs:
                 print(f"[SYSCALL BOARD CHECK FAIL] {e}", file=sys.stderr)
@@ -485,7 +531,8 @@ def main() -> int:
         print(
             f"[SYSCALL BOARD OK] v{data['version']}: vk={len(data['vk_all'])}, deny={len(data['sb_deny'])}, "
             f"notif={len(data['sb_notif'])}, strict_allow={len(data['sb_strict_allow'])}, "
-            f"strict_bpf={len(data['sb_bpf_covered'])}, union={len(data['all_explicit_union'])}"
+            f"strict_bpf={len(data['sb_bpf_covered'])}, union={len(data['all_explicit_union'])}, "
+            f"sec_tests={sec_n}"
         )
         return 0
 

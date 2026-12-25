@@ -382,7 +382,7 @@ int run_main(int argc, char **argv) {
     }
 
     if (streq(mode, "vseccomp_active")) {
-        if (sc4(NR_prctl, PR_SET_NO_NEW_PRIVS, 1, 0, 0) != 0) return 60;
+        if (sc6(NR_prctl, PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0, 0) != 0) return 60;
         struct k_sock_filter flt[1] = { { 0x06, 0, 0, SECCOMP_RET_ALLOW } };
         struct k_sock_fprog prog = { 1, flt };
         if (sc3(NR_seccomp, SECCOMP_SET_MODE_FILTER, 0, (i64)&prog) != 0) return 61;
@@ -736,13 +736,14 @@ class CheckpointHardeningTests(unittest.TestCase):
         orig = img.read_bytes()
         vma_off, vma_c, isl_c = _locate_vma_table_offset(orig)
 
+        page_sz = os.sysconf("SC_PAGE_SIZE")
         target_idx = None
         for idx in range(vma_c):
             st, en, pr, is_isl, db = struct.unpack_from(vrun.CKPT_V5_VMA_FMT, orig, vma_off + idx * vrun.CKPT_V5_VMA_SZ)
-            if is_isl == 0 and (en - st) == 4096 and pr == 3 and db == 4096:
+            if is_isl == 0 and (en - st) == page_sz and pr == 3 and db == page_sz:
                 target_idx = idx
                 break
-        self.assertIsNotNone(target_idx, "expected at least one 4 KiB RW non-island VMA in test image")
+        self.assertIsNotNone(target_idx, f"expected at least one {page_sz}B RW non-island VMA in test image")
 
         for bump_isl_hdr in (False, True):
             forged = bytearray(orig)

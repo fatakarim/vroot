@@ -326,6 +326,100 @@ class VrunUiPolishTests(unittest.TestCase):
         finally:
             shutil.rmtree(td, ignore_errors=True)
 
+    def test_issue21_vswarm_input_validation_and_edge_cases(self):
+        # 1. Agent endpoints reject non-list ports and falsy/bare cmd types
+        r = vswarm.handle_agent_post("/agent/run", {"image": "alpine:latest", "ports": "8080:80"})
+        self.assertFalse(r["ok"])
+        for bad_cmd in ("", 0, False, "id"):
+            r_run = vswarm.handle_agent_post("/agent/run", {"image": "alpine:latest", "cmd": bad_cmd})
+            self.assertFalse(r_run["ok"], f"bad /agent/run cmd={bad_cmd!r}")
+            r_exec = vswarm.handle_agent_post("/agent/exec", {"name": "c1", "cmd": bad_cmd})
+            self.assertFalse(r_exec["ok"], f"bad /agent/exec cmd={bad_cmd!r}")
+
+        # 2. _read_json_body enforces 413 threshold, non-dict rejection, and negative length
+        class _FakeReq:
+            def __init__(self, headers, body: bytes):
+                self.headers = headers
+                self.rfile = io.BytesIO(body)
+
+        with self.assertRaises(OverflowError):
+            vswarm._read_json_body(_FakeReq({"Content-Length": str(1024 * 1024 + 1)}, b"{}"))
+        with self.assertRaises(ValueError):
+            vswarm._read_json_body(_FakeReq({"Content-Length": "-1"}, b""))
+        with self.assertRaises(RecursionError):
+            with mock.patch("json.loads", side_effect=RecursionError("maximum recursion depth exceeded")):
+                vswarm._read_json_body(_FakeReq({"Content-Length": "2"}, b"{}"))
+
+        # 3. Manager /swarm/deploy & /swarm/proxy edge cases over HTTP
+        with mock.patch.object(vswarm, "SWARM_DIR", Path(tempfile.mkdtemp(prefix="vroot_sw_i21_"))) as swdir, \
+             mock.patch.object(vswarm, "MANAGER_CFG", swdir / "manager.json"), \
+             mock.patch.object(vswarm, "detect_lan_ip", return_value="127.0.0.1"), \
+             mock.patch.object(vswarm, "run_vrun", return_value=(0, "ok")):
+            s_probe = vswarm.socket.socket(vswarm.socket.AF_INET, vswarm.socket.SOCK_STREAM)
+            s_probe.bind(("127.0.0.1", 0))
+            mport = s_probe.getsockname()[1]
+            s_probe.close()
+
+            orig_srv_cls = vswarm.ThreadingHTTPServer
+            holders = []
+
+            class _CapSrv(orig_srv_cls):
+                def __init__(self, addr, handler):
+                    super().__init__(addr, handler)
+                    holders.append(self)
+
+            from types import SimpleNamespace
+            args = SimpleNamespace(host="127.0.0.1", port=mport, advertise_ip="127.0.0.1", token="tok21", name="mgr21")
+            with mock.patch.object(vswarm, "ThreadingHTTPServer", _CapSrv), \
+                 mock.patch.object(vswarm.signal, "signal"):
+                t = threading.Thread(target=vswarm.start_manager_daemon, args=(args,), daemon=True)
+                t.start()
+                for _ in range(40):
+                    if holders:
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(holders, "manager server failed to bind")
+                try:
+                    def post(path, payload=None, raw=None, headers=None):
+                        conn = http.client.HTTPConnection("127.0.0.1", mport, timeout=5)
+                        b = raw if raw is not None else json.dumps(payload).encode()
+                        hdrs = {"X-Swarm-Token": "tok21", "Content-Type": "application/json", "Content-Length": str(len(b))}
+                        if headers:
+                            hdrs.update(headers)
+                        conn.request("POST", path, body=b, headers=hdrs)
+                        resp = conn.getresponse()
+                        data = resp.read()
+                        conn.close()
+                        return resp.status, data
+
+                    # Invalid bool/overflow/type inputs -> 400
+                    for bad in (
+                        ("/swarm/deploy", {"name": "s1", "image": "alpine:latest", "replicas": True}),
+                        ("/swarm/deploy", {"name": "s1", "image": "alpine:latest", "replicas": 65}),
+                        ("/swarm/deploy", {"name": "s1", "image": "alpine:latest", "lb_port": True}),
+                        ("/swarm/deploy", {"name": "s1", "image": "alpine:latest", "ports": "8080:80"}),
+                        ("/swarm/deploy", {"name": "s1", "image": "alpine:latest", "cmd": ""}),
+                        ("/swarm/deploy", {"name": "s1", "image": "alpine:latest", "cmd": "id"}),
+                        ("/swarm/proxy", {"service": "s1", "port": True}),
+                    ):
+                        st, _ = post(bad[0], bad[1])
+                        self.assertEqual(st, 400, bad)
+
+                    # lb_port "0" treated as disabled -> 200
+                    st, _ = post("/swarm/deploy", {"name": "s1", "image": "alpine:latest", "lb_port": "0"})
+                    self.assertEqual(st, 200)
+
+                    # RecursionError -> 400, >1 MiB -> 413
+                    with mock.patch("json.loads", side_effect=RecursionError("depth")):
+                        st, _ = post("/swarm/deploy", {"name": "s1", "image": "alpine:latest"})
+                        self.assertEqual(st, 400)
+                    st, _ = post("/swarm/deploy", raw=b"{}", headers={"Content-Length": str(1024 * 1024 + 1)})
+                    self.assertEqual(st, 413)
+                finally:
+                    holders[0].shutdown()
+                    t.join(timeout=3)
+                    shutil.rmtree(swdir, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

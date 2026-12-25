@@ -27,7 +27,7 @@ BASE_DIR = Path(__file__).resolve().parent
 VRUN_PY = BASE_DIR / "vrun.py"
 if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
-from vrun import STORE_DIR, alloc_vnet_ip  # noqa: E402
+from vrun import STORE_DIR, alloc_vnet_ip, is_safe_name, _path_within  # noqa: E402
 CONTAINERS_DIR = STORE_DIR / "containers"
 
 
@@ -309,6 +309,9 @@ def compose_up(compose_file: Path, debug: bool = False):
     for sname in order:
         scfg = services[sname] or {}
         cname = str(scfg.get("container_name") or sname)
+        if not is_safe_name(cname):
+            print(f"vrun compose: invalid container name {cname!r}", file=sys.stderr)
+            sys.exit(1)
         svc_to_cname[sname] = cname
         ip = str(scfg.get("ip") or alloc_vnet_ip(cname))
         svc_ips[sname] = ip
@@ -398,12 +401,20 @@ def compose_up(compose_file: Path, debug: bool = False):
                 if hp.startswith(".") or hp.startswith("~") or hp.startswith("/"):
                     hp_res = str((base_dir / os.path.expanduser(hp)).resolve())
                 else:
-                    # Named volume -> store in $VROOT_STORE_DIR/volumes/<name>
-                    vol_dir = STORE_DIR / "volumes" / hp
+                    if not is_safe_name(hp):
+                        print(f"vrun compose: invalid named volume {hp!r}", file=sys.stderr)
+                        sys.exit(1)
+                    vol_root = STORE_DIR / "volumes"
+                    vol_root.mkdir(parents=True, exist_ok=True)
+                    vol_dir = vol_root / hp
+                    if not _path_within(vol_root, vol_dir):
+                        print(f"vrun compose: volume escapes store root: {hp!r}", file=sys.stderr)
+                        sys.exit(1)
                     vol_dir.mkdir(parents=True, exist_ok=True)
                     hp_res = str(vol_dir)
-                # H6.4: Preserve :ro read-only bind mount flag end-to-end into vrun/vroot!
-                spec_out = f"{hp_res}:{gp}:ro" if mode_opt == "ro" else f"{hp_res}:{gp}"
+                # Preserve :ro read-only bind mount flag even when combined with options like :ro,z.
+                mode_opts = {m.strip() for m in mode_opt.split(",") if m.strip()}
+                spec_out = f"{hp_res}:{gp}:ro" if "ro" in mode_opts else f"{hp_res}:{gp}"
                 argv += ["-v", spec_out]
         for k, v in env_merged.items():
             argv += ["-e", f"{k}={v}"]
