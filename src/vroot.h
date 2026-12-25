@@ -740,7 +740,7 @@ long vseccomp_prctl_set(long mode, void *uargs);
 long vseccomp_syscall(unsigned int op, unsigned int flags, void *uargs);
 long vseccomp_rt_sigaction(const void *act, void *oldact, size_t sigsetsize);
 void vseccomp_reset_sigsys_on_exec(void);
-int vseccomp_check(long nr, long a0, long a1, long a2, long a3, long a4, long a5,
+int vseccomp_check(uint64_t nr, long a0, long a1, long a2, long a3, long a4, long a5,
                    uint64_t ip, ucontext_t *uc, long *out_ret);
 
 // --- src/rewriter.c (ARM64 Dynamic Binary Syscall Rewriting / Zero-SIGSYS) ---

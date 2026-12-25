@@ -554,7 +554,7 @@ static int run_main(int argc, char **argv) {
             if (n > 0) { mbuf[n] = 0; cg_ok = streq(mbuf, "0::/\n"); }
             sc6(57, f_cg, 0, 0, 0, 0, 0);
         }
-        /* 3. Direct /proc/self/task/<tid>/mountinfo & /cgroup bypasses vproc -> hits sandbox supervisor */
+        /* 3. /proc/self/task/<tid>/mountinfo & /cgroup are now virtualized by vproc.c even without --pid1 */
         long tid = sc6(178 /* gettid */, 0, 0, 0, 0, 0, 0);
         char tmi[96], tcg[96];
         const char *pfx = "/proc/self/task/";
@@ -568,16 +568,26 @@ static int run_main(int argc, char **argv) {
         int q = p; for (int i = 0; s1[i]; i++) tmi[q++] = s1[i]; tmi[q] = 0;
         q = p; for (int i = 0; s2[i]; i++) tcg[q++] = s2[i]; tcg[q] = 0;
         long r_tmi = sc6(56, -100, (long)tmi, 0, 0, 0, 0);
-        if (r_tmi >= 0) sc6(57, r_tmi, 0, 0, 0, 0, 0);
+        int tmi_ok = 0;
+        if (r_tmi >= 0) {
+            long n = sc6(63, r_tmi, (long)mbuf, sizeof(mbuf) - 1, 0, 0, 0);
+            if (n > 0) { mbuf[n] = 0; tmi_ok = strcontains(mbuf, "overlay") && !strcontains(mbuf, "binderfs"); }
+            sc6(57, r_tmi, 0, 0, 0, 0, 0);
+        }
         long r_tcg = sc6(56, -100, (long)tcg, 0, 0, 0, 0);
-        if (r_tcg >= 0) sc6(57, r_tcg, 0, 0, 0, 0, 0);
+        int tcg_ok = 0;
+        if (r_tcg >= 0) {
+            long n = sc6(63, r_tcg, (long)mbuf, sizeof(mbuf) - 1, 0, 0, 0);
+            if (n > 0) { mbuf[n] = 0; tcg_ok = streq(mbuf, "0::/\n"); }
+            sc6(57, r_tcg, 0, 0, 0, 0, 0);
+        }
 
         put_str("fd_rc="); put_i64(fd_open);
         put_str(" mi="); put_i64(f_mi >= 0 ? mi_ok : f_mi);
         put_str(" ms="); put_i64(f_ms >= 0 ? ms_ok : f_ms);
         put_str(" cg="); put_i64(f_cg >= 0 ? cg_ok : f_cg);
-        put_str(" tmi="); put_i64(r_tmi);
-        put_str(" tcg="); put_i64(r_tcg);
+        put_str(" tmi="); put_i64(r_tmi >= 0 ? tmi_ok : r_tmi);
+        put_str(" tcg="); put_i64(r_tcg >= 0 ? tcg_ok : r_tcg);
         put_str("\n");
         return 0;
     }
@@ -1134,16 +1144,15 @@ class TestIssue3HighFixes(unittest.TestCase):
                    "/probe", "audit_inside_hardening", str(r_pipe)]
             r = subprocess.run(cmd, pass_fds=(r_pipe,), capture_output=True, text=True, timeout=20)
             self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertIn("fd_rc=-9 mi=1 ms=1 cg=1", r.stdout, r.stdout)
+            self.assertIn("fd_rc=-9 mi=1 ms=1 cg=1 tmi=1 tcg=1", r.stdout, r.stdout)
 
             if self.has_sandbox:
                 cmd_sb = [str(VROOT_BIN), "--sandbox-strict", "--upper", str(up),
                           str(self.rootfs), "/probe", "audit_inside_hardening", str(r_pipe)]
                 r2 = subprocess.run(cmd_sb, pass_fds=(r_pipe,), capture_output=True, text=True, timeout=20)
                 self.assertEqual(r2.returncode, 0, r2.stderr)
-                # Virtualized /proc/self/* returns clean memfd (1), AND direct /proc/self/task/<tid>/{mountinfo,cgroup}
-                # is hard-denied -EACCES (-13) by sandbox supervisor's sup_proc_open_denied()!
-                self.assertIn("fd_rc=-9 mi=1 ms=1 cg=1 tmi=-13 tcg=-13", r2.stdout, r2.stdout)
+                # Both /proc/self/* and /proc/self/task/<tid>/{mountinfo,cgroup} are virtualized cleanly.
+                self.assertIn("fd_rc=-9 mi=1 ms=1 cg=1 tmi=1 tcg=1", r2.stdout, r2.stdout)
         finally:
             os.close(r_pipe)
             os.close(w_pipe)

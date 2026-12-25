@@ -142,6 +142,8 @@ static int elf_validate_plan(const Elf64_Ehdr *eh, const Elf64_Phdr *phdrs, size
     uintptr_t min_v = (uintptr_t)-1;
     uintptr_t max_v = 0;
     uintptr_t prev_hi = 0;
+    uintptr_t prev_vaddr = 0;
+    int have_load = 0;
     int overlap = 0;
 
     for (int i = 0; i < eh->e_phnum; i++) {
@@ -162,6 +164,12 @@ static int elf_validate_plan(const Elf64_Ehdr *eh, const Elf64_Phdr *phdrs, size
             phdrs[i].p_vaddr + phdrs[i].p_memsz < phdrs[i].p_vaddr) {
             return -ENOEXEC;
         }
+        // ELF requires PT_LOAD segments in ascending p_vaddr order (relied on by prev_hi overlap tracking).
+        if (have_load && phdrs[i].p_vaddr < prev_vaddr) {
+            return -ENOEXEC;
+        }
+        have_load = 1;
+        prev_vaddr = phdrs[i].p_vaddr;
         uintptr_t lo = (uintptr_t)phdrs[i].p_vaddr & ~pmask;
         uint64_t end_raw = phdrs[i].p_vaddr + phdrs[i].p_memsz;
         if (end_raw > (uint64_t)UINTPTR_MAX - (uint64_t)pmask) return -ENOEXEC;
@@ -187,6 +195,18 @@ static int elf_validate_plan(const Elf64_Ehdr *eh, const Elf64_Phdr *phdrs, size
                 phdrs[i].p_vaddr + phdrs[i].p_memsz < phdrs[i].p_vaddr) {
                 return -ENOEXEC;
             }
+            int in_load = 0;
+            uint64_t ph_end = phdrs[i].p_vaddr + phdrs[i].p_memsz;
+            for (int j = 0; j < eh->e_phnum; j++) {
+                if (phdrs[j].p_type != PT_LOAD || phdrs[j].p_memsz == 0) continue;
+                uint64_t l_lo = phdrs[j].p_vaddr;
+                uint64_t l_hi = phdrs[j].p_vaddr + phdrs[j].p_memsz;
+                if (phdrs[i].p_vaddr >= l_lo && ph_end <= l_hi) {
+                    in_load = 1;
+                    break;
+                }
+            }
+            if (!in_load) return -ENOEXEC;
         }
     }
     if (min_v_out) *min_v_out = min_v;
@@ -289,7 +309,7 @@ static int load_elf_file(const char *host_path, struct loaded_elf *out) {
     int has_page_overlap = 0;
     for (int i = 0; i < eh.e_phnum; i++) {
         if (phdrs[i].p_type == PT_PHDR) phdr_vaddr = load_bias + phdrs[i].p_vaddr;
-        if (phdrs[i].p_type != PT_LOAD) continue;
+        if (phdrs[i].p_type != PT_LOAD || phdrs[i].p_memsz == 0) continue;
 
         int prot = 0;
         if (phdrs[i].p_flags & PF_R) prot |= PROT_READ;
@@ -338,8 +358,9 @@ static int load_elf_file(const char *host_path, struct loaded_elf *out) {
                     return (int)r;
                 }
             }
-            if (overlap) {
-                svc3(__NR_mprotect, (long)seg_lo, (long)(prev_hi - seg_lo), PROT_READ | PROT_WRITE);
+            uintptr_t ov_hi = (prev_hi < mem_hi) ? prev_hi : mem_hi;
+            if (overlap && ov_hi > seg_lo) {
+                svc3(__NR_mprotect, (long)seg_lo, (long)(ov_hi - seg_lo), PROT_READ | PROT_WRITE);
             }
             if (phdrs[i].p_filesz > 0) {
                 if (pread_all(fd, (void *)vaddr, phdrs[i].p_filesz, (off_t)phdrs[i].p_offset) !=
@@ -351,10 +372,10 @@ static int load_elf_file(const char *host_path, struct loaded_elf *out) {
             if (phdrs[i].p_memsz > phdrs[i].p_filesz) {
                 k_memset((void *)(vaddr + phdrs[i].p_filesz), 0, phdrs[i].p_memsz - phdrs[i].p_filesz);
             }
-            if (overlap) {
+            if (overlap && ov_hi > seg_lo) {
                 int mprot = prev_prot | prot;
-                if (mprot & PROT_EXEC) __builtin___clear_cache((char *)seg_lo, (char *)prev_hi);
-                svc3(__NR_mprotect, (long)seg_lo, (long)(prev_hi - seg_lo), mprot);
+                if (mprot & PROT_EXEC) __builtin___clear_cache((char *)seg_lo, (char *)ov_hi);
+                svc3(__NR_mprotect, (long)seg_lo, (long)(ov_hi - seg_lo), mprot);
             }
             if (mem_hi > map_lo && prot != (PROT_READ | PROT_WRITE)) {
                 if (prot & PROT_EXEC) __builtin___clear_cache((char *)map_lo, (char *)mem_hi);
@@ -369,7 +390,8 @@ static int load_elf_file(const char *host_path, struct loaded_elf *out) {
         }
 
         if (!phdr_vaddr && eh.e_phoff >= phdrs[i].p_offset &&
-            eh.e_phoff < phdrs[i].p_offset + phdrs[i].p_filesz) {
+            ph_bytes <= phdrs[i].p_filesz &&
+            eh.e_phoff - phdrs[i].p_offset <= phdrs[i].p_filesz - ph_bytes) {
             phdr_vaddr = load_bias + phdrs[i].p_vaddr + (eh.e_phoff - phdrs[i].p_offset);
         }
     }
@@ -387,8 +409,25 @@ static int load_elf_file(const char *host_path, struct loaded_elf *out) {
 #ifndef PT_GNU_RELRO
 #define PT_GNU_RELRO 0x6474e552U
 #endif
+        uintptr_t ph_end_va = 0;
+        int phdr_in_mapped_load = 0;
+        if (!__builtin_add_overflow(phdr_vaddr, (uintptr_t)ph_bytes, &ph_end_va)) {
+            for (int j = 0; j < eh.e_phnum; j++) {
+                if (phdrs[j].p_type != PT_LOAD || phdrs[j].p_memsz == 0) continue;
+                uintptr_t llo = load_bias + phdrs[j].p_vaddr;
+                uintptr_t lhi = llo + phdrs[j].p_filesz;
+                if (phdr_vaddr >= llo && ph_end_va <= lhi) {
+                    phdr_in_mapped_load = 1;
+                    break;
+                }
+            }
+        }
+        if (!phdr_in_mapped_load) {
+            svc1(__NR_close, fd);
+            return -ENOEXEC;
+        }
         uintptr_t ph_lo = k_page_down(phdr_vaddr);
-        uintptr_t ph_hi = k_page_up(phdr_vaddr + ph_bytes);
+        uintptr_t ph_hi = k_page_up(ph_end_va);
         int ph_prot = 0;
         for (int j = 0; j < eh.e_phnum; j++) {
             if (phdrs[j].p_type != PT_LOAD || phdrs[j].p_memsz == 0) continue;
@@ -425,8 +464,14 @@ static int load_elf_file(const char *host_path, struct loaded_elf *out) {
                     mem_ph[i].p_filesz = shi - slo;
                 }
             } else if (mem_ph[i].p_type == PT_GNU_RELRO && mem_ph[i].p_memsz > 0) {
+                uint64_t relro_end = 0;
+                if (__builtin_add_overflow(mem_ph[i].p_vaddr, mem_ph[i].p_memsz, &relro_end)) {
+                    mem_ph[i].p_filesz = 0;
+                    mem_ph[i].p_memsz = 0;
+                    continue;
+                }
                 uintptr_t rlo = k_page_down(mem_ph[i].p_vaddr);
-                uintptr_t rhi = k_page_up(mem_ph[i].p_vaddr + mem_ph[i].p_memsz);
+                uintptr_t rhi = k_page_up(relro_end);
                 int unsafe_relro = 0;
                 for (int j = 0; j < eh.e_phnum; j++) {
                     if (phdrs[j].p_type != PT_LOAD || phdrs[j].p_memsz == 0) continue;

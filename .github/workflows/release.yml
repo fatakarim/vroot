@@ -11,7 +11,7 @@ on:
         required: true
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-linux-aarch64:
@@ -50,6 +50,8 @@ jobs:
           '
 
       - name: Hard-gate verify -static-pie DYN, zero PT_INTERP, zero-libc ICD & 64K LOAD alignment
+        env:
+          REL_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           file vroot vgpud vwake libvulkan_vroot.so
           file vroot | grep -qi 'ARM aarch64'
@@ -83,7 +85,10 @@ jobs:
           ./vroot --version
           ./vroot --probe-kernel
           # Hard-gate: ensure VROOT_VERSION in vroot & vrun.py matches release tag base semver (e.g. v4.0.1-rc1 -> 4.0.1)
-          REL_TAG="${{ inputs.tag || github.ref_name }}"
+          if [[ ! "${REL_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$ ]]; then
+            echo "ERROR: invalid release tag format: ${REL_TAG}" >&2
+            exit 1
+          fi
           if [[ "${REL_TAG}" == v* ]]; then
             EXP_VER="${REL_TAG#v}"
             EXP_VER="${EXP_VER%%-*}"

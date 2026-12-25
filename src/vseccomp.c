@@ -325,8 +325,16 @@ long vseccomp_syscall(unsigned int op, unsigned int flags, void *uargs) {
 
     if (op == SECCOMP_SET_MODE_STRICT) {
         if (flags != 0 || uargs != NULL) return -EINVAL;
-        if (__atomic_load_n(&g_guest_sc_mode, __ATOMIC_ACQUIRE) != 0) return -EINVAL;
+        uint64_t sm = k_async_sig_shield_enter();
+        k_lock(&g_guest_bpf_lock);
+        if (__atomic_load_n(&g_guest_sc_mode, __ATOMIC_ACQUIRE) != 0) {
+            k_unlock(&g_guest_bpf_lock);
+            k_async_sig_shield_exit(sm);
+            return -EINVAL;
+        }
         __atomic_store_n(&g_guest_sc_mode, 1, __ATOMIC_RELEASE);
+        k_unlock(&g_guest_bpf_lock);
+        k_async_sig_shield_exit(sm);
         vroot_rewriter_on_guest_seccomp();
         return 0;
     }
@@ -349,6 +357,11 @@ long vseccomp_syscall(unsigned int op, unsigned int flags, void *uargs) {
 
         uint64_t sm = k_async_sig_shield_enter();
         k_lock(&g_guest_bpf_lock);
+        if (__atomic_load_n(&g_guest_sc_mode, __ATOMIC_ACQUIRE) == 1) {
+            k_unlock(&g_guest_bpf_lock);
+            k_async_sig_shield_exit(sm);
+            return -EINVAL;
+        }
         int cur = __atomic_load_n(&g_guest_bpf_count, __ATOMIC_ACQUIRE);
         if (cur >= MAX_GUEST_BPF_FILTERS) {
             k_unlock(&g_guest_bpf_lock);
@@ -376,8 +389,12 @@ long vseccomp_prctl_set(long mode, void *uargs) {
 }
 
 // Returns 0 if syscall is ALLOWED, or 1 if intercepted (result placed in *out_ret).
-int vseccomp_check(long nr, long a0, long a1, long a2, long a3, long a4, long a5,
+int vseccomp_check(uint64_t nr, long a0, long a1, long a2, long a3, long a4, long a5,
                    uint64_t ip, ucontext_t *uc, long *out_ret) {
+    if ((nr >> 32) != 0) {
+        if (out_ret) *out_ret = -ENOSYS;
+        return 1;
+    }
     int mode = __atomic_load_n(&g_guest_sc_mode, __ATOMIC_ACQUIRE);
     if (mode == 0) return 0;
 
@@ -391,7 +408,7 @@ int vseccomp_check(long nr, long a0, long a1, long a2, long a3, long a4, long a5
     }
 
     struct seccomp_data sd;
-    sd.nr = (int)nr;
+    sd.nr = (int)(uint32_t)nr;
     sd.arch = AUDIT_ARCH_AARCH64;
     sd.instruction_pointer = ip;
     sd.args[0] = (uint64_t)a0;

@@ -180,6 +180,8 @@ vroot_stub_template:
 vroot_rewriter_bridge:
     stp  x14, x15, [sp, #-16]!
     mrs  x14, nzcv
+    lsr  x17, x8, #32
+    cbnz x17, .L_reject_high_nr
     cmp  x8, #512
     b.hs .L_fast_fallback
     adrp x15, g_syscall_class
@@ -223,6 +225,12 @@ vroot_rewriter_bridge:
     ldp  x14, x15, [sp], #16
     add  x16, x16, #8                   // x16 = stub_fallback
     br   x16
+
+.L_reject_high_nr:
+    mov  x0, #-38                       // -ENOSYS (reject non-zero upper 32 bits of x8)
+    msr  nzcv, x14
+    ldp  x14, x15, [sp], #16
+    br   x16                            // stub_ret (skip fallback svc #0)
 
 // Pure-ARM64 Leaf Syscall Fast-Path (0 stack pivot, 0 slot lock, 0 NEON spill):
 // Handles trivial read/stub syscalls directly when !vseccomp_active() && !trace.
