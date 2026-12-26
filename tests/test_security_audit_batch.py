@@ -927,6 +927,8 @@ long real_svc_maps6(long nr, long a0, long a1, long a2, long a3, long a4, long a
     return syscall(nr, a0, a1, a2, a3, a4, a5);
 }}
 uint8_t real_svc_maps_space[16];
+char real_svc_start[1];
+char real_svc_end[1];
 char real_svc_maps_start[1];
 char real_svc_maps_end[1];
 char real_svc_ckpt_start[1];
