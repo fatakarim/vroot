@@ -403,6 +403,69 @@ static inline void k_hex64(uint64_t v, char *buf) {
 #define MAX_VPROC_CMDS 64
 #define MAX_VUNIX_MAPS 64
 #define MAX_VNET_BOUND_PORTS 64
+#ifndef MAX_VPIDS
+#define MAX_VPIDS            64
+#define MAX_VSPAIRS          64
+#define MAX_CKPT_PROCS       16
+#define MAX_TREE_SHARED      64
+#define TREE_XFER_BUF_SZ     65536
+#endif
+
+struct vpid_entry {
+    pid_t    host_pid;
+    pid_t    vpid;
+    pid_t    parent_vpid;
+    pid_t    pgid_vpid;
+    pid_t    sid_vpid;
+    uint32_t flags;
+};
+
+struct vspair_entry {
+    uint64_t pair_id;
+    uint64_t ino0;
+    uint64_t ino1;
+    int32_t  type;
+    int32_t  protocol;
+};
+
+enum {
+    PTREE_IDLE    = 0,
+    PTREE_FREEZE  = 1,
+    PTREE_DUMP    = 2,
+    PTREE_RELEASE = 3,
+};
+
+enum {
+    XFER_EMPTY = 0,
+    XFER_FULL  = 1,
+    XFER_EOF   = 2,
+    XFER_ERR   = 3,
+};
+
+struct ckpt_tree_ctl {
+    volatile int32_t  phase;
+    volatile int32_t  freeze_in_progress;
+    volatile uint32_t expected_procs;
+    volatile uint32_t parked_procs;
+    volatile uint32_t dumped_procs;
+    volatile uint32_t failed_procs;
+    volatile uint32_t released_procs;
+    volatile uint32_t restored_procs;
+    volatile int32_t  active_dump_vpid;
+    volatile int32_t  restore_failed;
+    volatile int32_t  restore_fail_rc;
+    int32_t           _pad0;
+    uint32_t          seen_pipe_cnt;
+    uint32_t          seen_spair_cnt;
+    uint32_t          seen_shma_cnt;
+    uint32_t          _pad1;
+    uint64_t          seen_pipes[MAX_TREE_SHARED];
+    uint64_t          seen_spairs[MAX_TREE_SHARED];
+    uint64_t          seen_shma[MAX_TREE_SHARED];
+    volatile uint32_t xfer_len;
+    volatile uint32_t xfer_state;
+    uint8_t           xfer_buf[TREE_XFER_BUF_SZ];
+};
 #define MAX_GUEST_MAPS 64
 #define MAX_EXEC_ARGS 16384
 #define MAX_EXEC_ENVS 4096
@@ -520,6 +583,15 @@ struct vkernel_state {
     char _pad_vnet[56];
     int vnet_bound_next;
     struct vnet_bound_entry vnet_bound[MAX_VNET_BOUND_PORTS];
+    volatile uint64_t vpid_lock __attribute__((aligned(64)));
+    char _pad_vpid[56];
+    int32_t next_vpid;
+    struct vpid_entry vpids[MAX_VPIDS];
+    volatile uint64_t spair_lock __attribute__((aligned(64)));
+    char _pad_spair[56];
+    uint64_t next_spair_id;
+    struct vspair_entry spairs[MAX_VSPAIRS];
+    struct ckpt_tree_ctl tree __attribute__((aligned(64)));
 };
 #define VKERNEL_INIT_PID_OFF 68
 
@@ -765,6 +837,18 @@ void vmeta_reset_local_lock(void);
 void vseccomp_reset_lock(void);
 void vroot_rewriter_reset_lock(void);
 void vroot_exec_stage_reset_lock(void);
+pid_t vpid_from_host(pid_t hpid);
+pid_t vpid_to_host(pid_t vpid);
+int vpid_is_tracked_host(pid_t hpid);
+int vpid_snapshot_tree(struct vpid_entry *out, int max_n);
+int vpid_host_is_zombie(pid_t hpid);
+void vpid_reset_for_restore(pid_t init_hpid, int32_t next_vpid);
+int vpid_register_restored(pid_t hpid, pid_t vpid, pid_t parent_vpid, pid_t pgid_vpid, pid_t sid_vpid);
+void vspair_record(uint64_t ino0, uint64_t ino1, int type, int proto);
+void vspair_record_with_id(uint64_t pair_id, uint64_t ino0, uint64_t ino1, int type, int proto);
+int vspair_lookup_ino(uint64_t ino, uint64_t *pair_id_out, uint32_t *end_out, int *type_out, int *proto_out);
+long vk_handle_mmap(long a0, long a1, long a2, long a3, long a4, long a5);
+long vk_mmap_shmanon(long a0, long a1, long a2, long a3, long a4, long a5);
 
 // --- src/vmeta.c (Dynamic Auto-Growing Persistent Virtual Ownership, Mode & Hardlink Store) ---
 #define VMETA_HAS_UID     1U
@@ -869,6 +953,10 @@ extern int g_restore_fd;
 void vroot_snapshot_host_vmas(void);
 void vroot_ckpt_signal_handler(int sig, siginfo_t *info, void *uctx);
 void vroot_ckpt_call_on_stack(ucontext_t *uc, uintptr_t sp_top, void (*fn)(ucontext_t *));
+void ckpt_tree_wait_freeze_at_clone(ucontext_t *uc);
+void ckpt_wait_uc_push(ucontext_t *uc);
+void ckpt_wait_uc_pop(void);
+void ckpt_wait_uc_reset_all(void);
 void __attribute__((noreturn)) in_process_restore_trampoline(void);
 
 #endif // VROOT_H

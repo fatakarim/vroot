@@ -1085,17 +1085,14 @@ static int guest_to_host_checked_depth(const char *guest, char *host, size_t hsz
         k_strlcpy(host + 14, guest + 8, hsz - 14);
         return 0;
     }
-    // Remap /proc/1/... to real init_pid when Virtual PID 1 is active, and translate
-    // /proc/{self,thread-self,<my_vpid>}/task/<vtid>[/...] -> /proc/.../task/<host_tid>[/...]!
+    // Translate /proc/{self,thread-self,<my_vpid>|<my_host_pid>}/task/<vtid>[/...] -> /proc/self/task/<host_tid>[/...],
+    // and remap /proc/<vpid>[/...] -> /proc/<host_pid>[/...] when Virtual PID namespace is active!
     if (k_strncmp(guest, "/proc/", 6) == 0) {
         const char *p = guest + 6;
         const char *sl = NULL;
         for (size_t i = 0; p[i]; i++) {
             if (p[i] == '/') { sl = p + i; break; }
         }
-        int is_pid1 = (g_vstate && g_vstate->init_pid > 0 &&
-                       ((sl == NULL && k_strcmp(p, "1") == 0) ||
-                        (sl != NULL && (sl - p) == 1 && p[0] == '1')));
         int is_self_proc = 0;
         if (sl) {
             size_t plen = (size_t)(sl - p);
@@ -1137,17 +1134,29 @@ static int guest_to_host_checked_depth(const char *guest, char *host, size_t hsz
                 }
             }
         }
-        if (is_pid1) {
-            char pidbuf[32];
-            k_utoa((unsigned long)g_vstate->init_pid, pidbuf);
-            size_t need = 6 + k_strlen(pidbuf) + k_strlen(guest + 7);
-            if (need >= hsz) return -ENAMETOOLONG;
-            k_strlcpy(host, "/proc/", hsz);
-            size_t pos = k_strlen(host);
-            k_strlcpy(host + pos, pidbuf, hsz - pos);
-            pos = k_strlen(host);
-            k_strlcpy(host + pos, guest + 7, hsz - pos);
-            return 0;
+        if (g_vstate && g_vstate->init_pid > 0 && guest[6] >= '0' && guest[6] <= '9') {
+            size_t i = 6;
+            unsigned long qpid = 0;
+            while (guest[i] >= '0' && guest[i] <= '9') {
+                qpid = qpid * 10UL + (unsigned long)(guest[i] - '0');
+                if (qpid > 0x7FFFFFFFUL) break;
+                i++;
+            }
+            if ((guest[i] == '\0' || guest[i] == '/') && qpid > 0 && qpid <= 0x7FFFFFFFUL) {
+                pid_t hp = vpid_to_host((pid_t)qpid);
+                if (hp > 0) {
+                    char pidbuf[32];
+                    k_utoa((unsigned long)(unsigned int)hp, pidbuf);
+                    size_t need = 6 + k_strlen(pidbuf) + k_strlen(guest + i);
+                    if (need >= hsz) return -ENAMETOOLONG;
+                    k_strlcpy(host, "/proc/", hsz);
+                    size_t pos = k_strlen(host);
+                    k_strlcpy(host + pos, pidbuf, hsz - pos);
+                    pos = k_strlen(host);
+                    k_strlcpy(host + pos, guest + i, hsz - pos);
+                    return 0;
+                }
+            }
         }
     }
     if (is_host_passthrough(guest)) {

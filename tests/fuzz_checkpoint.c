@@ -101,6 +101,20 @@ void vtid_restore_begin(int32_t main_vtid, int32_t main_host_tid, uint64_t main_
 void vtid_restore_worker(int32_t vtid, int32_t host_tid, uint64_t ctid) {
     (void)vtid; (void)host_tid; (void)ctid;
 }
+pid_t vpid_from_host(pid_t hpid) { return hpid; }
+pid_t vpid_to_host(pid_t vpid) { return vpid; }
+int vpid_snapshot_tree(struct vpid_entry *out, int max_n) { (void)out; (void)max_n; return 0; }
+int vpid_host_is_zombie(pid_t hpid) { (void)hpid; return 0; }
+void vpid_reset_for_restore(pid_t init_hpid, int32_t next_vpid) { (void)init_hpid; (void)next_vpid; }
+int vpid_register_restored(pid_t hpid, pid_t vpid, pid_t parent_vpid, pid_t pgid_vpid, pid_t sid_vpid) {
+    (void)hpid; (void)vpid; (void)parent_vpid; (void)pgid_vpid; (void)sid_vpid; return 0;
+}
+void vspair_record_with_id(uint64_t pair_id, uint64_t ino0, uint64_t ino1, int type, int proto) {
+    (void)pair_id; (void)ino0; (void)ino1; (void)type; (void)proto;
+}
+int vspair_lookup_ino(uint64_t ino, uint64_t *pair_id_out, uint32_t *end_out, int *type_out, int *proto_out) {
+    (void)ino; (void)pair_id_out; (void)end_out; (void)type_out; (void)proto_out; return 0;
+}
 int resolve_path(int dirfd, const char *path, char *host_out, size_t hsz,
                  char *guest_out, size_t gsz, int follow_last) {
     (void)dirfd; (void)path; (void)host_out; (void)hsz; (void)guest_out; (void)gsz; (void)follow_last;

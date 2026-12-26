@@ -34,8 +34,8 @@ static void vtid_ensure_main_locked(void) {
     if (g_vtid_initialized) return;
     int32_t my_pid = (int32_t)svc1(__NR_getpid, 0);
     if (my_pid <= 0) my_pid = 1;
-    int32_t main_vt = (g_vstate && g_vstate->init_pid > 0 && my_pid == (int32_t)g_vstate->init_pid)
-                          ? 1
+    int32_t main_vt = (g_vstate && g_vstate->init_pid > 0)
+                          ? (int32_t)vpid_from_host((pid_t)my_pid)
                           : my_pid;
     k_memset(g_vtid_table, 0, sizeof(g_vtid_table));
     g_vtid_table[0].in_use = 1;

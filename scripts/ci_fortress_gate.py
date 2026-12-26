@@ -57,8 +57,10 @@ _Static_assert(RW_VK_STACK_USABLE >= 262144U,
 
 _Static_assert(LOCK_DIST(unix_lock, vnet_lock) >= 64, "unix_lock/vnet_lock false sharing!");
 _Static_assert(LOCK_DIST(vnet_lock, shm_lock)  >= 64, "vnet_lock/shm_lock false sharing!");
-_Static_assert(LOCK_DIST(shm_lock,  cmd_lock)  >= 64, "shm_lock/cmd_lock false sharing!");
-_Static_assert(LOCK_DIST(cmd_lock,  pids_lock) >= 64, "cmd_lock/pids_lock false sharing!");
+_Static_assert(LOCK_DIST(shm_lock,  cmd_lock)   >= 64, "shm_lock/cmd_lock false sharing!");
+_Static_assert(LOCK_DIST(cmd_lock,  pids_lock)  >= 64, "cmd_lock/pids_lock false sharing!");
+_Static_assert(LOCK_DIST(vnet_lock, vpid_lock)  >= 64, "vnet_lock/vpid_lock false sharing!");
+_Static_assert(LOCK_DIST(vpid_lock, spair_lock) >= 64, "vpid_lock/spair_lock false sharing!");
 
 int main(void) { return 0; }
 ''')

@@ -39,6 +39,9 @@ int32_t vtid_from_host(int32_t host_tid) { return host_tid; }
 int vtid_snapshot_live_vtids(int32_t *out_vtids, int max_out) {
     (void)out_vtids; (void)max_out; return 0;
 }
+pid_t vpid_from_host(pid_t hpid) { return hpid; }
+pid_t vpid_to_host(pid_t vpid) { return vpid; }
+int vpid_is_tracked_host(pid_t hpid) { (void)hpid; return 0; }
 int host_to_guest(const char *host, char *out, size_t out_sz) {
     if (!host || !out || out_sz == 0) return 0;
     if (strncmp(host, g_rootfs, g_rootfs_len) == 0 && (host[g_rootfs_len] == '/' || host[g_rootfs_len] == '\0')) {

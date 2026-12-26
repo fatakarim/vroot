@@ -5547,7 +5547,9 @@ int enter_sandbox_supervisor(int no_net, int sandbox_mode) {
         if (g_vstate) {
             g_vstate->sandbox = 1;
             if (g_vstate->init_pid > 0) {
-                g_vstate->init_pid = getpid();
+                pid_t c_init = getpid();
+                g_vstate->init_pid = c_init;
+                g_vstate->vpids[0].host_pid = c_init;
                 prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
             }
         }

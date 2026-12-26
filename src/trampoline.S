@@ -217,8 +217,7 @@ vroot_rewriter_bridge:
     cmp  w17, #2                        // RW_CLASS_LEAF (pure-ASM leaf fast-path)
     b.eq .L_leaf_asm
     cmp  w17, #3                        // RW_CLASS_EXEC_HOOK (mmap / mprotect)
-    b.ne .L_enter_vkernel
-    tbz  x2, #2, .L_fast_fallback       // !(prot & PROT_EXEC) -> instant fallback (~10 ns)!
+    b.eq .L_exec_hook_chk
 
 .L_enter_vkernel:
     stp  x10, x11, [sp, #-16]!
@@ -257,6 +256,14 @@ vroot_rewriter_bridge:
     msr  nzcv, x14
     ldp  x14, x15, [sp], #16
     br   x16                            // stub_ret (skip fallback svc #0)
+
+.L_exec_hook_chk:
+    tbnz x2, #2, .L_enter_vkernel       // PROT_EXEC -> hook
+    cmp  x8, #222                       // __NR_mmap
+    b.ne .L_fast_fallback
+    tbz  x3, #0, .L_fast_fallback       // !(flags & MAP_SHARED)
+    tbz  x3, #5, .L_fast_fallback       // !(flags & MAP_ANONYMOUS)
+    b    .L_enter_vkernel
 
 // Pure-ARM64 Leaf Syscall Fast-Path (0 stack pivot, 0 slot lock, 0 NEON spill):
 // Handles trivial read/stub syscalls directly when !vseccomp_active() && !trace.

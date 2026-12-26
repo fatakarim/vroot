@@ -501,11 +501,20 @@ int main(int argc, char **argv) {
         struct in_addr ina;
         if (inet_pton(AF_INET, vnet_ip_str, &ina) == 1) g_vstate->vnet_ip = ina.s_addr;
     }
+    g_vstate->next_spair_id = 1;
     if (enable_pid1) {
         g_vstate->init_pid = getpid();
+        g_vstate->next_vpid = 2;
+        g_vstate->vpids[0].host_pid = g_vstate->init_pid;
+        g_vstate->vpids[0].vpid = 1;
+        g_vstate->vpids[0].parent_vpid = 0;
+        g_vstate->vpids[0].pgid_vpid = 1;
+        g_vstate->vpids[0].sid_vpid = 1;
+        g_vstate->vpids[0].flags = 1;
         prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
     } else if (join_init_pid > 0) {
         g_vstate->init_pid = join_init_pid;
+        if (g_vstate->next_vpid < 2) g_vstate->next_vpid = 2;
     }
     vproc_dir_reset();
     // Decide --no-net execution mode:

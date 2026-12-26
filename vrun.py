@@ -3980,11 +3980,36 @@ CKPT_V7_SHMA_FMT = "<QQQQ"
 CKPT_V7_SHMA_SZ = struct.calcsize(CKPT_V7_SHMA_FMT)    # 32
 CKPT_V7_HOLD_FMT = "<QQQiiiHHIiiiiiIIqqqq"
 CKPT_V7_HOLD_SZ = struct.calcsize(CKPT_V7_HOLD_FMT)    # 104
+CKPT_MTREE_MAGIC = 0x314552544D5256
+CKPT_MTREE_HDR_FMT = "<QIIiIII4Q"
+CKPT_MTREE_HDR_SZ = struct.calcsize(CKPT_MTREE_HDR_FMT)  # 64
+CKPT_MTREE_PROC_FMT = "<iiiiIIQQ"
+CKPT_MTREE_PROC_SZ = struct.calcsize(CKPT_MTREE_PROC_FMT)  # 40
 DELTA_MAGIC = b"VRDELTA1"
 
 
 def parse_ckpt_v5_layout(img_bytes: bytes):
-    """Parse Mini-CRIU v5/v6/v7 image into (prefix_bytes, vmas_list[(start, end, data_bytes)], raw_vma_offset)."""
+    """Parse Mini-CRIU v5/v6/v7 (or multi-process mtree) image into (prefix_bytes, vmas_list[(start, end, data_bytes)], raw_vma_offset)."""
+    if len(img_bytes) >= 8:
+        top_magic = struct.unpack_from("<Q", img_bytes, 0)[0]
+        if top_magic == CKPT_MTREE_MAGIC:
+            if len(img_bytes) < CKPT_MTREE_HDR_SZ:
+                raise ValueError("checkpoint mtree image shorter than 64-byte header")
+            _m, ver, proc_c, _nvpid, _fl, _crc, _pad, *_rsv = struct.unpack_from(CKPT_MTREE_HDR_FMT, img_bytes, 0)
+            if ver < 6 or proc_c < 2:
+                raise ValueError(f"invalid mtree header ver={ver} proc_count={proc_c}")
+            tbl_end = CKPT_MTREE_HDR_SZ + proc_c * CKPT_MTREE_PROC_SZ
+            if len(img_bytes) < tbl_end:
+                raise ValueError("truncated mtree process table")
+            all_vmas = []
+            for p_i in range(proc_c):
+                p_off = CKPT_MTREE_HDR_SZ + p_i * CKPT_MTREE_PROC_SZ
+                _vp, _pvp, _pg, _sid, _pfl, _pp, img_off, img_sz = struct.unpack_from(CKPT_MTREE_PROC_FMT, img_bytes, p_off)
+                if img_off < tbl_end or img_sz == 0 or img_off + img_sz > len(img_bytes):
+                    raise ValueError(f"invalid mtree slice bounds at proc {p_i}")
+                _spfx, pvmas, _soff = parse_ckpt_v5_layout(img_bytes[img_off : img_off + img_sz])
+                all_vmas.extend(pvmas)
+            return img_bytes[:tbl_end], all_vmas, tbl_end
     if len(img_bytes) < CKPT_V5_HDR_SZ:
         raise ValueError("checkpoint image shorter than v5/v6/v7 header")
     hdr = struct.unpack_from(CKPT_V5_HDR_FMT, img_bytes, 0)
@@ -3996,7 +4021,12 @@ def parse_ckpt_v5_layout(img_bytes: bytes):
     if ver == 6:
         if len(img_bytes) < off + CKPT_V6_EXT_SZ:
             raise ValueError("checkpoint image shorter than v6 extension header")
-        sigact_c, timerfd_c, memfd_c, vtid_c = struct.unpack_from(CKPT_V6_EXT_FMT, img_bytes, off)
+        sigact_c, timerfd_c, memfd_c, _res = struct.unpack_from(CKPT_V6_EXT_FMT, img_bytes, off)
+        if _res <= 64:
+            vtid_c = _res
+        else:
+            spair_c = _res & 0xFFFF
+            shma_c = (_res >> 16) & 0xFFFF
         off += CKPT_V6_EXT_SZ
     elif ver >= 7:
         if len(img_bytes) < off + CKPT_V7_EXT_SZ:
@@ -4115,6 +4145,8 @@ def create_delta_ckpt(parent_dir: Path, child_img_path: Path, out_delta_path: Pa
     page_size = os.sysconf("SC_PAGE_SIZE")
     parent_pages = load_ckpt_page_map(parent_dir, page_size)
     raw = child_img_path.read_bytes()
+    if len(raw) >= 8 and struct.unpack_from("<Q", raw, 0)[0] == CKPT_MTREE_MAGIC:
+        raise ValueError("incremental --parent delta checkpoints are not supported on multi-process trees")
     prefix, vmas, off = parse_ckpt_v5_layout(raw)
 
     dirty_chunks = []
