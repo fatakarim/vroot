@@ -90,20 +90,37 @@ static void vmeta_lock(void) {
     if (g_vmeta_readonly || !g_vmeta_hdr) return;
     uint64_t my_tok = k_self_shared_token();
     int32_t my_pid = (int32_t)(uint32_t)(my_tok >> 32);
-    unsigned int spins = 0;
+    unsigned int yields = 0;
     for (;;) {
         uint64_t zero = 0ULL;
         if (__atomic_compare_exchange_n(&g_vmeta_hdr->lock_tok, &zero, my_tok,
-                                        1, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+                                        0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
             __atomic_store_n(&g_vmeta_hdr->lock, my_pid, __ATOMIC_RELAXED);
             return;
         }
-        if (++spins >= 20000U) {
+        for (int s = 0; s < 256; s++) {
+            if (__atomic_load_n(&g_vmeta_hdr->lock_tok, __ATOMIC_RELAXED) == 0ULL) break;
+            __asm__ volatile("yield");
+        }
+        zero = 0ULL;
+        if (__atomic_compare_exchange_n(&g_vmeta_hdr->lock_tok, &zero, my_tok,
+                                        0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+            __atomic_store_n(&g_vmeta_hdr->lock, my_pid, __ATOMIC_RELAXED);
+            return;
+        }
+        if (yields < 8U) {
+            svc1(__NR_sched_yield, 0);
+        } else {
+            struct timespec ts;
+            ts.tv_sec = 0;
+            ts.tv_nsec = 200000;
+            svc2(__NR_nanosleep, (long)&ts, 0);
+        }
+        yields++;
+        if (yields >= 8U && ((yields - 8U) & 63U) == 0) {
             uint64_t holder = __atomic_load_n(&g_vmeta_hdr->lock_tok, __ATOMIC_RELAXED);
-            if (holder != 0ULL) {
+            if (holder != 0ULL && holder != my_tok) {
                 int32_t hpid = (int32_t)(uint32_t)(holder >> 32);
-                // g_vmeta_local_lock is held by this thread, so hpid == my_pid means a stale on-disk lock
-                // from a crashed/rewound previous incarnation of the same PID.
                 int dead = (hpid <= 1 || hpid == my_pid || k_owner_is_dead_or_recycled(holder));
                 if (dead) {
                     if (__atomic_compare_exchange_n(&g_vmeta_hdr->lock_tok, &holder, my_tok,
@@ -112,9 +129,10 @@ static void vmeta_lock(void) {
                         return;
                     }
                 }
+            } else if (holder == my_tok) {
+                // Crashed/rewound previous incarnation reused exact same PID+starttime token.
+                return;
             }
-            svc1(__NR_sched_yield, 0);
-            spins = 0;
         }
     }
 }

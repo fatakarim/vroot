@@ -252,7 +252,7 @@ static inline int k_read_pid_stat(int pid, char *state_out, uint64_t *starttime_
         size_t pl = k_strlen(pbuf);
         pbuf[pl] = '/'; pbuf[pl + 1] = 's'; pbuf[pl + 2] = 't'; pbuf[pl + 3] = 'a'; pbuf[pl + 4] = 't'; pbuf[pl + 5] = '\0';
     }
-    int fd = (int)svc4(__NR_openat, AT_FDCWD, (long)pbuf, O_RDONLY | O_CLOEXEC, 0);
+    int fd = (int)svc4(__NR_openat, AT_FDCWD, (long)pbuf, O_RDONLY | O_CLOEXEC | O_NONBLOCK, 0);
     if (fd < 0) return fd;
     char sb[512];
     long n = svc3(__NR_read, fd, (long)sb, (long)(sizeof(sb) - 1));

@@ -244,7 +244,7 @@ __attribute__((noinline)) int vpid_host_is_zombie(pid_t hpid) {
     k_strlcpy(sp, "/proc/", sizeof(sp));
     k_strlcpy(sp + 6, nb, sizeof(sp) - 6);
     k_strlcpy(sp + k_strlen(sp), "/stat", sizeof(sp) - k_strlen(sp));
-    long fd = svc4(__NR_openat, AT_FDCWD, (long)sp, O_RDONLY | O_CLOEXEC, 0);
+    long fd = svc4(__NR_openat, AT_FDCWD, (long)sp, O_RDONLY | O_CLOEXEC | O_NONBLOCK, 0);
     if (fd < 0) return (fd == -ENOENT) ? 1 : 0;
     char buf[128];
     long n = svc3(__NR_read, fd, (long)buf, (long)(sizeof(buf) - 1));
