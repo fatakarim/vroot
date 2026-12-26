@@ -24,6 +24,7 @@ struct vkernel_state *g_vstate = NULL;
 struct ovl_dir_slot g_ovl_dirs[MAX_OVL_DIRS];
 uint8_t *g_altstack_mem = NULL;
 uint8_t *g_loader_stack_mem = NULL;
+uint16_t g_vwake_reattach_port = 0;
 uintptr_t g_self_lo = 0x5500000000ULL;
 uintptr_t g_self_hi = 0x5500100000ULL;
 uintptr_t g_pt_scratch_lo = 0x5600000000ULL;
@@ -287,7 +288,7 @@ static size_t build_valid_v7_image(uint8_t *buf, size_t cap, uint64_t isl_base, 
     struct ckpt_pipe_desc pd;
     struct ckpt_sock_desc sd;
     struct ckpt_epoll_desc ed;
-    struct ckpt_fd_desc fds[8];
+    struct ckpt_fd_desc fds[9];
     struct ckpt_vma_desc vmas[3];
     struct ckpt_sigaction_desc sa;
     struct ckpt_timerfd_desc tm;
@@ -295,6 +296,7 @@ static size_t build_valid_v7_image(uint8_t *buf, size_t cap, uint64_t isl_base, 
     struct ckpt_vtid_desc vtids[2];
     struct ckpt_spair_desc sp;
     struct ckpt_shmanon_desc sh;
+    struct ckpt_tcp_hold_desc hd;
 
     memset(&hdr, 0, sizeof(hdr));
     memset(&v7, 0, sizeof(v7));
@@ -310,13 +312,14 @@ static size_t build_valid_v7_image(uint8_t *buf, size_t cap, uint64_t isl_base, 
     memset(vtids, 0, sizeof(vtids));
     memset(&sp, 0, sizeof(sp));
     memset(&sh, 0, sizeof(sh));
+    memset(&hd, 0, sizeof(hd));
 
     hdr.magic = VROOT_CKPT_MAGIC;
     hdr.version = VROOT_CKPT_VERSION;
     hdr.thread_count = 2;
     hdr.vma_count = 3;
     hdr.island_count = 1;
-    hdr.fd_count = 8;
+    hdr.fd_count = 9;
     hdr.pipe_count = 1;
     hdr.sock_count = 1;
     hdr.epoll_count = 1;
@@ -328,7 +331,7 @@ static size_t build_valid_v7_image(uint8_t *buf, size_t cap, uint64_t isl_base, 
     v7.timerfd_count = 1;
     v7.memfd_count = 1;
     v7.vtid_count = 2;
-    v7.hold_count = 0;
+    v7.hold_count = 1;
     v7.spair_count = 1;
     v7.shmanon_count = 1;
     v7.flags = 0;
@@ -371,6 +374,7 @@ static size_t build_valid_v7_image(uint8_t *buf, size_t cap, uint64_t isl_base, 
     fds[5].fd = 8; fds[5].kind = CKPT_FD_MEMFD; fds[5].pipe_idx = 0; fds[5].offset = 3;
     fds[6].fd = 9; fds[6].kind = CKPT_FD_EPOLL; fds[6].pipe_idx = 0;
     fds[7].fd = 10; fds[7].kind = CKPT_FD_SOCKPAIR; fds[7].pipe_idx = 0;
+    fds[8].fd = 11; fds[8].kind = CKPT_FD_TCP_HOLD; fds[8].pipe_idx = 0;
 
     vmas[0].start = 0x10000000ULL;
     vmas[0].end = 0x10001000ULL;
@@ -418,9 +422,20 @@ static size_t build_valid_v7_image(uint8_t *buf, size_t cap, uint64_t isl_base, 
     sh.vma_start = 0x30000000ULL;
     sh.vma_len = 4096;
 
+    hd.sock_ino = 5005;
+    hd.conn_id = 0x1122334455667788ULL;
+    hd.hold_token = 0x99aabbccddeeff00ULL;
+    hd.domain = AF_INET;
+    hd.type = SOCK_STREAM;
+    hd.protocol = IPPROTO_TCP;
+    hd.reattach_port = 19090;
+    hd.peer_port = 40000;
+    hd.replay_rx_len = 8;
+
     size_t need = sizeof(hdr) + sizeof(v7) + sizeof(tds) + sizeof(pd) + sizeof(sd) + sizeof(ed) +
                   sizeof(fds) + sizeof(vmas) + sizeof(sa) + sizeof(tm) + sizeof(mf) +
-                  sizeof(vtids) + sizeof(sp) + sizeof(sh) + 5 + 8 + 6 + 4096 + isl_sz + 4096;
+                  sizeof(vtids) + sizeof(sp) + sizeof(sh) + sizeof(hd) +
+                  5 + 8 + 6 + 8 + 4096 + isl_sz + 4096;
     if (need > cap) return 0;
 
     size_t off = 0;
@@ -438,11 +453,81 @@ static size_t build_valid_v7_image(uint8_t *buf, size_t cap, uint64_t isl_base, 
     memcpy(buf + off, vtids, sizeof(vtids)); off += sizeof(vtids);
     memcpy(buf + off, &sp, sizeof(sp)); off += sizeof(sp);
     memcpy(buf + off, &sh, sizeof(sh)); off += sizeof(sh);
+    memcpy(buf + off, &hd, sizeof(hd)); off += sizeof(hd);
     memcpy(buf + off, "HELLO", 5); off += 5;
     memcpy(buf + off, "MEMFDATA", 8); off += 8;
     memcpy(buf + off, "SPAIR!", 6); off += 6;
+    memcpy(buf + off, "HOLD_RX!", 8); off += 8;
     off += 4096 + isl_sz + 4096;
     if (stamp_crc) fuzz_recompute_crc32(buf, off);
+    return off;
+}
+
+static size_t build_valid_v7_holds_only_image(uint8_t *buf, size_t cap, uint64_t isl_base, uint32_t isl_sz) {
+    memset(buf, 0, cap);
+    struct ckpt_header hdr;
+    struct ckpt_v7_ext v7;
+    struct ckpt_thread_desc td;
+    struct ckpt_fd_desc fd_hold;
+    struct ckpt_vma_desc vmas[2];
+    struct ckpt_vtid_desc vtid;
+    struct ckpt_tcp_hold_desc hd;
+
+    memset(&hdr, 0, sizeof(hdr));
+    memset(&v7, 0, sizeof(v7));
+    memset(&td, 0, sizeof(td));
+    memset(&fd_hold, 0, sizeof(fd_hold));
+    memset(vmas, 0, sizeof(vmas));
+    memset(&vtid, 0, sizeof(vtid));
+    memset(&hd, 0, sizeof(hd));
+
+    hdr.magic = VROOT_CKPT_MAGIC;
+    hdr.version = VROOT_CKPT_VERSION;
+    hdr.thread_count = 1;
+    hdr.vma_count = 2;
+    hdr.island_count = 1;
+    hdr.fd_count = 1;
+    snprintf(hdr.current_exe, sizeof(hdr.current_exe), "/bin/sh");
+    snprintf(hdr.cwd_guest, sizeof(hdr.cwd_guest), "/");
+    snprintf(hdr.hostname, sizeof(hdr.hostname), "vroot");
+
+    v7.vtid_count = 1;
+    v7.hold_count = 1;
+    td.orig_tid = 100; td.is_main = 1; td.pc = 0x10000100ULL; td.sp = 0x10000f00ULL;
+    vtid.vtid = 1; vtid.is_main = 1;
+
+    fd_hold.fd = 3; fd_hold.kind = CKPT_FD_TCP_HOLD; fd_hold.pipe_idx = 0;
+
+    vmas[0].start = 0x10000000ULL; vmas[0].end = 0x10001000ULL;
+    vmas[0].prot = PROT_READ | PROT_WRITE; vmas[0].is_island = CKPT_VMA_NORMAL; vmas[0].data_bytes = 4096;
+    vmas[1].start = isl_base; vmas[1].end = isl_base + isl_sz;
+    vmas[1].prot = PROT_READ | PROT_EXEC; vmas[1].is_island = CKPT_VMA_ISLAND; vmas[1].data_bytes = isl_sz;
+
+    hd.sock_ino = 5005;
+    hd.conn_id = 1;
+    hd.hold_token = 2;
+    hd.domain = AF_INET6;
+    hd.type = SOCK_STREAM;
+    hd.protocol = 0;
+    hd.reattach_port = 19091;
+    hd.peer_port = 40001;
+    hd.replay_rx_len = 8;
+
+    size_t need = sizeof(hdr) + sizeof(v7) + sizeof(td) + sizeof(fd_hold) + sizeof(vmas) +
+                  sizeof(vtid) + sizeof(hd) + 8 + 4096 + isl_sz;
+    if (need > cap) return 0;
+
+    size_t off = 0;
+    memcpy(buf + off, &hdr, sizeof(hdr)); off += sizeof(hdr);
+    memcpy(buf + off, &v7, sizeof(v7)); off += sizeof(v7);
+    memcpy(buf + off, &td, sizeof(td)); off += sizeof(td);
+    memcpy(buf + off, &fd_hold, sizeof(fd_hold)); off += sizeof(fd_hold);
+    memcpy(buf + off, vmas, sizeof(vmas)); off += sizeof(vmas);
+    memcpy(buf + off, &vtid, sizeof(vtid)); off += sizeof(vtid);
+    memcpy(buf + off, &hd, sizeof(hd)); off += sizeof(hd);
+    memcpy(buf + off, "HOLD6RX!", 8); off += 8;
+    off += 4096 + isl_sz;
+    fuzz_recompute_crc32(buf, off);
     return off;
 }
 
@@ -710,7 +795,13 @@ int main(void) {
         }
         (void)v6_val_ok;
 
-        // 3b. Unified .vckpt v7 validation + targeted rejections + bit-flip fuzzing (10,000 iters)
+        // 3b. Unified .vckpt v7 (holds-only + combined) validation + targeted rejections + bit-flip fuzzing (10,000 iters)
+        size_t ho_len = build_valid_v7_holds_only_image(valid_img, img_cap, 0x20000000ULL, 65536);
+        if (ho_len == 0 || ckpt_validate_image_buf(valid_img, ho_len, 65536, 4096, &err) != 0) {
+            fprintf(stderr, "FAIL: valid v7 holds-only image rejected: %s\n", err ? err : "unknown");
+            return 1;
+        }
+
         size_t v7_len = build_valid_v7_image(valid_img, img_cap, 0x20000000ULL, 65536, 1);
         if (v7_len == 0 || ckpt_validate_image_buf(valid_img, v7_len, 65536, 4096, &err) != 0) {
             fprintf(stderr, "FAIL: valid v7 image rejected: %s\n", err ? err : "unknown");
@@ -718,6 +809,17 @@ int main(void) {
         }
 
         const size_t v7_off = sizeof(struct ckpt_header);
+        const size_t v7_fds_off = v7_off + sizeof(struct ckpt_v7_ext) +
+                                  2 * sizeof(struct ckpt_thread_desc) + sizeof(struct ckpt_pipe_desc) +
+                                  sizeof(struct ckpt_sock_desc) + sizeof(struct ckpt_epoll_desc);
+        const size_t v7_hold_tbl_off = v7_fds_off + 9 * sizeof(struct ckpt_fd_desc) +
+                                       3 * sizeof(struct ckpt_vma_desc) +
+                                       sizeof(struct ckpt_sigaction_desc) +
+                                       sizeof(struct ckpt_timerfd_desc) +
+                                       sizeof(struct ckpt_memfd_desc) +
+                                       2 * sizeof(struct ckpt_vtid_desc) +
+                                       sizeof(struct ckpt_spair_desc) +
+                                       sizeof(struct ckpt_shmanon_desc);
         // Unknown flags (1 << 31)
         memcpy(mut_img, valid_img, v7_len);
         {
@@ -770,19 +872,77 @@ int main(void) {
                 return 1;
             }
         }
-        // Unintegrated hold_count = 1 and CKPT_V7_HAS_GPU_TABLE
-        memcpy(mut_img, valid_img, v7_len);
-        {
-            struct ckpt_v7_ext ex;
-            memcpy(&ex, mut_img + v7_off, sizeof(ex));
-            ex.hold_count = 1U;
-            memcpy(mut_img + v7_off, &ex, sizeof(ex));
+        // CKPT_FD_TCP_HOLD out-of-range pipe_idx (pipe_idx = -1, pipe_idx = 1)
+        for (int bad_hidx = -1; bad_hidx <= 1; bad_hidx += 2) {
+            memcpy(mut_img, valid_img, v7_len);
+            struct ckpt_fd_desc f8;
+            memcpy(&f8, mut_img + v7_fds_off + 8 * sizeof(f8), sizeof(f8));
+            f8.pipe_idx = bad_hidx;
+            memcpy(mut_img + v7_fds_off + 8 * sizeof(f8), &f8, sizeof(f8));
             fuzz_recompute_crc32(mut_img, v7_len);
             if (ckpt_validate_image_buf(mut_img, v7_len, 65536, 4096, &err) == 0) {
-                fprintf(stderr, "FAIL: unintegrated hold_count=1 accepted\n");
+                fprintf(stderr, "FAIL: CKPT_FD_TCP_HOLD bad pipe_idx=%d accepted\n", bad_hidx);
                 return 1;
             }
         }
+        // Invalid TCP hold domain, type, protocol, and oversized replay_rx_len
+        {
+            struct ckpt_tcp_hold_desc bad_h;
+            memcpy(mut_img, valid_img, v7_len);
+            memcpy(&bad_h, mut_img + v7_hold_tbl_off, sizeof(bad_h));
+            bad_h.domain = AF_UNIX;
+            memcpy(mut_img + v7_hold_tbl_off, &bad_h, sizeof(bad_h));
+            fuzz_recompute_crc32(mut_img, v7_len);
+            if (ckpt_validate_image_buf(mut_img, v7_len, 65536, 4096, &err) == 0) {
+                fprintf(stderr, "FAIL: hold invalid domain accepted\n");
+                return 1;
+            }
+            memcpy(mut_img, valid_img, v7_len);
+            memcpy(&bad_h, mut_img + v7_hold_tbl_off, sizeof(bad_h));
+            bad_h.type = SOCK_DGRAM;
+            memcpy(mut_img + v7_hold_tbl_off, &bad_h, sizeof(bad_h));
+            fuzz_recompute_crc32(mut_img, v7_len);
+            if (ckpt_validate_image_buf(mut_img, v7_len, 65536, 4096, &err) == 0) {
+                fprintf(stderr, "FAIL: hold invalid type accepted\n");
+                return 1;
+            }
+            memcpy(mut_img, valid_img, v7_len);
+            memcpy(&bad_h, mut_img + v7_hold_tbl_off, sizeof(bad_h));
+            bad_h.protocol = IPPROTO_UDP;
+            memcpy(mut_img + v7_hold_tbl_off, &bad_h, sizeof(bad_h));
+            fuzz_recompute_crc32(mut_img, v7_len);
+            if (ckpt_validate_image_buf(mut_img, v7_len, 65536, 4096, &err) == 0) {
+                fprintf(stderr, "FAIL: hold invalid protocol accepted\n");
+                return 1;
+            }
+            memcpy(mut_img, valid_img, v7_len);
+            memcpy(&bad_h, mut_img + v7_hold_tbl_off, sizeof(bad_h));
+            bad_h.replay_rx_len = MAX_VWAKE_REPLAY_RX + 1U;
+            memcpy(mut_img + v7_hold_tbl_off, &bad_h, sizeof(bad_h));
+            fuzz_recompute_crc32(mut_img, v7_len);
+            if (ckpt_validate_image_buf(mut_img, v7_len, 65536, 4096, &err) == 0) {
+                fprintf(stderr, "FAIL: hold oversized replay_rx_len accepted\n");
+                return 1;
+            }
+        }
+        // Truncated hold table & truncated hold RX payload
+        {
+            size_t trunc_tbl_len = v7_hold_tbl_off + 16;
+            memcpy(mut_img, valid_img, trunc_tbl_len);
+            fuzz_recompute_crc32(mut_img, trunc_tbl_len);
+            if (ckpt_validate_image_buf(mut_img, trunc_tbl_len, 65536, 4096, &err) == 0) {
+                fprintf(stderr, "FAIL: truncated hold table accepted\n");
+                return 1;
+            }
+            size_t trunc_rx_len = v7_hold_tbl_off + sizeof(struct ckpt_tcp_hold_desc) + 5 + 8 + 6 + 4;
+            memcpy(mut_img, valid_img, trunc_rx_len);
+            fuzz_recompute_crc32(mut_img, trunc_rx_len);
+            if (ckpt_validate_image_buf(mut_img, trunc_rx_len, 65536, 4096, &err) == 0) {
+                fprintf(stderr, "FAIL: truncated hold RX payload accepted\n");
+                return 1;
+            }
+        }
+        // Unintegrated CKPT_V7_HAS_GPU_TABLE
         memcpy(mut_img, valid_img, v7_len);
         {
             struct ckpt_v7_ext ex;
@@ -798,10 +958,7 @@ int main(void) {
         // Unintegrated CKPT_VMA_VGPU_MEM (3U)
         memcpy(mut_img, valid_img, v7_len);
         {
-            size_t vma_off = sizeof(struct ckpt_header) + sizeof(struct ckpt_v7_ext) +
-                             2 * sizeof(struct ckpt_thread_desc) + sizeof(struct ckpt_pipe_desc) +
-                             sizeof(struct ckpt_sock_desc) + sizeof(struct ckpt_epoll_desc) +
-                             8 * sizeof(struct ckpt_fd_desc) + 2 * sizeof(struct ckpt_vma_desc);
+            size_t vma_off = v7_fds_off + 9 * sizeof(struct ckpt_fd_desc) + 2 * sizeof(struct ckpt_vma_desc);
             struct ckpt_vma_desc v2;
             memcpy(&v2, mut_img + vma_off, sizeof(v2));
             v2.is_island = CKPT_VMA_VGPU_MEM;
