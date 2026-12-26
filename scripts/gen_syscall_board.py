@@ -35,9 +35,12 @@ def count_security_tests() -> int:
 
 
 def strip_c_comments(text: str) -> str:
-    text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
-    text = re.sub(r"//[^\n]*", "", text)
-    return text
+    return re.sub(
+        r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*.*?\*/',
+        lambda m: m.group(0) if m.group(0).startswith('"') else "",
+        text,
+        flags=re.S,
+    )
 
 
 def dedup_preserve(items: list[str]) -> list[str]:
