@@ -152,7 +152,13 @@ int is_host_passthrough(const char *guest_path) {
 }
 
 int host_to_guest(const char *host, char *guest, size_t gsz) {
-    // Reverse-map bind mounts first
+    // Prioritize internal virtual-hardlink backing store reverse-mapping before bind mounts
+    // so binding a parent directory of upper/ never shadows /.vroot_hl/<ino> -> vmeta lookup.
+    if (ovl_is_host_vhl_path(host)) {
+        k_strlcpy(guest, host + g_upper_len, gsz);
+        return 1;
+    }
+    // Reverse-map bind mounts next
     if (g_vstate && g_vstate->bind_count > 0) {
         for (int i = 0; i < g_vstate->bind_count; i++) {
             size_t hl = k_strlen(g_vstate->binds[i].host_prefix);
