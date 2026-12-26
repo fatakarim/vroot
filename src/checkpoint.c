@@ -3536,9 +3536,82 @@ static int ckpt_validate_tables(
     return 0;
 }
 
+static int ckpt_validate_mtree_table(const struct ckpt_mtree_header *mh,
+                                     const struct ckpt_mtree_proc_entry *mp,
+                                     uint64_t total_len,
+                                     const char **err_out) {
+    if (!mh || !mp) {
+        if (err_out) *err_out = "null mtree table";
+        return -1;
+    }
+    if (mh->magic != VROOT_MTREE_MAGIC ||
+        (mh->version != 6U && mh->version != VROOT_CKPT_VERSION) ||
+        mh->proc_count < 2U || mh->proc_count > MAX_CKPT_PROCS) {
+        if (err_out) *err_out = "invalid mtree header";
+        return -1;
+    }
+    if (mp[0].vpid != 1 || mp[0].parent_vpid != 0) {
+        if (err_out) *err_out = "invalid mtree root entry";
+        return -1;
+    }
+    uint64_t min_off = (uint64_t)sizeof(*mh) + (uint64_t)mh->proc_count * (uint64_t)sizeof(mp[0]);
+    for (uint32_t k = 0; k < mh->proc_count; k++) {
+        if (mp[k].img_off < min_off || mp[k].img_size == 0) {
+            if (err_out) *err_out = "invalid mtree slice bounds";
+            return -1;
+        }
+        uint64_t end_off = mp[k].img_off + mp[k].img_size;
+        if (end_off < mp[k].img_off || (total_len > 0 && end_off > total_len)) {
+            if (err_out) *err_out = "mtree slice out of bounds";
+            return -1;
+        }
+        if (k > 0) {
+            if (mp[k].vpid <= 1) {
+                if (err_out) *err_out = "invalid mtree child vpid";
+                return -1;
+            }
+            int has_par = 0;
+            for (uint32_t j = 0; j < k; j++) {
+                if (mp[j].vpid == mp[k].parent_vpid) { has_par = 1; break; }
+            }
+            if (!has_par) {
+                if (err_out) *err_out = "mtree parent topology invalid";
+                return -1;
+            }
+        }
+    }
+    return 0;
+}
+
 #ifdef VROOT_FUZZ_CHECKPOINT
-static int ckpt_validate_image_buf(const uint8_t *buf, size_t len, uint64_t expected_isl_sz,
-                                   size_t page_size, const char **err_out) {
+static uint32_t ckpt_compute_buf_crc32(const uint8_t *buf, size_t len, size_t crc_off) {
+    uint32_t crc = 0xFFFFFFFFu;
+    size_t foff = 0;
+    while (foff < len) {
+        uint8_t cb[1024];
+        size_t chunk = len - foff;
+        if (chunk > sizeof(cb)) chunk = sizeof(cb);
+        k_memcpy(cb, buf + foff, chunk);
+        size_t zs = 0, zn = 0;
+        if (foff <= crc_off) {
+            if (foff + chunk > crc_off) {
+                zs = crc_off - foff;
+                size_t avail = chunk - zs;
+                zn = (avail < 4) ? avail : 4;
+            }
+        } else if (foff < crc_off + 4) {
+            size_t avail = (crc_off + 4) - foff;
+            zn = (avail < chunk) ? avail : chunk;
+        }
+        for (size_t z = 0; z < zn; z++) cb[zs + z] = 0;
+        crc = ckpt_crc32_update(crc, cb, chunk);
+        foff += chunk;
+    }
+    return crc ^ 0xFFFFFFFFu;
+}
+
+static int ckpt_validate_slice_buf(const uint8_t *buf, size_t len, uint64_t expected_isl_sz,
+                                   size_t page_size, int check_crc, const char **err_out) {
     if (!buf || len < sizeof(struct ckpt_header)) {
         if (err_out) *err_out = "truncated checkpoint header";
         return -1;
@@ -3549,29 +3622,7 @@ static int ckpt_validate_image_buf(const uint8_t *buf, size_t len, uint64_t expe
         if (err_out) *err_out = "invalid checkpoint header";
         return -1;
     }
-    uint32_t crc = 0xFFFFFFFFu;
-    size_t foff = 0;
-    while (foff < len) {
-        uint8_t cb[1024];
-        size_t chunk = len - foff;
-        if (chunk > sizeof(cb)) chunk = sizeof(cb);
-        k_memcpy(cb, buf + foff, chunk);
-        size_t zs = 0, zn = 0;
-        if (foff <= VROOT_CKPT_CRC_OFF) {
-            if (foff + chunk > VROOT_CKPT_CRC_OFF) {
-                zs = VROOT_CKPT_CRC_OFF - foff;
-                size_t avail = chunk - zs;
-                zn = (avail < 4) ? avail : 4;
-            }
-        } else if (foff < VROOT_CKPT_CRC_OFF + 4) {
-            size_t avail = (VROOT_CKPT_CRC_OFF + 4) - foff;
-            zn = (avail < chunk) ? avail : chunk;
-        }
-        for (size_t z = 0; z < zn; z++) cb[zs + z] = 0;
-        crc = ckpt_crc32_update(crc, cb, chunk);
-        foff += chunk;
-    }
-    if ((crc ^ 0xFFFFFFFFu) != hdr.crc32) {
+    if (check_crc && ckpt_compute_buf_crc32(buf, len, VROOT_CKPT_CRC_OFF) != hdr.crc32) {
         if (err_out) *err_out = "checkpoint image CRC32 mismatch";
         return -1;
     }
@@ -3721,6 +3772,49 @@ static int ckpt_validate_image_buf(const uint8_t *buf, size_t len, uint64_t expe
     if (off != len) {
         if (err_out) *err_out = "trailing bytes in checkpoint image";
         return -1;
+    }
+    return 0;
+}
+
+static int ckpt_validate_image_buf(const uint8_t *buf, size_t len, uint64_t expected_isl_sz,
+                                   size_t page_size, const char **err_out) {
+    return ckpt_validate_slice_buf(buf, len, expected_isl_sz, page_size, 1, err_out);
+}
+
+static int ckpt_validate_mtree_buf(const uint8_t *buf, size_t len, uint64_t expected_isl_sz,
+                                   size_t page_size, const char **err_out) {
+    if (!buf || len < sizeof(struct ckpt_mtree_header)) {
+        if (err_out) *err_out = "truncated mtree header";
+        return -1;
+    }
+    struct ckpt_mtree_header mt_hdr;
+    k_memcpy(&mt_hdr, buf, sizeof(mt_hdr));
+    if (mt_hdr.magic != VROOT_MTREE_MAGIC ||
+        (mt_hdr.version != 6U && mt_hdr.version != VROOT_CKPT_VERSION) ||
+        mt_hdr.proc_count < 2U || mt_hdr.proc_count > MAX_CKPT_PROCS) {
+        if (err_out) *err_out = "invalid mtree header";
+        return -1;
+    }
+    if (ckpt_compute_buf_crc32(buf, len, CKPT_MTREE_CRC_OFF) != mt_hdr.crc32) {
+        if (err_out) *err_out = "mtree CRC32 mismatch";
+        return -1;
+    }
+    size_t ptsz = (size_t)mt_hdr.proc_count * sizeof(struct ckpt_mtree_proc_entry);
+    if (len - sizeof(mt_hdr) < ptsz) {
+        if (err_out) *err_out = "truncated mtree proc table";
+        return -1;
+    }
+    static struct ckpt_mtree_proc_entry mt_procs[MAX_CKPT_PROCS];
+    k_memcpy(mt_procs, buf + sizeof(mt_hdr), ptsz);
+    if (ckpt_validate_mtree_table(&mt_hdr, mt_procs, (uint64_t)len, err_out) != 0) {
+        return -1;
+    }
+    for (uint32_t k = 0; k < mt_hdr.proc_count; k++) {
+        if (ckpt_validate_slice_buf(buf + (size_t)mt_procs[k].img_off,
+                                    (size_t)mt_procs[k].img_size,
+                                    expected_isl_sz, page_size, 0, err_out) != 0) {
+            return -1;
+        }
     }
     return 0;
 }
@@ -5005,7 +5099,8 @@ static __attribute__((noinline, noreturn)) void tree_restore_coord(int fd) {
     static struct ckpt_mtree_proc_entry mt_procs[MAX_CKPT_PROCS];
     uint64_t off = 0;
     if (pread_all_svc(fd, &mt_hdr, sizeof(mt_hdr), &off) != (long)sizeof(mt_hdr) ||
-        mt_hdr.magic != VROOT_MTREE_MAGIC || mt_hdr.version < 6U ||
+        mt_hdr.magic != VROOT_MTREE_MAGIC ||
+        (mt_hdr.version != 6U && mt_hdr.version != VROOT_CKPT_VERSION) ||
         mt_hdr.proc_count < 2 || mt_hdr.proc_count > MAX_CKPT_PROCS) {
         k_write_str(2, "vroot-restore: invalid mtree header\n");
         svc1(__NR_close, fd);
@@ -5021,25 +5116,13 @@ static __attribute__((noinline, noreturn)) void tree_restore_coord(int fd) {
         svc1(__NR_close, fd);
         svc1(__NR_exit_group, 125);
     }
-    if (mt_procs[0].vpid != 1 || mt_procs[0].parent_vpid != 0) {
-        k_write_str(2, "vroot-restore: invalid mtree root entry\n");
+    const char *mt_err = NULL;
+    if (ckpt_validate_mtree_table(&mt_hdr, mt_procs, 0, &mt_err) != 0) {
+        k_write_str(2, "vroot-restore: ");
+        k_write_str(2, mt_err ? mt_err : "invalid mtree table");
+        k_write_str(2, "\n");
         svc1(__NR_close, fd);
         svc1(__NR_exit_group, 125);
-    }
-    for (uint32_t k = 1; k < mt_hdr.proc_count; k++) {
-        if (mt_procs[k].vpid <= 1 || mt_procs[k].img_off < sizeof(mt_hdr) + ptsz || mt_procs[k].img_size == 0) {
-            svc1(__NR_close, fd);
-            svc1(__NR_exit_group, 125);
-        }
-        int has_par = 0;
-        for (uint32_t j = 0; j < k; j++) {
-            if (mt_procs[j].vpid == mt_procs[k].parent_vpid) { has_par = 1; break; }
-        }
-        if (!has_par) {
-            k_write_str(2, "vroot-restore: mtree parent topology invalid\n");
-            svc1(__NR_close, fd);
-            svc1(__NR_exit_group, 125);
-        }
     }
 
     if (tree_prescan_shared(fd, mt_procs, mt_hdr.proc_count) != 0) {

@@ -139,11 +139,15 @@ static uint64_t xrand64(void) {
     return x;
 }
 
-static void fuzz_recompute_crc32(uint8_t *buf, size_t len) {
+static void fuzz_recompute_crc32_at(uint8_t *buf, size_t len, size_t crc_off) {
     uint32_t zero = 0;
-    memcpy(buf + VROOT_CKPT_CRC_OFF, &zero, 4);
+    memcpy(buf + crc_off, &zero, 4);
     uint32_t crc = ckpt_crc32_update(0xFFFFFFFFu, buf, len) ^ 0xFFFFFFFFu;
-    memcpy(buf + VROOT_CKPT_CRC_OFF, &crc, 4);
+    memcpy(buf + crc_off, &crc, 4);
+}
+
+static void fuzz_recompute_crc32(uint8_t *buf, size_t len) {
+    fuzz_recompute_crc32_at(buf, len, VROOT_CKPT_CRC_OFF);
 }
 
 static size_t build_valid_v6_image(uint8_t *buf, size_t cap, uint64_t isl_base, uint32_t isl_sz) {
@@ -271,6 +275,213 @@ static size_t build_valid_v6_image(uint8_t *buf, size_t cap, uint64_t isl_base, 
     if (off > cap) return 0;
     fuzz_recompute_crc32(buf, off);
     return off;
+}
+
+static size_t build_valid_v7_image(uint8_t *buf, size_t cap, uint64_t isl_base, uint32_t isl_sz, int stamp_crc) {
+    memset(buf, 0, cap);
+    struct ckpt_header hdr;
+    struct ckpt_v7_ext v7;
+    struct ckpt_thread_desc tds[2];
+    struct ckpt_pipe_desc pd;
+    struct ckpt_sock_desc sd;
+    struct ckpt_epoll_desc ed;
+    struct ckpt_fd_desc fds[8];
+    struct ckpt_vma_desc vmas[3];
+    struct ckpt_sigaction_desc sa;
+    struct ckpt_timerfd_desc tm;
+    struct ckpt_memfd_desc mf;
+    struct ckpt_vtid_desc vtids[2];
+    struct ckpt_spair_desc sp;
+    struct ckpt_shmanon_desc sh;
+
+    memset(&hdr, 0, sizeof(hdr));
+    memset(&v7, 0, sizeof(v7));
+    memset(tds, 0, sizeof(tds));
+    memset(&pd, 0, sizeof(pd));
+    memset(&sd, 0, sizeof(sd));
+    memset(&ed, 0, sizeof(ed));
+    memset(fds, 0, sizeof(fds));
+    memset(vmas, 0, sizeof(vmas));
+    memset(&sa, 0, sizeof(sa));
+    memset(&tm, 0, sizeof(tm));
+    memset(&mf, 0, sizeof(mf));
+    memset(vtids, 0, sizeof(vtids));
+    memset(&sp, 0, sizeof(sp));
+    memset(&sh, 0, sizeof(sh));
+
+    hdr.magic = VROOT_CKPT_MAGIC;
+    hdr.version = VROOT_CKPT_VERSION;
+    hdr.thread_count = 2;
+    hdr.vma_count = 3;
+    hdr.island_count = 1;
+    hdr.fd_count = 8;
+    hdr.pipe_count = 1;
+    hdr.sock_count = 1;
+    hdr.epoll_count = 1;
+    snprintf(hdr.current_exe, sizeof(hdr.current_exe), "/bin/sh");
+    snprintf(hdr.cwd_guest, sizeof(hdr.cwd_guest), "/");
+    snprintf(hdr.hostname, sizeof(hdr.hostname), "vroot");
+
+    v7.sigact_count = 1;
+    v7.timerfd_count = 1;
+    v7.memfd_count = 1;
+    v7.vtid_count = 2;
+    v7.hold_count = 0;
+    v7.spair_count = 1;
+    v7.shmanon_count = 1;
+    v7.flags = 0;
+    v7._reserved = 0;
+
+    tds[0].orig_tid = 100; tds[0].is_main = 1; tds[0].pc = 0x10000100ULL; tds[0].sp = 0x10000f00ULL;
+    tds[1].orig_tid = 101; tds[1].is_main = 0; tds[1].pc = 0x10000200ULL; tds[1].sp = 0x10001f00ULL;
+
+    vtids[0].vtid = 1; vtids[0].is_main = 1; vtids[0].clear_child_tid = 0;
+    vtids[1].vtid = 100001; vtids[1].is_main = 0; vtids[1].clear_child_tid = 0x10000800ULL;
+
+    pd.pipe_ino = 1001;
+    pd.data_bytes = 5;
+
+    sd.sock_ino = 2002;
+    sd.domain = AF_INET;
+    sd.type = SOCK_STREAM;
+    sd.protocol = IPPROTO_TCP;
+    sd.listening = 1;
+    sd.addr_len = sizeof(struct sockaddr_in);
+    struct sockaddr_in sin;
+    memset(&sin, 0, sizeof(sin));
+    sin.sin_family = AF_INET;
+    sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sin.sin_port = htons(18080);
+    memcpy(sd.addr, &sin, sizeof(sin));
+    ckpt_tag_sock_guest_port(&sd);
+
+    ed.item_count = 1;
+    ed.items[0].tfd = 7;
+    ed.items[0].events = EPOLLIN;
+    ed.items[0].data = 0x123456789abcdef0ULL;
+
+    fds[0].fd = 3; fds[0].kind = CKPT_FD_FILE; fds[0].open_flags = O_RDONLY; fds[0].offset = 12;
+    snprintf(fds[0].guest_path, sizeof(fds[0].guest_path), "/tmp/a");
+    fds[1].fd = 4; fds[1].kind = CKPT_FD_PIPE_RD; fds[1].pipe_idx = 0;
+    fds[2].fd = 5; fds[2].kind = CKPT_FD_SOCKET; fds[2].pipe_idx = 0;
+    fds[3].fd = 6; fds[3].kind = CKPT_FD_EVENTFD; fds[3].offset = (int64_t)0x100000002aULL;
+    fds[4].fd = 7; fds[4].kind = CKPT_FD_TIMERFD; fds[4].pipe_idx = 0;
+    fds[5].fd = 8; fds[5].kind = CKPT_FD_MEMFD; fds[5].pipe_idx = 0; fds[5].offset = 3;
+    fds[6].fd = 9; fds[6].kind = CKPT_FD_EPOLL; fds[6].pipe_idx = 0;
+    fds[7].fd = 10; fds[7].kind = CKPT_FD_SOCKPAIR; fds[7].pipe_idx = 0;
+
+    vmas[0].start = 0x10000000ULL;
+    vmas[0].end = 0x10001000ULL;
+    vmas[0].prot = PROT_READ | PROT_WRITE;
+    vmas[0].is_island = CKPT_VMA_NORMAL;
+    vmas[0].data_bytes = 4096;
+
+    vmas[1].start = isl_base;
+    vmas[1].end = isl_base + isl_sz;
+    vmas[1].prot = PROT_READ | PROT_EXEC;
+    vmas[1].is_island = CKPT_VMA_ISLAND;
+    vmas[1].data_bytes = isl_sz;
+
+    vmas[2].start = 0x30000000ULL;
+    vmas[2].end = 0x30001000ULL;
+    vmas[2].prot = PROT_READ | PROT_WRITE;
+    vmas[2].is_island = CKPT_VMA_SHMANON;
+    vmas[2].data_bytes = 4096;
+
+    sa.signum = SIGUSR1;
+    sa.handler = 0x10000200ULL;
+
+    tm.clockid = 1;
+    tm.pending_ticks = 2;
+    tm.val_sec = 1;
+    tm.val_nsec = 500;
+    tm.int_sec = 2;
+    tm.int_nsec = 0;
+
+    mf.dev = 1;
+    mf.ino = 2;
+    mf.size = 8;
+    mf.data_bytes = 8;
+    mf.is_memfd = 1;
+
+    sp.pair_id = 1;
+    sp.sock_ino = 3003;
+    sp.type = SOCK_STREAM;
+    sp.protocol = 0;
+    sp.end_idx = 0;
+    sp.data_bytes = 6;
+
+    sh.shma_ino = 4004;
+    sh.pgoff = 0;
+    sh.vma_start = 0x30000000ULL;
+    sh.vma_len = 4096;
+
+    size_t need = sizeof(hdr) + sizeof(v7) + sizeof(tds) + sizeof(pd) + sizeof(sd) + sizeof(ed) +
+                  sizeof(fds) + sizeof(vmas) + sizeof(sa) + sizeof(tm) + sizeof(mf) +
+                  sizeof(vtids) + sizeof(sp) + sizeof(sh) + 5 + 8 + 6 + 4096 + isl_sz + 4096;
+    if (need > cap) return 0;
+
+    size_t off = 0;
+    memcpy(buf + off, &hdr, sizeof(hdr)); off += sizeof(hdr);
+    memcpy(buf + off, &v7, sizeof(v7)); off += sizeof(v7);
+    memcpy(buf + off, tds, sizeof(tds)); off += sizeof(tds);
+    memcpy(buf + off, &pd, sizeof(pd)); off += sizeof(pd);
+    memcpy(buf + off, &sd, sizeof(sd)); off += sizeof(sd);
+    memcpy(buf + off, &ed, sizeof(ed)); off += sizeof(ed);
+    memcpy(buf + off, fds, sizeof(fds)); off += sizeof(fds);
+    memcpy(buf + off, vmas, sizeof(vmas)); off += sizeof(vmas);
+    memcpy(buf + off, &sa, sizeof(sa)); off += sizeof(sa);
+    memcpy(buf + off, &tm, sizeof(tm)); off += sizeof(tm);
+    memcpy(buf + off, &mf, sizeof(mf)); off += sizeof(mf);
+    memcpy(buf + off, vtids, sizeof(vtids)); off += sizeof(vtids);
+    memcpy(buf + off, &sp, sizeof(sp)); off += sizeof(sp);
+    memcpy(buf + off, &sh, sizeof(sh)); off += sizeof(sh);
+    memcpy(buf + off, "HELLO", 5); off += 5;
+    memcpy(buf + off, "MEMFDATA", 8); off += 8;
+    memcpy(buf + off, "SPAIR!", 6); off += 6;
+    off += 4096 + isl_sz + 4096;
+    if (stamp_crc) fuzz_recompute_crc32(buf, off);
+    return off;
+}
+
+static size_t build_valid_mtree_v7_image(uint8_t *buf, size_t cap, uint64_t isl_base, uint32_t isl_sz) {
+    memset(buf, 0, cap);
+    struct ckpt_mtree_header mh;
+    struct ckpt_mtree_proc_entry mp[2];
+    memset(&mh, 0, sizeof(mh));
+    memset(mp, 0, sizeof(mp));
+    mh.magic = VROOT_MTREE_MAGIC;
+    mh.version = VROOT_CKPT_VERSION;
+    mh.proc_count = 2;
+    mh.next_vpid = 3;
+
+    size_t hdr_sz = sizeof(mh) + sizeof(mp);
+    if (cap <= hdr_sz) return 0;
+
+    size_t s0_len = build_valid_v7_image(buf + hdr_sz, cap - hdr_sz, isl_base, isl_sz, 0);
+    if (s0_len == 0 || hdr_sz + s0_len >= cap) return 0;
+    size_t s1_len = build_valid_v7_image(buf + hdr_sz + s0_len, cap - (hdr_sz + s0_len), isl_base, isl_sz, 0);
+    if (s1_len == 0) return 0;
+
+    mp[0].vpid = 1;
+    mp[0].parent_vpid = 0;
+    mp[0].pgid_vpid = 1;
+    mp[0].sid_vpid = 1;
+    mp[0].img_off = (uint64_t)hdr_sz;
+    mp[0].img_size = (uint64_t)s0_len;
+
+    mp[1].vpid = 2;
+    mp[1].parent_vpid = 1;
+    mp[1].pgid_vpid = 1;
+    mp[1].sid_vpid = 1;
+    mp[1].img_off = (uint64_t)(hdr_sz + s0_len);
+    mp[1].img_size = (uint64_t)s1_len;
+
+    memcpy(buf, &mh, sizeof(mh));
+    memcpy(buf + sizeof(mh), mp, sizeof(mp));
+    size_t total = hdr_sz + s0_len + s1_len;
+    fuzz_recompute_crc32_at(buf, total, CKPT_MTREE_CRC_OFF);
+    return total;
 }
 
 static int run_epoll_stream_test(const char *data, size_t len, struct ckpt_epoll_desc *ed) {
@@ -439,13 +650,15 @@ int main(void) {
         g_vstate = NULL;
     }
 
-    // 3. Pure .vckpt v6 binary validator + targeted & bit-flip fuzzing (10,000 iters)
+    // 3. Pure .vckpt v7, legacy v6 & MTREE v7 binary validators + targeted & bit-flip fuzzing
     {
-        size_t img_cap = 131072;
+        size_t img_cap = 262144;
         uint8_t *valid_img = malloc(img_cap);
         uint8_t *mut_img = malloc(img_cap);
-        size_t valid_len = build_valid_v6_image(valid_img, img_cap, 0x20000000ULL, 65536);
         const char *err = NULL;
+
+        // 3a. Legacy .vckpt v6 backward-compatibility validation + fuzzing (10,000 iters)
+        size_t valid_len = build_valid_v6_image(valid_img, img_cap, 0x20000000ULL, 65536);
         if (valid_len == 0 || ckpt_validate_image_buf(valid_img, valid_len, 65536, 4096, &err) != 0) {
             fprintf(stderr, "FAIL: valid v6 image rejected: %s\n", err ? err : "unknown");
             return 1;
@@ -494,6 +707,237 @@ int main(void) {
             }
         }
         (void)v6_val_ok;
+
+        // 3b. Unified .vckpt v7 validation + targeted rejections + bit-flip fuzzing (10,000 iters)
+        size_t v7_len = build_valid_v7_image(valid_img, img_cap, 0x20000000ULL, 65536, 1);
+        if (v7_len == 0 || ckpt_validate_image_buf(valid_img, v7_len, 65536, 4096, &err) != 0) {
+            fprintf(stderr, "FAIL: valid v7 image rejected: %s\n", err ? err : "unknown");
+            return 1;
+        }
+
+        const size_t v7_off = sizeof(struct ckpt_header);
+        // Unknown flags (1 << 31)
+        memcpy(mut_img, valid_img, v7_len);
+        {
+            struct ckpt_v7_ext ex;
+            memcpy(&ex, mut_img + v7_off, sizeof(ex));
+            ex.flags = (1U << 31);
+            memcpy(mut_img + v7_off, &ex, sizeof(ex));
+            fuzz_recompute_crc32(mut_img, v7_len);
+            if (ckpt_validate_image_buf(mut_img, v7_len, 65536, 4096, &err) == 0) {
+                fprintf(stderr, "FAIL: unknown v7 flags accepted\n");
+                return 1;
+            }
+        }
+        // Nonzero _reserved
+        memcpy(mut_img, valid_img, v7_len);
+        {
+            struct ckpt_v7_ext ex;
+            memcpy(&ex, mut_img + v7_off, sizeof(ex));
+            ex._reserved = 1U;
+            memcpy(mut_img + v7_off, &ex, sizeof(ex));
+            fuzz_recompute_crc32(mut_img, v7_len);
+            if (ckpt_validate_image_buf(mut_img, v7_len, 65536, 4096, &err) == 0) {
+                fprintf(stderr, "FAIL: nonzero v7 _reserved accepted\n");
+                return 1;
+            }
+        }
+        // vtid_count != thread_count
+        memcpy(mut_img, valid_img, v7_len);
+        {
+            struct ckpt_v7_ext ex;
+            memcpy(&ex, mut_img + v7_off, sizeof(ex));
+            ex.vtid_count = 1U;
+            memcpy(mut_img + v7_off, &ex, sizeof(ex));
+            fuzz_recompute_crc32(mut_img, v7_len);
+            if (ckpt_validate_image_buf(mut_img, v7_len, 65536, 4096, &err) == 0) {
+                fprintf(stderr, "FAIL: vtid_count != thread_count accepted\n");
+                return 1;
+            }
+        }
+        // hold_count > MAX_CKPT_HOLDS
+        memcpy(mut_img, valid_img, v7_len);
+        {
+            struct ckpt_v7_ext ex;
+            memcpy(&ex, mut_img + v7_off, sizeof(ex));
+            ex.hold_count = MAX_CKPT_HOLDS + 1U;
+            memcpy(mut_img + v7_off, &ex, sizeof(ex));
+            fuzz_recompute_crc32(mut_img, v7_len);
+            if (ckpt_validate_image_buf(mut_img, v7_len, 65536, 4096, &err) == 0) {
+                fprintf(stderr, "FAIL: hold_count > MAX_CKPT_HOLDS accepted\n");
+                return 1;
+            }
+        }
+        // Unintegrated hold_count = 1 and CKPT_V7_HAS_GPU_TABLE
+        memcpy(mut_img, valid_img, v7_len);
+        {
+            struct ckpt_v7_ext ex;
+            memcpy(&ex, mut_img + v7_off, sizeof(ex));
+            ex.hold_count = 1U;
+            memcpy(mut_img + v7_off, &ex, sizeof(ex));
+            fuzz_recompute_crc32(mut_img, v7_len);
+            if (ckpt_validate_image_buf(mut_img, v7_len, 65536, 4096, &err) == 0) {
+                fprintf(stderr, "FAIL: unintegrated hold_count=1 accepted\n");
+                return 1;
+            }
+        }
+        memcpy(mut_img, valid_img, v7_len);
+        {
+            struct ckpt_v7_ext ex;
+            memcpy(&ex, mut_img + v7_off, sizeof(ex));
+            ex.flags = CKPT_V7_HAS_GPU_TABLE;
+            memcpy(mut_img + v7_off, &ex, sizeof(ex));
+            fuzz_recompute_crc32(mut_img, v7_len);
+            if (ckpt_validate_image_buf(mut_img, v7_len, 65536, 4096, &err) == 0) {
+                fprintf(stderr, "FAIL: unintegrated CKPT_V7_HAS_GPU_TABLE accepted\n");
+                return 1;
+            }
+        }
+        // Unintegrated CKPT_VMA_VGPU_MEM (3U)
+        memcpy(mut_img, valid_img, v7_len);
+        {
+            size_t vma_off = sizeof(struct ckpt_header) + sizeof(struct ckpt_v7_ext) +
+                             2 * sizeof(struct ckpt_thread_desc) + sizeof(struct ckpt_pipe_desc) +
+                             sizeof(struct ckpt_sock_desc) + sizeof(struct ckpt_epoll_desc) +
+                             8 * sizeof(struct ckpt_fd_desc) + 2 * sizeof(struct ckpt_vma_desc);
+            struct ckpt_vma_desc v2;
+            memcpy(&v2, mut_img + vma_off, sizeof(v2));
+            v2.is_island = CKPT_VMA_VGPU_MEM;
+            memcpy(mut_img + vma_off, &v2, sizeof(v2));
+            fuzz_recompute_crc32(mut_img, v7_len);
+            if (ckpt_validate_image_buf(mut_img, v7_len, 65536, 4096, &err) == 0) {
+                fprintf(stderr, "FAIL: unintegrated CKPT_VMA_VGPU_MEM accepted\n");
+                return 1;
+            }
+        }
+
+        int v7_val_ok = 0;
+        for (int i = 0; i < 10000; i++) {
+            size_t tlen = v7_len;
+            memcpy(mut_img, valid_img, v7_len);
+            if ((i & 3) == 0) {
+                tlen = (size_t)(xrand64() % v7_len);
+            } else {
+                int flips = 1 + (int)(xrand64() % 4);
+                for (int f = 0; f < flips; f++) {
+                    size_t idx = (size_t)(xrand64() % v7_len);
+                    mut_img[idx] ^= (uint8_t)(1U << (xrand64() & 7U));
+                }
+                if ((i & 1) == 0 && tlen >= VROOT_CKPT_CRC_OFF + 4) {
+                    fuzz_recompute_crc32(mut_img, tlen);
+                }
+            }
+            if (ckpt_validate_image_buf(mut_img, tlen, 65536, 4096, &err) == 0) {
+                v7_val_ok++;
+            }
+        }
+        (void)v7_val_ok;
+
+        // 3c. MTREE v7 validation + negative tests + bit-flip fuzzing (5,000 iters)
+        size_t mt_len = build_valid_mtree_v7_image(valid_img, img_cap, 0x20000000ULL, 65536);
+        if (mt_len == 0 || ckpt_validate_mtree_buf(valid_img, mt_len, 65536, 4096, &err) != 0) {
+            fprintf(stderr, "FAIL: valid mtree v7 rejected: %s\n", err ? err : "unknown");
+            return 1;
+        }
+        // MTREE bad CRC
+        memcpy(mut_img, valid_img, mt_len);
+        mut_img[mt_len - 1] ^= 0x80;
+        if (ckpt_validate_mtree_buf(mut_img, mt_len, 65536, 4096, &err) == 0) {
+            fprintf(stderr, "FAIL: corrupted mtree CRC accepted\n");
+            return 1;
+        }
+        // MTREE proc_count < 2
+        memcpy(mut_img, valid_img, mt_len);
+        {
+            struct ckpt_mtree_header mh;
+            memcpy(&mh, mut_img, sizeof(mh));
+            mh.proc_count = 1;
+            memcpy(mut_img, &mh, sizeof(mh));
+            fuzz_recompute_crc32_at(mut_img, mt_len, CKPT_MTREE_CRC_OFF);
+            if (ckpt_validate_mtree_buf(mut_img, mt_len, 65536, 4096, &err) == 0) {
+                fprintf(stderr, "FAIL: mtree proc_count < 2 accepted\n");
+                return 1;
+            }
+        }
+        // MTREE invalid version (99)
+        memcpy(mut_img, valid_img, mt_len);
+        {
+            struct ckpt_mtree_header mh;
+            memcpy(&mh, mut_img, sizeof(mh));
+            mh.version = 99U;
+            memcpy(mut_img, &mh, sizeof(mh));
+            fuzz_recompute_crc32_at(mut_img, mt_len, CKPT_MTREE_CRC_OFF);
+            if (ckpt_validate_mtree_buf(mut_img, mt_len, 65536, 4096, &err) == 0) {
+                fprintf(stderr, "FAIL: mtree version=99 accepted\n");
+                return 1;
+            }
+        }
+        // MTREE img_off overlapping header
+        memcpy(mut_img, valid_img, mt_len);
+        {
+            struct ckpt_mtree_proc_entry mp0;
+            memcpy(&mp0, mut_img + sizeof(struct ckpt_mtree_header), sizeof(mp0));
+            mp0.img_off = 16;
+            memcpy(mut_img + sizeof(struct ckpt_mtree_header), &mp0, sizeof(mp0));
+            fuzz_recompute_crc32_at(mut_img, mt_len, CKPT_MTREE_CRC_OFF);
+            if (ckpt_validate_mtree_buf(mut_img, mt_len, 65536, 4096, &err) == 0) {
+                fprintf(stderr, "FAIL: mtree overlapping img_off accepted\n");
+                return 1;
+            }
+        }
+        // MTREE invalid parent topology
+        memcpy(mut_img, valid_img, mt_len);
+        {
+            size_t mp1_off = sizeof(struct ckpt_mtree_header) + sizeof(struct ckpt_mtree_proc_entry);
+            struct ckpt_mtree_proc_entry mp1;
+            memcpy(&mp1, mut_img + mp1_off, sizeof(mp1));
+            mp1.parent_vpid = 99;
+            memcpy(mut_img + mp1_off, &mp1, sizeof(mp1));
+            fuzz_recompute_crc32_at(mut_img, mt_len, CKPT_MTREE_CRC_OFF);
+            if (ckpt_validate_mtree_buf(mut_img, mt_len, 65536, 4096, &err) == 0) {
+                fprintf(stderr, "FAIL: mtree invalid parent_vpid accepted\n");
+                return 1;
+            }
+        }
+        // MTREE inner slice invalid v7 flags
+        memcpy(mut_img, valid_img, mt_len);
+        {
+            size_t s0_v7_off = sizeof(struct ckpt_mtree_header) +
+                               2 * sizeof(struct ckpt_mtree_proc_entry) +
+                               sizeof(struct ckpt_header);
+            struct ckpt_v7_ext ex;
+            memcpy(&ex, mut_img + s0_v7_off, sizeof(ex));
+            ex.flags = (1U << 31);
+            memcpy(mut_img + s0_v7_off, &ex, sizeof(ex));
+            fuzz_recompute_crc32_at(mut_img, mt_len, CKPT_MTREE_CRC_OFF);
+            if (ckpt_validate_mtree_buf(mut_img, mt_len, 65536, 4096, &err) == 0) {
+                fprintf(stderr, "FAIL: mtree inner invalid v7 flags accepted\n");
+                return 1;
+            }
+        }
+
+        int mt_val_ok = 0;
+        for (int i = 0; i < 5000; i++) {
+            size_t tlen = mt_len;
+            memcpy(mut_img, valid_img, mt_len);
+            if ((i & 3) == 0) {
+                tlen = (size_t)(xrand64() % mt_len);
+            } else {
+                int flips = 1 + (int)(xrand64() % 4);
+                for (int f = 0; f < flips; f++) {
+                    size_t idx = (size_t)(xrand64() % mt_len);
+                    mut_img[idx] ^= (uint8_t)(1U << (xrand64() & 7U));
+                }
+                if ((i & 1) == 0 && tlen >= CKPT_MTREE_CRC_OFF + 4) {
+                    fuzz_recompute_crc32_at(mut_img, tlen, CKPT_MTREE_CRC_OFF);
+                }
+            }
+            if (ckpt_validate_mtree_buf(mut_img, tlen, 65536, 4096, &err) == 0) {
+                mt_val_ok++;
+            }
+        }
+        (void)mt_val_ok;
+
         free(valid_img);
         free(mut_img);
     }
