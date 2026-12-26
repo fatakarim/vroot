@@ -77,7 +77,7 @@ Four subtle Linux 5.15 Android behaviors shaped this design: (1) `pidfd_open()` 
 
 ## 7. Testing, Fuzzing & Release CI
 
-`make gate` enforces 5 static/ABI/ELF Fortress gates, `make fuzz` runs **152,000 ASan+UBSan iterations** across 6 subsystems (`fuzz_vroot` 50k cBPF, `fuzz_elf` 30k, `fuzz_sandbox` 30k, `fuzz_checkpoint` 20k, `fuzz_vproc` 20k, `fuzz_vgpud` 2k), `make test-security` executes **200+ automated security/regression tests** across `tests/test_*.py`, and `python3 test_vroot.py` runs the 11-part end-to-end suite. Tag pushes (`v*`) build, checksum, SLSA-attest, and publish Linux ARM64 `-static-pie` (`>= 0x10000` `LOAD` align) and Android/Termux Bionic NDK API 26 (`>= 0x4000` `LOAD` align, `.tar.gz` & `.deb`) artifacts.
+`make gate` enforces 5 static/ABI/ELF Fortress gates, `make fuzz` runs **152,000 ASan+UBSan iterations** across 6 subsystems (`fuzz_vroot` 50k cBPF, `fuzz_elf` 30k, `fuzz_sandbox` 30k, `fuzz_checkpoint` 20k, `fuzz_vproc` 20k, `fuzz_vgpud` 2k), `make test-security` executes **205+ automated security/regression tests** across `tests/test_*.py`, and `python3 test_vroot.py` runs the 11-part end-to-end suite. Tag pushes (`v*`) build, checksum, SLSA-attest, and publish Linux ARM64 `-static-pie` (`>= 0x10000` `LOAD` align) and Android/Termux Bionic NDK API 26 (`>= 0x4000` `LOAD` align, `.tar.gz` & `.deb`) artifacts.
 
 ### Automated 11-Part End-to-End Suite (`python3 test_vroot.py`)
 

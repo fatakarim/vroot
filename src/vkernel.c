@@ -1841,6 +1841,79 @@ static __attribute__((noinline)) int vk_ops_fs_read_fd(
     return 1;
 }
 
+// Returns:
+//   1  -> Fast Mode lower-layer overlay FD was copied up; up_out holds upper host path & gp_out holds guest path
+//   2  -> Fast Mode lower-layer overlay FD is already whited-out (hidden lower): caller must NOT mutate host rootfs
+//   0  -> Not a Fast Mode lower-layer overlay FD (upper, unlinked, memfd, bind, or --sandbox)
+//  <0  -> Negative errno (-EROFS, -EBADF, etc.)
+static __attribute__((noinline)) int vk_fd_prepare_lower_copyup(
+    int fd, char *up_out, size_t usz, char *gp_out, size_t gsz, int *has_gp_out)
+{
+    *has_gp_out = 0;
+    gp_out[0] = '\0';
+    up_out[0] = '\0';
+    if (fd < 0) return 0;
+
+    char fdpath[64], host_p[MAX_PATH];
+    k_strlcpy(fdpath, "/proc/self/fd/", sizeof(fdpath));
+    k_utoa((unsigned long)(unsigned int)fd, fdpath + k_strlen(fdpath));
+    long n = svc_no_eintr4(__NR_readlinkat, AT_FDCWD, (long)fdpath, (long)host_p, sizeof(host_p) - 1);
+    if (n <= 0) return 0;
+    host_p[n] = '\0';
+
+    int is_deleted = (n > 10 && k_strcmp(host_p + n - 10, " (deleted)") == 0);
+    if (!is_deleted && host_to_guest(host_p, gp_out, gsz)) {
+        *has_gp_out = 1;
+        if (vk_is_ro_guest(gp_out)) return -EROFS;
+    }
+
+    if (!(g_vstate && g_vstate->sandbox) && g_upper_len > 0 && g_rootfs_len > 0 &&
+        !is_deleted && *has_gp_out && is_overlay_path(gp_out) &&
+        k_strncmp(host_p, g_rootfs, g_rootfs_len) == 0 &&
+        (host_p[g_rootfs_len] == '/' || host_p[g_rootfs_len] == '\0')) {
+        long fl = svc3(__NR_fcntl, fd, F_GETFL, 0);
+        if (fl < 0) return (int)fl;
+        if (fl & O_PATH) return -EBADF;
+        int cu = ovl_copy_up(gp_out, 0);
+        if (cu == -ENOENT) return 2;
+        if (cu < 0) return cu;
+        ovl_join(g_upper, g_upper_len, gp_out, up_out, usz);
+        return 1;
+    }
+    return 0;
+}
+
+static __attribute__((noinline)) long vk_fd_fchmod(int fd, long raw_mode) {
+    char gpath[MAX_PATH], up_p[MAX_PATH];
+    int has_gp = 0;
+    int cr = vk_fd_prepare_lower_copyup(fd, up_p, sizeof(up_p), gpath, sizeof(gpath), &has_gp);
+    if (cr < 0) return cr;
+    if (cr == 2) {
+        if (has_gp) vmeta_set_mode(gpath, (uint32_t)(raw_mode & 07777));
+        return 0;
+    }
+    long mode = (raw_mode & 0777) | 0600;
+    long ret = (cr == 1)
+        ? svc_no_eintr4(__NR_fchmodat, AT_FDCWD, (long)up_p, mode, 0)
+        : svc2(__NR_fchmod, fd, mode);
+    if (ret == -EPERM) ret = 0;
+    if (ret == 0 && has_gp) {
+        vmeta_set_mode(gpath, (uint32_t)(raw_mode & 07777));
+    }
+    return ret;
+}
+
+static __attribute__((noinline)) long vk_fd_utimensat(int fd, long ts_ptr, long flags) {
+    if (flags != 0) return -EINVAL;
+    char gpath[MAX_PATH], up_p[MAX_PATH];
+    int has_gp = 0;
+    int cr = vk_fd_prepare_lower_copyup(fd, up_p, sizeof(up_p), gpath, sizeof(gpath), &has_gp);
+    if (cr < 0) return cr;
+    if (cr == 2) return 0;
+    if (cr == 1) return svc_no_eintr4(__NR_utimensat, AT_FDCWD, (long)up_p, ts_ptr, 0);
+    return svc_no_eintr4(__NR_utimensat, fd, 0, ts_ptr, flags);
+}
+
 static __attribute__((noinline)) int vk_ops_fs_mutate(
     long nr, long a0, long a1, long a2, long a3, long a4, long a5, long *ret_out
 ) {
@@ -2251,6 +2324,11 @@ static __attribute__((noinline)) int vk_ops_fs_mutate(
         int nofollow = 0;
         if (nr == __NR_fchmodat2) {
             if (a3 & ~(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH)) { ret = -EINVAL; break; }
+            if ((a3 & AT_EMPTY_PATH) && (!a1 || ((const char *)a1)[0] == '\0')) {
+                if ((int)a0 < 0) { ret = -EBADF; break; }
+                ret = vk_fd_fchmod((int)a0, a2);
+                break;
+            }
             nofollow = (a3 & AT_SYMLINK_NOFOLLOW) != 0;
         } else {
             // Raw __NR_fchmodat takes 3 args in Linux, but glibc/apps sometimes pass AT_SYMLINK_NOFOLLOW in a3:
@@ -2279,14 +2357,7 @@ static __attribute__((noinline)) int vk_ops_fs_mutate(
         break;
     }
     case __NR_fchmod: {
-        char gpath[MAX_PATH];
-        int has_gp = get_dirfd_guest_path((int)a0, gpath, sizeof(gpath));
-        if (has_gp && vk_is_ro_guest(gpath)) { ret = -EROFS; break; }
-        ret = svc2(__NR_fchmod, a0, (a1 & 0777) | 0600);
-        if (ret == -EPERM) ret = 0;
-        if (ret == 0 && has_gp) {
-            vmeta_set_mode(gpath, (uint32_t)(a1 & 07777));
-        }
+        ret = vk_fd_fchmod((int)a0, a1);
         break;
     }
     case __NR_fchownat: {
@@ -2323,12 +2394,7 @@ static __attribute__((noinline)) int vk_ops_fs_mutate(
     }
     case __NR_utimensat: {
         if (!a1) {
-            char gpath[MAX_PATH];
-            if (get_dirfd_guest_path((int)a0, gpath, sizeof(gpath)) && vk_is_ro_guest(gpath)) {
-                ret = -EROFS;
-                break;
-            }
-            ret = svc_no_eintr4(__NR_utimensat, a0, 0, a2, a3);
+            ret = vk_fd_utimensat((int)a0, a2, a3);
         } else {
             int follow = !((a3 & AT_SYMLINK_NOFOLLOW) != 0);
             char gpath[MAX_PATH];
