@@ -979,6 +979,9 @@ int vroot_rw_island_count(void);
 uintptr_t vroot_rw_island_base(int idx);
 uint32_t vroot_rw_island_size(void);
 void vroot_rw_register_restored_island(uintptr_t base);
+void vroot_rw_register_anon_elf(uintptr_t vma_lo, uintptr_t vma_hi, size_t map_off,
+                                int use_vaddr, uintptr_t load_bias, int fd, size_t file_sz);
+void vroot_rw_invalidate_anon_range(uintptr_t lo, uintptr_t hi);
 
 // --- src/checkpoint.c (Rootless Live Checkpoint & Restore / Mini-CRIU) ---
 extern char g_ckpt_ctl_path[MAX_PATH];

@@ -14,6 +14,9 @@
 #ifndef MFD_CLOEXEC
 #define MFD_CLOEXEC 1U
 #endif
+#ifndef MFD_EXEC
+#define MFD_EXEC 0x0010U
+#endif
 #ifndef MAP_SHARED
 #define MAP_SHARED 0x01
 #endif
@@ -466,17 +469,25 @@ int vspair_lookup_ino(uint64_t ino, uint64_t *pair_id_out, uint32_t *end_out, in
 }
 
 long __attribute__((noinline)) vk_mmap_shmanon(long a0, long a1, long a2, long a3, long a4, long a5) {
-    if (g_vstate && (a3 & (MAP_SHARED | MAP_ANONYMOUS)) == (MAP_SHARED | MAP_ANONYMOUS) &&
-        a4 == -1 && a1 > 0) {
+    (void)a4;
+    if (g_vstate && (a3 & MAP_TYPE) == MAP_SHARED && (a3 & MAP_ANONYMOUS) && a1 > 0) {
         size_t pg = g_page_size ? g_page_size : 4096U;
+        uint64_t pmask = (uint64_t)pg - 1ULL;
+        if (a5 < 0 || ((uint64_t)a5 & pmask) != 0) {
+            return -EINVAL;
+        }
         uint64_t ulen = (uint64_t)a1;
-        uint64_t alen = (ulen + (uint64_t)pg - 1ULL) & ~((uint64_t)pg - 1ULL);
+        uint64_t alen = (ulen + pmask) & ~pmask;
         if (alen >= ulen && alen <= (256ULL * 1024ULL * 1024ULL)) {
-            int mfd = (int)svc2(__NR_memfd_create, (long)"vroot-shma", MFD_CLOEXEC);
+            unsigned int mflags = MFD_CLOEXEC | ((a2 & PROT_EXEC) ? MFD_EXEC : 0U);
+            int mfd = (int)svc2(__NR_memfd_create, (long)"vroot-shma", (long)mflags);
+            if (mfd == -EINVAL && (mflags & MFD_EXEC)) {
+                mfd = (int)svc2(__NR_memfd_create, (long)"vroot-shma", MFD_CLOEXEC);
+            }
             if (mfd >= 0) {
                 if (svc2(__NR_ftruncate, mfd, (long)alen) == 0) {
-                    long mflags = a3 & ~(long)MAP_ANONYMOUS;
-                    long addr = svc6(__NR_mmap, a0, (long)alen, a2, mflags, mfd, 0);
+                    long mflags_map = a3 & ~(long)MAP_ANONYMOUS;
+                    long addr = svc6(__NR_mmap, a0, (long)alen, a2, mflags_map, mfd, 0);
                     svc1(__NR_close, mfd);
                     return addr;
                 }
@@ -2523,6 +2534,23 @@ static __attribute__((noinline)) int vk_ops_proc_sig(
     case __NR_seccomp:
         ret = vseccomp_syscall((unsigned int)a0, (unsigned int)a1, (void *)a2);
         break;
+    case __NR_munmap:
+        ret = svc2(__NR_munmap, a0, a1);
+        if (ret == 0 && a0 != 0 && a1 > 0 && g_vstate && g_vstate->anon_exec) {
+            vroot_rw_invalidate_anon_range((uintptr_t)a0, (uintptr_t)a0 + (size_t)k_page_up((uintptr_t)a1));
+        }
+        break;
+    case __NR_mremap:
+        ret = svc5(__NR_mremap, a0, a1, a2, a3, a4);
+        if (!(ret < 0 && ret > -4096) && g_vstate && g_vstate->anon_exec) {
+            if (a0 != 0 && a1 > 0) {
+                vroot_rw_invalidate_anon_range((uintptr_t)a0, (uintptr_t)a0 + (size_t)k_page_up((uintptr_t)a1));
+            }
+            if (ret != 0 && a2 > 0) {
+                vroot_rw_invalidate_anon_range((uintptr_t)ret, (uintptr_t)ret + (size_t)k_page_up((uintptr_t)a2));
+            }
+        }
+        break;
     case __NR_rseq:
     case 436: // __NR_close_range
     case 437: // __NR_openat2
@@ -4431,14 +4459,26 @@ long __attribute__((noinline)) vk_do_mmap(long addr, long len, long prot, long f
             svc2(__NR_munmap, stage, (long)map_len);
             return moved;
         }
+        if (!(g_vstate && g_vstate->no_rewrite)) {
+            vroot_rw_register_anon_elf((uintptr_t)moved, (uintptr_t)moved + map_len,
+                                       (size_t)offset, 0, 0, (int)fd, (size_t)st.st_size);
+        }
         return moved;
+    }
+    if (!(g_vstate && g_vstate->no_rewrite)) {
+        vroot_rw_register_anon_elf((uintptr_t)stage, (uintptr_t)stage + map_len,
+                                   (size_t)offset, 0, 0, (int)fd, (size_t)st.st_size);
     }
     return stage;
 }
 
 long __attribute__((noinline)) vk_handle_mmap(long a0, long a1, long a2, long a3, long a4, long a5) {
-    if ((a3 & MAP_SHARED) && (a3 & MAP_ANONYMOUS)) {
-        return vk_mmap_shmanon(a0, a1, a2, a3, a4, a5);
+    if ((a3 & MAP_TYPE) == MAP_SHARED && (a3 & MAP_ANONYMOUS)) {
+        long r = vk_mmap_shmanon(a0, a1, a2, a3, a4, a5);
+        if (!(r < 0 && r > -4096) && a1 > 0 && g_vstate && g_vstate->anon_exec) {
+            vroot_rw_invalidate_anon_range((uintptr_t)r, (uintptr_t)r + (size_t)k_page_up((uintptr_t)a1));
+        }
+        return r;
     }
     if (g_vstate && g_vstate->anon_exec) {
         return vk_do_mmap(a0, a1, a2, a3, a4, a5);

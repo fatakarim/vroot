@@ -68,6 +68,10 @@ char real_svc_maps_end[1];
 void jump_to_guest(uintptr_t entry, uintptr_t guest_sp) { (void)entry; (void)guest_sp; _exit(1); }
 size_t vroot_rewrite_region_prot(uintptr_t start, size_t len, int prot) { (void)start; (void)len; (void)prot; return 0; }
 void vroot_rewriter_reset_on_exec(void) {}
+void vroot_rw_register_anon_elf(uintptr_t vma_lo, uintptr_t vma_hi, size_t map_off,
+                                int use_vaddr, uintptr_t load_bias, int fd, size_t file_sz) {
+    (void)vma_lo; (void)vma_hi; (void)map_off; (void)use_vaddr; (void)load_bias; (void)fd; (void)file_sz;
+}
 int vmeta_internal_fd(void) { return -1; }
 void ovl_pcache_reset(void) {}
 void vproc_dir_reset(void) {}
