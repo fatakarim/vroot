@@ -29,7 +29,6 @@
 #define CKPT_VMA_ISLAND       1U
 #define CKPT_VMA_SHMANON      2U // Wave 2b (Exp #4)
 #define CKPT_VMA_VGPU_MEM     3U // Reserved Wave 4 (Exp #2)
-#define MAX_CKPT_HOLDS        32
 #define MAX_CKPT_SPAIRS       64
 #define MAX_CKPT_SHMA         64
 #define CKPT_TCP_HOLD_DESC_SZ 104U
@@ -398,15 +397,6 @@ struct ckpt_tcp_hold_desc {
     int64_t  rcvtimeo_usec;
     int64_t  sndtimeo_sec;
     int64_t  sndtimeo_usec;
-};
-
-struct vwake_hold_hint {
-    uint16_t local_port;
-    uint16_t peer_port;
-    uint16_t reattach_port;
-    uint16_t _pad;
-    uint64_t conn_id;
-    uint64_t hold_token;
 };
 
 struct vwake_reattach_hdr {
@@ -1600,6 +1590,10 @@ static __attribute__((noinline)) int parse_ckpt_ctl_with_holds(
     if (l1 >= out_sz) l1 = out_sz - 1;
     k_memcpy(out_path, p, l1);
     out_path[l1] = '\0';
+    if (k_strcmp(out_path, "GPU_RESUME") == 0) {
+        svc1(__NR_close, cfd);
+        return -3;
+    }
 
     p = (*nl == '\n') ? (nl + 1) : nl;
     while (*p) {
@@ -3520,7 +3514,11 @@ static __attribute__((noinline)) void tree_checkpoint_child(ucontext_t *uc, int3
             uint64_t bw = 0;
             struct ckpt_dump_stats ds;
             const char *es = NULL;
-            int drc = dump_proc_v6_to_sink(-1, 1, 1, (uint32_t)tcnt, NULL, -1, NULL, 0, &bw, &ds, &es);
+            uint32_t hc = __atomic_load_n(&g_vstate->tree.hold_hint_cnt, __ATOMIC_ACQUIRE);
+            if (hc > MAX_CKPT_HOLDS) hc = MAX_CKPT_HOLDS;
+            int drc = dump_proc_v6_to_sink(-1, 1, 1, (uint32_t)tcnt, NULL, -1,
+                                           hc > 0 ? (const struct vwake_hold_hint *)g_vstate->tree.hold_hints : NULL,
+                                           hc, &bw, &ds, &es);
             for (int w = 0; w < 50000; w++) {
                 if (__atomic_load_n(&g_vstate->tree.xfer_state, __ATOMIC_ACQUIRE) == XFER_EMPTY) break;
                 if (__atomic_load_n(&g_vstate->tree.phase, __ATOMIC_ACQUIRE) != PTREE_FREEZE) break;
@@ -3528,8 +3526,9 @@ static __attribute__((noinline)) void tree_checkpoint_child(ucontext_t *uc, int3
                 if ((w & 15) == 15) ckpt_pause_us(50);
             }
             g_vstate->tree.xfer_len = 0;
-            __atomic_store_n(&g_vstate->tree.xfer_state, (drc == 0) ? XFER_EOF : XFER_ERR, __ATOMIC_RELEASE);
-            if (drc != 0) __atomic_fetch_add(&g_vstate->tree.failed_procs, 1, __ATOMIC_ACQ_REL);
+            uint32_t xst = (drc == 0) ? XFER_EOF : ((drc == -EAGAIN) ? XFER_RETRY : XFER_ERR);
+            __atomic_store_n(&g_vstate->tree.xfer_state, xst, __ATOMIC_RELEASE);
+            if (drc != 0 && drc != -EAGAIN) __atomic_fetch_add(&g_vstate->tree.failed_procs, 1, __ATOMIC_ACQ_REL);
             __atomic_fetch_add(&g_vstate->tree.dumped_procs, 1, __ATOMIC_ACQ_REL);
             __atomic_store_n(&g_vstate->tree.active_dump_vpid, 0, __ATOMIC_RELEASE);
         }
@@ -3581,6 +3580,7 @@ static __attribute__((noinline)) void perform_live_checkpoint_coord(ucontext_t *
     if (ctl_rc < 0) {
         if (hold_fd >= 0) svc1(__NR_close, hold_fd);
         mt_release_and_reset(MT_RELEASE);
+        if (ctl_rc == -3) return;
         write_ctl_status((ctl_rc == -1) ? "ERR_NO_CTL\n" : "ERR_EMPTY_CTL\n");
         return;
     }
@@ -3689,10 +3689,11 @@ static __attribute__((noinline)) void perform_live_checkpoint_coord(ucontext_t *
                 }
             }
         } else {
+            if (out_path[0]) (void)svc3(__NR_unlinkat, AT_FDCWD, (long)out_path, 0);
             write_ctl_status(es);
         }
         if (hold_fd >= 0) svc1(__NR_close, hold_fd);
-        mt_release_and_reset((!ok && drc == -EAGAIN) ? MT_ABORT : MT_RELEASE);
+        mt_release_and_reset((!ok && (drc == -EAGAIN || (es && k_strncmp(es, "RETRY", 5) == 0))) ? MT_ABORT : MT_RELEASE);
         return;
     }
 
@@ -3706,6 +3707,11 @@ static __attribute__((noinline)) void perform_live_checkpoint_coord(ucontext_t *
     g_vstate->tree.seen_pipe_cnt = 0;
     g_vstate->tree.seen_spair_cnt = 0;
     g_vstate->tree.seen_shma_cnt = 0;
+    g_vstate->tree.hold_hint_cnt = (hold_hint_cnt <= MAX_CKPT_HOLDS) ? hold_hint_cnt : MAX_CKPT_HOLDS;
+    if (g_vstate->tree.hold_hint_cnt > 0) {
+        k_memcpy(g_vstate->tree.hold_hints, hold_hints,
+                 (size_t)g_vstate->tree.hold_hint_cnt * sizeof(g_vstate->tree.hold_hints[0]));
+    }
     g_vstate->tree.xfer_len = 0;
     __atomic_store_n(&g_vstate->tree.xfer_state, XFER_EMPTY, __ATOMIC_RELEASE);
     __atomic_store_n(&g_vstate->tree.phase, PTREE_FREEZE, __ATOMIC_RELEASE);
@@ -3827,6 +3833,10 @@ static __attribute__((noinline)) void perform_live_checkpoint_coord(ucontext_t *
                 __atomic_store_n(&g_vstate->tree.xfer_state, XFER_EMPTY, __ATOMIC_RELEASE);
             } else if (st == XFER_EOF) {
                 done = 1;
+            } else if (st == XFER_RETRY) {
+                ok = 0;
+                es = "RETRY\n";
+                break;
             } else if (st == XFER_ERR) {
                 ok = 0;
                 break;
@@ -3883,6 +3893,7 @@ static __attribute__((noinline)) void perform_live_checkpoint_coord(ucontext_t *
             }
         }
     } else {
+        if (out_path[0]) (void)svc3(__NR_unlinkat, AT_FDCWD, (long)out_path, 0);
         write_ctl_status(es);
     }
     if (hold_fd >= 0) svc1(__NR_close, hold_fd);
@@ -5289,6 +5300,30 @@ static __attribute__((noinline)) int restore_proc_v6_slice(
         }
     }
     if (cursor > slice_end) return 125;
+
+    if (is_tree_member && g_vstate) {
+        __atomic_fetch_add(&g_vstate->tree.vma_ready_procs, 1, __ATOMIC_ACQ_REL);
+        for (int w = 0; w < 200000; w++) {
+            if (__atomic_load_n(&g_vstate->tree.restore_failed, __ATOMIC_ACQUIRE)) {
+                int frc = __atomic_load_n(&g_vstate->tree.restore_fail_rc, __ATOMIC_ACQUIRE);
+                return frc ? frc : 125;
+            }
+            if (__atomic_load_n(&g_vstate->tree.vma_ready_procs, __ATOMIC_ACQUIRE) >=
+                __atomic_load_n(&g_vstate->tree.expected_procs, __ATOMIC_ACQUIRE)) {
+                break;
+            }
+            if ((w & 255) == 255 && g_vstate->init_pid > 0 &&
+                svc2(__NR_kill, (long)g_vstate->init_pid, 0) == -ESRCH) {
+                return 125;
+            }
+            svc1(__NR_sched_yield, 0);
+            ckpt_pause_us(50);
+        }
+        if (__atomic_load_n(&g_vstate->tree.vma_ready_procs, __ATOMIC_ACQUIRE) <
+            __atomic_load_n(&g_vstate->tree.expected_procs, __ATOMIC_ACQUIRE)) {
+            return 125;
+        }
+    }
     // Ensure slot 0 is ALWAYS the original process main thread (in case VROOT_CKPT_SIG was
     // delivered to a worker thread during dump) so the OS main thread restores main!
     for (uint32_t t = 1; t < g_restore_hdr.thread_count; t++) {
@@ -5620,6 +5655,30 @@ static __attribute__((noinline)) int restore_proc_v6_slice(
         }
     }
     if (cursor > slice_end) return 125;
+
+    if (is_tree_member && g_vstate) {
+        __atomic_fetch_add(&g_vstate->tree.vma_ready_procs, 1, __ATOMIC_ACQ_REL);
+        for (int w = 0; w < 200000; w++) {
+            if (__atomic_load_n(&g_vstate->tree.restore_failed, __ATOMIC_ACQUIRE)) {
+                int frc = __atomic_load_n(&g_vstate->tree.restore_fail_rc, __ATOMIC_ACQUIRE);
+                return frc ? frc : 125;
+            }
+            if (__atomic_load_n(&g_vstate->tree.vma_ready_procs, __ATOMIC_ACQUIRE) >=
+                __atomic_load_n(&g_vstate->tree.expected_procs, __ATOMIC_ACQUIRE)) {
+                break;
+            }
+            if ((w & 255) == 255 && g_vstate->init_pid > 0 &&
+                svc2(__NR_kill, (long)g_vstate->init_pid, 0) == -ESRCH) {
+                return 125;
+            }
+            svc1(__NR_sched_yield, 0);
+            ckpt_pause_us(50);
+        }
+        if (__atomic_load_n(&g_vstate->tree.vma_ready_procs, __ATOMIC_ACQUIRE) <
+            __atomic_load_n(&g_vstate->tree.expected_procs, __ATOMIC_ACQUIRE)) {
+            return 125;
+        }
+    }
 
     __atomic_store_n(&g_virt_uid, g_restore_hdr.virt_uid, __ATOMIC_RELAXED);
     __atomic_store_n(&g_virt_euid, g_restore_hdr.virt_euid, __ATOMIC_RELAXED);
@@ -6479,6 +6538,8 @@ static __attribute__((noinline, noreturn)) void tree_restore_coord(int fd) {
 
     if (g_vstate) {
         vpid_reset_for_restore((pid_t)svc1(__NR_getpid, 0), mt_hdr.next_vpid);
+        __atomic_store_n(&g_vstate->tree.expected_procs, mt_hdr.proc_count, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_vstate->tree.vma_ready_procs, 0, __ATOMIC_RELEASE);
         __atomic_store_n(&g_vstate->tree.restored_procs, 0, __ATOMIC_RELEASE);
         __atomic_store_n(&g_vstate->tree.restore_failed, 0, __ATOMIC_RELEASE);
         __atomic_store_n(&g_vstate->tree.restore_fail_rc, 0, __ATOMIC_RELEASE);

@@ -443,11 +443,23 @@ enum {
     PTREE_RELEASE = 3,
 };
 
+#define MAX_CKPT_HOLDS 32
+
+struct vwake_hold_hint {
+    uint16_t local_port;
+    uint16_t peer_port;
+    uint16_t reattach_port;
+    uint16_t _pad;
+    uint64_t conn_id;
+    uint64_t hold_token;
+};
+
 enum {
     XFER_EMPTY = 0,
     XFER_FULL  = 1,
     XFER_EOF   = 2,
     XFER_ERR   = 3,
+    XFER_RETRY = 4,
 };
 
 struct ckpt_tree_ctl {
@@ -462,14 +474,15 @@ struct ckpt_tree_ctl {
     volatile int32_t  active_dump_vpid;
     volatile int32_t  restore_failed;
     volatile int32_t  restore_fail_rc;
-    int32_t           _pad0;
+    volatile uint32_t vma_ready_procs;
     uint32_t          seen_pipe_cnt;
     uint32_t          seen_spair_cnt;
     uint32_t          seen_shma_cnt;
-    uint32_t          _pad1;
+    uint32_t          hold_hint_cnt;
     uint64_t          seen_pipes[MAX_TREE_SHARED];
     uint64_t          seen_spairs[MAX_TREE_SHARED];
     uint64_t          seen_shma[MAX_TREE_SHARED];
+    struct vwake_hold_hint hold_hints[MAX_CKPT_HOLDS];
     volatile uint32_t xfer_len;
     volatile uint32_t xfer_state;
     uint8_t           xfer_buf[TREE_XFER_BUF_SZ];

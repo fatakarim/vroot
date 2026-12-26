@@ -28,6 +28,7 @@
 #define SYS_munmap   215L
 #define SYS_mmap     222L
 #define SYS_prctl    167L
+#define SYS_getpid   172L
 
 #define AT_FDCWD_VAL        (-100L)
 #define O_RDONLY_VAL        0L
@@ -319,15 +320,24 @@ static int icd_connect_vgpud(void) {
 // Lab Exp #2: Guest-resident ICD checkpoint registry in .bss (restored automatically with guest VMAs!)
 static struct vgpu_icd_ckpt_table g_icd_ckpt_table;
 static volatile int g_icd_ckpt_registered = 0;
+static volatile int32_t g_icd_ckpt_pid = 0;
 
 static void icd_ensure_ckpt_table_registered(void) {
-    if (!__atomic_load_n(&g_icd_ckpt_registered, __ATOMIC_ACQUIRE)) {
+    int32_t cur_pid = (int32_t)vk_svc1(SYS_getpid, 0);
+    if (!__atomic_load_n(&g_icd_ckpt_registered, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&g_icd_ckpt_pid, __ATOMIC_ACQUIRE) != cur_pid) {
         icd_lock(&g_icd_ckpt_table.lock);
-        if (!g_icd_ckpt_registered) {
+        if (!g_icd_ckpt_registered || g_icd_ckpt_pid != cur_pid) {
+            if (g_icd_ckpt_pid != 0 && g_icd_ckpt_pid != cur_pid) {
+                icd_memset(g_icd_ckpt_table.socks, 0, sizeof(g_icd_ckpt_table.socks));
+                icd_memset(g_icd_ckpt_table.mems, 0, sizeof(g_icd_ckpt_table.mems));
+                __atomic_store_n(&g_icd_ckpt_table.rpc_inflight, 0, __ATOMIC_RELEASE);
+            }
             g_icd_ckpt_table.magic = VGPU_ICD_CKPT_MAGIC;
             g_icd_ckpt_table.version = VGPU_ICD_CKPT_VERSION;
             g_icd_ckpt_table.struct_bytes = (uint32_t)sizeof(g_icd_ckpt_table);
             (void)vk_svc5(SYS_prctl, (long)VROOT_PR_SET_GPU_TABLE, (long)(uintptr_t)&g_icd_ckpt_table, 0, 0, 0);
+            __atomic_store_n(&g_icd_ckpt_pid, cur_pid, __ATOMIC_RELEASE);
             __atomic_store_n(&g_icd_ckpt_registered, 1, __ATOMIC_RELEASE);
         }
         icd_unlock(&g_icd_ckpt_table.lock);
@@ -354,6 +364,7 @@ static int icd_ckpt_reg_sock(uint32_t session_id, int32_t *sock_fd_ptr) {
 
 static void icd_ckpt_unreg_sock(int slot) {
     if (slot < 0 || (uint32_t)slot >= VGPU_ICD_MAX_SOCK_SLOTS) return;
+    if ((int32_t)vk_svc1(SYS_getpid, 0) != __atomic_load_n(&g_icd_ckpt_pid, __ATOMIC_ACQUIRE)) return;
     icd_lock(&g_icd_ckpt_table.lock);
     icd_memset(&g_icd_ckpt_table.socks[slot], 0, sizeof(g_icd_ckpt_table.socks[slot]));
     icd_unlock(&g_icd_ckpt_table.lock);
@@ -388,6 +399,7 @@ static int icd_ckpt_reg_mem(uint32_t session_id, uint64_t device_id, uint64_t me
 
 static void icd_ckpt_set_mem_map(int slot, void *base_ptr) {
     if (slot < 0 || (uint32_t)slot >= VGPU_ICD_MAX_MEM_SLOTS) return;
+    if ((int32_t)vk_svc1(SYS_getpid, 0) != __atomic_load_n(&g_icd_ckpt_pid, __ATOMIC_ACQUIRE)) return;
     icd_lock(&g_icd_ckpt_table.lock);
     if (g_icd_ckpt_table.mems[slot].in_use) {
         g_icd_ckpt_table.mems[slot].base_addr = (uint64_t)(uintptr_t)base_ptr;
@@ -397,6 +409,7 @@ static void icd_ckpt_set_mem_map(int slot, void *base_ptr) {
 
 static void icd_ckpt_unreg_mem(int slot) {
     if (slot < 0 || (uint32_t)slot >= VGPU_ICD_MAX_MEM_SLOTS) return;
+    if ((int32_t)vk_svc1(SYS_getpid, 0) != __atomic_load_n(&g_icd_ckpt_pid, __ATOMIC_ACQUIRE)) return;
     icd_lock(&g_icd_ckpt_table.lock);
     icd_memset(&g_icd_ckpt_table.mems[slot], 0, sizeof(g_icd_ckpt_table.mems[slot]));
     icd_unlock(&g_icd_ckpt_table.lock);
