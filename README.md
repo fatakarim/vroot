@@ -3,14 +3,14 @@
 [![CI](https://github.com/fatakarim/vroot/actions/workflows/ci.yml/badge.svg)](https://github.com/fatakarim/vroot/actions/workflows/ci.yml)
 ![Arch](https://img.shields.io/badge/arch-ARM64%20(aarch64)-blue)
 ![License](https://img.shields.io/badge/license-MPL--2.0-green)
-![Release](https://img.shields.io/badge/release-v4.2.6-blue)
+![Release](https://img.shields.io/badge/release-v4.3.0-blue)
 
 > **100% Non-Root — NOT a VM, NOT QEMU, NOT PRoot `ptrace`.**  
 > Run ARM64 Linux OCI containers (`alpine`, `debian`, `ubuntu`, `nginx`, `postgres`, `redis`, `node`, `traefik`) on unrooted Android/Termux or unprivileged Linux without root, Magisk, kernel namespaces, or emulation.
 
 - **In-Process Native Execution:** Loads ARM64 guest ELFs directly and rewrites `svc #0` syscalls at load time (with `SECCOMP_RET_TRAP` via `--no-rewrite`), avoiding QEMU overhead and per-syscall `ptrace` context switches.
 - **Broad Kernel & Page-Size Support:** Works on Linux `4.14`–`6.12+` across `4K`, `16K`, and `64K` pages; `--sandbox` uses `SECCOMP_RET_USER_NOTIF` on `5.9+` and falls back automatically to `SECCOMP_RET_TRACE + PTRACE_SEIZE` on `4.14–5.8`.
-- **Batteries-Included Rootless CLI:** Built-in OCI registry pull/build, CoW OverlayFS with persistent virtual ownership, Compose, Docker API daemon, plus experimental live checkpointing (`Mini-CRIU v6`), `vwake` scale-to-zero, and compute-only Vulkan ICD (`--gpu`).
+- **Batteries-Included Rootless CLI:** Built-in OCI registry pull/build, CoW OverlayFS with persistent virtual ownership & hardlinks (`vmeta v3`), Compose, Docker API daemon, plus experimental live checkpointing (`Mini-CRIU v7`, multithread `vtid`, multi-process trees, `savepoint`/`rewind`), `vwake` TCP-hold `--idle-freeze`, opt-in `--anon-exec`, and compute-only Vulkan ICD (`--gpu`) with live VRAM checkpoint/restore.
 
 <p align="center">
   <img src="docs/assets/demo.gif" alt="vroot running sandboxed nginx:alpine on non-root Android Termux" width="680">
@@ -27,19 +27,19 @@
 - **Core Stable:** Non-root ARM64 ELF loader (`4K`/`16K`/`64K` pages), `SECCOMP_RET_TRAP` virtual kernel (`--no-rewrite`), Userspace OverlayFS with persistent virtual `chown`/`chmod` metadata and `--read-only` support, guest `seccomp()` VM, virtual `/proc` PID 1, `--pids-limit`, TTY job control, OCI pull/build/Compose/`doctor`, and Unix-socket Docker Engine API daemon (`vrun daemon`).
 - **Experimental / Tech Preview (Opt-In):**
   - **Out-of-process `--sandbox` / `--sandbox-strict` / `--no-net`:** Defense-in-depth supervisor (`USER_NOTIF` on `5.9+`, `ptrace` fallback on `4.14–5.8`), host loopback isolation, `/proc/*/maps` sanitization, and strict syscall allowlisting (best-effort, not formally audited).
-  - **ARM64 `svc #0` Binary Rewriter (opt-out via `--no-rewrite`):** Patches load-time `svc #0` sites into branch trampolines to skip the `~13–25 µs` `SIGSYS` signal round-trip.
-  - **Mini-CRIU v6, `vwake` & `vswarm`:** Multi-thread live checkpoint/restore, incremental page-hash deltas (`--parent`), native C scale-to-zero proxy (`vrun wake`), and private-LAN live migration (`vrun migrate`).
-  - **Compute-Only Vulkan ICD (`--gpu --sandbox`):** Zero-libc Khronos Vulkan ICD bridged over an isolated `/run/vgpu.sock` + token channel with `DMA-BUF` zero-copy and VRAM/fence quotas, while keeping raw `/dev/kgsl-3d0` and `/dev/mali0` blocked.
+  - **ARM64 `svc #0` Binary Rewriter (opt-out via `--no-rewrite`) & `--anon-exec`:** Patches load-time `svc #0` sites into branch trampolines to skip the `~13–25 µs` `SIGSYS` signal round-trip; opt-in `--anon-exec` loads ELFs & shared libraries as anonymous `r-xp` mappings (for Android `targetSdk 35+`).
+  - **Mini-CRIU v7, `vwake`, `savepoint`/`rewind` & `vswarm`:** Unified `.vckpt v7` format with Virtual TID (`vtid`) persistence, multi-process process-tree (`MTREE`) freeze/restore, atomic `vrun savepoint`/`rewind`, dual-signal `--idle-freeze` + `vwake` TCP connection hold/reattach, incremental page-hash deltas (`--parent`), and private-LAN live migration (`vrun migrate`).
+  - **Compute-Only Vulkan ICD (`--gpu --sandbox`):** Zero-libc Khronos Vulkan ICD bridged over an isolated `/run/vgpu.sock` + token channel with `DMA-BUF` zero-copy, VRAM/fence quotas, and live GPU Vulkan/VRAM checkpoint & restore (`ckpt_gpu.img`), while keeping raw `/dev/kgsl-3d0` and `/dev/mali0` blocked.
 
 ### At a Glance: `vroot` vs. PRoot vs. Docker
 
-| Capability | **`vroot` (v4.2.6)** | **PRoot / `proot-distro`** | **Docker / `runc`** |
+| Capability | **`vroot` (v4.3.0)** | **PRoot / `proot-distro`** | **Docker / `runc`** |
 |---|---|---|---|
 | **100% Non-Root Android (Termux)** | **Yes** (no root, namespaces, or VM) | **Yes** | No (requires root & kernel namespaces) |
 | **Syscall Interception** | In-process `SECCOMP_RET_TRAP` + binary rewriting | Out-of-process `ptrace` (2 context switches/syscall) | Native kernel namespaces |
 | **OCI Images, CoW & Compose** | **Built-in** (`pull`/`run`/`build`/`compose`/`daemon`) | Rootfs tarballs only | **Built-in** |
 | **Optional Confinement (`--sandbox`)** | **Yes** (`USER_NOTIF` `5.9+` / `ptrace` `4.14–5.8`, best-effort) | No | Kernel namespaces + cgroups + seccomp |
-| **Checkpoint / Scale-to-Zero / GPU** | **Experimental** (`Mini-CRIU v6`, `vwake`, `--gpu` ICD) | No | CRIU (root) / NVIDIA Toolkit |
+| **Checkpoint / Scale-to-Zero / GPU** | **Experimental** (`Mini-CRIU v7`, `vwake`, `savepoint`, `--gpu` ICD+VRAM ckpt) | No | CRIU (root) / NVIDIA Toolkit |
 
 - **Good fit:** Android/Termux developers and ARM64 Linux users without root who want standard OCI images, fast CoW OverlayFS, and a Docker-like CLI without QEMU or `ptrace` overhead.
 - **Not a good fit:** Untrusted multi-tenant production hosting (use a VM or root namespaces/gVisor), x86_64 hosts (ARM64 only), or full Kubernetes/Swarm orchestration.
@@ -48,11 +48,11 @@
 
 ## Install & Quickstart (ARM64)
 
-### Option A: Prebuilt Release (`v4.2.6`, `SHA256SUMS` + SLSA Attestation)
+### Option A: Prebuilt Release (`v4.3.0`, `SHA256SUMS` + SLSA Attestation)
 
 **Android / Termux ARM64 (`.deb`, NDK API 26, 16 KiB aligned):**
 ```bash
-TAG="v4.2.6"
+TAG="v4.3.0"
 BASE="https://github.com/fatakarim/vroot/releases/download/${TAG}"
 curl -fsSLO "${BASE}/vroot-${TAG}-termux-aarch64.deb" && curl -fsSLO "${BASE}/SHA256SUMS"
 grep "vroot-${TAG}-termux-aarch64.deb" SHA256SUMS | sha256sum -c -
@@ -62,7 +62,7 @@ pkg install -y python && dpkg -i "vroot-${TAG}-termux-aarch64.deb"
 
 **Linux ARM64 (`.tar.gz`, `-static-pie` musl, 64 KiB aligned):**
 ```bash
-TAG="v4.2.6"
+TAG="v4.3.0"
 BASE="https://github.com/fatakarim/vroot/releases/download/${TAG}"
 curl -fsSLO "${BASE}/vroot-${TAG}-linux-aarch64.tar.gz" && curl -fsSLO "${BASE}/SHA256SUMS"
 grep "vroot-${TAG}-linux-aarch64.tar.gz" SHA256SUMS | sha256sum -c -
@@ -98,7 +98,7 @@ curl -sI http://127.0.0.1:8080/ | head -n 1                                     
 | **Strict Sandbox** (`--sandbox-strict`) | Same as Full Sandbox | Same as Full Sandbox | **Default-deny cBPF allowlist** (`139` allowed + `33` mediated + `81` hard-denied; unknown → `ENOSYS`; `--sandbox-audit` logs misses) | Nearly identical to `--sandbox` (`~18.9×` native `stat`) |
 
 - **Live Syscall Accounting:** **81** kernel hard-denied syscalls + **33** supervisor-mediated syscalls + **139**-syscall `--sandbox-strict` allowlist + `clone3`, `openat2` & `sendto` inline rules = **256** `--sandbox-strict` BPF syscalls; **272** unique across all `vroot` tables — see [docs/SYSCALL_COVERAGE.md](docs/SYSCALL_COVERAGE.md).
-- **Safe Defaults (`v4.2.6`):** `-p 8080:80` binds `127.0.0.1:8080` by default (pass `-p 0.0.0.0:8080:80` for LAN); `vrun run --sandbox --gpu` keeps raw `/dev/kgsl-3d0` and `/dev/mali0` blocked (`-EACCES`); `vrun ui` defaults to `127.0.0.1:9000` and fails closed on non-loopback `--host` without `--token`.
+- **Safe Defaults (`v4.3.0`):** `-p 8080:80` binds `127.0.0.1:8080` by default (pass `-p 0.0.0.0:8080:80` for LAN); `vrun run --sandbox --gpu` keeps raw `/dev/kgsl-3d0` and `/dev/mali0` blocked (`-EACCES`); `vrun ui` defaults to `127.0.0.1:9000` and fails closed on non-loopback `--host` without `--token`.
 
 ---
 
