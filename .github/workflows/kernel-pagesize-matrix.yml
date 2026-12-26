@@ -33,7 +33,7 @@ jobs:
             gcc -O2 -fno-stack-protector -ffixed-x28 -mgeneral-regs-only -fno-builtin -Wall -Wextra -Isrc \
                 -fPIE -static-pie -Wl,-z,max-page-size=65536 \
                 src/main.c src/vkernel.c src/overlayfs.c src/vproc.c src/vmeta.c \
-                src/vseccomp.c src/sandbox.c src/rewriter.c src/checkpoint.c \
+                src/vseccomp.c src/vtid.c src/sandbox.c src/rewriter.c src/checkpoint.c \
                 src/elf_loader.c src/trampoline.S -o vroot
             chown "${HOST_UID}:${HOST_GID}" vroot
             chmod 755 vroot
