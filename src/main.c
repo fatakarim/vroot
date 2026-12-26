@@ -41,6 +41,7 @@ int g_guest_map_count = 0;
 
 uint8_t *g_altstack_mem = NULL;
 uint8_t *g_loader_stack_mem = NULL;
+uint16_t g_vwake_reattach_port = 0;
 
 char g_exec_host_path[MAX_PATH];
 char g_exec_guest_path[MAX_PATH];
@@ -227,6 +228,18 @@ int main(int argc, char **argv) {
             if (sscanf(argv[++i], "%u", &lp) == 1 && lp >= 1 && lp <= 65535 &&
                 allow_lb_count < MAX_LOOPBACK_PORTS) {
                 allow_lb[allow_lb_count++] = (uint16_t)lp;
+            }
+        } else if (strcmp(argv[i], "--vwake-reattach") == 0 && i + 1 < argc) {
+            unsigned int rp = 0;
+            if (sscanf(argv[++i], "%u", &rp) == 1 && rp >= 1 && rp <= 65535) {
+                g_vwake_reattach_port = (uint16_t)rp;
+                int seen = 0;
+                for (int k = 0; k < allow_lb_count; k++) {
+                    if (allow_lb[k] == (uint16_t)rp) { seen = 1; break; }
+                }
+                if (!seen && allow_lb_count < MAX_LOOPBACK_PORTS) {
+                    allow_lb[allow_lb_count++] = (uint16_t)rp;
+                }
             }
         } else if (strcmp(argv[i], "--map-port") == 0 && i + 1 < argc) {
             // format: GUEST:HOST (defaults to 127.0.0.1) or GUEST:HOST:BIND_IP (e.g. 80:8080:0.0.0.0)

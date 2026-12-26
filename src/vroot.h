@@ -959,6 +959,7 @@ void vroot_rw_register_restored_island(uintptr_t base);
 extern char g_ckpt_ctl_path[MAX_PATH];
 extern char g_restore_img_path[MAX_PATH];
 extern int g_restore_fd;
+extern uint16_t g_vwake_reattach_port;
 void vroot_snapshot_host_vmas(void);
 void vroot_ckpt_signal_handler(int sig, siginfo_t *info, void *uctx);
 void vroot_ckpt_call_on_stack(ucontext_t *uc, uintptr_t sp_top, void (*fn)(ucontext_t *));

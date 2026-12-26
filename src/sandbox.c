@@ -439,7 +439,15 @@ static void sup_arm_and_forward_ckpt(struct sandbox_policy *pol) {
         close(cfd);
         if (n > 0) {
             raw_out[n] = '\0';
-            while (n > 0 && (raw_out[n - 1] == '\n' || raw_out[n - 1] == '\r' || raw_out[n - 1] == ' ')) {
+            // Line 1 is ckpt_out_path; trailing lines may carry host VW_HOLD/STAY_FROZEN/HOLD hints for checkpoint.c.
+            for (ssize_t i = 0; i < n; i++) {
+                if (raw_out[i] == '\n' || raw_out[i] == '\r') {
+                    raw_out[i] = '\0';
+                    n = i;
+                    break;
+                }
+            }
+            while (n > 0 && raw_out[n - 1] == ' ') {
                 raw_out[--n] = '\0';
             }
             if (n > 0) {

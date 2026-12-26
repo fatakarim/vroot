@@ -3739,6 +3739,7 @@ def cmd_run(args):
             "stopped_by_user": False,
             "cmd": cmd_parts,
             "ckpt_ctl": str(ckpt_ctl),
+            "vwake_ctl": getattr(args, "vwake_ctl", None) or "",
             "meta_dir": str(meta_dir),
             "sandbox": bool(
                 getattr(args, "sandbox", False)
@@ -3821,6 +3822,56 @@ CHECKPOINTS_DIR = STORE_DIR / "checkpoints"
 VROOT_CKPT_SIG = 63
 
 
+def _vwake_ctl_send(sock_path, cmd: str, timeout: float = 2.0) -> str:
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        s.connect(str(sock_path))
+        payload = cmd if cmd.endswith("\n") else (cmd + "\n")
+        s.sendall(payload.encode("utf-8"))
+        chunks = []
+        cmd_word = cmd.strip().split()[0] if cmd.strip() else ""
+        while True:
+            data = s.recv(4096)
+            if not data:
+                break
+            chunks.append(data)
+            txt = b"".join(chunks).decode("utf-8", errors="replace")
+            if cmd_word != "PAUSE":
+                if "\n" in txt:
+                    break
+            else:
+                lines = txt.splitlines()
+                if lines:
+                    hdr = lines[0].split()
+                    if len(hdr) >= 3 and hdr[0] == "OK":
+                        try:
+                            cnt = int(hdr[2])
+                        except ValueError:
+                            cnt = 0
+                        if txt.endswith("\n") and len(lines) >= 1 + cnt:
+                            break
+                    elif txt.endswith("\n"):
+                        break
+        return b"".join(chunks).decode("utf-8", errors="replace")
+    finally:
+        s.close()
+
+
+def _alloc_vwake_reattach_port(exclude_ports=()) -> int:
+    ex = {int(p) for p in exclude_ports if p}
+    for _ in range(16):
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            s.bind(("127.0.0.1", 0))
+            port = int(s.getsockname()[1])
+            if port not in ex:
+                return port
+        finally:
+            s.close()
+    raise RuntimeError("failed to allocate free loopback port for vwake reattach")
+
+
 def cmd_checkpoint(args):
     """Freeze a live running container (ARM64 regs + NEON + TLS + full RAM + open FDs + OverlayFS) without root!"""
     CHECKPOINTS_DIR.mkdir(parents=True, exist_ok=True)
@@ -3838,6 +3889,37 @@ def cmd_checkpoint(args):
 
     ckpt_ctl = Path(st.get("ckpt_ctl") or (cdir / "ckpt.ctl"))
     ckpt_done = Path(str(ckpt_ctl) + ".done")
+    vwake_ctl = getattr(args, "vwake_ctl", None) or st.get("vwake_ctl") or ""
+    if not vwake_ctl and (cdir / "vwake.ctl").exists():
+        vwake_ctl = str(cdir / "vwake.ctl")
+    vwake_paused = False
+    vwake_hold_lines = []
+
+    def _vwake_resume_once():
+        nonlocal vwake_paused
+        if vwake_paused and vwake_ctl:
+            vwake_paused = False
+            try:
+                _vwake_ctl_send(vwake_ctl, "RESUME\n")
+            except OSError:
+                pass
+
+    if vwake_ctl and os.path.exists(vwake_ctl):
+        try:
+            presp = _vwake_ctl_send(vwake_ctl, "PAUSE\n")
+            plines = [ln.strip() for ln in presp.splitlines() if ln.strip()]
+            if plines and plines[0].startswith("OK "):
+                parts = plines[0].split()
+                if len(parts) >= 3:
+                    rport = int(parts[1])
+                    vwake_paused = True
+                    for hln in plines[1:]:
+                        hp = hln.split()
+                        if len(hp) >= 5 and hp[0] == "HOLD":
+                            vwake_hold_lines.append(f"VW_HOLD {rport} {hp[1]} {hp[2]} {hp[3]} {hp[4]}")
+        except (OSError, ValueError):
+            vwake_paused = False
+            vwake_hold_lines = []
     ckpt_id = validate_safe_name(args.name or f"{cname}-ckpt-{time.strftime('%Y%m%d-%H%M%S')}", "checkpoint name")
     ckdir = CHECKPOINTS_DIR / ckpt_id
     # H6.3: Stage into a temporary directory and atomically swap ONLY after dump succeeds!
@@ -3853,10 +3935,14 @@ def cmd_checkpoint(args):
     status_line = ""
     for attempt in range(25):
         ckpt_done.unlink(missing_ok=True)
-        ckpt_ctl.write_text(str(img_file) + "\n")
+        ctl_payload = str(img_file) + "\n"
+        if vwake_hold_lines:
+            ctl_payload += "\n".join(vwake_hold_lines) + "\n"
+        ckpt_ctl.write_text(ctl_payload)
         try:
             os.kill(pid, VROOT_CKPT_SIG)
         except OSError as e:
+            _vwake_resume_once()
             shutil.rmtree(stage_dir, ignore_errors=True)
             print(f"vrun checkpoint: signal failed: {e}", file=sys.stderr)
             sys.exit(1)
@@ -3877,6 +3963,7 @@ def cmd_checkpoint(args):
 
     ckpt_done.unlink(missing_ok=True)
     if not status_line.startswith("OK") or not img_file.exists():
+        _vwake_resume_once()
         shutil.rmtree(stage_dir, ignore_errors=True)
         print(f"vrun checkpoint: dump failed (status='{status_line or 'TIMEOUT'}')", file=sys.stderr)
         sys.exit(1)
@@ -3896,6 +3983,7 @@ def cmd_checkpoint(args):
     if parent_id:
         pdir = CHECKPOINTS_DIR / parent_id
         if not (pdir / "ckpt.json").exists():
+            _vwake_resume_once()
             print(f"vrun checkpoint: parent checkpoint '{parent_id}' not found", file=sys.stderr)
             shutil.rmtree(stage_dir, ignore_errors=True)
             sys.exit(1)
@@ -3927,6 +4015,7 @@ def cmd_checkpoint(args):
         if old_bak and old_bak.exists() and not ckdir.exists():
             os.rename(old_bak, ckdir)
         shutil.rmtree(stage_dir, ignore_errors=True)
+        _vwake_resume_once()
         raise
     if old_bak and old_bak.exists():
         shutil.rmtree(old_bak, ignore_errors=True)
@@ -3934,6 +4023,12 @@ def cmd_checkpoint(args):
 
     if not args.leave_running:
         cmd_stop(argparse.Namespace(name=cname))
+        if vwake_paused:
+            # Allow vwake epoll loop to observe backend EOF while hold_paused==1 -> waiting_reattach=1
+            time.sleep(0.03)
+            _vwake_resume_once()
+    else:
+        _vwake_resume_once()
 
     export_path = getattr(args, "export", None)
     if delta_info:
@@ -4658,6 +4753,9 @@ def cmd_restore(args):
     allow_lb = [int(p) for p in (getattr(args, "allow_loopback", None) or orig_st.get("allow_loopback") or [])]
     for lp in allow_lb:
         vroot_cmd.extend(["--allow-loopback", str(lp)])
+    vwake_rp = int(getattr(args, "vwake_reattach", 0) or 0)
+    if vwake_rp > 0:
+        vroot_cmd.extend(["--vwake-reattach", str(vwake_rp)])
     if use_gpu_raw:
         vroot_cmd.append("--gpu")
     if getattr(args, "no_rewrite", False) or orig_st.get("no_rewrite", False):
@@ -4747,6 +4845,7 @@ def cmd_restore(args):
             "ports": ports,
             "volumes": binds,
             "ckpt_ctl": str(ckpt_ctl),
+            "vwake_ctl": getattr(args, "vwake_ctl", None) or orig_st.get("vwake_ctl") or "",
             "sandbox": bool(use_sandbox or use_no_net),
             "sandbox_strict": use_sandbox_strict,
             "sandbox_audit": use_sandbox_audit,
@@ -5029,6 +5128,27 @@ def _wake_pump(src: socket.socket, dst: socket.socket):
             pass
 
 
+def _append_vwake_idle_freeze_args(vwake_argv, args, ckpt_ctl: Path, idle_img: Path,
+                                   initial_cmd: list, restore_cmd: list):
+    """Append Exp #12 dual-signal --idle-freeze flags and '---' restore argv cleanly."""
+    hold_to = float(getattr(args, "hold_timeout", 120.0) if getattr(args, "hold_timeout", None) is not None else 120.0)
+    vwake_argv.extend(["--hold-timeout", str(hold_to)])
+    idle_freeze = float(getattr(args, "idle_freeze", 0.0) or 0.0)
+    if idle_freeze > 0.0:
+        cpu_ticks = int(getattr(args, "idle_freeze_cpu_ticks", 1) if getattr(args, "idle_freeze_cpu_ticks", None) is not None else 1)
+        io_bytes = int(getattr(args, "idle_freeze_io_bytes", 64) if getattr(args, "idle_freeze_io_bytes", None) is not None else 64)
+        vwake_argv.extend([
+            "--idle-freeze", str(idle_freeze),
+            "--idle-freeze-ctl", str(ckpt_ctl),
+            "--idle-freeze-img", str(idle_img),
+            "--idle-freeze-cpu-ticks", str(cpu_ticks),
+            "--idle-freeze-io-bytes", str(io_bytes),
+        ])
+        vwake_argv += ["--"] + initial_cmd + ["---"] + restore_cmd
+    else:
+        vwake_argv += ["--"] + initial_cmd
+
+
 def cmd_wake(args):
     """Serverless Scale-to-Zero TCP/HTTP Holding Proxy (native C vwake < 1 MB RSS, 0 Python overhead!)."""
     listen_port = int(args.port)
@@ -5096,6 +5216,7 @@ def cmd_wake(args):
             os.chmod(meta_dir, 0o700)
         except OSError:
             pass
+        ckpt_ctl_a = cdir / "ckpt.ctl"
         vroot_cmd = [
             str(VROOT_BIN),
             "--hostname", cname,
@@ -5103,6 +5224,7 @@ def cmd_wake(args):
             "--ip", vnet_ip,
             "--upper", str(upper_dir),
             "--meta-dir", str(meta_dir),
+            "--ckpt-ctl", str(ckpt_ctl_a),
             "--pid1",
             "--inherit-env",
         ]
@@ -5150,8 +5272,16 @@ def cmd_wake(args):
             if ":" in vol:
                 hp, gp = vol.split(":", 1)
                 vroot_cmd.extend(["--bind", f"{os.path.abspath(os.path.expanduser(hp))}:{gp}"])
+        reattach_port_a = _alloc_vwake_reattach_port([listen_port, backend_port])
+        restore_cmd_a = list(vroot_cmd) + [
+            "--restore", str(cdir / "idle_ckpt.img"),
+            "--vwake-reattach", str(reattach_port_a),
+            str(rootfs),
+        ]
         vroot_cmd.append(str(rootfs))
         vroot_cmd.extend(cmd_parts)
+        ctl_sock_a = cdir / "vwake.ctl"
+        ctl_sock_a.unlink(missing_ok=True)
         vwake_argv = [
             str(VWAKE_BIN),
             "--host", args.host,
@@ -5160,11 +5290,13 @@ def cmd_wake(args):
             "--idle", str(idle_secs),
             "--ready-timeout", str(ready_timeout),
             "--name", cname,
+            "--ctl-sock", str(ctl_sock_a),
+            "--reattach-port", str(reattach_port_a),
             "--log", str(cdir / "container.log"),
         ]
         if getattr(args, "health_path", ""):
             vwake_argv.extend(["--health-path", args.health_path])
-        vwake_argv += ["--"] + vroot_cmd
+        _append_vwake_idle_freeze_args(vwake_argv, args, ckpt_ctl_a, cdir / "idle_ckpt.img", vroot_cmd, restore_cmd_a)
         os.execve(str(VWAKE_BIN), vwake_argv, _with_host_vroot_env(env))
 
     # Mode B: Mini-CRIU v5 checkpoint wake
@@ -5283,6 +5415,8 @@ def cmd_wake(args):
             vroot_cmd.append("--no-rewrite")
         if args.debug:
             vroot_cmd.append("--debug")
+        reattach_port_b = _alloc_vwake_reattach_port([listen_port, backend_port])
+        vroot_cmd.extend(["--vwake-reattach", str(reattach_port_b)])
         for pm in orig_st.get("ports") or []:
             parsed = parse_publish_spec(pm)
             if parsed:
@@ -5299,6 +5433,8 @@ def cmd_wake(args):
         }
         raw_wenv = orig_st.get("env") if isinstance(orig_st.get("env"), dict) else dict(_def_wenv)
         env = _safe_host_exec_env(raw_wenv)
+        ctl_sock_b = cdir / "vwake.ctl"
+        ctl_sock_b.unlink(missing_ok=True)
         vwake_argv = [
             str(VWAKE_BIN),
             "--host", args.host,
@@ -5307,11 +5443,19 @@ def cmd_wake(args):
             "--idle", str(idle_secs),
             "--ready-timeout", str(ready_timeout),
             "--name", cname,
+            "--ctl-sock", str(ctl_sock_b),
+            "--reattach-port", str(reattach_port_b),
             "--log", str(cdir / "container.log"),
         ]
         if getattr(args, "health_path", ""):
             vwake_argv.extend(["--health-path", args.health_path])
-        vwake_argv += ["--"] + vroot_cmd
+        idle_img_b = cdir / "idle_ckpt.img"
+        restore_cmd_b = list(vroot_cmd)
+        for idx_r in range(len(restore_cmd_b) - 1):
+            if restore_cmd_b[idx_r] == "--restore":
+                restore_cmd_b[idx_r + 1] = str(idle_img_b)
+                break
+        _append_vwake_idle_freeze_args(vwake_argv, args, ckpt_ctl, idle_img_b, vroot_cmd, restore_cmd_b)
         os.execve(str(VWAKE_BIN), vwake_argv, _with_host_vroot_env(env))
 
     stop_event = threading.Event()
@@ -5637,6 +5781,7 @@ def main():
     sp_ckpt.add_argument("name", nargs="?", help="Checkpoint name")
     sp_ckpt.add_argument("--leave-running", action="store_true", help="Keep original container running after freeze (live clone!)")
     sp_ckpt.add_argument("--parent", help="Create an incremental page-hash delta checkpoint against this parent checkpoint")
+    sp_ckpt.add_argument("--vwake-ctl", help="Optional vwake control socket path for seamless TCP hold checkpointing")
     sp_ckpt.add_argument("--export", help="Also export a portable compressed bundle (.vckpt.tar.gz) with SHA-256")
 
     sp_rest = sub.add_parser("restore", help="Resurrect a live checkpointed container at its exact frozen instruction & RAM state")
@@ -5654,6 +5799,8 @@ def main():
     sp_rest.add_argument("--read-only", action="store_true", help="Mount restored container rootfs read-only (-EROFS)")
     sp_rest.add_argument("--pids-limit", type=int, default=0, help="Max live processes/threads inside container (0=unlimited)")
     sp_rest.add_argument("--allow-loopback", type=int, action="append", help="Allow --sandbox container to connect to specific host loopback TCP/UDP port (repeatable)")
+    sp_rest.add_argument("--vwake-reattach", type=int, default=0, help="Reattach held TCP connections to vwake listener port")
+    sp_rest.add_argument("--vwake-ctl", help="Associate restored container with vwake control socket")
     sp_rest.add_argument("--no-net", action="store_true", help="Resurrect air-gapped (--no-net)")
     sp_rest.add_argument("--gpu", action="store_true", help="Resurrect with Adreno --gpu enabled")
     sp_rest.add_argument("--no-rewrite", action="store_true", help="Disable binary rewriting on restored container")
@@ -5694,6 +5841,10 @@ def main():
     sp_wake.add_argument("--guest-port", type=int, default=0, help="Container internal listening port (for --image mode, e.g. 80 -> --backend-port)")
     sp_wake.add_argument("--host", default="127.0.0.1", help="Proxy bind address (default: 127.0.0.1)")
     sp_wake.add_argument("--idle", type=float, default=30.0, help="Idle seconds before auto-scaling back to 0 B RAM (default: 30, 0=never)")
+    sp_wake.add_argument("--idle-freeze", type=float, default=0.0, help="Dual-signal idle seconds before Mini-CRIU v7 auto-freeze (0 procs / 0 B RAM, holds active TCP sockets)")
+    sp_wake.add_argument("--idle-freeze-cpu-ticks", type=int, default=1, help="Max process-tree CPU jiffies/window considered idle for --idle-freeze (default: 1)")
+    sp_wake.add_argument("--idle-freeze-io-bytes", type=int, default=64, help="Max process-tree /proc/io bytes/window considered idle (<0=ignore, default: 64)")
+    sp_wake.add_argument("--hold-timeout", type=float, default=120.0, help="Max seconds to hold paused/reattaching client sockets while frozen (default: 120, 0=forever)")
     sp_wake.add_argument("--ready-timeout", type=float, default=15.0, help="Max seconds to wait for backend readiness after wake (default: 15)")
     sp_wake.add_argument("--health-path", default="", help="Wait for HTTP 2xx on GET <PATH> before forwarding first request (e.g. /health for llama-server)")
     sp_wake.add_argument("--name", help="Container name when woken")

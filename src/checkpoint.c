@@ -10,6 +10,7 @@
 #include <asm/sigcontext.h>
 #endif
 #include <sys/epoll.h>
+#include <netinet/tcp.h>
 
 // --- Rootless Live Process Checkpoint & Restore Engine (Mini-CRIU v7) ---
 // Captures and restores a live running ARM64 Linux container completely in userspace
@@ -91,6 +92,20 @@ static uint32_t ckpt_crc32_update(uint32_t crc, const uint8_t *buf, size_t n) {
 #define MAX_CKPT_MEMFDS      32
 #define MAX_CKPT_MEMFD_BYTES (4U * 1024U * 1024U)
 #define MAX_CKPT_MEMFD_TOTAL (16U * 1024U * 1024U)
+#define MAX_VWAKE_REPLAY_RX  65536U
+#define VWAKE_REATTACH_MAGIC 0x31485756U /* "VWH1" */
+#define CKPT_HOLD_FLAG_NONBLOCK  (1u << 0)
+#define CKPT_HOLD_FLAG_CLOEXEC   (1u << 1)
+#define CKPT_HOLD_FLAG_NODELAY   (1u << 2)
+#define CKPT_HOLD_FLAG_KEEPALIVE (1u << 3)
+#define CKPT_HOLD_FLAG_OOBINLINE (1u << 4)
+#define CKPT_HOLD_FLAG_RCVBUF    (1u << 5)
+#define CKPT_HOLD_FLAG_SNDBUF    (1u << 6)
+#define CKPT_HOLD_FLAG_KEEPIDLE  (1u << 7)
+#define CKPT_HOLD_FLAG_KEEPINTVL (1u << 8)
+#define CKPT_HOLD_FLAG_KEEPCNT   (1u << 9)
+#define CKPT_HOLD_FLAG_RCVTIMEO  (1u << 10)
+#define CKPT_HOLD_FLAG_SNDTIMEO  (1u << 11)
 #define MAX_TREE_PIPES       64
 #define MAX_TREE_SPAIRS      64
 #define MAX_TREE_SHMA        64
@@ -343,6 +358,50 @@ struct ckpt_shmanon_desc {
     uint64_t vma_start;
     uint64_t vma_len;
 };
+
+struct ckpt_tcp_hold_desc {
+    uint64_t sock_ino;
+    uint64_t conn_id;
+    uint64_t hold_token;
+    int32_t  domain;
+    int32_t  type;
+    int32_t  protocol;
+    uint16_t reattach_port;
+    uint16_t peer_port;
+    uint32_t sock_flags;
+    int32_t  so_rcvbuf;
+    int32_t  so_sndbuf;
+    int32_t  tcp_keepidle;
+    int32_t  tcp_keepintvl;
+    int32_t  tcp_keepcnt;
+    uint32_t replay_rx_len;
+    uint32_t _pad_hold;
+    int64_t  rcvtimeo_sec;
+    int64_t  rcvtimeo_usec;
+    int64_t  sndtimeo_sec;
+    int64_t  sndtimeo_usec;
+};
+
+struct vwake_hold_hint {
+    uint16_t local_port;
+    uint16_t peer_port;
+    uint16_t reattach_port;
+    uint16_t _pad;
+    uint64_t conn_id;
+    uint64_t hold_token;
+};
+
+struct vwake_reattach_hdr {
+    uint32_t magic;
+    uint32_t flags;
+    uint64_t conn_id;
+    uint64_t hold_token;
+    uint32_t replay_rx_len;
+    uint32_t _reserved;
+};
+
+_Static_assert(sizeof(struct ckpt_tcp_hold_desc) == 104, "ckpt_tcp_hold_desc must be 104 bytes");
+_Static_assert(sizeof(struct vwake_reattach_hdr) == 32, "vwake_reattach_hdr must be 32 bytes");
 
 struct ckpt_mtree_header {
     uint64_t magic;
@@ -1449,6 +1508,418 @@ static int ckpt_sig_is_internal(int sig) {
             sig == VROOT_CKPT_SIG || sig == VROOT_KILL_THREAD_SIG);
 }
 
+static __attribute__((noinline)) int parse_ckpt_ctl_with_holds(
+    char *out_path, size_t out_sz,
+    struct vwake_hold_hint *hints, uint32_t max_hints, uint32_t *hint_cnt_out,
+    int *stay_frozen_out) {
+    *hint_cnt_out = 0;
+    if (stay_frozen_out) *stay_frozen_out = 0;
+    if (!out_path || out_sz < 2) return -2;
+    k_memset(out_path, 0, out_sz);
+
+    static char ctl_buf[8192];
+    k_memset(ctl_buf, 0, sizeof(ctl_buf));
+    int cfd = (int)svc_ckpt_open(g_ckpt_ctl_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC, 0);
+    if (cfd < 0) return -1;
+
+    size_t total = 0;
+    while (total < sizeof(ctl_buf) - 1) {
+        long r = svc3(__NR_read, cfd, (long)(ctl_buf + total), (long)(sizeof(ctl_buf) - 1 - total));
+        if (r == -EINTR) continue;
+        if (r <= 0) break;
+        total += (size_t)r;
+    }
+    svc1(__NR_close, cfd);
+    if (total == 0) return -2;
+    ctl_buf[total] = '\0';
+
+    const char *p = ctl_buf;
+    const char *nl = p;
+    while (*nl && *nl != '\n') nl++;
+    size_t l1 = (size_t)(nl - p);
+    while (l1 > 0 && (p[l1 - 1] == '\r' || p[l1 - 1] == ' ')) l1--;
+    if (l1 == 0) return -2;
+    if (l1 >= out_sz) l1 = out_sz - 1;
+    k_memcpy(out_path, p, l1);
+    out_path[l1] = '\0';
+
+    p = (*nl == '\n') ? (nl + 1) : nl;
+    while (*p) {
+        while (*p == '\n' || *p == '\r' || *p == ' ') p++;
+        if (!*p) break;
+        const char *le = p;
+        while (*le && *le != '\n') le++;
+        if (stay_frozen_out && k_strncmp(p, "STAY_FROZEN", 11) == 0) {
+            const char *q = p + 11;
+            while (*q == ' ' || *q == '\r') q++;
+            if (*q == '\0' || *q == '\n') *stay_frozen_out = 1;
+        } else if (k_strncmp(p, "VW_HOLD ", 8) == 0 && *hint_cnt_out < max_hints) {
+            const char *q = p + 8;
+            int64_t rport = 0, lport = 0, pport = 0;
+            uint64_t cid = 0, tok = 0;
+            while (*q == ' ') q++;
+            if (parse_dec_i64(&q, &rport) && rport > 0 && rport <= 65535 && *q == ' ') {
+                while (*q == ' ') q++;
+                if (parse_dec_i64(&q, &lport) && lport > 0 && lport <= 65535 && *q == ' ') {
+                    while (*q == ' ') q++;
+                    if (parse_dec_i64(&q, &pport) && pport > 0 && pport <= 65535 && *q == ' ') {
+                        while (*q == ' ') q++;
+                        if (parse_hex_u64(&q, &cid) && cid != 0 && *q == ' ') {
+                            while (*q == ' ') q++;
+                            if (parse_hex_u64(&q, &tok) && tok != 0) {
+                                while (*q == ' ' || *q == '\r') q++;
+                                if (*q == '\0' || *q == '\n') {
+                                    struct vwake_hold_hint *h = &hints[(*hint_cnt_out)++];
+                                    h->reattach_port = (uint16_t)rport;
+                                    h->local_port = (uint16_t)lport;
+                                    h->peer_port = (uint16_t)pport;
+                                    h->_pad = 0;
+                                    h->conn_id = cid;
+                                    h->hold_token = tok;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        p = (*le == '\n') ? (le + 1) : le;
+    }
+    return 0;
+}
+
+static int is_loopback_sockaddr_raw(const struct sockaddr_storage *ss, socklen_t alen, uint16_t *port_out) {
+    *port_out = 0;
+    if (ss->ss_family == AF_INET && alen >= (socklen_t)sizeof(struct sockaddr_in)) {
+        const struct sockaddr_in *s4 = (const struct sockaddr_in *)ss;
+        const uint8_t *ip = (const uint8_t *)&s4->sin_addr.s_addr;
+        const uint8_t *pp = (const uint8_t *)&s4->sin_port;
+        *port_out = (uint16_t)(((uint16_t)pp[0] << 8) | pp[1]);
+        return (ip[0] == 127U);
+    }
+    if (ss->ss_family == AF_INET6 && alen >= (socklen_t)sizeof(struct sockaddr_in6)) {
+        const struct sockaddr_in6 *s6 = (const struct sockaddr_in6 *)ss;
+        const uint8_t *b = s6->sin6_addr.s6_addr;
+        const uint8_t *pp = (const uint8_t *)&s6->sin6_port;
+        *port_out = (uint16_t)(((uint16_t)pp[0] << 8) | pp[1]);
+        int z15 = 1;
+        for (int i = 0; i < 15; i++) {
+            if (b[i] != 0) { z15 = 0; break; }
+        }
+        if (z15 && b[15] == 1U) return 1;
+        int v4m = 1;
+        for (int i = 0; i < 10; i++) {
+            if (b[i] != 0) { v4m = 0; break; }
+        }
+        if (v4m && b[10] == 0xffU && b[11] == 0xffU && b[12] == 127U) return 1;
+    }
+    return 0;
+}
+
+static __attribute__((noinline)) int capture_tcp_hold_desc(
+    int gfd, uint64_t sock_ino,
+    const struct vwake_hold_hint *hints, uint32_t hint_cnt,
+    struct ckpt_tcp_hold_desc *hd) {
+    if (!hints || hint_cnt == 0 || !hd) return 0;
+
+    int domain = 0, type = 0, proto = 0, listening = 0;
+    socklen_t vlen = sizeof(int);
+    if (svc5(__NR_getsockopt, gfd, SOL_SOCKET, SO_DOMAIN, (long)&domain, (long)&vlen) < 0) return 0;
+    if (domain != AF_INET && domain != AF_INET6) return 0;
+    vlen = sizeof(int);
+    if (svc5(__NR_getsockopt, gfd, SOL_SOCKET, SO_TYPE, (long)&type, (long)&vlen) < 0) return 0;
+    if (type != SOCK_STREAM) return 0;
+    vlen = sizeof(int);
+    if (svc5(__NR_getsockopt, gfd, SOL_SOCKET, SO_PROTOCOL, (long)&proto, (long)&vlen) == 0) {
+        if (proto != 0 && proto != IPPROTO_TCP) return 0;
+    }
+    vlen = sizeof(int);
+    if (svc5(__NR_getsockopt, gfd, SOL_SOCKET, SO_ACCEPTCONN, (long)&listening, (long)&vlen) == 0 && listening) {
+        return 0;
+    }
+
+    struct sockaddr_storage lss, pss;
+    socklen_t llen = sizeof(lss), plen = sizeof(pss);
+    k_memset(&lss, 0, sizeof(lss));
+    k_memset(&pss, 0, sizeof(pss));
+    if (svc3(__NR_getsockname, gfd, (long)&lss, (long)&llen) < 0) return 0;
+    if (svc3(__NR_getpeername, gfd, (long)&pss, (long)&plen) < 0) return 0;
+
+    uint16_t lport = 0, pport = 0;
+    if (!is_loopback_sockaddr_raw(&lss, llen, &lport)) return 0;
+    if (!is_loopback_sockaddr_raw(&pss, plen, &pport)) return 0;
+
+    const struct vwake_hold_hint *match = NULL;
+    for (uint32_t h = 0; h < hint_cnt; h++) {
+        if (hints[h].local_port == lport && hints[h].peer_port == pport) {
+            match = &hints[h];
+            break;
+        }
+    }
+    if (!match) return 0;
+
+    k_memset(hd, 0, sizeof(*hd));
+    hd->sock_ino = sock_ino;
+    hd->conn_id = match->conn_id;
+    hd->hold_token = match->hold_token;
+    hd->domain = domain;
+    hd->type = type;
+    hd->protocol = proto;
+    hd->reattach_port = match->reattach_port;
+    hd->peer_port = pport;
+
+    int val = 0;
+    long fl = svc2(__NR_fcntl, gfd, F_GETFL);
+    long fdfl = svc2(__NR_fcntl, gfd, F_GETFD);
+    if (fl >= 0 && (fl & O_NONBLOCK)) hd->sock_flags |= CKPT_HOLD_FLAG_NONBLOCK;
+    if (fdfl >= 0 && (fdfl & FD_CLOEXEC)) hd->sock_flags |= CKPT_HOLD_FLAG_CLOEXEC;
+
+    vlen = sizeof(val);
+    if (svc5(__NR_getsockopt, gfd, IPPROTO_TCP, TCP_NODELAY, (long)&val, (long)&vlen) == 0 && val)
+        hd->sock_flags |= CKPT_HOLD_FLAG_NODELAY;
+    vlen = sizeof(val);
+    if (svc5(__NR_getsockopt, gfd, SOL_SOCKET, SO_KEEPALIVE, (long)&val, (long)&vlen) == 0 && val)
+        hd->sock_flags |= CKPT_HOLD_FLAG_KEEPALIVE;
+    vlen = sizeof(val);
+    if (svc5(__NR_getsockopt, gfd, SOL_SOCKET, SO_OOBINLINE, (long)&val, (long)&vlen) == 0 && val)
+        hd->sock_flags |= CKPT_HOLD_FLAG_OOBINLINE;
+    vlen = sizeof(val);
+    if (svc5(__NR_getsockopt, gfd, SOL_SOCKET, SO_RCVBUF, (long)&val, (long)&vlen) == 0 && val > 0) {
+        hd->so_rcvbuf = val;
+        hd->sock_flags |= CKPT_HOLD_FLAG_RCVBUF;
+    }
+    vlen = sizeof(val);
+    if (svc5(__NR_getsockopt, gfd, SOL_SOCKET, SO_SNDBUF, (long)&val, (long)&vlen) == 0 && val > 0) {
+        hd->so_sndbuf = val;
+        hd->sock_flags |= CKPT_HOLD_FLAG_SNDBUF;
+    }
+    vlen = sizeof(val);
+    if (svc5(__NR_getsockopt, gfd, IPPROTO_TCP, TCP_KEEPIDLE, (long)&val, (long)&vlen) == 0 && val > 0) {
+        hd->tcp_keepidle = val;
+        hd->sock_flags |= CKPT_HOLD_FLAG_KEEPIDLE;
+    }
+    vlen = sizeof(val);
+    if (svc5(__NR_getsockopt, gfd, IPPROTO_TCP, TCP_KEEPINTVL, (long)&val, (long)&vlen) == 0 && val > 0) {
+        hd->tcp_keepintvl = val;
+        hd->sock_flags |= CKPT_HOLD_FLAG_KEEPINTVL;
+    }
+    vlen = sizeof(val);
+    if (svc5(__NR_getsockopt, gfd, IPPROTO_TCP, TCP_KEEPCNT, (long)&val, (long)&vlen) == 0 && val > 0) {
+        hd->tcp_keepcnt = val;
+        hd->sock_flags |= CKPT_HOLD_FLAG_KEEPCNT;
+    }
+    struct timeval tv;
+    vlen = sizeof(tv);
+    k_memset(&tv, 0, sizeof(tv));
+    if (svc5(__NR_getsockopt, gfd, SOL_SOCKET, SO_RCVTIMEO, (long)&tv, (long)&vlen) == 0 &&
+        (tv.tv_sec > 0 || tv.tv_usec > 0)) {
+        hd->rcvtimeo_sec = (int64_t)tv.tv_sec;
+        hd->rcvtimeo_usec = (int64_t)tv.tv_usec;
+        hd->sock_flags |= CKPT_HOLD_FLAG_RCVTIMEO;
+    }
+    vlen = sizeof(tv);
+    k_memset(&tv, 0, sizeof(tv));
+    if (svc5(__NR_getsockopt, gfd, SOL_SOCKET, SO_SNDTIMEO, (long)&tv, (long)&vlen) == 0 &&
+        (tv.tv_sec > 0 || tv.tv_usec > 0)) {
+        hd->sndtimeo_sec = (int64_t)tv.tv_sec;
+        hd->sndtimeo_usec = (int64_t)tv.tv_usec;
+        hd->sock_flags |= CKPT_HOLD_FLAG_SNDTIMEO;
+    }
+    return 1;
+}
+
+static long send_all_svc(int fd, const void *buf, size_t len) {
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t sent = 0;
+    while (sent < len) {
+        long w = svc6(__NR_sendto, fd, (long)(p + sent), (long)(len - sent), MSG_NOSIGNAL, 0, 0);
+        if (w == -EINTR) continue;
+        if (w <= 0) return -1;
+        sent += (size_t)w;
+    }
+    return (long)sent;
+}
+
+static long recv_all_svc(int fd, void *buf, size_t len) {
+    uint8_t *p = (uint8_t *)buf;
+    size_t got = 0;
+    while (got < len) {
+        long r = svc6(__NR_recvfrom, fd, (long)(p + got), (long)(len - got), 0, 0, 0);
+        if (r == -EINTR) continue;
+        if (r <= 0) return -1;
+        got += (size_t)r;
+    }
+    return (long)got;
+}
+
+static __attribute__((noinline)) int ckpt_restore_one_tcp_hold(
+    const struct ckpt_tcp_hold_desc *hd, int hold_rx_mfd, uint64_t rx_off) {
+    if (!hd || (hd->domain != AF_INET && hd->domain != AF_INET6) || hd->type != SOCK_STREAM) {
+        k_write_str(2, "vroot-restore: rejected invalid tcp hold socket desc\n");
+        return -1;
+    }
+    if (hd->protocol != 0 && hd->protocol != IPPROTO_TCP) {
+        k_write_str(2, "vroot-restore: rejected non-TCP hold protocol\n");
+        return -1;
+    }
+    if (hd->replay_rx_len > MAX_VWAKE_REPLAY_RX) {
+        k_write_str(2, "vroot-restore: rejected oversized tcp hold rx\n");
+        return -1;
+    }
+    if (g_vstate && g_vstate->no_net) {
+        k_write_str(2, "vroot-restore: rejected tcp hold under --no-net\n");
+        return -1;
+    }
+    uint16_t target_port = g_vwake_reattach_port;
+    if (target_port == 0) {
+        k_write_str(2, "vroot-restore: warning: tcp hold skipped (no --vwake-reattach)\n");
+        return -1;
+    }
+
+    int ns = (int)svc3(__NR_socket, hd->domain, hd->type | SOCK_CLOEXEC, hd->protocol);
+    if (ns < 0) return -1;
+    if (hd->domain == AF_INET6) {
+        int v6 = 0;
+        svc5(__NR_setsockopt, ns, IPPROTO_IPV6, IPV6_V6ONLY, (long)&v6, sizeof(v6));
+    }
+
+    struct timeval htv;
+    htv.tv_sec = 5;
+    htv.tv_usec = 0;
+    svc5(__NR_setsockopt, ns, SOL_SOCKET, SO_RCVTIMEO, (long)&htv, sizeof(htv));
+    svc5(__NR_setsockopt, ns, SOL_SOCKET, SO_SNDTIMEO, (long)&htv, sizeof(htv));
+
+    long crc = -1;
+    if (hd->domain == AF_INET) {
+        struct sockaddr_in sin;
+        k_memset(&sin, 0, sizeof(sin));
+        sin.sin_family = AF_INET;
+        ((uint8_t *)&sin.sin_port)[0] = (uint8_t)(target_port >> 8);
+        ((uint8_t *)&sin.sin_port)[1] = (uint8_t)(target_port & 0xffu);
+        uint8_t *ip = (uint8_t *)&sin.sin_addr.s_addr;
+        ip[0] = 127; ip[1] = 0; ip[2] = 0; ip[3] = 1;
+        do {
+            crc = svc3(__NR_connect, ns, (long)&sin, sizeof(sin));
+        } while (crc == -EINTR);
+    } else {
+        struct sockaddr_in6 sin6;
+        k_memset(&sin6, 0, sizeof(sin6));
+        sin6.sin6_family = AF_INET6;
+        ((uint8_t *)&sin6.sin6_port)[0] = (uint8_t)(target_port >> 8);
+        ((uint8_t *)&sin6.sin6_port)[1] = (uint8_t)(target_port & 0xffu);
+        sin6.sin6_addr.s6_addr[10] = 0xff;
+        sin6.sin6_addr.s6_addr[11] = 0xff;
+        sin6.sin6_addr.s6_addr[12] = 127;
+        sin6.sin6_addr.s6_addr[13] = 0;
+        sin6.sin6_addr.s6_addr[14] = 0;
+        sin6.sin6_addr.s6_addr[15] = 1;
+        do {
+            crc = svc3(__NR_connect, ns, (long)&sin6, sizeof(sin6));
+        } while (crc == -EINTR);
+    }
+    if (crc < 0) {
+        k_write_str(2, "vroot-restore: warning: tcp hold reattach connect failed\n");
+        svc1(__NR_close, ns);
+        return -1;
+    }
+
+    struct vwake_reattach_hdr rh;
+    k_memset(&rh, 0, sizeof(rh));
+    rh.magic = VWAKE_REATTACH_MAGIC;
+    rh.flags = 0;
+    rh.conn_id = hd->conn_id;
+    rh.hold_token = hd->hold_token;
+    rh.replay_rx_len = hd->replay_rx_len;
+    if (send_all_svc(ns, &rh, sizeof(rh)) < 0) {
+        svc1(__NR_close, ns);
+        return -1;
+    }
+
+    uint32_t rem = hd->replay_rx_len;
+    uint64_t pos = rx_off;
+    while (rem > 0) {
+        size_t chunk = (rem > sizeof(g_pipe_scratch)) ? sizeof(g_pipe_scratch) : (size_t)rem;
+        long r = svc4(__NR_pread64, hold_rx_mfd, (long)g_pipe_scratch, (long)chunk, (long)pos);
+        if (r <= 0) {
+            svc1(__NR_close, ns);
+            return -1;
+        }
+        if (send_all_svc(ns, g_pipe_scratch, (size_t)r) < 0) {
+            svc1(__NR_close, ns);
+            return -1;
+        }
+        rem -= (uint32_t)r;
+        pos += (uint64_t)r;
+    }
+
+    char ack[4];
+    if (recv_all_svc(ns, ack, 4) != 4 ||
+        ack[0] != 'V' || ack[1] != 'W' || ack[2] != 'O' || ack[3] != 'K') {
+        k_write_str(2, "vroot-restore: warning: vwake reattach rejected\n");
+        svc1(__NR_close, ns);
+        return -1;
+    }
+
+    htv.tv_sec = 0;
+    htv.tv_usec = 0;
+    svc5(__NR_setsockopt, ns, SOL_SOCKET, SO_RCVTIMEO, (long)&htv, sizeof(htv));
+    svc5(__NR_setsockopt, ns, SOL_SOCKET, SO_SNDTIMEO, (long)&htv, sizeof(htv));
+
+    int one = 1;
+    if (hd->sock_flags & CKPT_HOLD_FLAG_NODELAY) {
+        svc5(__NR_setsockopt, ns, IPPROTO_TCP, TCP_NODELAY, (long)&one, sizeof(one));
+    }
+    if (hd->sock_flags & CKPT_HOLD_FLAG_KEEPALIVE) {
+        svc5(__NR_setsockopt, ns, SOL_SOCKET, SO_KEEPALIVE, (long)&one, sizeof(one));
+    }
+    if (hd->sock_flags & CKPT_HOLD_FLAG_OOBINLINE) {
+        svc5(__NR_setsockopt, ns, SOL_SOCKET, SO_OOBINLINE, (long)&one, sizeof(one));
+    }
+    if ((hd->sock_flags & CKPT_HOLD_FLAG_RCVBUF) && hd->so_rcvbuf > 0) {
+        int rb = hd->so_rcvbuf / 2;
+        if (rb < 2048) rb = 2048;
+        if (rb > 16 * 1024 * 1024) rb = 16 * 1024 * 1024;
+        svc5(__NR_setsockopt, ns, SOL_SOCKET, SO_RCVBUF, (long)&rb, sizeof(rb));
+    }
+    if ((hd->sock_flags & CKPT_HOLD_FLAG_SNDBUF) && hd->so_sndbuf > 0) {
+        int sb = hd->so_sndbuf / 2;
+        if (sb < 2048) sb = 2048;
+        if (sb > 16 * 1024 * 1024) sb = 16 * 1024 * 1024;
+        svc5(__NR_setsockopt, ns, SOL_SOCKET, SO_SNDBUF, (long)&sb, sizeof(sb));
+    }
+    if ((hd->sock_flags & CKPT_HOLD_FLAG_KEEPIDLE) && hd->tcp_keepidle > 0) {
+        int kv = hd->tcp_keepidle;
+        svc5(__NR_setsockopt, ns, IPPROTO_TCP, TCP_KEEPIDLE, (long)&kv, sizeof(kv));
+    }
+    if ((hd->sock_flags & CKPT_HOLD_FLAG_KEEPINTVL) && hd->tcp_keepintvl > 0) {
+        int kv = hd->tcp_keepintvl;
+        svc5(__NR_setsockopt, ns, IPPROTO_TCP, TCP_KEEPINTVL, (long)&kv, sizeof(kv));
+    }
+    if ((hd->sock_flags & CKPT_HOLD_FLAG_KEEPCNT) && hd->tcp_keepcnt > 0) {
+        int kv = hd->tcp_keepcnt;
+        svc5(__NR_setsockopt, ns, IPPROTO_TCP, TCP_KEEPCNT, (long)&kv, sizeof(kv));
+    }
+    if (hd->sock_flags & CKPT_HOLD_FLAG_RCVTIMEO) {
+        struct timeval tv;
+        tv.tv_sec = (time_t)hd->rcvtimeo_sec;
+        tv.tv_usec = (suseconds_t)hd->rcvtimeo_usec;
+        svc5(__NR_setsockopt, ns, SOL_SOCKET, SO_RCVTIMEO, (long)&tv, sizeof(tv));
+    }
+    if (hd->sock_flags & CKPT_HOLD_FLAG_SNDTIMEO) {
+        struct timeval tv;
+        tv.tv_sec = (time_t)hd->sndtimeo_sec;
+        tv.tv_usec = (suseconds_t)hd->sndtimeo_usec;
+        svc5(__NR_setsockopt, ns, SOL_SOCKET, SO_SNDTIMEO, (long)&tv, sizeof(tv));
+    }
+
+    int hi = (int)svc3(__NR_fcntl, ns, F_DUPFD_CLOEXEC, CKPT_STAGE_FD_BASE);
+    if (hi >= 0) {
+        svc1(__NR_close, ns);
+        return hi;
+    }
+    return ns;
+}
+
 // Store reverse-mapped guest port in unused tail of sd->addr[120..127] (preserving ckpt=v6 ABI!)
 #define CKPT_SOCK_GP_OFF 120
 #define CKPT_SOCK_FLAG_PUBLISHED 0x01u
@@ -1965,6 +2436,7 @@ struct ckpt_dump_stats {
     uint32_t memfd_cnt;
     uint32_t spair_cnt;
     uint32_t shma_cnt;
+    uint32_t hold_cnt;
     uint32_t thread_cnt;
 };
 
@@ -2089,7 +2561,9 @@ static __attribute__((noinline)) int mt_quiesce_own_threads(ucontext_t *uc, int3
 
 static __attribute__((noinline)) int dump_proc_v6_to_sink(
     int out_fd, int via_xfer, int is_tree_member, uint32_t thread_cnt,
-    const char *skip_path, uint64_t *bytes_written_out,
+    const char *skip_path,
+    const struct vwake_hold_hint *hold_hints, uint32_t hold_hint_cnt,
+    uint64_t *bytes_written_out,
     struct ckpt_dump_stats *st_out, const char **err_status_out) {
     (void)skip_path;
     if (bytes_written_out) *bytes_written_out = 0;
@@ -2170,6 +2644,8 @@ static __attribute__((noinline)) int dump_proc_v6_to_sink(
     static struct ckpt_timerfd_desc timers[MAX_CKPT_TIMERS];
     static struct ckpt_memfd_desc memfds[MAX_CKPT_MEMFDS];
     static struct ckpt_spair_desc spairs[MAX_CKPT_SPAIRS];
+    static struct ckpt_tcp_hold_desc holds[MAX_CKPT_HOLDS];
+    static int hold_gfds[MAX_CKPT_HOLDS];
     static int pipe_rd_fd[MAX_CKPT_PIPES];
     static int pipe_wr_fd[MAX_CKPT_PIPES];
     static int memfd_src_fd[MAX_CKPT_MEMFDS];
@@ -2182,8 +2658,11 @@ static __attribute__((noinline)) int dump_proc_v6_to_sink(
     uint32_t timerfd_cnt = 0;
     uint32_t memfd_cnt = 0;
     uint32_t spair_cnt = 0;
+    uint32_t hold_cnt = 0;
     uint64_t memfd_total_bytes = 0;
     int memfd_overflow = 0;
+    int hold_rx_overflow = 0;
+    for (uint32_t h = 0; h < MAX_CKPT_HOLDS; h++) hold_gfds[h] = -1;
 
     for (int sig = 1; sig <= 64 && sigact_cnt < MAX_CKPT_SIGACTIONS; sig++) {
         if (ckpt_sig_is_internal(sig)) continue;
@@ -2397,22 +2876,22 @@ static __attribute__((noinline)) int dump_proc_v6_to_sink(
                                             ent->pipe_idx = spidx;
                                         }
                                     } else {
-                                        int sidx = -1;
-                                        for (uint32_t s = 0; s < sock_cnt; s++) {
-                                            if (socks[s].sock_ino == (uint64_t)fst.st_ino) { sidx = (int)s; break; }
-                                        }
-                                        if (sidx < 0) {
-                                            static struct ckpt_sock_desc tmp_sd;
-                                            if (capture_socket_desc(gfd, (uint64_t)fst.st_ino, &tmp_sd) == 0) {
-                                                if (sock_cnt >= MAX_CKPT_SOCKS) {
-                                                    fd_err = "ERR_TOO_MANY_SOCKS\n";
-                                                    break;
-                                                }
-                                                socks[sock_cnt] = tmp_sd;
-                                                sidx = (int)sock_cnt++;
+                                        int hidx = -1;
+                                        for (uint32_t h = 0; h < hold_cnt; h++) {
+                                            if (holds[h].sock_ino == (uint64_t)fst.st_ino) {
+                                                hidx = (int)h;
+                                                break;
                                             }
                                         }
-                                        if (sidx >= 0) {
+                                        if (hidx < 0 && hold_hint_cnt > 0 && hold_cnt < MAX_CKPT_HOLDS) {
+                                            if (capture_tcp_hold_desc(gfd, (uint64_t)fst.st_ino,
+                                                                      hold_hints, hold_hint_cnt,
+                                                                      &holds[hold_cnt]) > 0) {
+                                                hold_gfds[hold_cnt] = gfd;
+                                                hidx = (int)hold_cnt++;
+                                            }
+                                        }
+                                        if (hidx >= 0) {
                                             long fl = svc2(__NR_fcntl, gfd, F_GETFL);
                                             long fdfl = svc2(__NR_fcntl, gfd, F_GETFD);
                                             struct ckpt_fd_desc *ent = &fds[fd_cnt++];
@@ -2420,8 +2899,35 @@ static __attribute__((noinline)) int dump_proc_v6_to_sink(
                                             ent->fd = gfd;
                                             ent->open_flags = (int32_t)(fl >= 0 ? fl : 0);
                                             ent->fd_flags = (int32_t)(fdfl >= 0 ? fdfl : 0);
-                                            ent->kind = CKPT_FD_SOCKET;
-                                            ent->pipe_idx = sidx;
+                                            ent->kind = CKPT_FD_TCP_HOLD;
+                                            ent->pipe_idx = hidx;
+                                        } else {
+                                            int sidx = -1;
+                                            for (uint32_t s = 0; s < sock_cnt; s++) {
+                                                if (socks[s].sock_ino == (uint64_t)fst.st_ino) { sidx = (int)s; break; }
+                                            }
+                                            if (sidx < 0) {
+                                                static struct ckpt_sock_desc tmp_sd;
+                                                if (capture_socket_desc(gfd, (uint64_t)fst.st_ino, &tmp_sd) == 0) {
+                                                    if (sock_cnt >= MAX_CKPT_SOCKS) {
+                                                        fd_err = "ERR_TOO_MANY_SOCKS\n";
+                                                        break;
+                                                    }
+                                                    socks[sock_cnt] = tmp_sd;
+                                                    sidx = (int)sock_cnt++;
+                                                }
+                                            }
+                                            if (sidx >= 0) {
+                                                long fl = svc2(__NR_fcntl, gfd, F_GETFL);
+                                                long fdfl = svc2(__NR_fcntl, gfd, F_GETFD);
+                                                struct ckpt_fd_desc *ent = &fds[fd_cnt++];
+                                                k_memset(ent, 0, sizeof(*ent));
+                                                ent->fd = gfd;
+                                                ent->open_flags = (int32_t)(fl >= 0 ? fl : 0);
+                                                ent->fd_flags = (int32_t)(fdfl >= 0 ? fdfl : 0);
+                                                ent->kind = CKPT_FD_SOCKET;
+                                                ent->pipe_idx = sidx;
+                                            }
                                         }
                                     }
                                 } else if (k_strncmp(htarget, "anon_inode:[eventpoll]", 22) == 0) {
@@ -2493,9 +2999,23 @@ static __attribute__((noinline)) int dump_proc_v6_to_sink(
         }
         svc1(__NR_close, dfd);
     }
-    if (fd_err || fd_overflow || memfd_overflow) {
+    for (uint32_t h = 0; h < hold_cnt; h++) {
+        if (hold_gfds[h] >= 0) {
+            int avail = 0;
+            if (svc3(__NR_ioctl, hold_gfds[h], FIONREAD, (long)&avail) == 0 && avail > 0) {
+                if ((uint32_t)avail > MAX_VWAKE_REPLAY_RX) {
+                    hold_rx_overflow = 1;
+                    break;
+                }
+                holds[h].replay_rx_len = (uint32_t)avail;
+            }
+        }
+    }
+    if (fd_err || fd_overflow || memfd_overflow || hold_rx_overflow) {
         if (err_status_out) {
-            *err_status_out = fd_err ? fd_err : (memfd_overflow ? "ERR_MEMFD_TOO_LARGE\n" : "ERR_TOO_MANY_FDS\n");
+            *err_status_out = fd_err ? fd_err
+                                     : (hold_rx_overflow ? "ERR_HOLD_RX_TOO_LARGE\n"
+                                                         : (memfd_overflow ? "ERR_MEMFD_TOO_LARGE\n" : "ERR_TOO_MANY_FDS\n"));
         }
         return -1;
     }
@@ -2567,6 +3087,7 @@ static __attribute__((noinline)) int dump_proc_v6_to_sink(
     v7_ext.timerfd_count = timerfd_cnt;
     v7_ext.memfd_count = memfd_cnt;
     v7_ext.vtid_count = thread_cnt;
+    v7_ext.hold_count = hold_cnt;
     v7_ext.spair_count = (uint16_t)spair_cnt;
     v7_ext.shmanon_count = (uint16_t)shma_cnt;
 
@@ -2604,6 +3125,7 @@ static __attribute__((noinline)) int dump_proc_v6_to_sink(
     if (ok && v7_ext.vtid_count > 0 && sink_write_all(out_fd, via_xfer, vtids, (size_t)v7_ext.vtid_count * sizeof(vtids[0]), &bw) < 0) ok = 0;
     if (ok && spair_cnt > 0 && sink_write_all(out_fd, via_xfer, spairs, spair_cnt * sizeof(spairs[0]), &bw) < 0) ok = 0;
     if (ok && shma_cnt > 0 && sink_write_all(out_fd, via_xfer, shmanons, shma_cnt * sizeof(shmanons[0]), &bw) < 0) ok = 0;
+    if (ok && hold_cnt > 0 && sink_write_all(out_fd, via_xfer, holds, hold_cnt * sizeof(holds[0]), &bw) < 0) ok = 0;
 
     for (uint32_t p = 0; ok && p < pipe_cnt; p++) {
         uint32_t nb = pipes[p].data_bytes;
@@ -2659,6 +3181,22 @@ static __attribute__((noinline)) int dump_proc_v6_to_sink(
         if (pk < 0) pk = 0;
         if ((size_t)pk < nb) k_memset(g_pipe_scratch + pk, 0, nb - (size_t)pk);
         if (sink_write_all(out_fd, via_xfer, g_pipe_scratch, nb, &bw) < 0) ok = 0;
+    }
+
+    // Peek & serialize unread guest TCP RX bytes non-destructively via recv(MSG_PEEK)
+    for (uint32_t h = 0; ok && h < hold_cnt; h++) {
+        uint32_t rlen = holds[h].replay_rx_len;
+        if (rlen == 0) continue;
+        long pk = svc6(__NR_recvfrom, hold_gfds[h], (long)g_pipe_scratch, (long)rlen,
+                       MSG_PEEK | MSG_DONTWAIT, 0, 0);
+        if (pk != (long)rlen) {
+            ok = 0;
+            break;
+        }
+        if (sink_write_all(out_fd, via_xfer, g_pipe_scratch, (size_t)rlen, &bw) < 0) {
+            ok = 0;
+            break;
+        }
     }
 
     static uint8_t zero_page[65536];
@@ -2745,6 +3283,7 @@ static __attribute__((noinline)) int dump_proc_v6_to_sink(
         st_out->memfd_cnt = memfd_cnt;
         st_out->spair_cnt = spair_cnt;
         st_out->shma_cnt = shma_cnt;
+        st_out->hold_cnt = hold_cnt;
         st_out->thread_cnt = thread_cnt;
     }
     return ok ? 0 : -1;
@@ -2800,7 +3339,7 @@ static __attribute__((noinline)) void tree_checkpoint_child(ucontext_t *uc, int3
             uint64_t bw = 0;
             struct ckpt_dump_stats ds;
             const char *es = NULL;
-            int drc = dump_proc_v6_to_sink(-1, 1, 1, (uint32_t)tcnt, NULL, &bw, &ds, &es);
+            int drc = dump_proc_v6_to_sink(-1, 1, 1, (uint32_t)tcnt, NULL, NULL, 0, &bw, &ds, &es);
             for (int w = 0; w < 50000; w++) {
                 if (__atomic_load_n(&g_vstate->tree.xfer_state, __ATOMIC_ACQUIRE) == XFER_EMPTY) break;
                 if (__atomic_load_n(&g_vstate->tree.phase, __ATOMIC_ACQUIRE) != PTREE_FREEZE) break;
@@ -2845,24 +3384,19 @@ static __attribute__((noinline)) void perform_live_checkpoint_coord(ucontext_t *
         return;
     }
 
-    // 2. Read target checkpoint output file path from control file
+    // 2. Read target checkpoint output file path (+ optional vwake VW_HOLD / STAY_FROZEN hints) from control file
     static char out_path[MAX_PATH];
-    k_memset(out_path, 0, sizeof(out_path));
-    int cfd = (int)svc_ckpt_open(g_ckpt_ctl_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC, 0);
-    if (cfd < 0) {
+    static struct vwake_hold_hint hold_hints[MAX_CKPT_HOLDS];
+    static int stay_frozen = 0;
+    uint32_t hold_hint_cnt = 0;
+    stay_frozen = 0;
+    int ctl_rc = parse_ckpt_ctl_with_holds(out_path, sizeof(out_path),
+                                           hold_hints, MAX_CKPT_HOLDS, &hold_hint_cnt,
+                                           &stay_frozen);
+    if (ctl_rc < 0) {
         mt_release_and_reset(MT_RELEASE);
-        write_ctl_status("ERR_NO_CTL\n");
+        write_ctl_status((ctl_rc == -1) ? "ERR_NO_CTL\n" : "ERR_EMPTY_CTL\n");
         return;
-    }
-    long cn = svc3(__NR_read, cfd, (long)out_path, sizeof(out_path) - 1);
-    svc1(__NR_close, cfd);
-    if (cn <= 0) {
-        mt_release_and_reset(MT_RELEASE);
-        write_ctl_status("ERR_EMPTY_CTL\n");
-        return;
-    }
-    while (cn > 0 && (out_path[cn - 1] == '\n' || out_path[cn - 1] == '\r' || out_path[cn - 1] == ' ')) {
-        out_path[--cn] = '\0';
     }
 
     // Check if there are multiple live processes in this container tree
@@ -2919,7 +3453,8 @@ static __attribute__((noinline)) void perform_live_checkpoint_coord(ucontext_t *
         static struct ckpt_dump_stats ds;
         uint64_t bw = 0;
         const char *es = "ERR_WRITE\n";
-        int drc = dump_proc_v6_to_sink(out_fd, 0, 0, (uint32_t)tcnt, out_path, &bw, &ds, &es);
+        int drc = dump_proc_v6_to_sink(out_fd, 0, 0, (uint32_t)tcnt, out_path,
+                                       hold_hints, hold_hint_cnt, &bw, &ds, &es);
         int ok = (drc == 0 && stamp_file_crc32(out_fd, (uint64_t)VROOT_CKPT_CRC_OFF) == 0);
         svc1(__NR_close, out_fd);
         if (ok) {
@@ -2946,6 +3481,11 @@ static __attribute__((noinline)) void perform_live_checkpoint_coord(ucontext_t *
             k_utoa(ds.thread_cnt, nb); k_strlcpy(msg + k_strlen(msg), nb, sizeof(msg) - k_strlen(msg));
             k_strlcpy(msg + k_strlen(msg), "\n", sizeof(msg) - k_strlen(msg));
             write_ctl_status(msg);
+            if (stay_frozen) {
+                for (int sw = 0; sw < 1500; sw++) {
+                    ckpt_pause_us(10000);
+                }
+            }
         } else {
             write_ctl_status(es);
         }
@@ -3049,7 +3589,8 @@ static __attribute__((noinline)) void perform_live_checkpoint_coord(ucontext_t *
         mt_procs[0].sid_vpid = tree_procs[0].sid_vpid;
         mt_procs[0].flags = tree_procs[0].flags;
         mt_procs[0].img_off = cur_off;
-        if (dump_proc_v6_to_sink(out_fd, 0, 1, (uint32_t)tcnt, out_path, &bw, &ds0, &es) != 0) ok = 0;
+        if (dump_proc_v6_to_sink(out_fd, 0, 1, (uint32_t)tcnt, out_path,
+                                 hold_hints, hold_hint_cnt, &bw, &ds0, &es) != 0) ok = 0;
         mt_procs[0].img_size = bw;
         cur_off += bw;
     }
@@ -3108,15 +3649,6 @@ static __attribute__((noinline)) void perform_live_checkpoint_coord(ucontext_t *
     }
     svc1(__NR_close, out_fd);
 
-    __atomic_store_n(&g_vstate->tree.phase, PTREE_RELEASE, __ATOMIC_RELEASE);
-    for (int w = 0; w < 40000 && __atomic_load_n(&g_vstate->tree.released_procs, __ATOMIC_ACQUIRE) <
-         g_vstate->tree.expected_procs; w++) {
-        svc1(__NR_sched_yield, 0);
-        ckpt_pause_us(50);
-    }
-    __atomic_store_n(&g_vstate->tree.phase, PTREE_IDLE, __ATOMIC_RELEASE);
-    __atomic_store_n(&g_vstate->tree.freeze_in_progress, 0, __ATOMIC_RELEASE);
-
     if (ok) {
         char msg[240], nb[32];
         k_strlcpy(msg, "OK procs=", sizeof(msg));
@@ -3127,9 +3659,23 @@ static __attribute__((noinline)) void perform_live_checkpoint_coord(ucontext_t *
         k_utoa(ds0.thread_cnt, nb); k_strlcpy(msg + k_strlen(msg), nb, sizeof(msg) - k_strlen(msg));
         k_strlcpy(msg + k_strlen(msg), "\n", sizeof(msg) - k_strlen(msg));
         write_ctl_status(msg);
+        if (stay_frozen) {
+            for (int sw = 0; sw < 1500; sw++) {
+                ckpt_pause_us(10000);
+            }
+        }
     } else {
         write_ctl_status(es);
     }
+
+    __atomic_store_n(&g_vstate->tree.phase, PTREE_RELEASE, __ATOMIC_RELEASE);
+    for (int w = 0; w < 40000 && __atomic_load_n(&g_vstate->tree.released_procs, __ATOMIC_ACQUIRE) <
+         g_vstate->tree.expected_procs; w++) {
+        svc1(__NR_sched_yield, 0);
+        ckpt_pause_us(50);
+    }
+    __atomic_store_n(&g_vstate->tree.phase, PTREE_IDLE, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_vstate->tree.freeze_in_progress, 0, __ATOMIC_RELEASE);
     mt_release_and_reset(MT_RELEASE);
 }
 
@@ -3344,6 +3890,7 @@ static int ckpt_validate_tables(
     const struct ckpt_sigaction_desc *sigacts,
     const struct ckpt_timerfd_desc *timers,
     const struct ckpt_memfd_desc *memfds,
+    const struct ckpt_tcp_hold_desc *holds,
     const char **err_out)
 {
     if (ckpt_validate_header(hdr) != 0) {
@@ -3501,6 +4048,12 @@ static int ckpt_validate_tables(
                 return -1;
             }
             break;
+        case CKPT_FD_TCP_HOLD:
+            if (fds[i].pipe_idx < 0 || (uint32_t)fds[i].pipe_idx >= v7_ext->hold_count) {
+                if (err_out) *err_out = "invalid tcp hold descriptor";
+                return -1;
+            }
+            break;
         default:
             if (err_out) *err_out = "invalid fd kind";
             return -1;
@@ -3537,6 +4090,26 @@ static int ckpt_validate_tables(
             return -1;
         }
         memfd_total += mb;
+    }
+    if (holds) {
+        for (uint32_t h = 0; h < v7_ext->hold_count; h++) {
+            if (holds[h].domain != AF_INET && holds[h].domain != AF_INET6) {
+                if (err_out) *err_out = "invalid tcp hold domain";
+                return -1;
+            }
+            if (holds[h].type != SOCK_STREAM) {
+                if (err_out) *err_out = "invalid tcp hold socket type";
+                return -1;
+            }
+            if (holds[h].protocol != 0 && holds[h].protocol != IPPROTO_TCP) {
+                if (err_out) *err_out = "invalid tcp hold protocol";
+                return -1;
+            }
+            if (holds[h].replay_rx_len > MAX_VWAKE_REPLAY_RX) {
+                if (err_out) *err_out = "invalid tcp hold rx size";
+                return -1;
+            }
+        }
     }
     return 0;
 }
@@ -3674,6 +4247,7 @@ static int ckpt_validate_slice_buf(const uint8_t *buf, size_t len, uint64_t expe
     static struct ckpt_memfd_desc memfds[MAX_CKPT_MEMFDS];
     static struct ckpt_spair_desc spairs[MAX_CKPT_SPAIRS];
     static struct ckpt_shmanon_desc shmanons[MAX_CKPT_SHMA];
+    static struct ckpt_tcp_hold_desc holds[MAX_CKPT_HOLDS];
 
     size_t psz = (size_t)hdr.pipe_count * sizeof(pipes[0]);
     if (len - off < psz) { if (err_out) *err_out = "truncated pipe table"; return -1; }
@@ -3729,7 +4303,12 @@ static int ckpt_validate_slice_buf(const uint8_t *buf, size_t len, uint64_t expe
     if (shsz) k_memcpy(shmanons, buf + off, shsz);
     off += shsz;
 
-    if (v7_ext.hold_count > 0 || (v7_ext.flags & CKPT_V7_HAS_GPU_TABLE)) {
+    size_t hsz = (size_t)v7_ext.hold_count * sizeof(holds[0]);
+    if (len - off < hsz) { if (err_out) *err_out = "truncated tcp hold table"; return -1; }
+    if (hsz) k_memcpy(holds, buf + off, hsz);
+    off += hsz;
+
+    if (v7_ext.flags & CKPT_V7_HAS_GPU_TABLE) {
         if (err_out) *err_out = "unsupported unintegrated v7 extension section";
         return -1;
     }
@@ -3742,7 +4321,7 @@ static int ckpt_validate_slice_buf(const uint8_t *buf, size_t len, uint64_t expe
     }
 
     if (ckpt_validate_tables(&hdr, &v7_ext, expected_isl_sz, page_size,
-                             pipes, socks, epolls, fds, vmas, sigacts, timers, memfds, err_out) != 0) {
+                             pipes, socks, epolls, fds, vmas, sigacts, timers, memfds, holds, err_out) != 0) {
         return -1;
     }
 
@@ -3766,6 +4345,13 @@ static int ckpt_validate_slice_buf(const uint8_t *buf, size_t len, uint64_t expe
             return -1;
         }
         off += spairs[s].data_bytes;
+    }
+    for (uint32_t h = 0; h < v7_ext.hold_count; h++) {
+        if (len - off < holds[h].replay_rx_len) {
+            if (err_out) *err_out = "truncated tcp hold rx payload";
+            return -1;
+        }
+        off += holds[h].replay_rx_len;
     }
     for (uint32_t i = 0; i < hdr.vma_count; i++) {
         if (vmas[i].data_bytes > (uint64_t)(len - off)) {
@@ -4029,7 +4615,7 @@ static __attribute__((noinline)) int restore_proc_v6_slice(
         k_write_str(2, "vroot-restore: invalid checkpoint extension header\n");
         return 125;
     }
-    if (v7_ext.hold_count > 0 || (v7_ext.flags & CKPT_V7_HAS_GPU_TABLE)) {
+    if (v7_ext.flags & CKPT_V7_HAS_GPU_TABLE) {
         k_write_str(2, "vroot-restore: unsupported v7 extension section in this build\n");
         return 125;
     }
@@ -4052,6 +4638,7 @@ static __attribute__((noinline)) int restore_proc_v6_slice(
     static struct ckpt_memfd_desc memfds[MAX_CKPT_MEMFDS];
     static struct ckpt_spair_desc spairs[MAX_CKPT_SPAIRS];
     static struct ckpt_shmanon_desc shmanons[MAX_CKPT_SHMA];
+    static struct ckpt_tcp_hold_desc holds[MAX_CKPT_HOLDS];
 
     if (g_restore_hdr.pipe_count > 0) {
         size_t psz = (size_t)g_restore_hdr.pipe_count * sizeof(pipes[0]);
@@ -4104,6 +4691,10 @@ static __attribute__((noinline)) int restore_proc_v6_slice(
         size_t shsz = (size_t)v7_ext.shmanon_count * sizeof(shmanons[0]);
         if (pread_all_svc(fd, shmanons, shsz, &cursor) != (long)shsz) return 125;
     }
+    if (v7_ext.hold_count > 0) {
+        size_t hsz = (size_t)v7_ext.hold_count * sizeof(holds[0]);
+        if (pread_all_svc(fd, holds, hsz, &cursor) != (long)hsz) return 125;
+    }
     if (cursor > slice_end) return 125;
     // Ensure slot 0 is ALWAYS the original process main thread (in case VROOT_CKPT_SIG was
     // delivered to a worker thread during dump) so the OS main thread restores main!
@@ -4129,7 +4720,7 @@ static __attribute__((noinline)) int restore_proc_v6_slice(
     {
         const char *val_err = "invalid checkpoint image";
         if (ckpt_validate_tables(&g_restore_hdr, &v7_ext, (uint64_t)vroot_rw_island_size(), g_page_size,
-                                 pipes, socks, epolls, fds, vmas, sigacts, timers, memfds, &val_err) != 0) {
+                                 pipes, socks, epolls, fds, vmas, sigacts, timers, memfds, holds, &val_err) != 0) {
             k_write_str(2, "vroot-restore: ");
             k_write_str(2, val_err);
             k_write_str(2, "\n");
@@ -4247,6 +4838,47 @@ static __attribute__((noinline)) int restore_proc_v6_slice(
         } else {
             cursor += (uint64_t)spairs[s].data_bytes;
         }
+    }
+
+    // 1d2. Stage unread TCP hold RX replay payloads into one private memfd before VMA map
+    static uint64_t hold_rx_off[MAX_CKPT_HOLDS];
+    int hold_rx_mfd = -1;
+    uint64_t hold_rx_total = 0;
+    for (uint32_t h = 0; h < v7_ext.hold_count; h++) {
+        uint32_t rlen = holds[h].replay_rx_len;
+        if (rlen > MAX_VWAKE_REPLAY_RX) {
+            k_write_str(2, "vroot-restore: invalid tcp hold rx size\n");
+            if (hold_rx_mfd >= 0) svc1(__NR_close, hold_rx_mfd);
+            return 125;
+        }
+        hold_rx_off[h] = hold_rx_total;
+        if (rlen == 0) continue;
+        if (hold_rx_mfd < 0) {
+            int raw_mfd = ckpt_create_memfd_backing_named("vroot-hold-rx");
+            if (raw_mfd < 0) {
+                k_write_str(2, "vroot-restore: hold rx memfd_create failed\n");
+                return 125;
+            }
+            hold_rx_mfd = (int)svc3(__NR_fcntl, raw_mfd, F_DUPFD_CLOEXEC, CKPT_STAGE_FD_BASE);
+            if (hold_rx_mfd >= 0) svc1(__NR_close, raw_mfd);
+            else hold_rx_mfd = raw_mfd;
+        }
+        uint32_t rem = rlen;
+        while (rem > 0) {
+            size_t chunk = (rem > sizeof(g_pipe_scratch)) ? sizeof(g_pipe_scratch) : (size_t)rem;
+            if (pread_all_svc(fd, g_pipe_scratch, chunk, &cursor) != (long)chunk) {
+                k_write_str(2, "vroot-restore: truncated tcp hold rx payload\n");
+                svc1(__NR_close, hold_rx_mfd);
+                return 125;
+            }
+            if (write_all_svc(hold_rx_mfd, g_pipe_scratch, chunk) < 0) {
+                k_write_str(2, "vroot-restore: failed writing tcp hold rx payload\n");
+                svc1(__NR_close, hold_rx_mfd);
+                return 125;
+            }
+            rem -= (uint32_t)chunk;
+        }
+        hold_rx_total += (uint64_t)rlen;
     }
 
     // 1e. In 1-process mode, prepare local shmanon memfds before VMA mapping
@@ -4434,21 +5066,32 @@ static __attribute__((noinline)) int restore_proc_v6_slice(
     //    Pass 1: regular files, anonymous pipes, socketpairs, listening/bound sockets, eventfd, timerfd, unlinked/memfd
     //    Pass 2: epoll FDs + epoll_ctl(EPOLL_CTL_ADD) after all target FDs are at their exact final numbers!
     static int rsfd[MAX_CKPT_SOCKS];
+    static int rhold[MAX_CKPT_HOLDS];
     static uint8_t restored_fds[MAX_CKPT_FDS];
     static uint8_t skipped_nonet_fds[MAX_CKPT_FDS];
     k_memset(restored_fds, 0, sizeof(restored_fds));
     k_memset(skipped_nonet_fds, 0, sizeof(skipped_nonet_fds));
     for (uint32_t s = 0; s < MAX_CKPT_SOCKS; s++) rsfd[s] = -1;
+    for (uint32_t h = 0; h < MAX_CKPT_HOLDS; h++) rhold[h] = -1;
     for (uint32_t s = 0; s < g_restore_hdr.sock_count; s++) {
         int rfd = ckpt_restore_one_sock(&socks[s]);
         if (rfd == -2) {
             rsfd[s] = -2; // Intentionally skipped under --no-net
         } else if (rfd < 0) {
             k_write_str(2, "vroot-restore: failed to restore socket\n");
+            if (hold_rx_mfd >= 0) svc1(__NR_close, hold_rx_mfd);
             return 125;
         } else {
             rsfd[s] = rfd;
         }
+    }
+    for (uint32_t h = 0; h < v7_ext.hold_count; h++) {
+        int hfd = ckpt_restore_one_tcp_hold(&holds[h], hold_rx_mfd, hold_rx_off[h]);
+        if (hfd >= 0) rhold[h] = hfd;
+    }
+    if (hold_rx_mfd >= 0) {
+        svc1(__NR_close, hold_rx_mfd);
+        hold_rx_mfd = -1;
     }
 
     for (uint32_t i = 0; i < g_restore_hdr.fd_count; i++) {
@@ -4523,6 +5166,18 @@ static __attribute__((noinline)) int restore_proc_v6_slice(
                 svc3(__NR_fcntl, fds[i].fd, F_SETFL, O_NONBLOCK) < 0) {
                 k_write_str(2, "vroot-restore: sockpair fcntl failed\n");
                 return 125;
+            }
+            continue;
+        }
+        if (fds[i].kind == CKPT_FD_TCP_HOLD) {
+            int hi = fds[i].pipe_idx;
+            if (hi < 0 || (uint32_t)hi >= v7_ext.hold_count) continue;
+            int src = rhold[hi];
+            if (src < 0) continue;
+            int dflags = (fds[i].fd_flags & FD_CLOEXEC) ? O_CLOEXEC : 0;
+            if (svc3(__NR_dup3, src, fds[i].fd, dflags) < 0) continue;
+            if (fds[i].open_flags & O_NONBLOCK) {
+                svc3(__NR_fcntl, fds[i].fd, F_SETFL, O_NONBLOCK);
             }
             continue;
         }
@@ -4768,6 +5423,9 @@ static __attribute__((noinline)) int restore_proc_v6_slice(
     for (uint32_t s = 0; s < g_restore_hdr.sock_count; s++) {
         if (rsfd[s] >= 0) svc1(__NR_close, rsfd[s]);
     }
+    for (uint32_t h = 0; h < v7_ext.hold_count; h++) {
+        if (rhold[h] >= 0) svc1(__NR_close, rhold[h]);
+    }
     if (!tsh) {
         for (uint16_t s = 0; s < v7_ext.spair_count; s++) {
             int k0 = rspfd[s][0], k1 = rspfd[s][1];
@@ -4899,6 +5557,7 @@ static __attribute__((noinline)) int tree_prescan_shared(
     static struct ckpt_memfd_desc memfds[MAX_CKPT_MEMFDS];
     static struct ckpt_spair_desc spairs[MAX_CKPT_SPAIRS];
     static struct ckpt_shmanon_desc shmanons[MAX_CKPT_SHMA];
+    static struct ckpt_tcp_hold_desc holds[MAX_CKPT_HOLDS];
 
     for (uint32_t p = 0; p < proc_count; p++) {
         uint64_t cur = procs[p].img_off;
@@ -4917,7 +5576,7 @@ static __attribute__((noinline)) int tree_prescan_shared(
             if (pread_all_svc(fd, &v7_ext, sizeof(v7_ext), &cur) != (long)sizeof(v7_ext)) return -1;
         }
         if (ckpt_validate_v7_ext(&hdr, &v7_ext) != 0) return -1;
-        if (v7_ext.hold_count > 0 || (v7_ext.flags & CKPT_V7_HAS_GPU_TABLE)) return -1;
+        if (v7_ext.flags & CKPT_V7_HAS_GPU_TABLE) return -1;
 
         cur += (uint64_t)hdr.thread_count * sizeof(struct ckpt_thread_desc);
         if (hdr.pipe_count > 0) {
@@ -4945,6 +5604,10 @@ static __attribute__((noinline)) int tree_prescan_shared(
         if (v7_ext.shmanon_count > 0) {
             size_t shsz = (size_t)v7_ext.shmanon_count * sizeof(shmanons[0]);
             if (pread_all_svc(fd, shmanons, shsz, &cur) != (long)shsz) return -1;
+        }
+        if (v7_ext.hold_count > 0) {
+            size_t hsz = (size_t)v7_ext.hold_count * sizeof(holds[0]);
+            if (pread_all_svc(fd, holds, hsz, &cur) != (long)hsz) return -1;
         }
         if (cur > send) return -1;
 
@@ -5019,6 +5682,10 @@ static __attribute__((noinline)) int tree_prescan_shared(
                     g_tree_shared.spairs[found].injected_mask |= (1U << e);
                 }
             }
+        }
+        for (uint32_t h = 0; h < v7_ext.hold_count; h++) {
+            if (holds[h].replay_rx_len > MAX_VWAKE_REPLAY_RX) return -1;
+            cur += (uint64_t)holds[h].replay_rx_len;
         }
 
         uint64_t vma_cur = cur;
