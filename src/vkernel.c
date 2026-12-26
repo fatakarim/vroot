@@ -1952,6 +1952,16 @@ static __attribute__((noinline)) int vk_ops_proc_sig(
                      (1ULL << (SIGSYS - 1))  | (1ULL << (VROOT_CKPT_SIG - 1)) |
                      (1ULL << (VROOT_KILL_THREAD_SIG - 1)));
             ctx.child_sigmask = csm;
+            uintptr_t bss = vtid_boot_altstack_for_slot(vslot);
+            if (bss) {
+                ctx.boot_ss.ss_sp = (void *)bss;
+                ctx.boot_ss.ss_flags = 0;
+                ctx.boot_ss.ss_size = VTID_BOOT_ALTSTACK_SLOT_SZ;
+            } else {
+                ctx.boot_ss.ss_sp = NULL;
+                ctx.boot_ss.ss_flags = SS_DISABLE;
+                ctx.boot_ss.ss_size = 0;
+            }
             // Strip kernel SETTID flags so kernel does not overwrite our vtid with raw host_tid;
             // keep CLONE_CHILD_CLEARTID intact so kernel still clears *ctid + futex_wake on exit!
             unsigned long kflags = flags & ~(unsigned long)(CLONE_PARENT_SETTID | CLONE_CHILD_SETTID);
@@ -2167,6 +2177,32 @@ static __attribute__((noinline)) int vk_ops_proc_sig(
     case __NR_sched_setaffinity: {
         long pid = (a0 > 0) ? (long)vtid_to_host((int32_t)a0) : a0;
         ret = svc3(__NR_sched_setaffinity, pid, a1, a2);
+        break;
+    }
+    case __NR_sigaltstack: {
+        ret = svc2(__NR_sigaltstack, a0, a1);
+        if (ret == 0) {
+            if (a1 != 0) {
+                stack_t *oss = (stack_t *)(uintptr_t)a1;
+                if (!(oss->ss_flags & SS_DISABLE) && vtid_is_boot_altstack((uintptr_t)oss->ss_sp)) {
+                    oss->ss_sp = NULL;
+                    oss->ss_flags = SS_DISABLE;
+                    oss->ss_size = 0;
+                }
+            }
+            if (a0 != 0 && uc != NULL) {
+                const stack_t *nss = (const stack_t *)(uintptr_t)a0;
+                if (nss->ss_flags & SS_DISABLE) {
+                    uc->uc_stack.ss_sp = NULL;
+                    uc->uc_stack.ss_flags = SS_DISABLE;
+                    uc->uc_stack.ss_size = 0;
+                } else {
+                    uc->uc_stack.ss_sp = nss->ss_sp;
+                    uc->uc_stack.ss_flags = nss->ss_flags;
+                    uc->uc_stack.ss_size = nss->ss_size;
+                }
+            }
+        }
         break;
     }
     case __NR_mlock:
@@ -4208,7 +4244,7 @@ int install_vroot_seccomp(void) {
         __NR_uname, __NR_sethostname,
         __NR_mount, __NR_umount2, __NR_chroot,
         __NR_brk,
-        __NR_rt_sigaction, __NR_rt_sigprocmask,
+        __NR_rt_sigaction, __NR_rt_sigprocmask, __NR_sigaltstack,
         __NR_clone, __NR_clone3, __NR_execve, __NR_execveat,
         __NR_openat, __NR_faccessat, __NR_faccessat2,
         __NR_newfstatat, __NR_fstat, __NR_statx, __NR_readlinkat,

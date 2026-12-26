@@ -652,6 +652,7 @@ static int is_host_or_internal_vma(uintptr_t start, uintptr_t end, const char *p
         if (start < lo + g_page_size && end > lo) return 1;
     }
     if (vmeta_is_internal_vma(start, end)) return 1;
+    if (vtid_is_boot_altstack_vma(start, end)) return 1;
     for (int i = 0; i < MAX_OVL_DIRS; i++) {
         uintptr_t hi = __atomic_load_n(&g_ovl_dirs[i].seen_ext_hi, __ATOMIC_ACQUIRE);
         uintptr_t lo = __atomic_load_n(&g_ovl_dirs[i].seen_ext_lo, __ATOMIC_ACQUIRE);
@@ -818,7 +819,7 @@ static int emit_guest_vma_subtracted(uint64_t lo, uint64_t hi, uint32_t pr, cons
     segs[0].start = (uintptr_t)lo;
     segs[0].end = (uintptr_t)hi;
 
-    for (int h = 0; h < g_host_vma_count + 1 + MAX_OVL_DIRS && nsegs > 0; h++) {
+    for (int h = 0; h < g_host_vma_count + 2 + MAX_OVL_DIRS && nsegs > 0; h++) {
         uintptr_t hlo = 0, hhi = 0;
         if (h < g_host_vma_count) {
             hlo = g_host_vmas[h].start;
@@ -827,8 +828,10 @@ static int emit_guest_vma_subtracted(uint64_t lo, uint64_t hi, uint32_t pr, cons
             if (!g_pt_scratch_lo || g_pt_scratch_hi <= g_pt_scratch_lo) continue;
             hlo = g_pt_scratch_lo;
             hhi = g_pt_scratch_hi;
+        } else if (h == g_host_vma_count + 1) {
+            if (!vtid_boot_altstack_bounds(&hlo, &hhi) || hhi <= hlo) continue;
         } else {
-            int oi = h - (g_host_vma_count + 1);
+            int oi = h - (g_host_vma_count + 2);
             hhi = __atomic_load_n(&g_ovl_dirs[oi].seen_ext_hi, __ATOMIC_ACQUIRE);
             hlo = __atomic_load_n(&g_ovl_dirs[oi].seen_ext_lo, __ATOMIC_ACQUIRE);
             if (!hlo || hhi <= hlo) continue;
@@ -3232,6 +3235,8 @@ static void __attribute__((noreturn, used)) restore_sibling_entry(int slot) {
     }
     uint64_t unblock = (1ULL << (VROOT_CKPT_SIG - 1)) | (1ULL << (SIGSYS - 1));
     svc4(__NR_rt_sigprocmask, SIG_UNBLOCK, (long)&unblock, 0, 8);
+    stack_t dss = { .ss_sp = NULL, .ss_flags = SS_DISABLE, .ss_size = 0 };
+    (void)svc2(__NR_sigaltstack, (long)&dss, 0);
     long pid = svc1(__NR_getpid, 0);
     long tid = svc1(__NR_gettid, 0);
     svc3(__NR_tgkill, pid, tid, VROOT_CKPT_SIG);

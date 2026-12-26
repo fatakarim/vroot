@@ -185,6 +185,7 @@ static long spawn_worker(void (*fn)(void *), void *arg, void *stack_top, int32_t
     sp -= 16;
     *(volatile uint64_t *)(sp + 0) = (uint64_t)(uintptr_t)fn;
     *(volatile uint64_t *)(sp + 8) = (uint64_t)(uintptr_t)arg;
+    *(volatile uint64_t *)(sp - 32) = 0x4d2ULL;  /* Go runtime.clone red-zone canary */
     unsigned long flags = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND |
                           CLONE_THREAD | CLONE_PARENT_SETTID | CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID;
     register long x0 __asm__("x0") = (long)flags;
@@ -196,6 +197,13 @@ static long spawn_worker(void (*fn)(void *), void *arg, void *stack_top, int32_t
     __asm__ volatile(
         "svc #0\n"
         "cbnz x0, 1f\n"
+        "ldur x10, [sp, #-32]\n"
+        "mov  x11, #0x4d2\n"
+        "cmp  x10, x11\n"
+        "b.eq 2f\n"
+        "mov  x0, xzr\n"
+        "str  x0, [x0]\n"
+        "2:\n"
         "ldr x16, [sp, #0]\n"
         "ldr x0,  [sp, #8]\n"
         "blr x16\n"
@@ -205,7 +213,7 @@ static long spawn_worker(void (*fn)(void *), void *arg, void *stack_top, int32_t
         "1:\n"
         : "+r"(x0)
         : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x8)
-        : "x16", "x30", "cc", "memory"
+        : "x10", "x11", "x16", "x30", "cc", "memory"
     );
     return x0;
 }

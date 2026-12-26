@@ -140,7 +140,7 @@ void vroot_rewriter_init(void) {
     static const uint32_t fast_syscalls[] = {
         __NR_getppid, __NR_getpgid, __NR_setpgid, __NR_getsid, __NR_kill, __NR_tgkill,
         __NR_gettid, __NR_set_tid_address, __NR_tkill, __NR_rt_tgsigqueueinfo,
-        __NR_sched_getaffinity, __NR_sched_setaffinity,
+        __NR_sched_getaffinity, __NR_sched_setaffinity, __NR_sigaltstack,
         __NR_sched_getparam, __NR_sched_setparam,
         __NR_sched_getscheduler, __NR_sched_setscheduler,
         __NR_getpriority, __NR_setpriority,

@@ -39,6 +39,9 @@
 #include <unistd.h>
 
 extern char **environ;
+#define VTID_BOOT_ALTSTACK_SLOT_SZ  16384U
+#define VTID_BOOT_ALTSTACK_TOTAL_SZ ((size_t)MAX_VTIDS * (size_t)VTID_BOOT_ALTSTACK_SLOT_SZ)
+
 struct clone_thr_ctx {
     uint64_t regs32[32];             // offset 0..255 (regs[0..30], pc at [31]=248)
     volatile int32_t *slot_host_tid; // offset 256: child writes real gettid() here (stlr)
@@ -48,7 +51,9 @@ struct clone_thr_ctx {
     uint64_t child_sigmask;          // offset 288: guest sigmask restored via rt_sigprocmask before br x16
     int32_t  vtid;                   // offset 296: allocated virtual TID
     int32_t  _pad;                   // offset 300
+    stack_t  boot_ss;                // offset 304: per-slot bootstrap sigaltstack (Go runtime.clone red-zone)
 };
+_Static_assert(offsetof(struct clone_thr_ctx, boot_ss) == 304, "clone_thr_ctx.boot_ss offset mismatch");
 
 extern long real_svc6(long nr, long a0, long a1, long a2, long a3, long a4, long a5);
 long real_svc_clone_thread(long flags, long stack, long ptid, long tls, long ctid,
@@ -802,6 +807,10 @@ int vtid_lookup_by_host_for_ckpt(int32_t host_tid, int32_t *vtid_out, uint64_t *
 void vtid_restore_begin(int32_t main_vtid, int32_t main_host_tid, uint64_t main_ctid, int32_t max_vtid);
 void vtid_restore_worker(int32_t vtid, int32_t host_tid, uint64_t ctid);
 int vtid_snapshot_live_vtids(int32_t *out_vtids, int max_out);
+uintptr_t vtid_boot_altstack_for_slot(int slot);
+int vtid_is_boot_altstack(uintptr_t addr);
+int vtid_is_boot_altstack_vma(uintptr_t start, uintptr_t end);
+int vtid_boot_altstack_bounds(uintptr_t *lo_out, uintptr_t *hi_out);
 
 // --- src/sandbox.c ---
 #define SANDBOX_MODE_DEFAULT 0

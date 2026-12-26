@@ -112,11 +112,18 @@ real_svc_clone_thread:
     mov x3, #8
     mov x8, #135                // __NR_rt_sigprocmask
     svc #0
+    // 4) Arm per-slot bootstrap sigaltstack so first SIGSYS (e.g. Go runtime.clone gettid!)
+    //    never pushes rt_sigframe onto child's guest red-zone [sp - 32 .. sp - 1]!
+    ldr x9, [x19, #304]         // ctx->boot_ss.ss_sp
+    cbz x9, .L_clone_no_altstk
+    add x0, x19, #304           // &ctx->boot_ss
+    mov x1, #0
+    mov x8, #132                // __NR_sigaltstack
+    svc #0
+.L_clone_no_altstk:
 real_svc_end:
-    ldr x16, [x19, #248]        // regs32[31] = guest pc
-    ldp x9,  x10, [x19, #152]   // guest x19, x20
-    stp x9,  x10, [sp, #-32]!
-    str x16, [sp, #16]
+    mov x17, x20                // x17 = ctx->done
+    ldr x16, [x19, #248]        // x16 = regs32[31] = guest pc
     ldp x0,  x1,  [x19, #0]
     ldp x2,  x3,  [x19, #16]
     ldp x4,  x5,  [x19, #32]
@@ -126,16 +133,16 @@ real_svc_end:
     ldp x12, x13, [x19, #96]
     ldp x14, x15, [x19, #112]
     ldr x18, [x19, #144]
+    ldr x20, [x19, #160]
     ldp x21, x22, [x19, #168]
     ldp x23, x24, [x19, #184]
     ldp x25, x26, [x19, #200]
     ldp x27, x28, [x19, #216]
     ldp x29, x30, [x19, #232]
-    mov w17, #1
-    stlr w17, [x20]             // Release parent stack frame
-    ldr x16, [sp, #16]
-    ldp x19, x20, [sp], #32
-    mov x0, #0
+    ldr x19, [x19, #152]        // last read of ctx; restores guest x19 with 0 child stack writes!
+    mov w0,  #1
+    stlr w0, [x17]              // Release parent stack frame
+    mov x0,  #0                 // Child clone() return value
     br  x16
 
 // void jump_to_guest(uintptr_t entry, uintptr_t guest_sp)

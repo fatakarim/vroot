@@ -29,6 +29,9 @@ static int32_t g_vtid_main_vtid = 0;
 static int32_t g_vtid_main_host_tid = 0;
 static int32_t g_vtid_next = 100001;
 static int32_t g_vtid_initialized = 0;
+static uintptr_t g_vtid_boot_altstack = 0;
+static uintptr_t g_vtid_boot_map_lo = 0;
+static size_t g_vtid_boot_map_sz = 0;
 
 static void vtid_ensure_main_locked(void) {
     if (g_vtid_initialized) return;
@@ -402,4 +405,55 @@ int vtid_snapshot_live_vtids(int32_t *out_vtids, int max_out) {
     }
     k_unlock_shield(&g_vtid_lock, sm);
     return out_cnt;
+}
+
+uintptr_t vtid_boot_altstack_for_slot(int slot) {
+    if (slot < 0 || slot >= MAX_VTIDS) return 0;
+    uintptr_t base = __atomic_load_n(&g_vtid_boot_altstack, __ATOMIC_ACQUIRE);
+    if (!base) {
+        uint64_t sm;
+        k_lock_shield(&g_vtid_lock, &sm);
+        base = __atomic_load_n(&g_vtid_boot_altstack, __ATOMIC_RELAXED);
+        if (!base) {
+            size_t pg = g_page_size ? g_page_size : 4096U;
+            size_t map_sz = (size_t)VTID_BOOT_ALTSTACK_TOTAL_SZ + 2U * pg;
+            long m = svc6(__NR_mmap, 0, (long)map_sz,
+                          PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (!(m < 0 && m > -4096) && m != 0) {
+                uintptr_t rw_base = (uintptr_t)m + pg;
+                if (svc3(__NR_mprotect, (long)rw_base, (long)VTID_BOOT_ALTSTACK_TOTAL_SZ,
+                         PROT_READ | PROT_WRITE) == 0) {
+                    g_vtid_boot_map_sz = map_sz;
+                    g_vtid_boot_map_lo = (uintptr_t)m;
+                    base = rw_base;
+                    __atomic_store_n(&g_vtid_boot_altstack, base, __ATOMIC_RELEASE);
+                } else {
+                    svc2(__NR_munmap, m, (long)map_sz);
+                }
+            }
+        }
+        k_unlock_shield(&g_vtid_lock, sm);
+    }
+    return base ? (base + (uintptr_t)slot * (uintptr_t)VTID_BOOT_ALTSTACK_SLOT_SZ) : 0;
+}
+
+int vtid_is_boot_altstack(uintptr_t addr) {
+    uintptr_t lo = __atomic_load_n(&g_vtid_boot_altstack, __ATOMIC_ACQUIRE);
+    return (lo && addr >= lo && addr < lo + (uintptr_t)VTID_BOOT_ALTSTACK_TOTAL_SZ);
+}
+
+int vtid_is_boot_altstack_vma(uintptr_t start, uintptr_t end) {
+    uintptr_t rw = __atomic_load_n(&g_vtid_boot_altstack, __ATOMIC_ACQUIRE);
+    if (!rw) return 0;
+    uintptr_t lo = g_vtid_boot_map_lo;
+    size_t sz = g_vtid_boot_map_sz;
+    return (lo && sz && start < lo + sz && end > lo);
+}
+
+int vtid_boot_altstack_bounds(uintptr_t *lo_out, uintptr_t *hi_out) {
+    uintptr_t rw = __atomic_load_n(&g_vtid_boot_altstack, __ATOMIC_ACQUIRE);
+    if (!rw || !g_vtid_boot_map_lo || !g_vtid_boot_map_sz) return 0;
+    if (lo_out) *lo_out = g_vtid_boot_map_lo;
+    if (hi_out) *hi_out = g_vtid_boot_map_lo + g_vtid_boot_map_sz;
+    return 1;
 }

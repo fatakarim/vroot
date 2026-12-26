@@ -66,6 +66,8 @@ int vroot_rw_stub_guest_pc(uint64_t raw_pc, uint64_t *out_pc) { (void)raw_pc; (v
 void vroot_rw_register_restored_island(uintptr_t base) { (void)base; }
 void vroot_rewriter_reset_on_exec(void) {}
 int vmeta_is_internal_vma(uintptr_t start, uintptr_t end) { (void)start; (void)end; return 0; }
+int vtid_is_boot_altstack_vma(uintptr_t start, uintptr_t end) { (void)start; (void)end; return 0; }
+int vtid_boot_altstack_bounds(uintptr_t *lo_out, uintptr_t *hi_out) { (void)lo_out; (void)hi_out; return 0; }
 int vmeta_internal_fd(void) { return -1; }
 int is_rootfs_guest_path(const char *guest) { return guest && guest[0] == '/'; }
 int is_overlay_path(const char *guest) { return g_upper_len > 0 && is_rootfs_guest_path(guest); }
