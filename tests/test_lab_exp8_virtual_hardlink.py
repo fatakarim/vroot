@@ -42,6 +42,25 @@ def _sandbox_backends():
     return out
 
 
+def _host_blocks_native_hardlink(td: Path) -> bool:
+    """Return True if the host blocks hardlinks (e.g. Android SELinux), False on Linux ext4."""
+    link_fn = getattr(os, "link", None)
+    if link_fn is None:
+        return True
+    src = td / "_hl_probe_src"
+    dst = td / "_hl_probe_dst"
+    try:
+        src.write_bytes(b"x")
+        try:
+            link_fn(src, dst)
+            return False
+        except PermissionError:
+            return True
+    finally:
+        dst.unlink(missing_ok=True)
+        src.unlink(missing_ok=True)
+
+
 PROBE_C = r"""
 #define _GNU_SOURCE
 #include <fcntl.h>
@@ -820,6 +839,33 @@ class TestLabExp8VirtualHardlink(unittest.TestCase):
             leftover = [p.name for p in hl_dir.iterdir()]
             self.assertEqual(leftover, [], f"Leaked backing blobs in {hl_dir}: {leftover}")
 
+    def _verify_native_link_basic(self, tag, extra_args, backend):
+        """Verify native hardlink semantics when host allows linkat() without VHL fallback."""
+        r, _, _ = self._run_case(tag, "basic", extra_args, backend, False)
+        self.assertEqual(r.returncode, 0, f"[{tag}] basic stderr: {r.stderr}")
+        kv = _parse_kv(r.stdout)
+        self.assertEqual(int(kv["lr1"]), 0, r.stdout)
+        self.assertEqual(int(kv["lr2"]), 0, r.stdout)
+        self.assertEqual(int(kv["tr"]), 0, r.stdout)
+        self.assertEqual(int(kv["cm"]), 0, r.stdout)
+        self.assertEqual(int(kv["co"]), 0, r.stdout)
+        self.assertEqual(int(kv["ra"]), 11, r.stdout)
+        self.assertEqual(int(kv["rb"]), 11, r.stdout)
+        self.assertEqual(int(kv["eq_ab"]), 1, r.stdout)
+        ino_a = int(kv["ino_a"])
+        self.assertGreater(ino_a, 0, r.stdout)
+        self.assertEqual(int(kv["ino_b"]), ino_a, r.stdout)
+        self.assertEqual(int(kv["ino_c"]), ino_a, r.stdout)
+        self.assertEqual(int(kv["ino_fd"]), ino_a, r.stdout)
+        self.assertEqual(int(kv["nl_a"]), 3, r.stdout)
+        self.assertEqual(int(kv["nl_b"]), 3, r.stdout)
+        self.assertEqual(int(kv["nl_c"]), 3, r.stdout)
+        self.assertEqual(int(kv["mode_a"]), 0o751, r.stdout)
+        self.assertEqual(int(kv["mode_c"]), 0o751, r.stdout)
+        self.assertEqual(int(kv["mode_fd"]), 0o751, r.stdout)
+        self.assertEqual(int(kv["excl_r"]), -17, r.stdout)
+        self.assertEqual(int(kv["dup_lr"]), -17, r.stdout)
+
     def _verify_all_checks(self, tag, extra_args, backend, force_vhl):
         # 1. Basic coherence + stat/statx + metadata propagation
         r, _, _ = self._run_case(tag, "basic", extra_args, backend, force_vhl)
@@ -1029,7 +1075,10 @@ class TestLabExp8VirtualHardlink(unittest.TestCase):
 
     def test_fast_mode_default_and_force_vhl(self):
         # Default Android SELinux (-EACCES -> VHL) + explicit VROOT_FORCE_VHL=1
-        self._verify_all_checks("fast_auto", [], None, False)
+        if _host_blocks_native_hardlink(self.td):
+            self._verify_all_checks("fast_auto", [], None, False)
+        else:
+            self._verify_native_link_basic("fast_auto", [], None)
         self._verify_all_checks("fast_force", [], None, True)
 
     def test_v2_to_v3_meta_upgrade(self):
@@ -1133,7 +1182,10 @@ class TestLabExp8VirtualHardlink(unittest.TestCase):
             self.skipTest("no sandbox backend supported on this kernel")
         for be in backends:
             with self.subTest(backend=be):
-                self._verify_all_checks(f"sandbox_{be}", ["--sandbox-strict"], be, False)
+                if _host_blocks_native_hardlink(self.td):
+                    self._verify_all_checks(f"sandbox_{be}", ["--sandbox-strict"], be, False)
+                else:
+                    self._verify_native_link_basic(f"sandbox_{be}", ["--sandbox-strict"], be)
                 self._verify_all_checks(f"sandbox_{be}_force", ["--sandbox-strict"], be, True)
                 self._verify_supervisor_vhl_abuse_blocked(be)
 

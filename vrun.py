@@ -384,7 +384,7 @@ def _safe_write_confined_text(root: Path, rel_parts, text: str, mode: int = 0o64
 def _with_host_vroot_env(guest_env: dict) -> dict:
     """Forward host-only vroot sandbox control env vars across execve/Popen without polluting state.json."""
     out = dict(guest_env)
-    for key in ("VROOT_SANDBOX_BACKEND", "VROOT_SANDBOX_LOG"):
+    for key in ("VROOT_SANDBOX_BACKEND", "VROOT_SANDBOX_LOG", "VROOT_FORCE_VHL"):
         val = os.environ.get(key)
         if val is not None and val != "":
             out[key] = val

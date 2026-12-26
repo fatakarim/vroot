@@ -41,7 +41,7 @@ typedef long ssize_t;
 #define O_RDWR          2
 #define O_CREAT         0100
 #define O_TRUNC         01000
-#define O_DIRECTORY     0200000
+#define O_DIRECTORY     040000
 
 struct k_timespec {
     i64 tv_sec;
