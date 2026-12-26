@@ -6,6 +6,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 #include "vroot.h"
+#include "vgpu_proto.h"
 #if defined(__GLIBC__) || defined(__ANDROID__)
 #include <asm/sigcontext.h>
 #endif
@@ -147,6 +148,22 @@ static uint32_t ckpt_crc32_update(uint32_t crc, const uint8_t *buf, size_t n) {
 #ifndef __NR_memfd_create
 #define __NR_memfd_create 279
 #endif
+#ifndef __NR_rt_sigtimedwait
+#define __NR_rt_sigtimedwait 137
+#endif
+#ifndef __NR_clock_gettime
+#define __NR_clock_gettime 113
+#endif
+#ifndef CLOCK_MONOTONIC
+#define CLOCK_MONOTONIC 1
+#endif
+#ifndef __NR_recvmsg
+#define __NR_recvmsg 212
+#endif
+#ifndef MSG_CMSG_CLOEXEC
+#define MSG_CMSG_CLOEXEC 0x40000000
+#endif
+#define CKPT_GPU_HOLD_TIMEOUT_SEC 45L
 #ifndef TFD_CLOEXEC
 #define TFD_CLOEXEC 02000000
 #endif
@@ -515,6 +532,7 @@ static int ckpt_is_ovl_internal_fd(int fd) {
 char g_ckpt_ctl_path[MAX_PATH];
 char g_restore_img_path[MAX_PATH];
 int g_restore_fd = -1;
+uintptr_t g_vgpu_icd_table = 0;
 
 // Restore & live multi-thread quiesce staging (.bss is snapshot-excluded from guest VMAs)
 enum {
@@ -644,6 +662,23 @@ static long write_all_svc(int fd, const void *buf, size_t len) {
             return r;
         }
         if (r == 0) return -EIO;
+        done += (size_t)r;
+    }
+    return (long)done;
+}
+
+static long read_all_svc(int fd, void *buf, size_t len) {
+    uint8_t *p = (uint8_t *)buf;
+    size_t done = 0;
+    while (done < len) {
+        size_t chunk = len - done;
+        if (chunk > 65536) chunk = 65536;
+        long r = svc3(__NR_read, fd, (long)(p + done), (long)chunk);
+        if (r < 0) {
+            if (r == -EINTR) continue;
+            return r;
+        }
+        if (r == 0) return (long)done;
         done += (size_t)r;
     }
     return (long)done;
@@ -1524,11 +1559,13 @@ static int ckpt_sig_is_internal(int sig) {
 static __attribute__((noinline)) int parse_ckpt_ctl_with_holds(
     char *out_path, size_t out_sz,
     struct vwake_hold_hint *hints, uint32_t max_hints, uint32_t *hint_cnt_out,
-    int *stay_frozen_out, int *hold_after_dump_out, int *hold_fd_out) {
+    int *stay_frozen_out, int *hold_after_dump_out, int *hold_fd_out,
+    int *want_gpu_hold_out) {
     *hint_cnt_out = 0;
     if (stay_frozen_out) *stay_frozen_out = 0;
     if (hold_after_dump_out) *hold_after_dump_out = 0;
     if (hold_fd_out) *hold_fd_out = -1;
+    if (want_gpu_hold_out) *want_gpu_hold_out = 0;
     if (!out_path || out_sz < 2) return -2;
     k_memset(out_path, 0, out_sz);
 
@@ -1573,6 +1610,10 @@ static __attribute__((noinline)) int parse_ckpt_ctl_with_holds(
             const char *q = p + 4;
             while (*q == ' ' || *q == '\r') q++;
             if (*q == '\0' || *q == '\n') *hold_after_dump_out = 1;
+        } else if (want_gpu_hold_out && k_strncmp(p, "GPU_HOLD", 8) == 0) {
+            const char *q = p + 8;
+            while (*q == ' ' || *q == '\r') q++;
+            if (*q == '\0' || *q == '\n') *want_gpu_hold_out = 1;
         } else if (stay_frozen_out && k_strncmp(p, "STAY_FROZEN", 11) == 0) {
             const char *q = p + 11;
             while (*q == ' ' || *q == '\r') q++;
@@ -2333,6 +2374,83 @@ static int ckpt_restore_one_sock(const struct ckpt_sock_desc *sd) {
     return hi;
 }
 
+static uint64_t ckpt_page_up_u64(uint64_t sz) {
+    uint64_t ps = (uint64_t)g_page_size;
+    if (ps == 0) ps = 4096ULL;
+    if (sz > UINT64_MAX - (ps - 1ULL)) return 0;
+    return (sz + ps - 1ULL) & ~(ps - 1ULL);
+}
+
+static __attribute__((noinline)) int vma_range_is_guest_rw(const struct ckpt_vma_desc *vmas,
+                                                           uint32_t vma_cnt,
+                                                           uint64_t addr, uint64_t sz) {
+    if (!vmas || sz == 0 || addr < (uint64_t)g_page_size || addr >= (1ULL << 52) ||
+        sz > (1ULL << 32) || addr + sz < addr || addr + sz >= (1ULL << 52)) {
+        return 0;
+    }
+    uint64_t cur = addr;
+    uint64_t end = addr + sz;
+    for (uint32_t i = 0; i < vma_cnt; i++) {
+        if (vmas[i].end <= cur) continue;
+        if (vmas[i].start > cur) return 0;
+        if ((vmas[i].prot & (PROT_READ | PROT_WRITE)) != (PROT_READ | PROT_WRITE)) return 0;
+        if (vmas[i].is_island != 0) return 0;
+        cur = vmas[i].end;
+        if (cur >= end) return 1;
+    }
+    return 0;
+}
+
+static __attribute__((noinline)) const struct vgpu_icd_ckpt_table *ckpt_validate_vgpu_table(
+    const struct ckpt_vma_desc *vmas, uint32_t vma_cnt, uint64_t tbl_addr) {
+    if (tbl_addr == 0) return NULL;
+    if ((tbl_addr & ((uint64_t)_Alignof(struct vgpu_icd_ckpt_table) - 1ULL)) != 0) return NULL;
+    uint64_t tbl_sz = (uint64_t)sizeof(struct vgpu_icd_ckpt_table);
+    if (!vma_range_is_guest_rw(vmas, vma_cnt, tbl_addr, tbl_sz)) return NULL;
+    if (vroot_vma_overlaps_protected((uintptr_t)tbl_addr, (uintptr_t)(tbl_addr + tbl_sz))) return NULL;
+    const struct vgpu_icd_ckpt_table *tbl = (const struct vgpu_icd_ckpt_table *)(uintptr_t)tbl_addr;
+    if (tbl->magic != VGPU_ICD_CKPT_MAGIC ||
+        tbl->version != VGPU_ICD_CKPT_VERSION ||
+        tbl->struct_bytes != (uint32_t)sizeof(struct vgpu_icd_ckpt_table)) {
+        return NULL;
+    }
+    return tbl;
+}
+
+static int ckpt_is_vgpu_fd(const struct vgpu_icd_ckpt_table *tbl, int gfd) {
+    if (!tbl || gfd < 3) return 0;
+    for (uint32_t i = 0; i < VGPU_ICD_MAX_SOCK_SLOTS; i++) {
+        if (tbl->socks[i].in_use && tbl->socks[i].sock_fd == gfd) return 1;
+    }
+    for (uint32_t i = 0; i < VGPU_ICD_MAX_MEM_SLOTS; i++) {
+        if (tbl->mems[i].in_use && tbl->mems[i].fd == gfd) return 1;
+    }
+    return 0;
+}
+
+static __attribute__((noinline)) void ckpt_wait_gpu_hold_release(void) {
+    uint64_t hold_mask = (1ULL << (VROOT_CKPT_SIG - 1));
+    struct ckpt_timespec ts_start, ts_now, ts_rem;
+    k_memset(&ts_start, 0, sizeof(ts_start));
+    (void)svc2(__NR_clock_gettime, CLOCK_MONOTONIC, (long)&ts_start);
+    long deadline_ns = CKPT_GPU_HOLD_TIMEOUT_SEC * 1000000000L;
+    for (;;) {
+        k_memset(&ts_now, 0, sizeof(ts_now));
+        (void)svc2(__NR_clock_gettime, CLOCK_MONOTONIC, (long)&ts_now);
+        long elapsed_ns = (ts_now.tv_sec - ts_start.tv_sec) * 1000000000L +
+                          (ts_now.tv_nsec - ts_start.tv_nsec);
+        if (elapsed_ns < 0) elapsed_ns = 0;
+        long rem_ns = deadline_ns - elapsed_ns;
+        if (rem_ns <= 0) break;
+        ts_rem.tv_sec = rem_ns / 1000000000L;
+        ts_rem.tv_nsec = rem_ns % 1000000000L;
+        long sr = svc4(__NR_rt_sigtimedwait, (long)&hold_mask, 0, (long)&ts_rem, 8);
+        if (sr == VROOT_CKPT_SIG) break;
+        if (sr == -EINTR) continue;
+        break;
+    }
+}
+
 static int capture_socket_desc(int gfd, uint64_t ino, struct ckpt_sock_desc *sd) {
     k_memset(sd, 0, sizeof(*sd));
     sd->sock_ino = ino;
@@ -2664,6 +2782,33 @@ static __attribute__((noinline)) int dump_proc_v6_to_sink(
         return -1;
     }
 
+    // 3b. Inspect guest Vulkan ICD checkpoint registry (if active in .bss):
+    //     - If any GPU RPC is mid-flight, abort quiesce cleanly with RETRY
+    //     - Tag vkMapMemory DMA-BUF VMAs as CKPT_VMA_VGPU_MEM (data_bytes=0) so vgpud handles VRAM dump
+    uint64_t raw_gpu_tbl = (uint64_t)__atomic_load_n(&g_vgpu_icd_table, __ATOMIC_ACQUIRE);
+    const struct vgpu_icd_ckpt_table *gpu_tbl = ckpt_validate_vgpu_table(vmas, vma_cnt, raw_gpu_tbl);
+    if (gpu_tbl) {
+        if (__atomic_load_n(&gpu_tbl->rpc_inflight, __ATOMIC_ACQUIRE) > 0) {
+            if (err_status_out) *err_status_out = "RETRY\n";
+            return -EAGAIN;
+        }
+        for (uint32_t m = 0; m < VGPU_ICD_MAX_MEM_SLOTS; m++) {
+            const struct vgpu_icd_mem_slot *ms = &gpu_tbl->mems[m];
+            if (!ms->in_use || ms->mapped_size == 0 || ms->base_addr < (uint64_t)g_page_size) continue;
+            uint64_t m_lo = ms->base_addr;
+            uint64_t m_len = ckpt_page_up_u64(ms->mapped_size);
+            if (m_len == 0 || m_lo + m_len <= m_lo) continue;
+            uint64_t m_hi = m_lo + m_len;
+            for (uint32_t k = 0; k < vma_cnt; k++) {
+                if (vmas[k].is_island == 0 && vmas[k].start == m_lo && vmas[k].end == m_hi) {
+                    vmas[k].is_island = CKPT_VMA_VGPU_MEM;
+                    vmas[k].data_bytes = 0;
+                    break;
+                }
+            }
+        }
+    }
+
     // Enumerate open guest FDs (>= 3, < CKPT_STAGE_FD_BASE)
     static struct ckpt_fd_desc fds[MAX_CKPT_FDS];
     static struct ckpt_pipe_desc pipes[MAX_CKPT_PIPES];
@@ -2735,7 +2880,8 @@ static __attribute__((noinline)) int dump_proc_v6_to_sink(
                 if (d->d_name[0] >= '0' && d->d_name[0] <= '9') {
                     int gfd = (int)k_atou(d->d_name);
                     if (gfd >= 3 && gfd != dfd && gfd != out_fd && gfd != skip_fd &&
-                        gfd != vmeta_internal_fd() && !ckpt_is_ovl_internal_fd(gfd)) {
+                        gfd != vmeta_internal_fd() && !ckpt_is_ovl_internal_fd(gfd) &&
+                        (!gpu_tbl || !ckpt_is_vgpu_fd(gpu_tbl, gfd))) {
                         if (fd_cnt >= MAX_CKPT_FDS || gfd >= CKPT_STAGE_FD_BASE) {
                             fd_overflow = 1;
                             break;
@@ -3119,6 +3265,7 @@ static __attribute__((noinline)) int dump_proc_v6_to_sink(
     v7_ext.hold_count = hold_cnt;
     v7_ext.spair_count = (uint16_t)spair_cnt;
     v7_ext.shmanon_count = (uint16_t)shma_cnt;
+    v7_ext.flags = gpu_tbl ? CKPT_V7_HAS_GPU_TABLE : 0U;
 
     hdr.virt_uid = __atomic_load_n(&g_virt_uid, __ATOMIC_RELAXED);
     hdr.virt_euid = __atomic_load_n(&g_virt_euid, __ATOMIC_RELAXED);
@@ -3155,6 +3302,10 @@ static __attribute__((noinline)) int dump_proc_v6_to_sink(
     if (ok && spair_cnt > 0 && sink_write_all(out_fd, via_xfer, spairs, spair_cnt * sizeof(spairs[0]), &bw) < 0) ok = 0;
     if (ok && shma_cnt > 0 && sink_write_all(out_fd, via_xfer, shmanons, shma_cnt * sizeof(shmanons[0]), &bw) < 0) ok = 0;
     if (ok && hold_cnt > 0 && sink_write_all(out_fd, via_xfer, holds, hold_cnt * sizeof(holds[0]), &bw) < 0) ok = 0;
+    if (ok && gpu_tbl) {
+        uint64_t gtbl_u64 = (uint64_t)(uintptr_t)gpu_tbl;
+        if (sink_write_all(out_fd, via_xfer, &gtbl_u64, sizeof(gtbl_u64), &bw) < 0) ok = 0;
+    }
 
     for (uint32_t p = 0; ok && p < pipe_cnt; p++) {
         uint32_t nb = pipes[p].data_bytes;
@@ -3413,17 +3564,19 @@ static __attribute__((noinline)) void perform_live_checkpoint_coord(ucontext_t *
         return;
     }
 
-    // 2. Read target checkpoint output file path (+ optional HOLD / STAY_FROZEN / VW_HOLD hints) from control file
+    // 2. Read target checkpoint output file path (+ optional HOLD / GPU_HOLD / STAY_FROZEN / VW_HOLD hints) from control file
     static char out_path[MAX_PATH];
     static struct vwake_hold_hint hold_hints[MAX_CKPT_HOLDS];
     static int stay_frozen = 0;
     int hold_after_dump = 0;
+    int want_gpu_hold = 0;
     int hold_fd = -1;
     uint32_t hold_hint_cnt = 0;
     stay_frozen = 0;
     int ctl_rc = parse_ckpt_ctl_with_holds(out_path, sizeof(out_path),
                                            hold_hints, MAX_CKPT_HOLDS, &hold_hint_cnt,
-                                           &stay_frozen, &hold_after_dump, &hold_fd);
+                                           &stay_frozen, &hold_after_dump, &hold_fd,
+                                           &want_gpu_hold);
     if (ctl_rc < 0) {
         if (hold_fd >= 0) svc1(__NR_close, hold_fd);
         mt_release_and_reset(MT_RELEASE);
@@ -3493,6 +3646,11 @@ static __attribute__((noinline)) void perform_live_checkpoint_coord(ucontext_t *
         int ok = (drc == 0 && stamp_file_crc32(out_fd, (uint64_t)VROOT_CKPT_CRC_OFF) == 0);
         svc1(__NR_close, out_fd);
         if (ok) {
+            if (want_gpu_hold) {
+                uint64_t drain_mask = (1ULL << (VROOT_CKPT_SIG - 1));
+                struct ckpt_timespec zts = {0, 0};
+                while (svc4(__NR_rt_sigtimedwait, (long)&drain_mask, 0, (long)&zts, 8) > 0) {}
+            }
             char msg[240], nb[32];
             k_strlcpy(msg, "OK vmas=", sizeof(msg));
             k_utoa(ds.vma_cnt, nb); k_strlcpy(msg + k_strlen(msg), nb, sizeof(msg) - k_strlen(msg));
@@ -3519,6 +3677,9 @@ static __attribute__((noinline)) void perform_live_checkpoint_coord(ucontext_t *
             }
             k_strlcpy(msg + k_strlen(msg), "\n", sizeof(msg) - k_strlen(msg));
             write_ctl_status(msg);
+            if (want_gpu_hold) {
+                ckpt_wait_gpu_hold_release();
+            }
             if (hold_after_dump && hold_fd >= 0) {
                 ckpt_wait_hold_release(hold_fd);
             } else if (stay_frozen) {
@@ -3530,7 +3691,7 @@ static __attribute__((noinline)) void perform_live_checkpoint_coord(ucontext_t *
             write_ctl_status(es);
         }
         if (hold_fd >= 0) svc1(__NR_close, hold_fd);
-        mt_release_and_reset(MT_RELEASE);
+        mt_release_and_reset((!ok && drc == -EAGAIN) ? MT_ABORT : MT_RELEASE);
         return;
     }
 
@@ -3693,6 +3854,11 @@ static __attribute__((noinline)) void perform_live_checkpoint_coord(ucontext_t *
     svc1(__NR_close, out_fd);
 
     if (ok) {
+        if (want_gpu_hold) {
+            uint64_t drain_mask = (1ULL << (VROOT_CKPT_SIG - 1));
+            struct ckpt_timespec zts = {0, 0};
+            while (svc4(__NR_rt_sigtimedwait, (long)&drain_mask, 0, (long)&zts, 8) > 0) {}
+        }
         char msg[240], nb[32];
         k_strlcpy(msg, "OK procs=", sizeof(msg));
         k_utoa((unsigned long)tree_cnt, nb); k_strlcpy(msg + k_strlen(msg), nb, sizeof(msg) - k_strlen(msg));
@@ -3705,6 +3871,9 @@ static __attribute__((noinline)) void perform_live_checkpoint_coord(ucontext_t *
         }
         k_strlcpy(msg + k_strlen(msg), "\n", sizeof(msg) - k_strlen(msg));
         write_ctl_status(msg);
+        if (want_gpu_hold) {
+            ckpt_wait_gpu_hold_release();
+        }
         if (hold_after_dump && hold_fd >= 0) {
             ckpt_wait_hold_release(hold_fd);
         } else if (stay_frozen) {
@@ -3725,7 +3894,7 @@ static __attribute__((noinline)) void perform_live_checkpoint_coord(ucontext_t *
     }
     __atomic_store_n(&g_vstate->tree.phase, PTREE_IDLE, __ATOMIC_RELEASE);
     __atomic_store_n(&g_vstate->tree.freeze_in_progress, 0, __ATOMIC_RELEASE);
-    mt_release_and_reset(MT_RELEASE);
+    mt_release_and_reset((!ok && es && k_strncmp(es, "RETRY", 5) == 0) ? MT_ABORT : MT_RELEASE);
 }
 
 void __attribute__((noinline)) ckpt_tree_wait_freeze_at_clone(ucontext_t *uc) {
@@ -3966,7 +4135,9 @@ static int ckpt_validate_tables(
             (en & ((uint64_t)page_size - 1ULL)) != 0 ||
             (db != 0 && db != (en - st)) ||
             (pr & ~(uint32_t)(PROT_READ | PROT_WRITE | PROT_EXEC)) != 0 ||
-            vmas[i].is_island > CKPT_VMA_SHMANON) {
+            vmas[i].is_island > CKPT_VMA_VGPU_MEM ||
+            (vmas[i].is_island == CKPT_VMA_VGPU_MEM &&
+             (db != 0 || !v7_ext || (v7_ext->flags & CKPT_V7_HAS_GPU_TABLE) == 0))) {
             if (err_out) *err_out = "invalid/corrupt vma descriptor";
             return -1;
         }
@@ -4357,9 +4528,12 @@ static int ckpt_validate_slice_buf(const uint8_t *buf, size_t len, uint64_t expe
     if (hsz) k_memcpy(holds, buf + off, hsz);
     off += hsz;
 
-    if (v7_ext.flags & CKPT_V7_HAS_GPU_TABLE) {
-        if (err_out) *err_out = "unsupported unintegrated v7 extension section";
-        return -1;
+    if (hdr.version >= 7U && (v7_ext.flags & CKPT_V7_HAS_GPU_TABLE)) {
+        if (len - off < sizeof(uint64_t)) {
+            if (err_out) *err_out = "truncated gpu table addr";
+            return -1;
+        }
+        off += sizeof(uint64_t);
     }
 
     for (uint32_t s = 0; s < v7_ext.spair_count; s++) {
@@ -4493,6 +4667,295 @@ static int ckpt_create_memfd_backing(void) {
     return ckpt_create_memfd_backing_named("vroot-ckpt");
 }
 
+static __attribute__((noinline)) int ckpt_vgpu_recv_exact_fd(int sfd, void *buf, size_t len, int *fd_out) {
+    if (fd_out) *fd_out = -1;
+    uint8_t *p = (uint8_t *)buf;
+    size_t done = 0;
+    int got_fd = -1;
+    while (done < len) {
+        if (done == 0 && fd_out) {
+            struct iovec iov;
+            iov.iov_base = p;
+            iov.iov_len = len;
+            static uint8_t cbuf[64];
+            k_memset(cbuf, 0, sizeof(cbuf));
+            struct msghdr msg;
+            k_memset(&msg, 0, sizeof(msg));
+            msg.msg_iov = &iov;
+            msg.msg_iovlen = 1;
+            msg.msg_control = cbuf;
+            msg.msg_controllen = sizeof(cbuf);
+            long r = svc3(__NR_recvmsg, sfd, (long)&msg, MSG_CMSG_CLOEXEC);
+            if (r < 0) {
+                if (r == -EINTR) continue;
+                return -1;
+            }
+            if (r == 0) return -1;
+            for (struct cmsghdr *cm = CMSG_FIRSTHDR(&msg); cm != NULL; cm = CMSG_NXTHDR(&msg, cm)) {
+                if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS &&
+                    cm->cmsg_len >= CMSG_LEN(sizeof(int))) {
+                    k_memcpy(&got_fd, CMSG_DATA(cm), sizeof(int));
+                    break;
+                }
+            }
+            done += (size_t)r;
+        } else {
+            long r = svc3(__NR_read, sfd, (long)(p + done), (long)(len - done));
+            if (r < 0) {
+                if (r == -EINTR) continue;
+                if (got_fd >= 0) svc1(__NR_close, got_fd);
+                return -1;
+            }
+            if (r == 0) {
+                if (got_fd >= 0) svc1(__NR_close, got_fd);
+                return -1;
+            }
+            done += (size_t)r;
+        }
+    }
+    if (fd_out) *fd_out = got_fd;
+    return 0;
+}
+
+static __attribute__((noinline)) int ckpt_vgpu_rpc_call(
+    int sfd, uint32_t op, const void *req, uint32_t req_len,
+    void *resp, uint32_t resp_cap, int32_t *status_out, int *fd_out) {
+    struct vgpu_vk_hdr hdr;
+    hdr.magic = VGPU_VK_MAGIC;
+    hdr.opcode = op;
+    hdr.payload_len = req_len;
+    hdr.status = 0;
+    if (write_all_svc(sfd, &hdr, sizeof(hdr)) != (long)sizeof(hdr)) return -1;
+    if (req_len > 0 && req && write_all_svc(sfd, req, req_len) != (long)req_len) return -1;
+
+    struct vgpu_vk_hdr rh;
+    if (ckpt_vgpu_recv_exact_fd(sfd, &rh, sizeof(rh), fd_out) != 0) return -1;
+    if (rh.magic != VGPU_VK_MAGIC || rh.opcode != op) {
+        if (fd_out && *fd_out >= 0) { svc1(__NR_close, *fd_out); *fd_out = -1; }
+        return -1;
+    }
+    if (status_out) *status_out = rh.status;
+    if (rh.payload_len > 0) {
+        uint32_t to_read = (resp && resp_cap > 0)
+                           ? ((rh.payload_len <= resp_cap) ? rh.payload_len : resp_cap)
+                           : 0U;
+        if (to_read > 0 && read_all_svc(sfd, resp, to_read) != (long)to_read) {
+            if (fd_out && *fd_out >= 0) { svc1(__NR_close, *fd_out); *fd_out = -1; }
+            return -1;
+        }
+        uint32_t drain = rh.payload_len - to_read;
+        static uint8_t drain_buf[256];
+        while (drain > 0) {
+            uint32_t chunk = (drain < (uint32_t)sizeof(drain_buf)) ? drain : (uint32_t)sizeof(drain_buf);
+            if (read_all_svc(sfd, drain_buf, chunk) != (long)chunk) {
+                if (fd_out && *fd_out >= 0) { svc1(__NR_close, *fd_out); *fd_out = -1; }
+                return -1;
+            }
+            drain -= chunk;
+        }
+    }
+    return 0;
+}
+
+static __attribute__((noinline)) int ckpt_vgpu_rebind_all(
+    uint64_t tbl_addr, const struct ckpt_vma_desc *vmas, uint32_t vma_cnt) {
+    if (!ckpt_validate_vgpu_table(vmas, vma_cnt, tbl_addr)) return -1;
+    struct vgpu_icd_ckpt_table *tbl = (struct vgpu_icd_ckpt_table *)(uintptr_t)tbl_addr;
+    __atomic_store_n(&tbl->rpc_inflight, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&tbl->lock, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_vgpu_icd_table, (uintptr_t)tbl_addr, __ATOMIC_RELEASE);
+
+    int has_sock = 0;
+    for (uint32_t i = 0; i < VGPU_ICD_MAX_SOCK_SLOTS; i++) {
+        if (tbl->socks[i].in_use) { has_sock = 1; break; }
+    }
+    if (!has_sock) return 0;
+
+    static char hsock[MAX_PATH];
+    static char htok[MAX_PATH];
+    if (resolve_path(AT_FDCWD, "/run/vgpu.sock", hsock, sizeof(hsock), NULL, 0, 1) != 0) {
+        return -1;
+    }
+    static uint8_t auth_tok[VGPU_AUTH_TOKEN_LEN];
+    int has_tok = 0;
+    if (resolve_path(AT_FDCWD, "/run/vgpu.token", htok, sizeof(htok), NULL, 0, 1) == 0) {
+        int tfd = (int)svc4(__NR_openat, AT_FDCWD, (long)htok, O_RDONLY | O_CLOEXEC, 0);
+        if (tfd >= 0) {
+            if (read_all_svc(tfd, auth_tok, sizeof(auth_tok)) == (long)sizeof(auth_tok)) {
+                has_tok = 1;
+            }
+            svc1(__NR_close, tfd);
+        }
+    }
+
+    static struct sockaddr_un su;
+    k_memset(&su, 0, sizeof(su));
+    su.sun_family = AF_UNIX;
+    size_t hsl = k_strlen(hsock);
+    if (hsl >= sizeof(su.sun_path)) return -1;
+    k_memcpy(su.sun_path, hsock, hsl + 1);
+    long salen = (long)(2 + hsl + 1);
+
+    for (uint32_t si = 0; si < VGPU_ICD_MAX_SOCK_SLOTS; si++) {
+        if (!tbl->socks[si].in_use) continue;
+        int32_t target_sfd = tbl->socks[si].sock_fd;
+        uint32_t sess_id = tbl->socks[si].session_id;
+        uint64_t sptr = tbl->socks[si].sock_fd_ptr_addr;
+        if (target_sfd < 3 || target_sfd >= CKPT_STAGE_FD_BASE || sess_id == 0) return -1;
+        if (sptr != 0) {
+            if ((sptr & 3ULL) != 0 ||
+                !vma_range_is_guest_rw(vmas, vma_cnt, sptr, sizeof(int32_t)) ||
+                vroot_vma_overlaps_protected((uintptr_t)sptr, (uintptr_t)(sptr + sizeof(int32_t)))) {
+                return -1;
+            }
+        }
+
+        int sfd = (int)svc3(__NR_socket, AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (sfd < 0) return -1;
+        if (svc3(__NR_connect, sfd, (long)&su, salen) != 0) {
+            svc1(__NR_close, sfd);
+            return -1;
+        }
+
+        int32_t st = -1;
+        static struct vgpu_vk_hello_resp hresp;
+        k_memset(&hresp, 0, sizeof(hresp));
+        if (has_tok) {
+            static struct vgpu_vk_hello_auth_req hreq;
+            hreq.proto_ver = VGPU_VK_PROTO_VER;
+            hreq.client_flags = VGPU_HELLO_FLAG_HAS_TOKEN;
+            k_memcpy(hreq.auth_token, auth_tok, VGPU_AUTH_TOKEN_LEN);
+            if (ckpt_vgpu_rpc_call(sfd, VGPU_VK_OP_HELLO, &hreq, sizeof(hreq),
+                                   &hresp, sizeof(hresp), &st, NULL) != 0 || st != VGPU_VK_SUCCESS) {
+                svc1(__NR_close, sfd);
+                return -1;
+            }
+        } else {
+            static struct vgpu_vk_hello_req hreq;
+            hreq.proto_ver = VGPU_VK_PROTO_VER;
+            hreq.client_flags = 0;
+            if (ckpt_vgpu_rpc_call(sfd, VGPU_VK_OP_HELLO, &hreq, sizeof(hreq),
+                                   &hresp, sizeof(hresp), &st, NULL) != 0 || st != VGPU_VK_SUCCESS) {
+                svc1(__NR_close, sfd);
+                return -1;
+            }
+        }
+
+        static struct vgpu_vk_attach_sess_req areq;
+        areq.session_id = sess_id;
+        areq.flags = 0;
+        static struct vgpu_vk_attach_sess_resp aresp;
+        k_memset(&aresp, 0, sizeof(aresp));
+        if (ckpt_vgpu_rpc_call(sfd, VGPU_VK_OP_ATTACH_SESSION, &areq, sizeof(areq),
+                               &aresp, sizeof(aresp), &st, NULL) != 0 ||
+            st != VGPU_VK_SUCCESS || aresp.session_id != sess_id) {
+            svc1(__NR_close, sfd);
+            return -1;
+        }
+
+        if (sfd != target_sfd) {
+            if (svc3(__NR_dup3, sfd, target_sfd, O_CLOEXEC) < 0) {
+                svc1(__NR_close, sfd);
+                return -1;
+            }
+            svc1(__NR_close, sfd);
+        }
+        if (sptr != 0) *(int32_t *)(uintptr_t)sptr = target_sfd;
+
+        for (uint32_t mi = 0; mi < VGPU_ICD_MAX_MEM_SLOTS; mi++) {
+            struct vgpu_icd_mem_slot *ms = &tbl->mems[mi];
+            if (!ms->in_use || ms->session_id != sess_id) continue;
+            if (ms->fd_ptr_addr != 0 &&
+                ((ms->fd_ptr_addr & 3ULL) != 0 ||
+                 !vma_range_is_guest_rw(vmas, vma_cnt, ms->fd_ptr_addr, sizeof(int32_t)) ||
+                 vroot_vma_overlaps_protected((uintptr_t)ms->fd_ptr_addr,
+                                              (uintptr_t)(ms->fd_ptr_addr + sizeof(int32_t))))) {
+                return -1;
+            }
+            if (ms->flags_ptr_addr != 0 &&
+                ((ms->flags_ptr_addr & 3ULL) != 0 ||
+                 !vma_range_is_guest_rw(vmas, vma_cnt, ms->flags_ptr_addr, sizeof(uint32_t)) ||
+                 vroot_vma_overlaps_protected((uintptr_t)ms->flags_ptr_addr,
+                                              (uintptr_t)(ms->flags_ptr_addr + sizeof(uint32_t))))) {
+                return -1;
+            }
+            if (ms->mapped_sz_ptr_addr != 0 &&
+                ((ms->mapped_sz_ptr_addr & 7ULL) != 0 ||
+                 !vma_range_is_guest_rw(vmas, vma_cnt, ms->mapped_sz_ptr_addr, sizeof(uint64_t)) ||
+                 vroot_vma_overlaps_protected((uintptr_t)ms->mapped_sz_ptr_addr,
+                                              (uintptr_t)(ms->mapped_sz_ptr_addr + sizeof(uint64_t))))) {
+                return -1;
+            }
+            if (ms->fd < 0) continue; // DEVICE_LOCAL has no backing FD or guest mmap
+            int32_t target_mfd = ms->fd;
+            if (target_mfd < 3 || target_mfd >= CKPT_STAGE_FD_BASE) return -1;
+
+            static struct vgpu_vk_handle_req rreq;
+            rreq.device_id = ms->device_id;
+            rreq.handle_id = ms->mem_id;
+            static struct vgpu_vk_rebind_mem_resp rresp;
+            k_memset(&rresp, 0, sizeof(rresp));
+            int new_mfd = -1;
+            if (ckpt_vgpu_rpc_call(target_sfd, VGPU_VK_OP_REBIND_MEM_FD, &rreq, sizeof(rreq),
+                                   &rresp, sizeof(rresp), &st, &new_mfd) != 0 ||
+                st != VGPU_VK_SUCCESS || new_mfd < 0 || rresp.mapped_size == 0) {
+                if (new_mfd >= 0) svc1(__NR_close, new_mfd);
+                return -1;
+            }
+
+            if (ms->base_addr != 0) {
+                uint64_t base = ms->base_addr;
+                uint64_t map_len = ckpt_page_up_u64(rresp.mapped_size);
+                if (map_len == 0 || base < (uint64_t)g_page_size ||
+                    (base & ((uint64_t)g_page_size - 1ULL)) != 0 ||
+                    base + map_len <= base || base + map_len >= (1ULL << 52)) {
+                    svc1(__NR_close, new_mfd);
+                    return -1;
+                }
+                if (vroot_vma_overlaps_protected((uintptr_t)base, (uintptr_t)(base + map_len)) ||
+                    (g_pt_scratch_lo && g_pt_scratch_hi &&
+                     base < g_pt_scratch_hi && base + map_len > g_pt_scratch_lo)) {
+                    svc1(__NR_close, new_mfd);
+                    return -1;
+                }
+                int reserved_match = 0;
+                for (uint32_t k = 0; k < vma_cnt; k++) {
+                    if (vmas[k].is_island == CKPT_VMA_VGPU_MEM &&
+                        vmas[k].start == base && vmas[k].end == base + map_len) {
+                        reserved_match = 1;
+                        break;
+                    }
+                }
+                if (!reserved_match) {
+                    svc1(__NR_close, new_mfd);
+                    return -1;
+                }
+                svc2(__NR_munmap, (long)base, (long)map_len);
+                long mr = svc6(__NR_mmap, (long)base, (long)map_len, PROT_READ | PROT_WRITE,
+                               MAP_SHARED | MAP_FIXED_NOREPLACE, new_mfd, 0);
+                if ((mr < 0 && mr > -4096) || (uint64_t)mr != base) {
+                    svc1(__NR_close, new_mfd);
+                    return -1;
+                }
+            }
+
+            if (new_mfd != target_mfd) {
+                if (svc3(__NR_dup3, new_mfd, target_mfd, O_CLOEXEC) < 0) {
+                    svc1(__NR_close, new_mfd);
+                    return -1;
+                }
+                svc1(__NR_close, new_mfd);
+            }
+            ms->mem_flags = rresp.mem_flags;
+            ms->mapped_size = rresp.mapped_size;
+            if (ms->flags_ptr_addr != 0) *(uint32_t *)(uintptr_t)ms->flags_ptr_addr = rresp.mem_flags;
+            if (ms->mapped_sz_ptr_addr != 0) *(uint64_t *)(uintptr_t)ms->mapped_sz_ptr_addr = rresp.mapped_size;
+            if (ms->fd_ptr_addr != 0) *(int32_t *)(uintptr_t)ms->fd_ptr_addr = target_mfd;
+        }
+    }
+    return 0;
+}
+
 static __attribute__((noinline)) long pread_all_svc(int fd, void *buf, size_t len, uint64_t *off_inout) {
     uint8_t *p = (uint8_t *)buf;
     size_t done = 0;
@@ -4554,7 +5017,7 @@ static __attribute__((noinline)) int check_vmas_no_overlap(
             (en & ((uint64_t)g_page_size - 1ULL)) != 0 ||
             (db != 0 && db != (en - st)) ||
             (pr & ~(uint32_t)(PROT_READ | PROT_WRITE | PROT_EXEC)) != 0 ||
-            vmas[i].is_island > CKPT_VMA_SHMANON) {
+            vmas[i].is_island > CKPT_VMA_VGPU_MEM) {
             k_write_str(2, "vroot-restore: invalid/corrupt vma descriptor\n");
             return 125;
         }
@@ -4664,10 +5127,6 @@ static __attribute__((noinline)) int restore_proc_v6_slice(
         k_write_str(2, "vroot-restore: invalid checkpoint extension header\n");
         return 125;
     }
-    if (v7_ext.flags & CKPT_V7_HAS_GPU_TABLE) {
-        k_write_str(2, "vroot-restore: unsupported v7 extension section in this build\n");
-        return 125;
-    }
 
     {
         size_t tsz = (size_t)g_restore_hdr.thread_count * sizeof(g_restore_threads[0]);
@@ -4743,6 +5202,17 @@ static __attribute__((noinline)) int restore_proc_v6_slice(
     if (v7_ext.hold_count > 0) {
         size_t hsz = (size_t)v7_ext.hold_count * sizeof(holds[0]);
         if (pread_all_svc(fd, holds, hsz, &cursor) != (long)hsz) return 125;
+    }
+    uint64_t restore_gpu_table = 0;
+    if (g_restore_hdr.version >= 7U && (v7_ext.flags & CKPT_V7_HAS_GPU_TABLE)) {
+        if (pread_all_svc(fd, &restore_gpu_table, sizeof(restore_gpu_table), &cursor) != (long)sizeof(restore_gpu_table)) {
+            k_write_str(2, "vroot-restore: truncated gpu table addr\n");
+            return 125;
+        }
+        if (restore_gpu_table == 0) {
+            k_write_str(2, "vroot-restore: zero gpu table addr\n");
+            return 125;
+        }
     }
     if (cursor > slice_end) return 125;
     // Ensure slot 0 is ALWAYS the original process main thread (in case VROOT_CKPT_SIG was
@@ -5012,14 +5482,15 @@ static __attribute__((noinline)) int restore_proc_v6_slice(
         }
 
         if (vmas[i].data_bytes == 0) {
-            long m = svc6(__NR_mmap, (long)lo, (long)len, (long)prot,
+            uint32_t res_prot = (vmas[i].is_island == CKPT_VMA_VGPU_MEM) ? PROT_NONE : prot;
+            long m = svc6(__NR_mmap, (long)lo, (long)len, (long)res_prot,
                           MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
             if (m == -EEXIST) {
                 k_write_str(2, "vroot-restore: EADDRINUSE MAP_FIXED_NOREPLACE collision (retry restore)\n");
                 return 75;
             }
             if (m == -EINVAL || m == -EOPNOTSUPP) {
-                m = svc6(__NR_mmap, (long)lo, (long)len, (long)prot,
+                m = svc6(__NR_mmap, (long)lo, (long)len, (long)res_prot,
                          MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
             } else if (!(m < 0 && m > -4096) && (uintptr_t)m != lo) {
                 svc2(__NR_munmap, m, (long)len);
@@ -5545,6 +6016,14 @@ static __attribute__((noinline)) int restore_proc_v6_slice(
         }
     }
 
+    // 4b. Re-attach GPU sessions to staged vgpud & rebind DMA-BUF/memfd VMAs + FDs (Lab Exp #2)
+    if (restore_gpu_table != 0) {
+        if (ckpt_vgpu_rebind_all(restore_gpu_table, vmas, g_restore_hdr.vma_count) != 0) {
+            k_write_str(2, "vroot-restore: GPU session/VRAM rebind failed\n");
+            return 125;
+        }
+    }
+
     // 5. Initialize Virtual TID Table for restored main thread + re-arm main clear_child_tid,
     // unblock VROOT_CKPT_SIG, spawn sibling threads onto dedicated static stacks (each sibling
     // registers its vtid -> new_host_tid and calls set_tid_address() before signaling ready!),
@@ -5625,7 +6104,6 @@ static __attribute__((noinline)) int tree_prescan_shared(
             if (pread_all_svc(fd, &v7_ext, sizeof(v7_ext), &cur) != (long)sizeof(v7_ext)) return -1;
         }
         if (ckpt_validate_v7_ext(&hdr, &v7_ext) != 0) return -1;
-        if (v7_ext.flags & CKPT_V7_HAS_GPU_TABLE) return -1;
 
         cur += (uint64_t)hdr.thread_count * sizeof(struct ckpt_thread_desc);
         if (hdr.pipe_count > 0) {
@@ -5657,6 +6135,10 @@ static __attribute__((noinline)) int tree_prescan_shared(
         if (v7_ext.hold_count > 0) {
             size_t hsz = (size_t)v7_ext.hold_count * sizeof(holds[0]);
             if (pread_all_svc(fd, holds, hsz, &cur) != (long)hsz) return -1;
+        }
+        if (hdr.version >= 7U && (v7_ext.flags & CKPT_V7_HAS_GPU_TABLE)) {
+            uint64_t tmp_gtbl = 0;
+            if (pread_all_svc(fd, &tmp_gtbl, sizeof(tmp_gtbl), &cur) != (long)sizeof(tmp_gtbl)) return -1;
         }
         if (cur > send) return -1;
 
@@ -5999,5 +6481,6 @@ void vroot_ckpt_reset_on_exec(void) {
     __atomic_store_n(&g_mt_ckpt.parked_siblings, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g_mt_ckpt.captured_siblings, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g_mt_ckpt.dirty_retry, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_vgpu_icd_table, 0ULL, __ATOMIC_RELEASE);
     ckpt_wait_uc_reset_all();
 }

@@ -432,6 +432,7 @@ static void sup_arm_and_forward_ckpt(struct sandbox_policy *pol) {
     g_sup_ckpt_requested = 0;
     if (!pol || !pol->ckpt_ctl_path[0] || pol->root_child_pid <= 0) return;
     pol->ckpt_out_path[0] = '\0';
+    int is_gpu_resume = 0;
     int cfd = open(pol->ckpt_ctl_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (cfd >= 0) {
         char raw_out[MAX_PATH];
@@ -439,26 +440,35 @@ static void sup_arm_and_forward_ckpt(struct sandbox_policy *pol) {
         close(cfd);
         if (n > 0) {
             raw_out[n] = '\0';
-            // Line 1 is ckpt_out_path; trailing lines may carry host VW_HOLD/STAY_FROZEN/HOLD hints for checkpoint.c.
-            for (ssize_t i = 0; i < n; i++) {
-                if (raw_out[i] == '\n' || raw_out[i] == '\r') {
-                    raw_out[i] = '\0';
-                    n = i;
-                    break;
+            if (strncmp(raw_out, "GPU_RESUME", 10) == 0 &&
+                (raw_out[10] == '\0' || raw_out[10] == '\n' || raw_out[10] == '\r')) {
+                is_gpu_resume = 1;
+            } else {
+                // Line 1 is ckpt_out_path; trailing lines may carry host VW_HOLD/STAY_FROZEN/HOLD/GPU_HOLD hints for checkpoint.c.
+                for (ssize_t i = 0; i < n; i++) {
+                    if (raw_out[i] == '\n' || raw_out[i] == '\r') {
+                        raw_out[i] = '\0';
+                        n = i;
+                        break;
+                    }
                 }
-            }
-            while (n > 0 && raw_out[n - 1] == ' ') {
-                raw_out[--n] = '\0';
-            }
-            if (n > 0) {
-                (void)sup_canon_parent_leaf(raw_out, pol->ckpt_out_path, sizeof(pol->ckpt_out_path));
+                while (n > 0 && raw_out[n - 1] == ' ') {
+                    raw_out[--n] = '\0';
+                }
+                if (n > 0) {
+                    (void)sup_canon_parent_leaf(raw_out, pol->ckpt_out_path, sizeof(pol->ckpt_out_path));
+                }
             }
         }
     }
-    pol->ckpt_active = 1;
-    pol->ckpt_ctl_used = 0;
-    pol->ckpt_out_used = 0;
-    pol->ckpt_armed_ms = sup_now_ms();
+    if (!is_gpu_resume) {
+        pol->ckpt_active = 1;
+        pol->ckpt_ctl_used = 0;
+        pol->ckpt_out_used = 0;
+        pol->ckpt_armed_ms = sup_now_ms();
+    } else {
+        pol->ckpt_active = 0;
+    }
     (void)kill(pol->root_child_pid, VROOT_CKPT_SIG);
 }
 

@@ -1643,6 +1643,7 @@ def _wire_vgpu_compute(volumes: list, env: dict, is_sandbox: bool, is_gui: bool,
         vdir.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.chmod(vdir, 0o700)
         vgpu_sock = vdir / "s.sock"
+        vgpu_ctl = vdir / "ctl.sock"
         vgpu_tok = vdir / "token"
         tfd = os.open(str(vgpu_tok), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
@@ -1654,6 +1655,7 @@ def _wire_vgpu_compute(volumes: list, env: dict, is_sandbox: bool, is_gui: bool,
         cmd = [
             str(vgpud_bin),
             "--socket", str(vgpu_sock),
+            "--ctl-socket", str(vgpu_ctl),
             "--token-file", str(vgpu_tok),
             "--cleanup-dir",
         ]
@@ -1665,9 +1667,9 @@ def _wire_vgpu_compute(volumes: list, env: dict, is_sandbox: bool, is_gui: bool,
             start_new_session=True,
         )
         log_g.close()
-        vgpu_meta = {"vgpud_pid": vg_proc.pid, "vgpu_dir": str(vdir)}
+        vgpu_meta = {"vgpud_pid": vg_proc.pid, "vgpu_dir": str(vdir), "vgpu_ctl": str(vgpu_ctl)}
         for _ in range(40):
-            if unix_sock_alive(vgpu_sock):
+            if unix_sock_alive(vgpu_sock) and unix_sock_alive(vgpu_ctl):
                 break
             time.sleep(0.05)
 
@@ -1718,6 +1720,55 @@ def unix_sock_alive(path: Path) -> bool:
     except OSError:
         s.close()
         return False
+
+
+VGPU_CTL_MAGIC = 0x5643544C
+VGPU_CTL_OP_STATUS = 1
+VGPU_CTL_OP_DUMP_SESSIONS = 2
+VGPU_CTL_OP_RESTORE_REPLAY = 3
+VGPU_CTL_OP_DROP_STAGED = 4
+
+
+def _vgpu_ctl_call(ctl_sock: Path, op: int, arg: str = None, timeout: float = 30.0) -> dict:
+    """Send a single synchronous host-only control RPC to vgpud (--ctl-socket)."""
+    payload = (arg.encode("utf-8") + b"\x00") if arg is not None else b""
+    req = struct.pack("<IIIi", VGPU_CTL_MAGIC, op, len(payload), 0) + payload
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    try:
+        s.connect(str(ctl_sock))
+        s.sendall(req)
+
+        def _recv_exact(n: int) -> bytes:
+            chunks = []
+            rem = n
+            while rem > 0:
+                d = s.recv(rem)
+                if not d:
+                    raise EOFError("unexpected EOF on vgpud ctl socket")
+                chunks.append(d)
+                rem -= len(d)
+            return b"".join(chunks)
+
+        rhdr = _recv_exact(16)
+        rmagic, rop, rlen, rstatus = struct.unpack("<IIIi", rhdr)
+        if rmagic != VGPU_CTL_MAGIC or rop != op:
+            raise RuntimeError(f"bad vgpud ctl reply header magic={rmagic:#x} op={rop}")
+        rbody = _recv_exact(rlen) if rlen > 0 else b""
+    finally:
+        s.close()
+    if rstatus != 0:
+        raise RuntimeError(f"vgpud ctl op={op} failed status={rstatus}")
+    if len(rbody) >= 32:
+        act_s, stg_s, mem_c, _pad, vram_b, img_b = struct.unpack_from("<IIIIQQ", rbody, 0)
+        return {
+            "active_sessions": act_s,
+            "staged_sessions": stg_s,
+            "mem_count": mem_c,
+            "total_vram_orig": vram_b,
+            "img_bytes": img_b,
+        }
+    return {}
 
 
 def cmd_x11(args):
@@ -3930,13 +3981,22 @@ def cmd_checkpoint(args):
     stage_dir.mkdir(parents=True, exist_ok=True)
 
     img_file = stage_dir / "ckpt.img"
+    gpu_img_file = stage_dir / "ckpt_gpu.img"
+    vgpu_ctl = None
+    if st.get("gpu") and st.get("vgpu_dir"):
+        cand_ctl = Path(st["vgpu_dir"]) / "ctl.sock"
+        if unix_sock_alive(cand_ctl):
+            vgpu_ctl = cand_ctl
+    max_attempts = 40 if vgpu_ctl is not None else 25
     t0 = time.monotonic()
 
     # Trigger cooperative in-process live dump via VROOT_CKPT_SIG (63)
     status_line = ""
-    for attempt in range(25):
+    for attempt in range(max_attempts):
         ckpt_done.unlink(missing_ok=True)
         ctl_payload = str(img_file) + "\n"
+        if vgpu_ctl is not None:
+            ctl_payload += "GPU_HOLD\n"
         if vwake_hold_lines:
             ctl_payload += "\n".join(vwake_hold_lines) + "\n"
         ckpt_ctl.write_text(ctl_payload)
@@ -3968,6 +4028,25 @@ def cmd_checkpoint(args):
         shutil.rmtree(stage_dir, ignore_errors=True)
         print(f"vrun checkpoint: dump failed (status='{status_line or 'TIMEOUT'}')", file=sys.stderr)
         sys.exit(1)
+
+    gpu_stats = None
+    if vgpu_ctl is not None:
+        gpu_dump_err = None
+        try:
+            gpu_stats = _vgpu_ctl_call(vgpu_ctl, VGPU_CTL_OP_DUMP_SESSIONS, str(gpu_img_file))
+        except Exception as e:
+            gpu_dump_err = e
+        finally:
+            try:
+                ckpt_ctl.write_text("GPU_RESUME\n")
+                os.kill(pid, VROOT_CKPT_SIG)
+            except OSError:
+                pass
+        if gpu_dump_err is not None:
+            _vwake_resume_once()
+            shutil.rmtree(stage_dir, ignore_errors=True)
+            print(f"vrun checkpoint: GPU state dump failed: {gpu_dump_err}", file=sys.stderr)
+            sys.exit(1)
 
     # Snapshot OverlayFS upper/, rw/, and host-only meta/ right alongside live RAM image
     shutil.copy2(sf, stage_dir / "state.json")
@@ -4001,6 +4080,7 @@ def cmd_checkpoint(args):
         "full_img_bytes": full_img_bytes,
         "parent": parent_id or "",
         "delta": delta_info,
+        "gpu": gpu_stats,
         "total_bytes": dir_size_bytes(stage_dir),
         "status": status_line,
     }
@@ -4340,7 +4420,7 @@ def pack_checkpoint_bundle(ckdir: Path, out_bundle: Path) -> str:
             tmp_mat = Path(tpath)
             materialize_delta_ckpt(ckdir, tmp_mat)
         with tarfile.open(out_bundle, "w:gz", compresslevel=3) as tf:
-            for rel in ("ckpt.json", "state.json", "ckpt.img", "upper", "rw"):
+            for rel in ("ckpt.json", "state.json", "ckpt.img", "ckpt_gpu.img", "upper", "rw"):
                 if rel == "ckpt.img" and tmp_mat is not None:
                     tf.add(tmp_mat, arcname="ckpt.img")
                     continue
@@ -4415,7 +4495,7 @@ def _safe_extract_tar(tf: tarfile.TarFile, dest: Path):
             raise RuntimeError(f"unsupported checkpoint bundle member type: {m.name!r}")
         if m.issym():
             p0 = PurePosixPath(rel).parts[0]
-            if rel in ("state.json", "ckpt.json", "ckpt.img", "ckpt.delta", "upper", "rw") or p0 == "rw":
+            if rel in ("state.json", "ckpt.json", "ckpt.img", "ckpt.delta", "ckpt_gpu.img", "upper", "rw") or p0 == "rw":
                 raise RuntimeError(f"symlink not allowed in checkpoint bundle control/rw path: {rel!r}")
         prepared.append((m, rel))
 
@@ -4527,7 +4607,7 @@ def unpack_checkpoint_bundle(bundle_path: Path, ckpt_id: str, expected_sha256: s
     # Control entries are consumed by host Python after extraction. They must
     # be real files/dirs inside ckdir, never symlinks that redirect reads,
     # writes or safe_copytree() to a host path.
-    for control in ("state.json", "ckpt.json", "ckpt.img", "ckpt.delta", "upper", "rw", "rw/tmp", "rw/run"):
+    for control in ("state.json", "ckpt.json", "ckpt.img", "ckpt.delta", "ckpt_gpu.img", "upper", "rw", "rw/tmp", "rw/run"):
         if (ckdir / control).is_symlink():
             raise RuntimeError(f"checkpoint bundle control entry is a symlink: {control}")
     rw_ck = ckdir / "rw"
@@ -4734,44 +4814,8 @@ def cmd_restore(args):
     use_hardened = bool(getattr(args, "hardened", False) or orig_st.get("hardened", False))
     use_sandbox = bool(getattr(args, "sandbox", False) or orig_st.get("sandbox", False) or use_sandbox_strict or use_sandbox_audit)
     use_no_net = bool(getattr(args, "no_net", False) or orig_st.get("no_net", False))
-    use_gpu_raw = bool(getattr(args, "gpu", False) or orig_st.get("gpu_raw_kgsl", False))
-    # H-15: Preserve exact sandbox strictness (never silently downgrade --sandbox-strict -> --sandbox!)
-    if use_sandbox_strict:
-        vroot_cmd.append("--sandbox-strict")
-    elif use_sandbox_audit:
-        vroot_cmd.append("--sandbox-audit")
-    elif use_sandbox:
-        vroot_cmd.append("--sandbox")
-    elif use_hardened:
-        vroot_cmd.append("--hardened")
-    if use_no_net:
-        vroot_cmd.append("--no-net")
-    if getattr(args, "read_only", False) or orig_st.get("read_only", False):
-        vroot_cmd.append("--read-only")
-    pl = int(getattr(args, "pids_limit", 0) or orig_st.get("pids_limit") or 0)
-    if pl > 0:
-        vroot_cmd.extend(["--pids-limit", str(pl)])
-    allow_lb = [int(p) for p in (getattr(args, "allow_loopback", None) or orig_st.get("allow_loopback") or [])]
-    for lp in allow_lb:
-        vroot_cmd.extend(["--allow-loopback", str(lp)])
-    vwake_rp = int(getattr(args, "vwake_reattach", 0) or 0)
-    if vwake_rp > 0:
-        vroot_cmd.extend(["--vwake-reattach", str(vwake_rp)])
-    if use_gpu_raw:
-        vroot_cmd.append("--gpu")
-    if getattr(args, "no_rewrite", False) or orig_st.get("no_rewrite", False):
-        vroot_cmd.append("--no-rewrite")
-    if getattr(args, "debug", False):
-        vroot_cmd.append("--debug")
-    ports = args.publish if args.publish is not None else (orig_st.get("ports") or [])
-    for pm in ports:
-        parsed = parse_publish_spec(pm)
-        if parsed:
-            bip, hp, gp = parsed
-            vroot_cmd.extend(["--map-port", f"{gp}:{hp}:{bip}"])
-    for b in binds:
-        vroot_cmd.extend(["--bind", b])
-    vroot_cmd.append(orig_st["rootfs"])
+    gpu_img_file = ckdir / "ckpt_gpu.img"
+    use_gpu_compute = bool(getattr(args, "gpu", False) or orig_st.get("gpu", False) or gpu_img_file.exists())
 
     _default_env = {
         "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
@@ -4782,94 +4826,172 @@ def cmd_restore(args):
     raw_env = orig_st.get("env") if isinstance(orig_st.get("env"), dict) else dict(_default_env)
     env = _safe_host_exec_env(raw_env)
 
-    if args.detach:
-        log_path = cdir / "container.log"
-        proc = None
-        rc = None
-        attempts = 0
-        for _retry in range(8):
-            attempts += 1
-            log_f = open(log_path, "wb")
-            proc = subprocess.Popen(
-                vroot_cmd, env=_with_host_vroot_env(env), stdin=subprocess.DEVNULL,
-                stdout=log_f, stderr=subprocess.STDOUT, start_new_session=True,
-            )
-            log_f.close()
-            # Bounded settle window: wait long enough for whole-image CRC32 + VMA mapping.
-            # Retry immediately on EX_TEMPFAIL (75 = rare host ASLR VA collision), return early
-            # once live guest stdout appears (fast warm-boot!), and fail loudly on startup errors.
-            attempt_t0 = time.monotonic()
-            settle_deadline = attempt_t0 + 0.6
-            ready_port = int(getattr(args, "ready_port", 0) or 0)
-            rc = None
-            while time.monotonic() < settle_deadline:
-                rc = proc.poll()
-                if rc is not None:
-                    break
-                if ready_port > 0:
-                    try:
-                        with socket.create_connection(("127.0.0.1", ready_port), timeout=0.02):
-                            break
-                    except OSError:
-                        pass
-                if (time.monotonic() - attempt_t0) >= 0.08 and log_path.exists() and log_path.stat().st_size > 0:
-                    try:
-                        head = log_path.read_bytes()[:24]
-                        if not head.startswith(b"vroot-restore:"):
-                            break
-                    except OSError:
-                        pass
-                time.sleep(0.015 if ready_port > 0 else 0.02)
-            if rc == 75:
-                continue
-            break
-        if mat_img is not None:
-            mat_img.unlink(missing_ok=True)
-        if proc is not None and rc is not None:
-            log_tail = ""
+    vgpu_meta = {}
+    use_gpu_raw = False
+    if use_gpu_compute:
+        need_raw_kgsl, vgpu_meta = _wire_vgpu_compute(
+            binds,
+            env,
+            is_sandbox=bool(use_sandbox or use_no_net),
+            is_gui=bool(orig_st.get("gui", False)),
+            watch_pid=(0 if args.detach else os.getpid()),
+        )
+        use_gpu_raw = bool(need_raw_kgsl)
+
+    def _drop_staged_and_cleanup_vgpu():
+        vctl = vgpu_meta.get("vgpu_ctl")
+        if vctl:
             try:
-                log_tail = (cdir / "container.log").read_text(errors="replace")[-500:].strip()
-            except OSError:
+                _vgpu_ctl_call(Path(vctl), VGPU_CTL_OP_DROP_STAGED, timeout=5.0)
+            except Exception:
                 pass
+        if vgpu_meta:
+            _cleanup_container_vgpu(vgpu_meta)
+
+    try:
+        if use_gpu_compute and gpu_img_file.exists():
+            vctl = vgpu_meta.get("vgpu_ctl")
+            if not vctl:
+                raise RuntimeError("vgpu control socket unavailable for ckpt_gpu.img replay")
+            _vgpu_ctl_call(Path(vctl), VGPU_CTL_OP_RESTORE_REPLAY, str(gpu_img_file.resolve()))
+
+        # H-15: Preserve exact sandbox strictness (never silently downgrade --sandbox-strict -> --sandbox!)
+        if use_sandbox_strict:
+            vroot_cmd.append("--sandbox-strict")
+        elif use_sandbox_audit:
+            vroot_cmd.append("--sandbox-audit")
+        elif use_sandbox:
+            vroot_cmd.append("--sandbox")
+        elif use_hardened:
+            vroot_cmd.append("--hardened")
+        if use_no_net:
+            vroot_cmd.append("--no-net")
+        if getattr(args, "read_only", False) or orig_st.get("read_only", False):
+            vroot_cmd.append("--read-only")
+        pl = int(getattr(args, "pids_limit", 0) or orig_st.get("pids_limit") or 0)
+        if pl > 0:
+            vroot_cmd.extend(["--pids-limit", str(pl)])
+        allow_lb = [int(p) for p in (getattr(args, "allow_loopback", None) or orig_st.get("allow_loopback") or [])]
+        for lp in allow_lb:
+            vroot_cmd.extend(["--allow-loopback", str(lp)])
+        vwake_rp = int(getattr(args, "vwake_reattach", 0) or 0)
+        if vwake_rp > 0:
+            vroot_cmd.extend(["--vwake-reattach", str(vwake_rp)])
+        if use_gpu_raw:
+            vroot_cmd.append("--gpu")
+        if getattr(args, "no_rewrite", False) or orig_st.get("no_rewrite", False):
+            vroot_cmd.append("--no-rewrite")
+        if getattr(args, "debug", False):
+            vroot_cmd.append("--debug")
+        ports = args.publish if args.publish is not None else (orig_st.get("ports") or [])
+        for pm in ports:
+            parsed = parse_publish_spec(pm)
+            if parsed:
+                bip, hp, gp = parsed
+                vroot_cmd.extend(["--map-port", f"{gp}:{hp}:{bip}"])
+        for b in binds:
+            vroot_cmd.extend(["--bind", b])
+        vroot_cmd.append(orig_st["rootfs"])
+
+        if args.detach:
+            log_path = cdir / "container.log"
+            proc = None
+            rc = None
+            attempts = 0
+            for _retry in range(8):
+                attempts += 1
+                log_f = open(log_path, "wb")
+                proc = subprocess.Popen(
+                    vroot_cmd, env=_with_host_vroot_env(env), stdin=subprocess.DEVNULL,
+                    stdout=log_f, stderr=subprocess.STDOUT, start_new_session=True,
+                )
+                log_f.close()
+                # Bounded settle window: wait long enough for whole-image CRC32 + VMA mapping.
+                # Retry immediately on EX_TEMPFAIL (75 = rare host ASLR VA collision), return early
+                # once live guest stdout appears (fast warm-boot!), and fail loudly on startup errors.
+                attempt_t0 = time.monotonic()
+                settle_deadline = attempt_t0 + 0.6
+                ready_port = int(getattr(args, "ready_port", 0) or 0)
+                rc = None
+                while time.monotonic() < settle_deadline:
+                    rc = proc.poll()
+                    if rc is not None:
+                        break
+                    if ready_port > 0:
+                        try:
+                            with socket.create_connection(("127.0.0.1", ready_port), timeout=0.02):
+                                break
+                        except OSError:
+                            pass
+                    if (time.monotonic() - attempt_t0) >= 0.08 and log_path.exists() and log_path.stat().st_size > 0:
+                        try:
+                            head = log_path.read_bytes()[:24]
+                            if not head.startswith(b"vroot-restore:"):
+                                break
+                        except OSError:
+                            pass
+                    time.sleep(0.015 if ready_port > 0 else 0.02)
+                if rc == 75:
+                    continue
+                break
+            if mat_img is not None:
+                mat_img.unlink(missing_ok=True)
+            if proc is not None and rc is not None:
+                _drop_staged_and_cleanup_vgpu()
+                log_tail = ""
+                try:
+                    log_tail = (cdir / "container.log").read_text(errors="replace")[-500:].strip()
+                except OSError:
+                    pass
+                if temp_ckpt:
+                    shutil.rmtree(ckdir, ignore_errors=True)
+                print(f"vrun restore: restored container '{cname}' exited immediately (rc={rc})\n{log_tail}", file=sys.stderr)
+                sys.exit(1)
+            new_st = dict(orig_st)
+            _strip_imported_runtime_state(new_st)
+            new_st.update({
+                "name": cname,
+                "upper": str(upper_dir),
+                "meta_dir": str(meta_dir),
+                "pid": proc.pid,
+                "ip": vnet_ip,
+                "ports": ports,
+                "volumes": binds,
+                "ckpt_ctl": str(ckpt_ctl),
+                "vwake_ctl": getattr(args, "vwake_ctl", None) or orig_st.get("vwake_ctl") or "",
+                "sandbox": bool(use_sandbox or use_no_net),
+                "sandbox_strict": use_sandbox_strict,
+                "sandbox_audit": use_sandbox_audit,
+                "hardened": use_hardened,
+                "no_net": use_no_net,
+                "read_only": bool(getattr(args, "read_only", False) or orig_st.get("read_only", False)),
+                "pids_limit": pl,
+                "gpu": bool(use_gpu_compute),
+                "gpu_raw_kgsl": use_gpu_raw,
+                "vgpud_pid": int(vgpu_meta.get("vgpud_pid", 0) or 0),
+                "vgpu_dir": str(vgpu_meta.get("vgpu_dir", "")),
+                "stopped_by_user": False,
+                "restored_from": ckpt_id,
+                "started_at": time.time(),
+            })
+            _write_json_atomic(cdir / "state.json", new_st)
             if temp_ckpt:
                 shutil.rmtree(ckdir, ignore_errors=True)
-            print(f"vrun restore: restored container '{cname}' exited immediately (rc={rc})\n{log_tail}", file=sys.stderr)
-            sys.exit(1)
-        new_st = dict(orig_st)
-        _strip_imported_runtime_state(new_st)
-        new_st.update({
-            "name": cname,
-            "upper": str(upper_dir),
-            "meta_dir": str(meta_dir),
-            "pid": proc.pid,
-            "ip": vnet_ip,
-            "ports": ports,
-            "volumes": binds,
-            "ckpt_ctl": str(ckpt_ctl),
-            "vwake_ctl": getattr(args, "vwake_ctl", None) or orig_st.get("vwake_ctl") or "",
-            "sandbox": bool(use_sandbox or use_no_net),
-            "sandbox_strict": use_sandbox_strict,
-            "sandbox_audit": use_sandbox_audit,
-            "hardened": use_hardened,
-            "no_net": use_no_net,
-            "read_only": bool(getattr(args, "read_only", False) or orig_st.get("read_only", False)),
-            "pids_limit": pl,
-            "gpu": use_gpu_raw,
-            "gpu_raw_kgsl": use_gpu_raw,
-            "stopped_by_user": False,
-            "restored_from": ckpt_id,
-            "started_at": time.time(),
-        })
-        _write_json_atomic(cdir / "state.json", new_st)
+            dt_ms = (time.monotonic() - t0) * 1000
+            print(f"[vrun restore] Resurrected '{ckpt_id}' -> '{cname}' (pid={proc.pid}, ip={vnet_ip}, attempts={attempts}) in {dt_ms:.1f} ms!")
+            return
+
+        print(f"[vrun restore] Resurrecting '{ckpt_id}' -> '{cname}' (foreground)...")
+        sys.stdout.flush()
+        os.execve(str(VROOT_BIN), vroot_cmd, _with_host_vroot_env(env))
+    except Exception as e:
+        _drop_staged_and_cleanup_vgpu()
+        if mat_img is not None:
+            mat_img.unlink(missing_ok=True)
         if temp_ckpt:
             shutil.rmtree(ckdir, ignore_errors=True)
-        dt_ms = (time.monotonic() - t0) * 1000
-        print(f"[vrun restore] Resurrected '{ckpt_id}' -> '{cname}' (pid={proc.pid}, ip={vnet_ip}, attempts={attempts}) in {dt_ms:.1f} ms!")
-        return
-
-    print(f"[vrun restore] Resurrecting '{ckpt_id}' -> '{cname}' (foreground)...")
-    sys.stdout.flush()
-    os.execve(str(VROOT_BIN), vroot_cmd, _with_host_vroot_env(env))
+        print(f"vrun restore: failed: {e}", file=sys.stderr)
+        sys.exit(1)
 
 
 def cmd_checkpoints(args):

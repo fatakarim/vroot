@@ -6,6 +6,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 #include "vroot.h"
+#include "vgpu_proto.h"
 #include <sys/wait.h>
 #ifndef __NR_memfd_create
 #define __NR_memfd_create 279
@@ -2030,6 +2031,7 @@ static __attribute__((noinline)) int vk_ops_proc_sig(
             vseccomp_reset_lock();
             vroot_rewriter_reset_lock();
             vroot_exec_stage_reset_lock();
+            __atomic_store_n(&g_vgpu_icd_table, 0ULL, __ATOMIC_RELEASE);
             vtid_reset_on_fork_or_exec();
             ckpt_wait_uc_reset_all();
             vproc_record_cmdline(NULL, 0);
@@ -2212,7 +2214,19 @@ static __attribute__((noinline)) int vk_ops_proc_sig(
         ret = 0;
         break;
     case __NR_prctl:
-        if (a0 == PR_SET_NO_NEW_PRIVS) {
+        if (a0 == VROOT_PR_SET_GPU_TABLE) {
+            uintptr_t tbl = (uintptr_t)a1;
+            if (tbl == 0) {
+                __atomic_store_n(&g_vgpu_icd_table, 0ULL, __ATOMIC_RELEASE);
+                ret = 0;
+            } else if ((tbl & 7UL) != 0 || tbl >= (1ULL << 52) ||
+                       vroot_vma_overlaps_protected(tbl, tbl + sizeof(struct vgpu_icd_ckpt_table))) {
+                ret = -EFAULT;
+            } else {
+                __atomic_store_n(&g_vgpu_icd_table, tbl, __ATOMIC_RELEASE);
+                ret = 0;
+            }
+        } else if (a0 == PR_SET_NO_NEW_PRIVS) {
             ret = vseccomp_prctl_nnp(1, a1, a2, a3, a4);
         } else if (a0 == PR_GET_NO_NEW_PRIVS) {
             ret = vseccomp_prctl_nnp(0, a1, a2, a3, a4);
