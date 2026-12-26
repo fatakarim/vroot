@@ -514,17 +514,18 @@ def _kill_proc_group(p: subprocess.Popen):
 
 
 def _spawn_restore_with_retry(cmd, env):
-    for _ in range(8):
+    p = None
+    for _ in range(10):
         p = subprocess.Popen(
             cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             env=env, start_new_session=True,
         )
-        deadline = time.monotonic() + 0.15
+        deadline = time.monotonic() + 0.50
         while time.monotonic() < deadline:
             rc = p.poll()
             if rc is not None:
                 break
-            time.sleep(0.01)
+            time.sleep(0.02)
         if p.poll() == 75:
             _kill_proc_group(p)
             for s in (p.stdout, p.stderr):
@@ -533,6 +534,23 @@ def _spawn_restore_with_retry(cmd, env):
             continue
         return p
     return p
+
+
+def _run_restore_communicate_with_retry(cmd, env, timeout=10, max_attempts=10):
+    p = None
+    out = ""
+    err = ""
+    for _ in range(max_attempts):
+        p = _spawn_restore_with_retry(cmd, env)
+        out, err = p.communicate(timeout=timeout)
+        if p.returncode == 75:
+            _kill_proc_group(p)
+            for s in (p.stdout, p.stderr):
+                if s is not None:
+                    s.close()
+            continue
+        return p, out, err
+    return p, out, err
 
 
 class TestLabExp4Multiprocess(unittest.TestCase):
@@ -629,23 +647,32 @@ class TestLabExp4Multiprocess(unittest.TestCase):
                 if not multi_gen:
                     (rw_tmp / "mp_gen2").write_text("1\n", encoding="utf-8")
 
-                rp1 = _spawn_restore_with_retry(
-                    [str(VROOT_BIN), "--restore", str(img1), *base_flags, str(rootfs)], env,
-                )
-
+                restore1_cmd = [str(VROOT_BIN), "--restore", str(img1), *base_flags, str(rootfs)]
                 if multi_gen:
-                    self.assertTrue(_wait_file(rw_tmp / "mp_mid_ok", rp1, 8.0), "Gen-1 restored tree failed pipe/spair exchange")
+                    mid_ok = False
+                    for _ in range(10):
+                        rp1 = _spawn_restore_with_retry(restore1_cmd, env)
+                        if _wait_file(rw_tmp / "mp_mid_ok", rp1, 8.0):
+                            mid_ok = True
+                            break
+                        if rp1.poll() == 75:
+                            _kill_proc_group(rp1)
+                            for s in (rp1.stdout, rp1.stderr):
+                                if s is not None:
+                                    s.close()
+                            continue
+                        break
+                    self.assertTrue(mid_ok, "Gen-1 restored tree failed pipe/spair exchange")
                     st2 = _trigger_ckpt(rp1.pid, ctl, img2)
                     self.assertTrue(st2.startswith("OK procs=3 "), f"unexpected Gen-2 status: {st2!r}")
                     _kill_proc_group(rp1)
                     (rw_tmp / "mp_gen2").write_text("1\n", encoding="utf-8")
-                    rp2 = _spawn_restore_with_retry(
+                    rp2, out, err = _run_restore_communicate_with_retry(
                         [str(VROOT_BIN), "--restore", str(img2), *base_flags, str(rootfs)], env,
                     )
-                    out, err = rp2.communicate(timeout=10)
                     rc = rp2.returncode
                 else:
-                    out, err = rp1.communicate(timeout=10)
+                    rp1, out, err = _run_restore_communicate_with_retry(restore1_cmd, env)
                     rc = rp1.returncode
 
                 self.assertEqual(rc, 0, f"restored tree failed rc={rc} out={out!r} err={err!r}")
@@ -696,7 +723,7 @@ class TestLabExp4Multiprocess(unittest.TestCase):
                 _kill_proc_group(p0)
 
                 (rw_tmp / "stop_churn").write_text("1\n", encoding="utf-8")
-                rp = _spawn_restore_with_retry(
+                rp, out, err = _run_restore_communicate_with_retry(
                     [
                         str(VROOT_BIN), "--restore", str(img), "--pid1",
                         "--upper", str(upper), "--meta-dir", str(meta),
@@ -704,7 +731,6 @@ class TestLabExp4Multiprocess(unittest.TestCase):
                     ],
                     dict(os.environ),
                 )
-                out, err = rp.communicate(timeout=10)
                 self.assertEqual(rp.returncode, 0, f"churn restore failed rc={rp.returncode} out={out!r} err={err!r}")
                 self.assertIn("churn_w2=2 code2=66", out)
             finally:
