@@ -280,7 +280,8 @@ static size_t build_valid_v6_image(uint8_t *buf, size_t cap, uint64_t isl_base, 
     return off;
 }
 
-static size_t build_valid_v7_image(uint8_t *buf, size_t cap, uint64_t isl_base, uint32_t isl_sz, int stamp_crc) {
+static size_t build_valid_v7_image(uint8_t *buf, size_t cap, uint64_t isl_base, uint32_t isl_sz,
+                                   int stamp_crc, int with_gpu) {
     memset(buf, 0, cap);
     struct ckpt_header hdr;
     struct ckpt_v7_ext v7;
@@ -289,7 +290,7 @@ static size_t build_valid_v7_image(uint8_t *buf, size_t cap, uint64_t isl_base, 
     struct ckpt_sock_desc sd;
     struct ckpt_epoll_desc ed;
     struct ckpt_fd_desc fds[9];
-    struct ckpt_vma_desc vmas[3];
+    struct ckpt_vma_desc vmas[4];
     struct ckpt_sigaction_desc sa;
     struct ckpt_timerfd_desc tm;
     struct ckpt_memfd_desc mf;
@@ -314,10 +315,11 @@ static size_t build_valid_v7_image(uint8_t *buf, size_t cap, uint64_t isl_base, 
     memset(&sh, 0, sizeof(sh));
     memset(&hd, 0, sizeof(hd));
 
+    uint32_t n_vmas = with_gpu ? 4U : 3U;
     hdr.magic = VROOT_CKPT_MAGIC;
     hdr.version = VROOT_CKPT_VERSION;
     hdr.thread_count = 2;
-    hdr.vma_count = 3;
+    hdr.vma_count = n_vmas;
     hdr.island_count = 1;
     hdr.fd_count = 9;
     hdr.pipe_count = 1;
@@ -334,7 +336,7 @@ static size_t build_valid_v7_image(uint8_t *buf, size_t cap, uint64_t isl_base, 
     v7.hold_count = 1;
     v7.spair_count = 1;
     v7.shmanon_count = 1;
-    v7.flags = 0;
+    v7.flags = with_gpu ? CKPT_V7_HAS_GPU_TABLE : 0U;
     v7._reserved = 0;
 
     tds[0].orig_tid = 100; tds[0].is_main = 1; tds[0].pc = 0x10000100ULL; tds[0].sp = 0x10000f00ULL;
@@ -394,6 +396,12 @@ static size_t build_valid_v7_image(uint8_t *buf, size_t cap, uint64_t isl_base, 
     vmas[2].is_island = CKPT_VMA_SHMANON;
     vmas[2].data_bytes = 4096;
 
+    vmas[3].start = 0x40000000ULL;
+    vmas[3].end = 0x40001000ULL;
+    vmas[3].prot = PROT_READ | PROT_WRITE;
+    vmas[3].is_island = CKPT_VMA_VGPU_MEM;
+    vmas[3].data_bytes = 0;
+
     sa.signum = SIGUSR1;
     sa.handler = 0x10000200ULL;
 
@@ -432,9 +440,11 @@ static size_t build_valid_v7_image(uint8_t *buf, size_t cap, uint64_t isl_base, 
     hd.peer_port = 40000;
     hd.replay_rx_len = 8;
 
+    size_t vma_bytes = (size_t)n_vmas * sizeof(vmas[0]);
+    size_t gpu_bytes = with_gpu ? sizeof(uint64_t) : 0U;
     size_t need = sizeof(hdr) + sizeof(v7) + sizeof(tds) + sizeof(pd) + sizeof(sd) + sizeof(ed) +
-                  sizeof(fds) + sizeof(vmas) + sizeof(sa) + sizeof(tm) + sizeof(mf) +
-                  sizeof(vtids) + sizeof(sp) + sizeof(sh) + sizeof(hd) +
+                  sizeof(fds) + vma_bytes + sizeof(sa) + sizeof(tm) + sizeof(mf) +
+                  sizeof(vtids) + sizeof(sp) + sizeof(sh) + sizeof(hd) + gpu_bytes +
                   5 + 8 + 6 + 8 + 4096 + isl_sz + 4096;
     if (need > cap) return 0;
 
@@ -446,7 +456,7 @@ static size_t build_valid_v7_image(uint8_t *buf, size_t cap, uint64_t isl_base, 
     memcpy(buf + off, &sd, sizeof(sd)); off += sizeof(sd);
     memcpy(buf + off, &ed, sizeof(ed)); off += sizeof(ed);
     memcpy(buf + off, fds, sizeof(fds)); off += sizeof(fds);
-    memcpy(buf + off, vmas, sizeof(vmas)); off += sizeof(vmas);
+    memcpy(buf + off, vmas, vma_bytes); off += vma_bytes;
     memcpy(buf + off, &sa, sizeof(sa)); off += sizeof(sa);
     memcpy(buf + off, &tm, sizeof(tm)); off += sizeof(tm);
     memcpy(buf + off, &mf, sizeof(mf)); off += sizeof(mf);
@@ -454,12 +464,65 @@ static size_t build_valid_v7_image(uint8_t *buf, size_t cap, uint64_t isl_base, 
     memcpy(buf + off, &sp, sizeof(sp)); off += sizeof(sp);
     memcpy(buf + off, &sh, sizeof(sh)); off += sizeof(sh);
     memcpy(buf + off, &hd, sizeof(hd)); off += sizeof(hd);
+    if (with_gpu) {
+        uint64_t gtbl = 0x7000123000ULL;
+        memcpy(buf + off, &gtbl, sizeof(gtbl)); off += sizeof(gtbl);
+    }
     memcpy(buf + off, "HELLO", 5); off += 5;
     memcpy(buf + off, "MEMFDATA", 8); off += 8;
     memcpy(buf + off, "SPAIR!", 6); off += 6;
     memcpy(buf + off, "HOLD_RX!", 8); off += 8;
     off += 4096 + isl_sz + 4096;
     if (stamp_crc) fuzz_recompute_crc32(buf, off);
+    return off;
+}
+
+static size_t build_valid_v7_gpu_only_image(uint8_t *buf, size_t cap, uint64_t isl_base, uint32_t isl_sz) {
+    memset(buf, 0, cap);
+    struct ckpt_header hdr;
+    struct ckpt_v7_ext v7;
+    struct ckpt_thread_desc td;
+    struct ckpt_vma_desc vmas[2];
+    struct ckpt_vtid_desc vtid;
+
+    memset(&hdr, 0, sizeof(hdr));
+    memset(&v7, 0, sizeof(v7));
+    memset(&td, 0, sizeof(td));
+    memset(vmas, 0, sizeof(vmas));
+    memset(&vtid, 0, sizeof(vtid));
+
+    hdr.magic = VROOT_CKPT_MAGIC;
+    hdr.version = VROOT_CKPT_VERSION;
+    hdr.thread_count = 1;
+    hdr.vma_count = 2;
+    hdr.island_count = 1;
+    snprintf(hdr.current_exe, sizeof(hdr.current_exe), "/bin/sh");
+    snprintf(hdr.cwd_guest, sizeof(hdr.cwd_guest), "/");
+    snprintf(hdr.hostname, sizeof(hdr.hostname), "vroot");
+
+    v7.vtid_count = 1;
+    v7.flags = CKPT_V7_HAS_GPU_TABLE;
+    td.orig_tid = 100; td.is_main = 1; td.pc = 0x10000100ULL; td.sp = 0x10000f00ULL;
+    vtid.vtid = 1; vtid.is_main = 1;
+
+    vmas[0].start = 0x40000000ULL; vmas[0].end = 0x40001000ULL;
+    vmas[0].prot = PROT_READ | PROT_WRITE; vmas[0].is_island = CKPT_VMA_VGPU_MEM; vmas[0].data_bytes = 0;
+    vmas[1].start = isl_base; vmas[1].end = isl_base + isl_sz;
+    vmas[1].prot = PROT_READ | PROT_EXEC; vmas[1].is_island = CKPT_VMA_ISLAND; vmas[1].data_bytes = isl_sz;
+
+    size_t need = sizeof(hdr) + sizeof(v7) + sizeof(td) + sizeof(vmas) + sizeof(vtid) + sizeof(uint64_t) + isl_sz;
+    if (need > cap) return 0;
+
+    size_t off = 0;
+    memcpy(buf + off, &hdr, sizeof(hdr)); off += sizeof(hdr);
+    memcpy(buf + off, &v7, sizeof(v7)); off += sizeof(v7);
+    memcpy(buf + off, &td, sizeof(td)); off += sizeof(td);
+    memcpy(buf + off, vmas, sizeof(vmas)); off += sizeof(vmas);
+    memcpy(buf + off, &vtid, sizeof(vtid)); off += sizeof(vtid);
+    uint64_t gtbl = 0x7000123000ULL;
+    memcpy(buf + off, &gtbl, sizeof(gtbl)); off += sizeof(gtbl);
+    off += isl_sz;
+    fuzz_recompute_crc32(buf, off);
     return off;
 }
 
@@ -545,9 +608,9 @@ static size_t build_valid_mtree_v7_image(uint8_t *buf, size_t cap, uint64_t isl_
     size_t hdr_sz = sizeof(mh) + sizeof(mp);
     if (cap <= hdr_sz) return 0;
 
-    size_t s0_len = build_valid_v7_image(buf + hdr_sz, cap - hdr_sz, isl_base, isl_sz, 0);
+    size_t s0_len = build_valid_v7_image(buf + hdr_sz, cap - hdr_sz, isl_base, isl_sz, 0, 1);
     if (s0_len == 0 || hdr_sz + s0_len >= cap) return 0;
-    size_t s1_len = build_valid_v7_image(buf + hdr_sz + s0_len, cap - (hdr_sz + s0_len), isl_base, isl_sz, 0);
+    size_t s1_len = build_valid_v7_image(buf + hdr_sz + s0_len, cap - (hdr_sz + s0_len), isl_base, isl_sz, 0, 0);
     if (s1_len == 0) return 0;
 
     mp[0].vpid = 1;
@@ -795,16 +858,28 @@ int main(void) {
         }
         (void)v6_val_ok;
 
-        // 3b. Unified .vckpt v7 (holds-only + combined) validation + targeted rejections + bit-flip fuzzing (10,000 iters)
+        // 3b. Unified .vckpt v7 (holds-only + GPU-only + full combined) validation + targeted rejections + bit-flip fuzzing (10,000 iters)
         size_t ho_len = build_valid_v7_holds_only_image(valid_img, img_cap, 0x20000000ULL, 65536);
         if (ho_len == 0 || ckpt_validate_image_buf(valid_img, ho_len, 65536, 4096, &err) != 0) {
             fprintf(stderr, "FAIL: valid v7 holds-only image rejected: %s\n", err ? err : "unknown");
             return 1;
         }
 
-        size_t v7_len = build_valid_v7_image(valid_img, img_cap, 0x20000000ULL, 65536, 1);
+        size_t go_len = build_valid_v7_gpu_only_image(valid_img, img_cap, 0x20000000ULL, 65536);
+        if (go_len == 0 || ckpt_validate_image_buf(valid_img, go_len, 65536, 4096, &err) != 0) {
+            fprintf(stderr, "FAIL: valid v7 gpu-only image rejected: %s\n", err ? err : "unknown");
+            return 1;
+        }
+
+        size_t v7_nogpu_len = build_valid_v7_image(mut_img, img_cap, 0x20000000ULL, 65536, 1, 0);
+        if (v7_nogpu_len == 0 || ckpt_validate_image_buf(mut_img, v7_nogpu_len, 65536, 4096, &err) != 0) {
+            fprintf(stderr, "FAIL: valid v7 non-gpu image rejected: %s\n", err ? err : "unknown");
+            return 1;
+        }
+
+        size_t v7_len = build_valid_v7_image(valid_img, img_cap, 0x20000000ULL, 65536, 1, 1);
         if (v7_len == 0 || ckpt_validate_image_buf(valid_img, v7_len, 65536, 4096, &err) != 0) {
-            fprintf(stderr, "FAIL: valid v7 image rejected: %s\n", err ? err : "unknown");
+            fprintf(stderr, "FAIL: valid v7 combined+GPU image rejected: %s\n", err ? err : "unknown");
             return 1;
         }
 
@@ -813,23 +888,24 @@ int main(void) {
                                   2 * sizeof(struct ckpt_thread_desc) + sizeof(struct ckpt_pipe_desc) +
                                   sizeof(struct ckpt_sock_desc) + sizeof(struct ckpt_epoll_desc);
         const size_t v7_hold_tbl_off = v7_fds_off + 9 * sizeof(struct ckpt_fd_desc) +
-                                       3 * sizeof(struct ckpt_vma_desc) +
+                                       4 * sizeof(struct ckpt_vma_desc) +
                                        sizeof(struct ckpt_sigaction_desc) +
                                        sizeof(struct ckpt_timerfd_desc) +
                                        sizeof(struct ckpt_memfd_desc) +
                                        2 * sizeof(struct ckpt_vtid_desc) +
                                        sizeof(struct ckpt_spair_desc) +
                                        sizeof(struct ckpt_shmanon_desc);
-        // Unknown flags (1 << 31)
-        memcpy(mut_img, valid_img, v7_len);
-        {
+        const size_t v7_gpu_tbl_off = v7_hold_tbl_off + sizeof(struct ckpt_tcp_hold_desc);
+        // Unknown flags ((1 << 31) and (CKPT_V7_HAS_GPU_TABLE | (1 << 5)))
+        for (int uf = 0; uf < 2; uf++) {
+            memcpy(mut_img, valid_img, v7_len);
             struct ckpt_v7_ext ex;
             memcpy(&ex, mut_img + v7_off, sizeof(ex));
-            ex.flags = (1U << 31);
+            ex.flags = uf == 0 ? (1U << 31) : (CKPT_V7_HAS_GPU_TABLE | (1U << 5));
             memcpy(mut_img + v7_off, &ex, sizeof(ex));
             fuzz_recompute_crc32(mut_img, v7_len);
             if (ckpt_validate_image_buf(mut_img, v7_len, 65536, 4096, &err) == 0) {
-                fprintf(stderr, "FAIL: unknown v7 flags accepted\n");
+                fprintf(stderr, "FAIL: unknown v7 flags (%#x) accepted\n", ex.flags);
                 return 1;
             }
         }
@@ -934,38 +1010,47 @@ int main(void) {
                 fprintf(stderr, "FAIL: truncated hold table accepted\n");
                 return 1;
             }
-            size_t trunc_rx_len = v7_hold_tbl_off + sizeof(struct ckpt_tcp_hold_desc) + 5 + 8 + 6 + 4;
+            size_t trunc_rx_len = v7_gpu_tbl_off + sizeof(uint64_t) + 5 + 8 + 6 + 4;
             memcpy(mut_img, valid_img, trunc_rx_len);
             fuzz_recompute_crc32(mut_img, trunc_rx_len);
             if (ckpt_validate_image_buf(mut_img, trunc_rx_len, 65536, 4096, &err) == 0) {
                 fprintf(stderr, "FAIL: truncated hold RX payload accepted\n");
                 return 1;
             }
-        }
-        // Unintegrated CKPT_V7_HAS_GPU_TABLE
-        memcpy(mut_img, valid_img, v7_len);
-        {
-            struct ckpt_v7_ext ex;
-            memcpy(&ex, mut_img + v7_off, sizeof(ex));
-            ex.flags = CKPT_V7_HAS_GPU_TABLE;
-            memcpy(mut_img + v7_off, &ex, sizeof(ex));
-            fuzz_recompute_crc32(mut_img, v7_len);
-            if (ckpt_validate_image_buf(mut_img, v7_len, 65536, 4096, &err) == 0) {
-                fprintf(stderr, "FAIL: unintegrated CKPT_V7_HAS_GPU_TABLE accepted\n");
+            size_t trunc_gtbl_len = v7_gpu_tbl_off + 4;
+            memcpy(mut_img, valid_img, trunc_gtbl_len);
+            fuzz_recompute_crc32(mut_img, trunc_gtbl_len);
+            if (ckpt_validate_image_buf(mut_img, trunc_gtbl_len, 65536, 4096, &err) == 0) {
+                fprintf(stderr, "FAIL: truncated gpu table addr accepted\n");
                 return 1;
             }
         }
-        // Unintegrated CKPT_VMA_VGPU_MEM (3U)
+        // CKPT_VMA_VGPU_MEM (3U) with nonzero data_bytes must be rejected
         memcpy(mut_img, valid_img, v7_len);
         {
-            size_t vma_off = v7_fds_off + 9 * sizeof(struct ckpt_fd_desc) + 2 * sizeof(struct ckpt_vma_desc);
-            struct ckpt_vma_desc v2;
-            memcpy(&v2, mut_img + vma_off, sizeof(v2));
-            v2.is_island = CKPT_VMA_VGPU_MEM;
-            memcpy(mut_img + vma_off, &v2, sizeof(v2));
+            size_t vma_off = v7_fds_off + 9 * sizeof(struct ckpt_fd_desc) + 3 * sizeof(struct ckpt_vma_desc);
+            struct ckpt_vma_desc v3;
+            memcpy(&v3, mut_img + vma_off, sizeof(v3));
+            v3.data_bytes = 4096;
+            memcpy(mut_img + vma_off, &v3, sizeof(v3));
             fuzz_recompute_crc32(mut_img, v7_len);
             if (ckpt_validate_image_buf(mut_img, v7_len, 65536, 4096, &err) == 0) {
-                fprintf(stderr, "FAIL: unintegrated CKPT_VMA_VGPU_MEM accepted\n");
+                fprintf(stderr, "FAIL: CKPT_VMA_VGPU_MEM with data_bytes!=0 accepted\n");
+                return 1;
+            }
+        }
+        // CKPT_VMA_VGPU_MEM (3U) without CKPT_V7_HAS_GPU_TABLE flag must be rejected
+        {
+            size_t ng_len = build_valid_v7_image(mut_img, img_cap, 0x20000000ULL, 65536, 0, 0);
+            size_t ng_vma2 = v7_fds_off + 9 * sizeof(struct ckpt_fd_desc) + 2 * sizeof(struct ckpt_vma_desc);
+            struct ckpt_vma_desc v2;
+            memcpy(&v2, mut_img + ng_vma2, sizeof(v2));
+            v2.is_island = CKPT_VMA_VGPU_MEM;
+            v2.data_bytes = 0;
+            memcpy(mut_img + ng_vma2, &v2, sizeof(v2));
+            fuzz_recompute_crc32(mut_img, ng_len);
+            if (ckpt_validate_image_buf(mut_img, ng_len, 65536, 4096, &err) == 0) {
+                fprintf(stderr, "FAIL: CKPT_VMA_VGPU_MEM without CKPT_V7_HAS_GPU_TABLE accepted\n");
                 return 1;
             }
         }
