@@ -1,6 +1,6 @@
 # `vroot` Roadmap
 
-`vroot` is a single-maintainer ARM64 userspace OCI container engine. Every release focuses on one well-scoped architectural theme gated by `make gate` (5 Fortress static/ELF/ABI invariants), `make fuzz` (152,000 ASan+UBSan iterations across 6 subsystems), `make test-security` (`268+` security/regression tests), GitHub Actions CI, and physical Android hardware checks.
+`vroot` is a single-maintainer ARM64 userspace OCI container engine. Every release focuses on one well-scoped architectural theme gated by `make gate` (5 Fortress static/ELF/ABI invariants), `make fuzz` (152,000 ASan+UBSan iterations across 6 subsystems), `make test-security` (`273+` security/regression tests), GitHub Actions CI, and physical Android hardware checks.
 
 > **Quick Reality Check (Read This Before Reviewing):**
 > - **100% Non-Root — NOT a VM, NOT QEMU, NOT PRoot `ptrace`:** Fast Mode runs native ARM64 guest ELFs **in-process** via `SECCOMP_RET_TRAP` + ARM64 `svc #0` binary rewriting — no root, no Magisk, no kernel modules, no emulation, no Linux namespaces.
