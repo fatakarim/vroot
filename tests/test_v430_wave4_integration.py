@@ -608,12 +608,51 @@ __attribute__((naked)) void _start(void) {
 """
 
 
+def _can_start_vgpud() -> bool:
+    vgpud_bin = REPO_ROOT / "vgpud"
+    if not vgpud_bin.exists():
+        return False
+    with tempfile.TemporaryDirectory(prefix="vroot_w4_probe_") as td:
+        sock = Path(td) / "p.sock"
+        p = subprocess.Popen(
+            [str(vgpud_bin), "--socket", str(sock)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        ok = False
+        try:
+            for _ in range(30):
+                if sock.exists():
+                    ok = True
+                    break
+                if p.poll() is not None:
+                    break
+                time.sleep(0.05)
+        finally:
+            p.terminate()
+            try:
+                p.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                p.kill()
+            if p.stdout:
+                p.stdout.close()
+            if p.stderr:
+                p.stderr.close()
+        return ok
+
+
 class TestV430Wave4Integration(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.cc = shutil.which("clang") or shutil.which("gcc") or shutil.which("cc")
         if not cls.cc:
-            raise RuntimeError("C compiler required for Wave 4 tests")
+            raise unittest.SkipTest("No C compiler available")
+        if not _can_start_vgpud():
+            raise unittest.SkipTest("No live Vulkan GPU on this host")
+        probe = subprocess.run(
+            [str(REPO_ROOT / "vroot"), "--probe-kernel"],
+            capture_output=True, text=True, timeout=10,
+        )
+        cls.kprobe = json.loads(probe.stdout)
         cls.alpine_key = vrun.image_key("library/alpine", "latest")
         cls.real_images_dir = None
         cls.musl = None
@@ -624,7 +663,7 @@ class TestV430Wave4Integration(unittest.TestCase):
                 cls.musl = cand_musl
                 break
         if cls.musl is None or cls.real_images_dir is None:
-            raise RuntimeError("library/alpine:latest not found in oci-store")
+            raise unittest.SkipTest("library/alpine:latest not cached in oci-store")
 
         cls.td = Path(tempfile.mkdtemp(prefix="vroot_w4_"))
         cls.store = cls.td / "store"
@@ -690,8 +729,19 @@ class TestV430Wave4Integration(unittest.TestCase):
         self.assertGreater(off, CKPT_V5_HDR_SZ + CKPT_V7_EXT_SZ)
         return hdr, ext
 
+    def _supported_backends(self) -> list[tuple[str, str]]:
+        out: list[tuple[str, str]] = []
+        if self.kprobe.get("user_notif") and self.kprobe.get("addfd") and self.kprobe.get("pidfd_getfd"):
+            out.append(("unotif", "unotif"))
+        if self.kprobe.get("ptrace_seccomp"):
+            out.append(("ptrace", "ptrace"))
+        return out
+
     def test_vckpt_v7_gpu_restore_dual_backend_and_f05_doffs_bounds(self):
-        for tag, backend in (("unotif", None), ("ptrace", "ptrace")):
+        backends = self._supported_backends()
+        if not backends:
+            self.skipTest("no sandbox backend supported on this kernel")
+        for tag, backend in backends:
             c1 = f"w4-f05-{tag}-c1"
             c2 = f"w4-f05-{tag}-c2"
             ck = f"w4-f05-{tag}-ck"
@@ -723,6 +773,9 @@ class TestV430Wave4Integration(unittest.TestCase):
                 self._vrun("checkpoints", "rm", ck, check=False)
 
     def test_vckpt_v7_gpu_checkpoint_with_multithread_vtid(self):
+        backends = self._supported_backends()
+        if not backends:
+            self.skipTest("no sandbox backend supported on this kernel")
         c1 = "w4-mt-c1"
         c2 = "w4-mt-c2"
         ck = "w4-mt-ck"

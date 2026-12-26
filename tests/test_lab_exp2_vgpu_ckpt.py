@@ -1918,8 +1918,8 @@ class TestLabExp2VgpuCkptPhase2E2E(unittest.TestCase):
         self._run_e2e_cycle("fast", [], backend=None, do_gen2=True)
 
     def test_5b_e2e_vrun_sandbox_strict_unotif(self):
-        if not (self.kprobe.get("user_notif") and self.kprobe.get("addfd")):
-            self.skipTest("SECCOMP_RET_USER_NOTIF+addfd not supported on this kernel")
+        if not (self.kprobe.get("user_notif") and self.kprobe.get("addfd") and self.kprobe.get("pidfd_getfd")):
+            self.skipTest("SECCOMP_RET_USER_NOTIF+addfd+pidfd_getfd not supported on this kernel")
         self._run_e2e_cycle("unotif", ["--sandbox-strict"], backend="unotif", do_gen2=False)
 
     def test_5c_e2e_vrun_sandbox_strict_ptrace(self):
@@ -1948,11 +1948,11 @@ class TestLabExp2VgpuCkptPhase2E2E(unittest.TestCase):
             raw[-17] ^= 0x55
             (ckdir / "ckpt.img").write_bytes(bytes(raw))
 
-            before_dirs = {p.name for p in Path(os.environ.get("TMPDIR", "/data/data/com.termux/files/usr/tmp")).glob("vg-*")}
+            before_dirs = {p.name for p in Path(tempfile.gettempdir()).glob("vg-*")}
             rf = self._vrun("restore", ck, "--name", c2, "-d", check=False)
             self.assertNotEqual(rf.returncode, 0, "Expected restore failure on corrupted ckpt.img")
             time.sleep(0.15)
-            after_dirs = {p.name for p in Path(os.environ.get("TMPDIR", "/data/data/com.termux/files/usr/tmp")).glob("vg-*")}
+            after_dirs = {p.name for p in Path(tempfile.gettempdir()).glob("vg-*")}
             leaked = after_dirs - before_dirs
             self.assertEqual(leaked, set(), f"Leaked vgpud runtime dir(s) after restore failure: {leaked}")
         finally:

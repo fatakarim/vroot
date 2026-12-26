@@ -712,11 +712,14 @@ class TestLabExp12IdleFreeze(unittest.TestCase):
 
     def test_held_conn_idle_freeze_sandbox_strict_unotif(self):
         pk = _probe_kernel()
-        if not pk.get("user_notif"):
+        if not (pk.get("user_notif") and pk.get("addfd") and pk.get("pidfd_getfd")):
             self.skipTest("seccomp USER_NOTIF unsupported by host kernel")
         self._run_held_conn_idle_freeze(sandbox_strict=True, backend="unotif", gen2=False)
 
     def test_held_conn_idle_freeze_sandbox_strict_ptrace(self):
+        pk = _probe_kernel()
+        if not pk.get("ptrace_seccomp"):
+            self.skipTest("SECCOMP_RET_TRACE + PTRACE_SEIZE unsupported by host kernel")
         self._run_held_conn_idle_freeze(sandbox_strict=True, backend="ptrace", gen2=False)
 
     def test_stay_frozen_blocks_guest_post_dump_until_sigkill(self):

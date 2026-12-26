@@ -357,6 +357,9 @@ class TestLabExp15AnonExec(unittest.TestCase):
             shutil.copy2(self.dyn_bin, rf / "bin" / "dyn_app")
             shutil.copy2(self.demo_so, rf / "lib" / "libexp15_demo.so")
             shutil.copy2(self.dl_so, rf / "lib" / "libexp15_dl.so")
+            ld_glibc = Path("/lib/ld-linux-aarch64.so.1")
+            if ld_glibc.exists():
+                shutil.copy2(os.path.realpath(ld_glibc), rf / "lib" / "ld-linux-aarch64.so.1")
         return rf, up, meta
 
     def _run_vroot(self, rf: Path, up: Path, meta: Path, guest_args, extra_flags=(),
@@ -364,9 +367,9 @@ class TestLabExp15AnonExec(unittest.TestCase):
         cmd = [str(VROOT_BIN), "--upper", str(up), "--meta-dir", str(meta)]
         cmd.extend(extra_flags)
         if bind_host_sys:
-            for d in ("/system", "/apex", "/lib64", "/usr"):
+            for d in ("/system", "/apex", "/lib64", "/usr", "/lib/aarch64-linux-gnu"):
                 if os.path.isdir(d):
-                    cmd.extend(["--bind", f"{d}:{d}:ro"])
+                    cmd.extend(["--bind", f"{os.path.realpath(d)}:{d}:ro"])
         cmd.append(str(rf))
         cmd.extend(guest_args)
         env = dict(os.environ)
@@ -397,7 +400,8 @@ class TestLabExp15AnonExec(unittest.TestCase):
     def test_static_anon_exec_sandbox_strict_unotif(self):
         if not self.has_cc:
             self.skipTest("clang or vroot unavailable")
-        if not _probe_kernel().get("user_notif"):
+        pk = _probe_kernel()
+        if not (pk.get("user_notif") and pk.get("addfd") and pk.get("pidfd_getfd")):
             self.skipTest("USER_NOTIF unsupported")
         self._run_static_suite(["--anon-exec", "--sandbox-strict"],
                                env_over={"VROOT_SANDBOX_BACKEND": "unotif"},
@@ -428,7 +432,7 @@ class TestLabExp15AnonExec(unittest.TestCase):
                 for forbidden in ("dyn_app", "libexp15_demo.so", "libexp15_dl.so"):
                     self.assertNotIn(forbidden, ln, f"guest executable/lib '{forbidden}' still file-backed: {ln}")
                 if strict_all_anon:
-                    for host_or_sys in ("linker64", "libc.so", " /data/", " /system/", " /apex/"):
+                    for host_or_sys in ("linker64", "ld-linux", "libc.so", " /data/", " /system/", " /apex/"):
                         self.assertNotIn(host_or_sys, ln, f"non-anonymous r-xp remained in sandbox-strict: {ln}")
 
     def test_dynamic_elf_and_shared_lib_anon_exec_all_modes(self):
@@ -439,7 +443,7 @@ class TestLabExp15AnonExec(unittest.TestCase):
         self._run_dynamic_suite([], env_over={"VROOT_ANON_EXEC": "1"})
 
         pk = _probe_kernel()
-        if pk.get("user_notif"):
+        if pk.get("user_notif") and pk.get("addfd") and pk.get("pidfd_getfd"):
             self._run_dynamic_suite(["--anon-exec", "--sandbox-strict"],
                                     env_over={"VROOT_SANDBOX_BACKEND": "unotif"},
                                     strict_all_anon=True)
@@ -479,7 +483,8 @@ class TestLabExp15AnonExec(unittest.TestCase):
     def test_alpine_musl_dynamic_anon_exec_sandbox_strict(self):
         if not self.has_cc or not ALPINE_ROOTFS.exists():
             self.skipTest("Alpine rootfs unavailable")
-        if not _probe_kernel().get("user_notif"):
+        pk = _probe_kernel()
+        if not (pk.get("user_notif") and pk.get("addfd") and pk.get("pidfd_getfd")):
             self.skipTest("USER_NOTIF unsupported")
         with tempfile.TemporaryDirectory(prefix="vroot_exp15_alp_") as td_s:
             td = Path(td_s)

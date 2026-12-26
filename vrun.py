@@ -1631,7 +1631,7 @@ def _wire_vgpu_compute(volumes: list, env: dict, is_sandbox: bool, is_gui: bool,
     """Start a per-container vgpud with an isolated socket + 32-byte random token file,
     bind /run/vgpu.sock and /run/vgpu.token (never via env vars), and stage libvulkan_vroot.so.
     Returns (need_raw_kgsl: bool, vgpu_meta: dict)."""
-    tmpdir = Path(os.environ.get("TMPDIR", "/data/data/com.termux/files/usr/tmp"))
+    tmpdir = Path(os.environ.get("TMPDIR") or tempfile.gettempdir())
     vgpud_bin = BASE_DIR / "vgpud"
     vgpu_meta = {}
     vgpu_sock = None

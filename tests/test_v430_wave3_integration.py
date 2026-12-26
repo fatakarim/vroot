@@ -452,6 +452,21 @@ def _parse_kv(txt: str) -> dict:
     return out
 
 
+def _supported_sandbox_backends() -> list[str]:
+    if not VROOT_BIN.exists():
+        return []
+    r = subprocess.run([str(VROOT_BIN), "--probe-kernel"], capture_output=True, text=True, timeout=10)
+    if r.returncode != 0:
+        return []
+    info = json.loads(r.stdout)
+    out: list[str] = []
+    if info.get("user_notif") and info.get("addfd") and info.get("pidfd_getfd"):
+        out.append("unotif")
+    if info.get("ptrace_seccomp"):
+        out.append("ptrace")
+    return out
+
+
 class TestV430Wave3Integration(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -582,7 +597,10 @@ class TestV430Wave3Integration(unittest.TestCase):
     def test_exp12_vwake_tcp_hold_and_idle_freeze_v7_dual_backend(self):
         if not self.has_srv:
             self.skipTest("vroot/vwake/clang unavailable")
-        for backend in ("unotif", "ptrace"):
+        backends = _supported_sandbox_backends()
+        if not backends:
+            self.skipTest("no sandbox backend supported on this kernel")
+        for backend in backends:
             with self.subTest(backend=backend), tempfile.TemporaryDirectory(prefix=f"vroot_w3_if_{backend}_") as td_s:
                 td = Path(td_s)
                 rootfs = td / "rootfs"
