@@ -69,7 +69,7 @@ Inspecting guest memory and replying with `CONTINUE` is vulnerable to multithrea
 
 ## Regression Testing vs Security Guarantees
 
-`make gate` (5 static/ABI/ELF Fortress gates), `make test-security` (`205+` automated security & regression tests across `tests/test_*.py`), the 11-part suite in `test_vroot.py`, and the **152,000-case ASan+UBSan CI fuzzers** (`fuzz_vroot` 50k, `fuzz_elf` 30k, `fuzz_sandbox` 30k, `fuzz_checkpoint` 20k, `fuzz_vproc` 20k, `fuzz_vgpud` 2k) are **self-authored regression suites** used to prevent accidental regressions in `src/sandbox.c`, `src/elf_loader.c`, `src/checkpoint.c`, `src/vproc.c`, and `src/vgpud.c`. Passing these tests does **not** prove the absence of undiscovered bypasses or kernel bugs.
+`make gate` (5 static/ABI/ELF Fortress gates), `make test-security` (`217+` automated security & regression tests across `tests/test_*.py`), the 11-part suite in `test_vroot.py`, and the **152,000-case ASan+UBSan CI fuzzers** (`fuzz_vroot` 50k, `fuzz_elf` 30k, `fuzz_sandbox` 30k, `fuzz_checkpoint` 20k, `fuzz_vproc` 20k, `fuzz_vgpud` 2k) are **self-authored regression suites** used to prevent accidental regressions in `src/sandbox.c`, `src/elf_loader.c`, `src/checkpoint.c`, `src/vproc.c`, and `src/vgpud.c`. Passing these tests does **not** prove the absence of undiscovered bypasses or kernel bugs.
 
 ## Reporting Vulnerabilities
 
