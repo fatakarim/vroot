@@ -650,7 +650,6 @@ static __attribute__((noinline)) void rw_rewrite_mprotect_exec(uintptr_t addr, s
             int was_ovf = overflow;
             lpos = 0;
             overflow = 0;
-            if (was_ovf) continue;
 
             const char *p = line;
             uintptr_t vma_lo = rw_parse_hex(&p);
@@ -661,9 +660,19 @@ static __attribute__((noinline)) void rw_rewrite_mprotect_exec(uintptr_t addr, s
             if (vma_hi <= req_lo) continue;
             if (vma_lo >= req_hi) { done = 1; break; }
 
-            // Skip spaces + perms (skip MAP_SHARED mappings) + spaces
+            // Skip spaces + perms; advance covered_end past MAP_SHARED so gap/tail rewrites
+            // never patch shared mappings in-place.
             while (*p == ' ') p++;
-            if (p[0] && p[1] && p[2] && p[3] == 's') continue;
+            int is_shared = (p[0] && p[1] && p[2] && p[3] == 's');
+            uintptr_t ov_lo = (req_lo > vma_lo) ? req_lo : vma_lo;
+            uintptr_t ov_hi = (req_hi < vma_hi) ? req_hi : vma_hi;
+            if (ov_lo > covered_end) {
+                vroot_rewrite_region_prot(covered_end, (size_t)(ov_lo - covered_end), restore_prot);
+            }
+            if (is_shared) {
+                if (ov_hi > covered_end) covered_end = ov_hi;
+                continue;
+            }
             while (*p && *p != ' ') p++;
             while (*p == ' ') p++;
             uintptr_t vma_off = rw_parse_hex(&p);
@@ -674,14 +683,8 @@ static __attribute__((noinline)) void rw_rewrite_mprotect_exec(uintptr_t addr, s
             }
             while (*p == ' ') p++;
 
-            uintptr_t ov_lo = (req_lo > vma_lo) ? req_lo : vma_lo;
-            uintptr_t ov_hi = (req_hi < vma_hi) ? req_hi : vma_hi;
-            if (ov_lo > covered_end) {
-                vroot_rewrite_region_prot(covered_end, (size_t)(ov_lo - covered_end), restore_prot);
-            }
-
             int handled = 0;
-            if (*p == '/') {
+            if (!was_ovf && *p == '/') {
                 int fd = (int)svc4(__NR_openat, AT_FDCWD, (long)p, O_RDONLY | O_CLOEXEC, 0);
                 if (fd >= 0) {
                     struct stat st;

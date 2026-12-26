@@ -3089,7 +3089,7 @@ static __attribute__((noinline)) int dump_proc_v6_to_sink(
                                                         fd_err = "ERR_TOO_MANY_SOCKS\n";
                                                         break;
                                                     }
-                                                    socks[sock_cnt] = tmp_sd;
+                                                    k_memcpy(&socks[sock_cnt], &tmp_sd, sizeof(socks[0]));
                                                     sidx = (int)sock_cnt++;
                                                 }
                                             }
@@ -4750,12 +4750,21 @@ static __attribute__((noinline)) int ckpt_vgpu_recv_exact_fd(int sfd, void *buf,
                 return -1;
             }
             if (r == 0) return -1;
-            for (struct cmsghdr *cm = CMSG_FIRSTHDR(&msg); cm != NULL; cm = CMSG_NXTHDR(&msg, cm)) {
-                if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS &&
-                    cm->cmsg_len >= CMSG_LEN(sizeof(int))) {
-                    k_memcpy(&got_fd, CMSG_DATA(cm), sizeof(int));
+            size_t c_off = 0;
+            size_t c_tot = (size_t)msg.msg_controllen;
+            while (c_off + sizeof(struct cmsghdr) <= c_tot) {
+                struct cmsghdr cm;
+                k_memcpy(&cm, cbuf + c_off, sizeof(cm));
+                size_t clen = (size_t)cm.cmsg_len;
+                if (clen < sizeof(struct cmsghdr) || clen > c_tot - c_off) break;
+                if (cm.cmsg_level == SOL_SOCKET && cm.cmsg_type == SCM_RIGHTS &&
+                    clen >= CMSG_LEN(sizeof(int))) {
+                    k_memcpy(&got_fd, cbuf + c_off + CMSG_LEN(0), sizeof(int));
                     break;
                 }
+                size_t step = CMSG_ALIGN(clen);
+                if (step < sizeof(struct cmsghdr) || step > c_tot - c_off) break;
+                c_off += step;
             }
             done += (size_t)r;
         } else {
@@ -5279,13 +5288,14 @@ static __attribute__((noinline)) int restore_proc_v6_slice(
     for (uint32_t t = 1; t < g_restore_hdr.thread_count; t++) {
         if (g_restore_threads[t].is_main && !g_restore_threads[0].is_main) {
             static struct ckpt_thread_desc tmp_thr;
-            tmp_thr = g_restore_threads[0];
-            g_restore_threads[0] = g_restore_threads[t];
-            g_restore_threads[t] = tmp_thr;
+            k_memcpy(&tmp_thr, &g_restore_threads[0], sizeof(tmp_thr));
+            k_memcpy(&g_restore_threads[0], &g_restore_threads[t], sizeof(tmp_thr));
+            k_memcpy(&g_restore_threads[t], &tmp_thr, sizeof(tmp_thr));
             if (t < g_restore_vtid_count) {
-                struct ckpt_vtid_desc tmp_vt = g_restore_vtids[0];
-                g_restore_vtids[0] = g_restore_vtids[t];
-                g_restore_vtids[t] = tmp_vt;
+                static struct ckpt_vtid_desc tmp_vt;
+                k_memcpy(&tmp_vt, &g_restore_vtids[0], sizeof(tmp_vt));
+                k_memcpy(&g_restore_vtids[0], &g_restore_vtids[t], sizeof(tmp_vt));
+                k_memcpy(&g_restore_vtids[t], &tmp_vt, sizeof(tmp_vt));
             }
             break;
         }

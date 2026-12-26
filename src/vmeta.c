@@ -1158,7 +1158,8 @@ uint64_t vmeta_rename_hl_locked(const char *old_gpath, const char *new_gpath) {
             if ((g_vmeta_slots[opos].flags & VMETA_HAS_HL) && !new_ok_hl) {
                 return drop_ino;
             }
-            struct vmeta_slot saved = g_vmeta_slots[opos];
+            struct vmeta_slot saved;
+            k_memcpy(&saved, &g_vmeta_slots[opos], sizeof(saved));
             vmeta_delete_locked(oh, okey);
             int dst_pos = vmeta_upsert_locked(nh, nkey);
             if (dst_pos >= 0) {
@@ -1182,7 +1183,7 @@ uint64_t vmeta_rename_hl_locked(const char *old_gpath, const char *new_gpath) {
                 if (g_vmeta_slots[i].hash < 2ULL || g_vmeta_slots[i].flags == 0) continue;
                 const char *sp = g_vmeta_slots[i].path;
                 if (sp[0] == '/' && k_strncmp(sp, old_gpath, olen) == 0 && sp[olen] == '/') {
-                    moved[nmoved] = g_vmeta_slots[i];
+                    k_memcpy(&moved[nmoved], &g_vmeta_slots[i], sizeof(moved[0]));
                     size_t slen = k_strlen(sp + olen);
                     if (nlen + slen < sizeof(moved_paths[0])) {
                         k_memcpy(moved_paths[nmoved], new_gpath, nlen);
@@ -1243,8 +1244,8 @@ void vmeta_swap_locked(const char *g1, const char *g2) {
         if (has1 && (g_vmeta_slots[p1].flags & VMETA_HAS_HL) && !vmeta_hl_path_ok(g1)) has1 = 0;
         if (has2 && (g_vmeta_slots[p2].flags & VMETA_HAS_HL) && !vmeta_hl_path_ok(g2)) has2 = 0;
         struct vmeta_slot s1, s2;
-        if (has1) s1 = g_vmeta_slots[p1];
-        if (has2) s2 = g_vmeta_slots[p2];
+        if (has1) k_memcpy(&s1, &g_vmeta_slots[p1], sizeof(s1));
+        if (has2) k_memcpy(&s2, &g_vmeta_slots[p2], sizeof(s2));
         if (has1) vmeta_delete_locked(h1, k1);
         if (has2) vmeta_delete_locked(h2, k2);
         if (has2) {
@@ -1287,7 +1288,7 @@ void vmeta_swap_locked(const char *g1, const char *g2) {
                 if (dst_pref) {
                     size_t slen = k_strlen(sp + src_len);
                     if (dst_len + slen < sizeof(sw_paths[0])) {
-                        sw_slots[nsw] = g_vmeta_slots[i];
+                        k_memcpy(&sw_slots[nsw], &g_vmeta_slots[i], sizeof(sw_slots[0]));
                         k_memcpy(sw_paths[nsw], dst_pref, dst_len);
                         k_memcpy(sw_paths[nsw] + dst_len, sp + src_len, slen + 1);
                         g_vmeta_slots[i].hash = 1ULL;

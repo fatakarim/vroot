@@ -4212,12 +4212,21 @@ long __attribute__((noinline)) vk_do_mmap(long addr, long len, long prot, long f
 #ifndef MAP_FIXED_NOREPLACE
 #define MAP_FIXED_NOREPLACE 0x100000
 #endif
+#ifndef MREMAP_MAYMOVE
+#define MREMAP_MAYMOVE 1
+#endif
+#ifndef MREMAP_FIXED
+#define MREMAP_FIXED 2
+#endif
 #ifndef O_PATH
 #define O_PATH 010000000
 #endif
     if (!g_vstate || !g_vstate->anon_exec || !(prot & PROT_EXEC) ||
         (flags & MAP_ANONYMOUS) || (flags & MAP_TYPE) != MAP_PRIVATE || fd < 0) {
         return svc6(__NR_mmap, addr, len, prot, flags, fd, offset);
+    }
+    if ((prot & ~(long)(PROT_READ | PROT_WRITE | PROT_EXEC)) != 0) {
+        return -EINVAL;
     }
     if (len <= 0 || offset < 0 || ((uint64_t)offset & (uint64_t)(g_page_size - 1)) != 0) {
         return -EINVAL;
@@ -4247,21 +4256,22 @@ long __attribute__((noinline)) vk_do_mmap(long addr, long len, long prot, long f
     if (fl < 0) return -EBADF;
     if ((fl & O_PATH) || (fl & O_ACCMODE) == O_WRONLY) return -EACCES;
 
-    long anon_flags = MAP_PRIVATE | MAP_ANONYMOUS | (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE));
-    long mapped = svc6(__NR_mmap, addr, (long)map_len, PROT_READ | PROT_WRITE, anon_flags, -1, 0);
-    if (mapped < 0 && mapped > -4096) {
-        return mapped;
+    int is_atomic_fixed = ((flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) == MAP_FIXED);
+    long anon_flags = MAP_PRIVATE | MAP_ANONYMOUS | (is_atomic_fixed ? 0 : (flags & MAP_FIXED_NOREPLACE));
+    long stage = svc6(__NR_mmap, is_atomic_fixed ? 0 : addr, (long)map_len, PROT_READ | PROT_WRITE, anon_flags, -1, 0);
+    if (stage < 0 && stage > -4096) {
+        return stage;
     }
     size_t bytes_read = 0;
     if (st.st_size > 0 && (uint64_t)offset < (uint64_t)st.st_size) {
         uint64_t avail = (uint64_t)st.st_size - (uint64_t)offset;
         size_t to_read = (avail < (uint64_t)map_len) ? (size_t)avail : map_len;
         while (bytes_read < to_read) {
-            long r = svc4(__NR_pread64, fd, (long)((uintptr_t)mapped + bytes_read),
+            long r = svc4(__NR_pread64, fd, (long)((uintptr_t)stage + bytes_read),
                           (long)(to_read - bytes_read), (long)((uint64_t)offset + bytes_read));
             if (r < 0) {
                 if (r == -EINTR) continue;
-                if (!(flags & MAP_FIXED)) svc2(__NR_munmap, mapped, (long)map_len);
+                svc2(__NR_munmap, stage, (long)map_len);
                 return r;
             }
             if (r == 0) break;
@@ -4272,14 +4282,23 @@ long __attribute__((noinline)) vk_do_mmap(long addr, long len, long prot, long f
     if (bytes_read > 0) {
         size_t flush_len = (size_t)k_page_up((uintptr_t)bytes_read);
         if (flush_len > map_len) flush_len = map_len;
-        __builtin___clear_cache((char *)mapped, (char *)(mapped + flush_len));
+        __builtin___clear_cache((char *)stage, (char *)(stage + flush_len));
     }
-    long mr = svc3(__NR_mprotect, mapped, (long)map_len, prot);
+    long mr = svc3(__NR_mprotect, stage, (long)map_len, prot);
     if (mr < 0) {
-        if (!(flags & MAP_FIXED)) svc2(__NR_munmap, mapped, (long)map_len);
+        svc2(__NR_munmap, stage, (long)map_len);
         return mr;
     }
-    return mapped;
+    if (is_atomic_fixed) {
+        long moved = svc5(__NR_mremap, stage, (long)map_len, (long)map_len,
+                          MREMAP_MAYMOVE | MREMAP_FIXED, addr);
+        if (moved < 0 && moved > -4096) {
+            svc2(__NR_munmap, stage, (long)map_len);
+            return moved;
+        }
+        return moved;
+    }
+    return stage;
 }
 
 long __attribute__((noinline)) vk_handle_mmap(long a0, long a1, long a2, long a3, long a4, long a5) {
