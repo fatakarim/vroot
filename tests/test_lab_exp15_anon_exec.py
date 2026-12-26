@@ -14,13 +14,25 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 VROOT_BIN = REPO_ROOT / "vroot"
-ALPINE_ROOTFS = REPO_ROOT / "oci-store" / "images" / "library_alpine__latest" / "rootfs"
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+import vrun  # noqa: E402
+
+
+def _find_alpine_rootfs():
+    for cand_imgs in (vrun.IMAGES_DIR, REPO_ROOT / "oci-store" / "images", Path.home() / ".vrun" / "images"):
+        rf = cand_imgs / "library_alpine__latest" / "rootfs"
+        if rf.is_dir() and ((rf / "bin" / "busybox").is_file() or os.path.lexists(rf / "bin" / "sh")):
+            return rf
+    return None
 
 STATIC_APP_C = r"""
 #include <stdint.h>
@@ -481,7 +493,8 @@ class TestLabExp15AnonExec(unittest.TestCase):
             self.assertTrue(any("static_app" in ln for ln in rxs), f"expected file-backed static_app when --anon-exec off: {rxs}")
 
     def test_alpine_musl_dynamic_anon_exec_sandbox_strict(self):
-        if not self.has_cc or not ALPINE_ROOTFS.exists():
+        alpine_rf = _find_alpine_rootfs()
+        if not self.has_cc or alpine_rf is None:
             self.skipTest("Alpine rootfs unavailable")
         pk = _probe_kernel()
         if not (pk.get("user_notif") and pk.get("addfd") and pk.get("pidfd_getfd")):
@@ -494,7 +507,7 @@ class TestLabExp15AnonExec(unittest.TestCase):
             meta.mkdir(parents=True)
             os.chmod(meta, 0o700)
             r = self._run_vroot(
-                ALPINE_ROOTFS, up, meta,
+                alpine_rf, up, meta,
                 ["/bin/sh", "-c", "echo ALP_ANON_OK && grep ' r-xp ' /proc/self/maps"],
                 extra_flags=["--anon-exec", "--sandbox-strict"],
                 env_over={"VROOT_SANDBOX_BACKEND": "unotif"},

@@ -16,8 +16,6 @@ from pathlib import Path
 from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-TEST_STORE = tempfile.mkdtemp(prefix="vroot-ckpt-state-tests-")
-os.environ["VROOT_STORE_DIR"] = TEST_STORE
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
@@ -27,6 +25,11 @@ import vrun  # noqa: E402
 class CheckpointStateInjectionTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="vroot-ckpt-state-"))
+        self.store = self.tmp / "store"
+        self.store.mkdir()
+        p_store = mock.patch.object(vrun, "STORE_DIR", self.store)
+        p_store.start()
+        self.addCleanup(p_store.stop)
         self.images = self.tmp / "images"
         self.ckpts = self.tmp / "checkpoints"
         self.images.mkdir()

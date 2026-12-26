@@ -14,10 +14,9 @@ import tarfile
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-TEST_STORE = tempfile.mkdtemp(prefix="vroot-sec-tests-")
-os.environ["VROOT_STORE_DIR"] = TEST_STORE
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
@@ -69,7 +68,7 @@ class SafeTarPathTests(unittest.TestCase):
                 vrun._safe_tar_rel(bad)
 
     def test_path_within_requires_component_boundary(self):
-        base = Path(tempfile.mkdtemp(prefix="vroot-within-", dir=TEST_STORE))
+        base = Path(tempfile.mkdtemp(prefix="vroot-within-"))
         try:
             root = base / "rootfs"
             root.mkdir()
@@ -84,7 +83,7 @@ class SafeTarPathTests(unittest.TestCase):
 
 class OciLayerSecurityTests(unittest.TestCase):
     def setUp(self):
-        self.base = Path(tempfile.mkdtemp(prefix="vroot-layer-", dir=TEST_STORE))
+        self.base = Path(tempfile.mkdtemp(prefix="vroot-layer-"))
         self.rootfs = self.base / "rootfs"
         self.rootfs.mkdir()
         (self.rootfs / "usr").mkdir()
@@ -214,7 +213,7 @@ class OciLayerSecurityTests(unittest.TestCase):
 
 class CheckpointBundleSecurityTests(unittest.TestCase):
     def setUp(self):
-        self.base = Path(tempfile.mkdtemp(prefix="vroot-bundle-", dir=TEST_STORE))
+        self.base = Path(tempfile.mkdtemp(prefix="vroot-bundle-"))
         self.checkpoints = self.base / "checkpoints"
         self.images = self.base / "images"
         self.checkpoints.mkdir()
@@ -223,14 +222,14 @@ class CheckpointBundleSecurityTests(unittest.TestCase):
         self.outside.mkdir()
         self.secret = self.outside / "secret.txt"
         self.secret.write_text("TOP SECRET")
-        self._orig_ck = vrun.CHECKPOINTS_DIR
-        self._orig_img = vrun.IMAGES_DIR
-        vrun.CHECKPOINTS_DIR = self.checkpoints
-        vrun.IMAGES_DIR = self.images
+        p_ck = mock.patch.object(vrun, "CHECKPOINTS_DIR", self.checkpoints)
+        p_img = mock.patch.object(vrun, "IMAGES_DIR", self.images)
+        p_ck.start()
+        p_img.start()
+        self.addCleanup(p_ck.stop)
+        self.addCleanup(p_img.stop)
 
     def tearDown(self):
-        vrun.CHECKPOINTS_DIR = self._orig_ck
-        vrun.IMAGES_DIR = self._orig_img
         shutil.rmtree(self.base, ignore_errors=True)
 
     def bundle(self, entries, name="bundle.tar.gz"):
@@ -351,10 +350,6 @@ class CheckpointBundleSecurityTests(unittest.TestCase):
         })
         self.assertEqual(clean, {"HOME": "/root"})
         self.assertEqual(sorted(dropped), ["TMPDIR", "ld_preload"])
-
-
-def tearDownModule():
-    shutil.rmtree(TEST_STORE, ignore_errors=True)
 
 
 if __name__ == "__main__":
