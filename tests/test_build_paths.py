@@ -12,8 +12,6 @@ import unittest
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-TEST_STORE = tempfile.mkdtemp(prefix="vroot-build-tests-")
-os.environ["VROOT_STORE_DIR"] = TEST_STORE
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
@@ -22,7 +20,7 @@ import vrun  # noqa: E402
 
 class BuildPathTests(unittest.TestCase):
     def setUp(self):
-        self.base = Path(tempfile.mkdtemp(prefix="vroot-build-", dir=TEST_STORE))
+        self.base = Path(tempfile.mkdtemp(prefix="vroot-build-"))
         self.rootfs = self.base / "rootfs"
         self.rootfs.mkdir()
         self.ctx = self.base / "context"
@@ -82,10 +80,6 @@ class BuildPathTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             vrun.copy_into_rootfs(self.src, self.rootfs, "/app/pwned.txt")
         self.assertFalse((self.outside / "pwned.txt").exists())
-
-
-def tearDownModule():
-    shutil.rmtree(TEST_STORE, ignore_errors=True)
 
 
 if __name__ == "__main__":

@@ -6,15 +6,14 @@
 # Run with: python3 -m unittest discover -s tests -p 'test_*.py' -v
 import argparse
 import json
-import os
+import shutil
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-TEST_STORE = tempfile.mkdtemp(prefix="vroot-v401-tests-")
-os.environ["VROOT_STORE_DIR"] = TEST_STORE
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
@@ -37,6 +36,21 @@ class DigestImageRefTests(unittest.TestCase):
 
 
 class PruneVgpuCleanupTests(unittest.TestCase):
+    def setUp(self):
+        self.store = Path(tempfile.mkdtemp(prefix="vroot-v401-tests-"))
+        for attr, sub in (
+            ("STORE_DIR", self.store),
+            ("BLOBS_DIR", self.store / "blobs"),
+            ("CONTAINERS_DIR", self.store / "containers"),
+            ("SNAPSHOTS_DIR", self.store / "snapshots"),
+        ):
+            p = mock.patch.object(vrun, attr, sub)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def tearDown(self):
+        shutil.rmtree(self.store, ignore_errors=True)
+
     def test_prune_removes_stale_vgpu_runtime_dir(self):
         cname = "prune-vgpu-test"
         cdir = vrun.CONTAINERS_DIR / cname
