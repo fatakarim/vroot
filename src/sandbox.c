@@ -399,14 +399,32 @@ static int sup_path_is_reg_nofollow(int pdir, const char *leaf) {
     return S_ISREG(st_mode) ? 1 : 0;
 }
 
-static int sup_is_vmeta_grow_open(const struct sandbox_policy *pol, const char *canon, int flags) {
-    // Allow ONLY in-process vmeta_open_backing_svc(O_RDWR) on <meta_dir>/.vroot_meta for >2048 auto-grow
-    // (never O_CREAT, never O_TRUNC, never O_EXCL, always O_NOFOLLOW, never when --read-only, never .wh..wh..shm!)
-    if (!pol || pol->read_only || pol->meta_dir_len == 0 || !canon) return 0;
+static int sup_is_vmeta_grow_open(const struct sandbox_policy *pol, const char *canon,
+                                  uint64_t ip, uint64_t lr, int flags) {
+    // Allow ONLY in-process vmeta_open_backing_svc(O_RDWR|O_RDONLY) on <meta_dir>/.vroot_meta (or <upper>/.vroot_meta
+    // when --meta-dir is unset) for >2048 auto-grow: never O_CREAT/O_TRUNC/O_EXCL, always O_NOFOLLOW|O_CLOEXEC,
+    // and caller PC/LR must belong to vroot's internal syscall gate (never raw guest svc #0!).
+    if (!pol || !canon) return 0;
+    if (pol->read_only && (flags & O_ACCMODE) != O_RDONLY) return 0;
     if ((flags & (O_CREAT | O_TRUNC | O_EXCL)) != 0) return 0;
-    if ((flags & O_NOFOLLOW) == 0) return 0;
-    if (strncmp(canon, pol->meta_dir, pol->meta_dir_len) != 0) return 0;
-    return strcmp(canon + pol->meta_dir_len, "/.vroot_meta") == 0;
+    if ((flags & (O_NOFOLLOW | O_CLOEXEC)) != (O_NOFOLLOW | O_CLOEXEC)) return 0;
+    uint64_t lo = (uint64_t)(uintptr_t)real_svc_start;
+    uint64_t hi = (uint64_t)(uintptr_t)real_svc_end;
+    if (ip < lo || ip > hi) return 0;
+    if (pol->backend == SUP_BACKEND_PTRACE) {
+        if (!lr || !g_self_lo || !g_self_hi || lr < g_self_lo || lr >= g_self_hi) return 0;
+    } else if (lr != 0) {
+        if (!g_self_lo || !g_self_hi || lr < g_self_lo || lr >= g_self_hi) return 0;
+    }
+    if (pol->meta_dir_len > 0) {
+        if (strncmp(canon, pol->meta_dir, pol->meta_dir_len) != 0) return 0;
+        return strcmp(canon + pol->meta_dir_len, "/.vroot_meta") == 0;
+    }
+    if (pol->upper_len > 0) {
+        if (strncmp(canon, pol->upper, pol->upper_len) != 0) return 0;
+        return strcmp(canon + pol->upper_len, "/.vroot_meta") == 0;
+    }
+    return 0;
 }
 
 static int sup_tid_in_root_tgid(const struct sandbox_policy *pol, pid_t tid) {
@@ -3325,9 +3343,15 @@ static int supervisor_loop(int nfd, struct sandbox_policy *pol, int *reaped_stat
             int crc = canonicalize_host_path(pol, nfd, req.id, rpid, (int)a[0], raw, follow, canon, sizeof(canon));
             if (crc < 0) { resp.error = crc; break; }
             int al = sandbox_path_allowed(pol, rpid, canon, want_write);
+            if (al == 1 && (sup_is_upper_sidecar(pol, canon) || sup_is_vroot_hl_dir(pol, canon))) al = 0;
+            if (al == 1 && sup_is_vroot_hl_any(pol, canon)) {
+                uint64_t rlo = (uint64_t)(uintptr_t)real_svc_start;
+                uint64_t rhi = (uint64_t)(uintptr_t)real_svc_end;
+                if (req.data.instruction_pointer < rlo || req.data.instruction_pointer > rhi) al = 0;
+            }
             int ckpt_open = 0;
             int internal_maps = 0;
-            if (al == 0 && sup_is_vmeta_grow_open(pol, canon, flags)) al = 1;
+            if (al == 0 && sup_is_vmeta_grow_open(pol, canon, req.data.instruction_pointer, 0, flags)) al = 1;
             if (al == 0 && sup_is_ckpt_allowed_open(pol, rpid, canon,
                                                   req.data.instruction_pointer, 0,
                                                   flags, &ckpt_open)) al = 1;
@@ -4880,9 +4904,15 @@ static void pt_handle_seccomp_stop(struct sandbox_policy *pol, struct pt_task_ta
         int crc = canonicalize_host_path(pol, -1, 0, tid, (int)a[0], raw, follow, canon, sizeof(canon));
         if (crc < 0) { (void)pt_skip_syscall(tid, &regs, crc); break; }
         int al = sandbox_path_allowed(pol, tid, canon, want_write);
+        if (al == 1 && (sup_is_upper_sidecar(pol, canon) || sup_is_vroot_hl_dir(pol, canon))) al = 0;
+        if (al == 1 && sup_is_vroot_hl_any(pol, canon)) {
+            uint64_t rlo = (uint64_t)(uintptr_t)real_svc_start;
+            uint64_t rhi = (uint64_t)(uintptr_t)real_svc_end;
+            if (regs.pc < rlo || regs.pc > rhi) al = 0;
+        }
         int ckpt_open = 0;
         int internal_maps = 0;
-        if (al == 0 && sup_is_vmeta_grow_open(pol, canon, flags)) al = 1;
+        if (al == 0 && sup_is_vmeta_grow_open(pol, canon, regs.pc, regs.regs[30], flags)) al = 1;
         if (al == 0 && sup_is_ckpt_allowed_open(pol, tid, canon,
                                               regs.pc, regs.regs[30],
                                               flags, &ckpt_open)) al = 1;
