@@ -2,7 +2,7 @@ CC = clang
 CFLAGS = -O2 -fno-stack-protector -ffixed-x28 -mgeneral-regs-only -fno-builtin -Wall -Wextra -Isrc
 LDFLAGS ?= -Wl,-z,max-page-size=16384
 
-SRCS = src/main.c src/vkernel.c src/overlayfs.c src/vproc.c src/vmeta.c src/vseccomp.c src/sandbox.c src/rewriter.c src/checkpoint.c src/elf_loader.c src/trampoline.S
+SRCS = src/main.c src/vkernel.c src/overlayfs.c src/vproc.c src/vmeta.c src/vseccomp.c src/vtid.c src/sandbox.c src/rewriter.c src/checkpoint.c src/elf_loader.c src/trampoline.S
 HDRS = src/vroot.h
 
 all: vroot vgpud vwake libvulkan_vroot.so
@@ -10,7 +10,7 @@ all: vroot vgpud vwake libvulkan_vroot.so
 vroot: $(SRCS) $(HDRS)
 	$(CC) $(CFLAGS) $(SRCS) $(LDFLAGS) -o vroot
 
-vgpud: src/vgpud.c src/vgpu_proto.h
+vgpud: src/vgpud.c src/vgpu_proto.h src/vgpud_ckpt.h src/vgpud_ckpt_engine.inc
 	$(CC) -O2 -Wall -Wextra -Isrc src/vgpud.c $(LDFLAGS) -ldl -pthread -o vgpud
 
 vwake: src/vwake.c

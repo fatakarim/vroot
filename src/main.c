@@ -41,6 +41,7 @@ int g_guest_map_count = 0;
 
 uint8_t *g_altstack_mem = NULL;
 uint8_t *g_loader_stack_mem = NULL;
+uint16_t g_vwake_reattach_port = 0;
 
 char g_exec_host_path[MAX_PATH];
 char g_exec_guest_path[MAX_PATH];
@@ -132,7 +133,7 @@ int main(int argc, char **argv) {
         if (ps >= 4096 && (ps & (ps - 1)) == 0 && ps <= 65536) g_page_size = (size_t)ps;
     }
     if (argc >= 2 && (strcmp(argv[1], "--version") == 0 || strcmp(argv[1], "-V") == 0)) {
-        printf("vroot %s (aarch64, page_size=%zu, ckpt=v6, vmeta=v2, cbpf=1)\n",
+        printf("vroot %s (aarch64, page_size=%zu, ckpt=v7, vmeta=v3, cbpf=1)\n",
                VROOT_VERSION, g_page_size);
         return 0;
     }
@@ -152,6 +153,9 @@ int main(int argc, char **argv) {
     int debug = 0;
     int trace = 0;
     int no_rewrite = 0;
+    int anon_exec = 0;
+    const char *ae_env = getenv("VROOT_ANON_EXEC");
+    if (ae_env && ae_env[0] == '1' && ae_env[1] == '\0') anon_exec = 1;
     int enable_gpu = 0;
     int enable_sandbox = 0;
     int explicit_sandbox = 0;
@@ -195,6 +199,8 @@ int main(int argc, char **argv) {
             trace = 1;
         } else if (strcmp(argv[i], "--no-rewrite") == 0) {
             no_rewrite = 1;
+        } else if (strcmp(argv[i], "--anon-exec") == 0) {
+            anon_exec = 1;
         } else if (strcmp(argv[i], "--gpu") == 0) {
             enable_gpu = 1;
         } else if (strcmp(argv[i], "--sandbox") == 0) {
@@ -222,6 +228,18 @@ int main(int argc, char **argv) {
             if (sscanf(argv[++i], "%u", &lp) == 1 && lp >= 1 && lp <= 65535 &&
                 allow_lb_count < MAX_LOOPBACK_PORTS) {
                 allow_lb[allow_lb_count++] = (uint16_t)lp;
+            }
+        } else if (strcmp(argv[i], "--vwake-reattach") == 0 && i + 1 < argc) {
+            unsigned int rp = 0;
+            if (sscanf(argv[++i], "%u", &rp) == 1 && rp >= 1 && rp <= 65535) {
+                g_vwake_reattach_port = (uint16_t)rp;
+                int seen = 0;
+                for (int k = 0; k < allow_lb_count; k++) {
+                    if (allow_lb[k] == (uint16_t)rp) { seen = 1; break; }
+                }
+                if (!seen && allow_lb_count < MAX_LOOPBACK_PORTS) {
+                    allow_lb[allow_lb_count++] = (uint16_t)rp;
+                }
             }
         } else if (strcmp(argv[i], "--map-port") == 0 && i + 1 < argc) {
             // format: GUEST:HOST (defaults to 127.0.0.1) or GUEST:HOST:BIND_IP (e.g. 80:8080:0.0.0.0)
@@ -496,11 +514,20 @@ int main(int argc, char **argv) {
         struct in_addr ina;
         if (inet_pton(AF_INET, vnet_ip_str, &ina) == 1) g_vstate->vnet_ip = ina.s_addr;
     }
+    g_vstate->next_spair_id = 1;
     if (enable_pid1) {
         g_vstate->init_pid = getpid();
+        g_vstate->next_vpid = 2;
+        g_vstate->vpids[0].host_pid = g_vstate->init_pid;
+        g_vstate->vpids[0].vpid = 1;
+        g_vstate->vpids[0].parent_vpid = 0;
+        g_vstate->vpids[0].pgid_vpid = 1;
+        g_vstate->vpids[0].sid_vpid = 1;
+        g_vstate->vpids[0].flags = 1;
         prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
     } else if (join_init_pid > 0) {
         g_vstate->init_pid = join_init_pid;
+        if (g_vstate->next_vpid < 2) g_vstate->next_vpid = 2;
     }
     vproc_dir_reset();
     // Decide --no-net execution mode:
@@ -525,6 +552,11 @@ int main(int argc, char **argv) {
     g_vstate->debug = debug;
     g_vstate->trace = trace;
     g_vstate->no_rewrite = no_rewrite;
+    {
+        const char *fvhl = getenv("VROOT_FORCE_VHL");
+        if (fvhl && strcmp(fvhl, "1") == 0) g_vstate->force_vhl = 1;
+    }
+    g_vstate->anon_exec = anon_exec;
     g_vstate->gpu = enable_gpu;
     g_vstate->sandbox = enable_sandbox;
     g_vstate->sandbox_mode = sandbox_mode;

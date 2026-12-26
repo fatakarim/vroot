@@ -137,6 +137,13 @@ long real_svc6(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
     return (r < 0) ? -errno : r;
 }
 
+int vmeta_has_hl(void) { return 0; }
+uint64_t vmeta_hl_lookup_path(const char *p) { (void)p; return 0; }
+int32_t vtid_main_vtid(void) { return 1; }
+int32_t vtid_main_host_tid(void) { return (int32_t)getpid(); }
+int32_t vtid_to_host(int32_t vtid) { return vtid; }
+pid_t vpid_to_host(pid_t vpid) { return vpid; }
+
 #include "../src/overlayfs.c"
 
 static void fill_pattern(uint8_t *buf, size_t len, uint32_t seed) {
@@ -436,10 +443,16 @@ class TestOverlayfsCopyFileRange(unittest.TestCase):
                 (upper / "data4m.bin").read_bytes(),
                 data4 + b"APPEND_TAIL!",
             )
-            self.assertEqual(
-                (upper / "link2m_copy.bin").read_bytes(),
-                data2 + b"LINK",
-            )
+            if (upper / ".vroot_hl").is_dir() and (upper / "link2m_copy.bin").stat().st_size == 0:
+                self.assertEqual((upper / "link2m.bin").stat().st_size, 0)
+                blobs = list((upper / ".vroot_hl").iterdir())
+                self.assertEqual(len(blobs), 1, f"Expected 1 .vroot_hl blob, got {blobs}")
+                self.assertEqual(blobs[0].read_bytes(), data2 + b"LINK")
+            else:
+                self.assertEqual(
+                    (upper / "link2m_copy.bin").read_bytes(),
+                    data2 + b"LINK",
+                )
             self.assertEqual((upper / "zero.bin").read_bytes(), b"")
             stray = [p.name for p in upper.iterdir() if ".vcu." in p.name]
             self.assertEqual(stray, [], f"stray temp files in upper: {stray}")

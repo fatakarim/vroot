@@ -128,13 +128,23 @@ void vroot_rewriter_init(void) {
     for (size_t i = 0; i < sizeof(leaf_syscalls) / sizeof(leaf_syscalls[0]); i++) {
         if (leaf_syscalls[i] < 512) g_syscall_class[leaf_syscalls[i]] = leaf_cls;
     }
+    if (g_vstate && g_vstate->init_pid > 0) {
+        g_syscall_class[__NR_getpid] = RW_CLASS_FAST;
+    }
 
     // Mark all 100% reentrant virtualized syscalls as RW_CLASS_FAST (Zero-SIGSYS!)
     // Deliberately keep clone, clone3, execve, execveat, rt_sigreturn, rt_sigaction,
-    // rt_sigprocmask, getdents64, shmget/shmat/shmdt/shmctl as RW_CLASS_FALLBACK (0)
-    // so they run via kernel-masked SIGSYS with 100% untouched sp/ucontext.
+    // rt_sigprocmask, getdents64, wait4, waitid, shmget/shmat/shmdt/shmctl as RW_CLASS_FALLBACK (0)
+    // so they run via kernel-masked SIGSYS with 100% untouched sp/ucontext (and blocking waits
+    // remain checkpointable at their clean guest svc #0 PC!).
     static const uint32_t fast_syscalls[] = {
         __NR_getppid, __NR_getpgid, __NR_setpgid, __NR_getsid, __NR_kill, __NR_tgkill,
+        __NR_gettid, __NR_set_tid_address, __NR_tkill, __NR_rt_tgsigqueueinfo,
+        __NR_sched_getaffinity, __NR_sched_setaffinity, __NR_sigaltstack,
+        __NR_sched_getparam, __NR_sched_setparam,
+        __NR_sched_getscheduler, __NR_sched_setscheduler,
+        __NR_getpriority, __NR_setpriority,
+        __NR_socketpair,
         __NR_getresuid, __NR_getresgid,
         __NR_setuid, __NR_setgid, __NR_setreuid, __NR_setregid,
         __NR_setresuid, __NR_setresgid, __NR_setfsuid, __NR_setfsgid,
@@ -157,10 +167,7 @@ void vroot_rewriter_init(void) {
         if (fast_syscalls[i] < 512) g_syscall_class[fast_syscalls[i]] = RW_CLASS_FAST;
     }
 
-    int need_dir_traps = (g_upper_len > 0) || (g_vstate && g_vstate->init_pid > 0);
-    if (need_dir_traps) {
-        g_syscall_class[__NR_close] = RW_CLASS_FAST;
-    }
+    g_syscall_class[__NR_close] = RW_CLASS_FAST;
     if (g_upper_len > 0) {
         g_syscall_class[__NR_lseek] = RW_CLASS_FAST;
         g_syscall_class[__NR_dup] = RW_CLASS_FAST;
@@ -792,7 +799,7 @@ long vroot_rewriter_dispatch(long nr, long a0, long a1, long a2, long a3, long a
                 return sc_ret;
             }
         }
-        long ret = svc6(__NR_mmap, a0, a1, a2, a3, a4, a5);
+        long ret = vk_handle_mmap(a0, a1, a2, a3, a4, a5);
         if (!(ret < 0 && ret > -4096) && (a2 & PROT_EXEC) && a1 > 0) {
             rewrite_mapped_exec((uintptr_t)ret, (size_t)a1, a2, a3, a4, a5);
         }

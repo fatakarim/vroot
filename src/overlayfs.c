@@ -70,7 +70,8 @@ static int ovl_scan_for_whiteouts(const char *dir_path, int depth) {
         while (pos < n) {
             struct v_dirent64 *d = (struct v_dirent64 *)(buf + pos);
             if (k_strcmp(d->d_name, ".") != 0 && k_strcmp(d->d_name, "..") != 0 &&
-                k_strcmp(d->d_name, ".wh..wh..shm") != 0) {
+                k_strcmp(d->d_name, ".wh..wh..shm") != 0 &&
+                k_strncmp(d->d_name, ".vroot_", 7) != 0) {
                 if (k_strncmp(d->d_name, ".wh.", 4) == 0) {
                     found = 1;
                     break;
@@ -151,7 +152,13 @@ int is_host_passthrough(const char *guest_path) {
 }
 
 int host_to_guest(const char *host, char *guest, size_t gsz) {
-    // Reverse-map bind mounts first
+    // Prioritize internal virtual-hardlink backing store reverse-mapping before bind mounts
+    // so binding a parent directory of upper/ never shadows /.vroot_hl/<ino> -> vmeta lookup.
+    if (ovl_is_host_vhl_path(host)) {
+        k_strlcpy(guest, host + g_upper_len, gsz);
+        return 1;
+    }
+    // Reverse-map bind mounts next
     if (g_vstate && g_vstate->bind_count > 0) {
         for (int i = 0; i < g_vstate->bind_count; i++) {
             size_t hl = k_strlen(g_vstate->binds[i].host_prefix);
@@ -207,7 +214,8 @@ static void ovl_upper_top_refresh_locked(uint64_t cur_gen) {
             struct v_dirent64 *d = (struct v_dirent64 *)(buf + pos);
             const char *nm = d->d_name;
             if (k_strcmp(nm, ".") != 0 && k_strcmp(nm, "..") != 0 &&
-                k_strcmp(nm, ".wh..wh..shm") != 0) {
+                k_strcmp(nm, ".wh..wh..shm") != 0 &&
+                k_strncmp(nm, ".vroot_", 7) != 0) {
                 if (k_strcmp(nm, ".wh..wh..opq") == 0) {
                     g_upper_top.has_root_opq = 1;
                 } else if (g_upper_top.count < OVL_UPPER_TOP_MAX) {
@@ -297,14 +305,41 @@ int is_overlay_path(const char *guest) {
     return is_rootfs_guest_path(guest);
 }
 
+int is_vroot_hl_path(const char *gpath) {
+    if (!gpath) return 0;
+    return (k_strcmp(gpath, "/.vroot_hl") == 0 || k_strncmp(gpath, "/.vroot_hl/", 11) == 0);
+}
+
+int ovl_is_host_vhl_path(const char *hpath) {
+    if (!hpath || g_upper_len == 0) return 0;
+    if (k_strncmp(hpath, g_upper, g_upper_len) != 0) return 0;
+    const char *tail = hpath + g_upper_len;
+    return (k_strcmp(tail, "/.vroot_hl") == 0 || k_strncmp(tail, "/.vroot_hl/", 11) == 0);
+}
+
 int is_vroot_internal_sidecar(const char *gpath) {
     if (!gpath) return 0;
-    if (k_strcmp(gpath, "/.vroot_meta") == 0 || k_strcmp(gpath, "/.wh..wh..shm") == 0) return 1;
+    if (k_strcmp(gpath, "/.vroot_meta") == 0 || k_strcmp(gpath, "/.wh..wh..shm") == 0 ||
+        is_vroot_hl_path(gpath)) return 1;
     const char *base = gpath;
     for (const char *p = gpath; *p; p++) {
         if (*p == '/') base = p + 1;
     }
     return (k_strncmp(base, ".wh.", 4) == 0);
+}
+
+void ovl_hl_backing_path(uint64_t hl_ino, char *out, size_t osz) {
+    static const char hex[] = "0123456789abcdef";
+    char tail[32];
+    k_memcpy(tail, "/.vroot_hl/", 11);
+    for (int i = 15; i >= 0; i--) {
+        tail[11 + (15 - i)] = hex[(hl_ino >> (i * 4)) & 0xf];
+    }
+    tail[27] = '\0';
+    size_t bl = g_upper_len;
+    if (bl >= osz) bl = osz - 1;
+    k_memcpy(out, g_upper, bl);
+    k_strlcpy(out + bl, tail, osz - bl);
 }
 
 void ovl_join(const char *base, size_t blen, const char *guest, char *out, size_t osz) {
@@ -875,7 +910,8 @@ int ovl_dir_is_empty(const char *guest_dir) {
             while (pos < n) {
                 struct v_dirent64 *d = (struct v_dirent64 *)(buf + pos);
                 if (k_strcmp(d->d_name, ".") != 0 && k_strcmp(d->d_name, "..") != 0 &&
-                    k_strncmp(d->d_name, ".wh.", 4) != 0) {
+                    k_strncmp(d->d_name, ".wh.", 4) != 0 &&
+                    k_strncmp(d->d_name, ".vroot_", 7) != 0) {
                     svc1(__NR_close, ufd);
                     return 0;
                 }
@@ -1049,19 +1085,79 @@ static int guest_to_host_checked_depth(const char *guest, char *host, size_t hsz
         k_strlcpy(host + 14, guest + 8, hsz - 14);
         return 0;
     }
-    // Remap /proc/1/... to real init_pid when Virtual PID 1 is active!
-    if (g_vstate && g_vstate->init_pid > 0 &&
-        (k_strcmp(guest, "/proc/1") == 0 || k_strncmp(guest, "/proc/1/", 8) == 0)) {
-        char pidbuf[32];
-        k_utoa((unsigned long)g_vstate->init_pid, pidbuf);
-        size_t need = 6 + k_strlen(pidbuf) + k_strlen(guest + 7);
-        if (need >= hsz) return -ENAMETOOLONG;
-        k_strlcpy(host, "/proc/", hsz);
-        size_t pos = k_strlen(host);
-        k_strlcpy(host + pos, pidbuf, hsz - pos);
-        pos = k_strlen(host);
-        k_strlcpy(host + pos, guest + 7, hsz - pos);
-        return 0;
+    // Translate /proc/{self,thread-self,<my_vpid>|<my_host_pid>}/task/<vtid>[/...] -> /proc/self/task/<host_tid>[/...],
+    // and remap /proc/<vpid>[/...] -> /proc/<host_pid>[/...] when Virtual PID namespace is active!
+    if (k_strncmp(guest, "/proc/", 6) == 0) {
+        const char *p = guest + 6;
+        const char *sl = NULL;
+        for (size_t i = 0; p[i]; i++) {
+            if (p[i] == '/') { sl = p + i; break; }
+        }
+        int is_self_proc = 0;
+        if (sl) {
+            size_t plen = (size_t)(sl - p);
+            if ((plen == 4 && k_strncmp(p, "self", 4) == 0) ||
+                (plen == 11 && k_strncmp(p, "thread-self", 11) == 0)) {
+                is_self_proc = 1;
+            } else if (plen > 0) {
+                int alld = 1;
+                for (size_t i = 0; i < plen; i++) {
+                    if (p[i] < '0' || p[i] > '9') { alld = 0; break; }
+                }
+                if (alld) {
+                    int32_t qpid = (int32_t)k_atou(p);
+                    if (qpid == vtid_main_vtid() || qpid == vtid_main_host_tid()) {
+                        is_self_proc = 1;
+                    }
+                }
+            }
+        }
+        if (is_self_proc && sl && k_strncmp(sl, "/task/", 6) == 0) {
+            const char *tp = sl + 6;
+            if (tp[0] >= '0' && tp[0] <= '9') {
+                const char *tend = tp;
+                while (*tend >= '0' && *tend <= '9') tend++;
+                if (*tend == '\0' || *tend == '/') {
+                    int32_t qtid = (int32_t)k_atou(tp);
+                    int32_t htid = vtid_to_host(qtid);
+                    char tbuf[32];
+                    k_utoa((unsigned long)(unsigned int)htid, tbuf);
+                    const char *prefix = "/proc/self/task/";
+                    size_t need = k_strlen(prefix) + k_strlen(tbuf) + k_strlen(tend);
+                    if (need >= hsz) return -ENAMETOOLONG;
+                    k_strlcpy(host, prefix, hsz);
+                    size_t pos = k_strlen(host);
+                    k_strlcpy(host + pos, tbuf, hsz - pos);
+                    pos = k_strlen(host);
+                    k_strlcpy(host + pos, tend, hsz - pos);
+                    return 0;
+                }
+            }
+        }
+        if (g_vstate && g_vstate->init_pid > 0 && guest[6] >= '0' && guest[6] <= '9') {
+            size_t i = 6;
+            unsigned long qpid = 0;
+            while (guest[i] >= '0' && guest[i] <= '9') {
+                qpid = qpid * 10UL + (unsigned long)(guest[i] - '0');
+                if (qpid > 0x7FFFFFFFUL) break;
+                i++;
+            }
+            if ((guest[i] == '\0' || guest[i] == '/') && qpid > 0 && qpid <= 0x7FFFFFFFUL) {
+                pid_t hp = vpid_to_host((pid_t)qpid);
+                if (hp > 0) {
+                    char pidbuf[32];
+                    k_utoa((unsigned long)(unsigned int)hp, pidbuf);
+                    size_t need = 6 + k_strlen(pidbuf) + k_strlen(guest + i);
+                    if (need >= hsz) return -ENAMETOOLONG;
+                    k_strlcpy(host, "/proc/", hsz);
+                    size_t pos = k_strlen(host);
+                    k_strlcpy(host + pos, pidbuf, hsz - pos);
+                    pos = k_strlen(host);
+                    k_strlcpy(host + pos, guest + i, hsz - pos);
+                    return 0;
+                }
+            }
+        }
     }
     if (is_host_passthrough(guest)) {
         if (k_strlen(guest) >= hsz) return -ENAMETOOLONG;
@@ -1113,7 +1209,18 @@ static int guest_to_host_checked_depth(const char *guest, char *host, size_t hsz
     if (g_upper_len > 0 && ovl_upper_may_contain(guest)) {
         char up[MAX_PATH];
         ovl_join(g_upper, g_upper_len, guest, up, sizeof(up));
-        if (ovl_lstat_exists(up, NULL) || ovl_is_hidden_lower(guest)) {
+        if (ovl_lstat_exists(up, NULL)) {
+            if (vmeta_has_hl()) {
+                uint64_t hl_ino = vmeta_hl_lookup_path(guest);
+                if (hl_ino != 0) {
+                    ovl_hl_backing_path(hl_ino, host, hsz);
+                    return 0;
+                }
+            }
+            k_strlcpy(host, up, hsz);
+            return 0;
+        }
+        if (ovl_is_hidden_lower(guest)) {
             k_strlcpy(host, up, hsz);
             return 0;
         }

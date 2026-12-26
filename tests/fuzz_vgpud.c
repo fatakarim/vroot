@@ -76,6 +76,55 @@ static int run_session(const uint8_t *wire, size_t len, uint32_t *status_out) {
     return -1;
 }
 
+static int run_session_2frame(const uint8_t *wire, size_t len, uint32_t *st1_out, uint32_t *st2_out) {
+    if (len < sizeof(struct vgpu_vk_hdr)) return -1;
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return -1;
+    struct fuzz_srv_arg arg;
+    arg.sfd = sv[0];
+    memcpy(&arg.first, wire, sizeof(arg.first));
+
+    pthread_t th;
+    if (pthread_create(&th, NULL, srv_thread, &arg) != 0) {
+        close(sv[0]);
+        close(sv[1]);
+        return -1;
+    }
+    if (len > sizeof(struct vgpu_vk_hdr)) {
+        size_t rem = len - sizeof(struct vgpu_vk_hdr);
+        const uint8_t *p = wire + sizeof(struct vgpu_vk_hdr);
+        while (rem > 0) {
+            ssize_t w = send(sv[1], p, rem, MSG_NOSIGNAL);
+            if (w <= 0) break;
+            p += w;
+            rem -= (size_t)w;
+        }
+    }
+    shutdown(sv[1], SHUT_WR);
+    uint8_t sink[512];
+    struct vgpu_vk_hdr r1, r2;
+    memset(&r1, 0, sizeof(r1));
+    memset(&r2, 0, sizeof(r2));
+    int rc = -1;
+    if (recv(sv[1], &r1, sizeof(r1), MSG_WAITALL) == (ssize_t)sizeof(r1)) {
+        uint32_t rem1 = r1.payload_len;
+        while (rem1 > 0) {
+            uint32_t ch = rem1 > sizeof(sink) ? (uint32_t)sizeof(sink) : rem1;
+            ssize_t rr = recv(sv[1], sink, ch, MSG_WAITALL);
+            if (rr <= 0) break;
+            rem1 -= (uint32_t)rr;
+        }
+        if (rem1 == 0 && recv(sv[1], &r2, sizeof(r2), MSG_WAITALL) == (ssize_t)sizeof(r2)) {
+            if (st1_out) *st1_out = (uint32_t)r1.status;
+            if (st2_out) *st2_out = (uint32_t)r2.status;
+            rc = 0;
+        }
+    }
+    close(sv[1]);
+    pthread_join(th, NULL);
+    return rc;
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     // Enable strict pre-auth token enforcement (matching production vrun --gpu)
@@ -135,6 +184,76 @@ int main(void) {
             return 1;
         }
     }
+    //    (d) Pre-auth VGPU_VK_OP_ATTACH_SESSION must be rejected immediately
+    {
+        struct vgpu_vk_hdr hdr = { VGPU_VK_MAGIC, VGPU_VK_OP_ATTACH_SESSION, sizeof(struct vgpu_vk_attach_sess_req), 0 };
+        uint8_t pkt[sizeof(hdr) + sizeof(struct vgpu_vk_attach_sess_req)];
+        memset(pkt, 0, sizeof(pkt));
+        memcpy(pkt, &hdr, sizeof(hdr));
+        uint32_t st = 0;
+        if (run_session(pkt, sizeof(pkt), &st) != 0 || st == 0) {
+            fprintf(stderr, "FAIL: pre-auth VGPU_VK_OP_ATTACH_SESSION was not rejected!\n");
+            return 1;
+        }
+    }
+    //    (e) Post-auth VGPU_VK_OP_ATTACH_SESSION (zero/missing session ID & truncated) must be rejected cleanly
+    for (int t = 0; t < 3; t++) {
+        uint8_t pkt[512];
+        size_t off = 0;
+        struct vgpu_vk_hdr h1 = { VGPU_VK_MAGIC, VGPU_VK_OP_HELLO, sizeof(struct vgpu_vk_hello_auth_req), 0 };
+        struct vgpu_vk_hello_auth_req req;
+        memset(&req, 0, sizeof(req));
+        req.proto_ver = VGPU_VK_PROTO_VER;
+        req.client_flags = VGPU_HELLO_FLAG_HAS_TOKEN;
+        memcpy(req.auth_token, g_auth_token, sizeof(req.auth_token));
+        memcpy(pkt + off, &h1, sizeof(h1)); off += sizeof(h1);
+        memcpy(pkt + off, &req, sizeof(req)); off += sizeof(req);
+
+        struct vgpu_vk_hdr h2 = { VGPU_VK_MAGIC, VGPU_VK_OP_ATTACH_SESSION, sizeof(struct vgpu_vk_attach_sess_req), 0 };
+        if (t == 2) h2.payload_len = 2U; // truncated attach payload
+        memcpy(pkt + off, &h2, sizeof(h2)); off += sizeof(h2);
+        if (t == 2) {
+            memset(pkt + off, 0x01, 2); off += 2;
+        } else {
+            struct vgpu_vk_attach_sess_req areq;
+            areq.session_id = (t == 0) ? 0U : 0xDEAD1234U;
+            areq.flags = 0;
+            memcpy(pkt + off, &areq, sizeof(areq)); off += sizeof(areq);
+        }
+        uint32_t st1 = 0, st2 = 0;
+        if (run_session_2frame(pkt, off, &st1, &st2) != 0 || st1 != 0 || st2 == 0) {
+            fprintf(stderr, "FAIL: bad post-auth ATTACH_SESSION (case %d) unexpected (st1=%u st2=%u)\n", t, st1, st2);
+            return 1;
+        }
+    }
+    //    (f) Post-auth VGPU_VK_OP_REBIND_MEM_FD (unknown handle & truncated) must be rejected cleanly
+    for (int t = 0; t < 2; t++) {
+        uint8_t pkt[512];
+        size_t off = 0;
+        struct vgpu_vk_hdr h1 = { VGPU_VK_MAGIC, VGPU_VK_OP_HELLO, sizeof(struct vgpu_vk_hello_auth_req), 0 };
+        struct vgpu_vk_hello_auth_req req;
+        memset(&req, 0, sizeof(req));
+        req.proto_ver = VGPU_VK_PROTO_VER;
+        req.client_flags = VGPU_HELLO_FLAG_HAS_TOKEN;
+        memcpy(req.auth_token, g_auth_token, sizeof(req.auth_token));
+        memcpy(pkt + off, &h1, sizeof(h1)); off += sizeof(h1);
+        memcpy(pkt + off, &req, sizeof(req)); off += sizeof(req);
+
+        struct vgpu_vk_hdr h2 = { VGPU_VK_MAGIC, VGPU_VK_OP_REBIND_MEM_FD, sizeof(struct vgpu_vk_handle_req), 0 };
+        if (t == 1) h2.payload_len = 4U; // truncated handle_req
+        memcpy(pkt + off, &h2, sizeof(h2)); off += sizeof(h2);
+        if (t == 1) {
+            memset(pkt + off, 0x01, 4); off += 4;
+        } else {
+            struct vgpu_vk_handle_req rreq = { 9999ULL, 8888ULL };
+            memcpy(pkt + off, &rreq, sizeof(rreq)); off += sizeof(rreq);
+        }
+        uint32_t st1 = 0, st2 = 0;
+        if (run_session_2frame(pkt, off, &st1, &st2) != 0 || st1 != 0 || st2 == 0) {
+            fprintf(stderr, "FAIL: bad post-auth REBIND_MEM_FD (case %d) unexpected (st1=%u st2=%u)\n", t, st1, st2);
+            return 1;
+        }
+    }
 
     // 2. 2,000 live socketpair adversarial session fuzz iterations (fast + ASan/UBSan clean)
     //    covering pre-auth rejects, post-auth malformed opcodes, huge payload_len, truncated frames!
@@ -147,6 +266,7 @@ int main(void) {
         VGPU_VK_OP_CREATE_DESC_POOL, VGPU_VK_OP_ALLOC_DESC_SETS,
         VGPU_VK_OP_UPDATE_DESC_SETS, VGPU_VK_OP_CREATE_PIPELINE_LAYOUT,
         VGPU_VK_OP_CREATE_COMPUTE_PIPELINE, VGPU_VK_OP_QUEUE_SUBMIT,
+        VGPU_VK_OP_ATTACH_SESSION, VGPU_VK_OP_REBIND_MEM_FD,
         0x0000U, 0xFFFFU, 0x12345678U,
     };
 

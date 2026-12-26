@@ -323,8 +323,9 @@ static int load_elf_file(const char *host_path, struct loaded_elf *out) {
         uintptr_t pmask = (uintptr_t)(g_page_size - 1);
         int overlap = (prev_hi > seg_lo);
         if (overlap) has_page_overlap = 1;
+        int force_anon_exec = (g_vstate && g_vstate->anon_exec && (prot & PROT_EXEC));
 
-        if (!overlap && ((phdrs[i].p_offset & pmask) == (phdrs[i].p_vaddr & pmask)) && phdrs[i].p_filesz > 0) {
+        if (!force_anon_exec && !overlap && ((phdrs[i].p_offset & pmask) == (phdrs[i].p_vaddr & pmask)) && phdrs[i].p_filesz > 0) {
             // File-backed mmap directly with final prot (avoids RW->RX execmem & shares clean code pages!)
             off_t file_off = (off_t)(phdrs[i].p_offset & ~pmask);
             long r = svc6(__NR_mmap, (long)seg_lo, (long)(file_hi - seg_lo),
@@ -348,7 +349,7 @@ static int load_elf_file(const char *host_path, struct loaded_elf *out) {
                 }
             }
         } else {
-            // 16K/64K shared-page or unaligned PT_LOAD fallback: preserve existing overlap page bytes!
+            // Anon-exec (--anon-exec / targetSdk 35+ bypass) or 16K/64K shared-page/unaligned PT_LOAD fallback
             uintptr_t map_lo = overlap ? prev_hi : seg_lo;
             if (mem_hi > map_lo) {
                 long r = svc6(__NR_mmap, (long)map_lo, (long)(mem_hi - map_lo),
@@ -363,8 +364,20 @@ static int load_elf_file(const char *host_path, struct loaded_elf *out) {
                 svc3(__NR_mprotect, (long)seg_lo, (long)(ov_hi - seg_lo), PROT_READ | PROT_WRITE);
             }
             if (phdrs[i].p_filesz > 0) {
-                if (pread_all(fd, (void *)vaddr, phdrs[i].p_filesz, (off_t)phdrs[i].p_offset) !=
-                    (long)phdrs[i].p_filesz) {
+                uintptr_t rd_dst = vaddr;
+                off_t rd_off = (off_t)phdrs[i].p_offset;
+                size_t rd_len = (size_t)phdrs[i].p_filesz;
+                // When loading non-overlapping aligned segments via anon memory, preserve any
+                // leading in-page bytes [seg_lo, vaddr) just like file-backed mmap().
+                if (!overlap && vaddr > seg_lo && ((phdrs[i].p_offset & pmask) == (phdrs[i].p_vaddr & pmask))) {
+                    size_t lead = (size_t)(vaddr - seg_lo);
+                    if (phdrs[i].p_offset >= (uint64_t)lead) {
+                        rd_dst = seg_lo;
+                        rd_off -= (off_t)lead;
+                        rd_len += lead;
+                    }
+                }
+                if (pread_all(fd, (void *)rd_dst, rd_len, rd_off) != (long)rd_len) {
                     svc1(__NR_close, fd);
                     return -EIO;
                 }
@@ -375,11 +388,19 @@ static int load_elf_file(const char *host_path, struct loaded_elf *out) {
             if (overlap && ov_hi > seg_lo) {
                 int mprot = prev_prot | prot;
                 if (mprot & PROT_EXEC) __builtin___clear_cache((char *)seg_lo, (char *)ov_hi);
-                svc3(__NR_mprotect, (long)seg_lo, (long)(ov_hi - seg_lo), mprot);
+                long mr = svc3(__NR_mprotect, (long)seg_lo, (long)(ov_hi - seg_lo), mprot);
+                if (mr < 0) {
+                    svc1(__NR_close, fd);
+                    return (int)mr;
+                }
             }
             if (mem_hi > map_lo && prot != (PROT_READ | PROT_WRITE)) {
                 if (prot & PROT_EXEC) __builtin___clear_cache((char *)map_lo, (char *)mem_hi);
-                svc3(__NR_mprotect, (long)map_lo, (long)(mem_hi - map_lo), prot);
+                long mr = svc3(__NR_mprotect, (long)map_lo, (long)(mem_hi - map_lo), prot);
+                if (mr < 0) {
+                    svc1(__NR_close, fd);
+                    return (int)mr;
+                }
             }
         }
         if (mem_hi > prev_hi) {
@@ -749,6 +770,7 @@ void __attribute__((noreturn)) in_process_execve_trampoline(void) {
     ovl_pcache_reset();
     vproc_dir_reset();
     vroot_ckpt_reset_on_exec();
+    vtid_reset_on_fork_or_exec();
     __atomic_store_n(&g_ovl_dir_active, 0, __ATOMIC_RELEASE);
     for (int i = 0; i < MAX_OVL_DIRS; i++) {
         __atomic_store_n(&g_ovl_dirs[i].seen_ext_hi, 0, __ATOMIC_RELEASE);

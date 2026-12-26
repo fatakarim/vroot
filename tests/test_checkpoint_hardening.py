@@ -609,8 +609,10 @@ def _locate_tables_offsets(raw: bytes):
     hdr = struct.unpack_from(vrun.CKPT_V5_HDR_FMT, raw, 0)
     _magic, ver, thr_c, vma_c, isl_c, fd_c, pipe_c, sock_c, epoll_c = hdr[:9]
     off = vrun.CKPT_V5_HDR_SZ
-    if ver >= 6:
+    if ver == 6:
         off += vrun.CKPT_V6_EXT_SZ
+    elif ver >= 7:
+        off += vrun.CKPT_V7_EXT_SZ
     off += thr_c * vrun.CKPT_V5_THREAD_SZ
     off += pipe_c * vrun.CKPT_V5_PIPE_SZ
     off += sock_c * vrun.CKPT_V5_SOCK_SZ

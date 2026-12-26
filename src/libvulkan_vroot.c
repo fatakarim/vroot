@@ -27,6 +27,7 @@
 #define SYS_recvmsg  212L
 #define SYS_munmap   215L
 #define SYS_mmap     222L
+#define SYS_prctl    167L
 
 #define AT_FDCWD_VAL        (-100L)
 #define O_RDONLY_VAL        0L
@@ -97,6 +98,17 @@ static inline long vk_svc4(long nr, long a0, long a1, long a2, long a3) {
     register long x2 __asm__("x2") = a2;
     register long x3 __asm__("x3") = a3;
     __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3) : "memory");
+    return x0;
+}
+
+static inline long vk_svc5(long nr, long a0, long a1, long a2, long a3, long a4) {
+    register long x8 __asm__("x8") = nr;
+    register long x0 __asm__("x0") = a0;
+    register long x1 __asm__("x1") = a1;
+    register long x2 __asm__("x2") = a2;
+    register long x3 __asm__("x3") = a3;
+    register long x4 __asm__("x4") = a4;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4) : "memory");
     return x0;
 }
 
@@ -304,27 +316,115 @@ static int icd_connect_vgpud(void) {
     return fd;
 }
 
+// Lab Exp #2: Guest-resident ICD checkpoint registry in .bss (restored automatically with guest VMAs!)
+static struct vgpu_icd_ckpt_table g_icd_ckpt_table;
+static volatile int g_icd_ckpt_registered = 0;
+
+static void icd_ensure_ckpt_table_registered(void) {
+    if (!__atomic_load_n(&g_icd_ckpt_registered, __ATOMIC_ACQUIRE)) {
+        icd_lock(&g_icd_ckpt_table.lock);
+        if (!g_icd_ckpt_registered) {
+            g_icd_ckpt_table.magic = VGPU_ICD_CKPT_MAGIC;
+            g_icd_ckpt_table.version = VGPU_ICD_CKPT_VERSION;
+            g_icd_ckpt_table.struct_bytes = (uint32_t)sizeof(g_icd_ckpt_table);
+            (void)vk_svc5(SYS_prctl, (long)VROOT_PR_SET_GPU_TABLE, (long)(uintptr_t)&g_icd_ckpt_table, 0, 0, 0);
+            __atomic_store_n(&g_icd_ckpt_registered, 1, __ATOMIC_RELEASE);
+        }
+        icd_unlock(&g_icd_ckpt_table.lock);
+    }
+}
+
+static int icd_ckpt_reg_sock(uint32_t session_id, int32_t *sock_fd_ptr) {
+    icd_ensure_ckpt_table_registered();
+    icd_lock(&g_icd_ckpt_table.lock);
+    int slot = -1;
+    for (uint32_t i = 0; i < VGPU_ICD_MAX_SOCK_SLOTS; i++) {
+        if (!g_icd_ckpt_table.socks[i].in_use) {
+            g_icd_ckpt_table.socks[i].in_use = 1U;
+            g_icd_ckpt_table.socks[i].session_id = session_id;
+            g_icd_ckpt_table.socks[i].sock_fd = *sock_fd_ptr;
+            g_icd_ckpt_table.socks[i].sock_fd_ptr_addr = (uint64_t)(uintptr_t)sock_fd_ptr;
+            slot = (int)i;
+            break;
+        }
+    }
+    icd_unlock(&g_icd_ckpt_table.lock);
+    return slot;
+}
+
+static void icd_ckpt_unreg_sock(int slot) {
+    if (slot < 0 || (uint32_t)slot >= VGPU_ICD_MAX_SOCK_SLOTS) return;
+    icd_lock(&g_icd_ckpt_table.lock);
+    icd_memset(&g_icd_ckpt_table.socks[slot], 0, sizeof(g_icd_ckpt_table.socks[slot]));
+    icd_unlock(&g_icd_ckpt_table.lock);
+}
+
+static int icd_ckpt_reg_mem(uint32_t session_id, uint64_t device_id, uint64_t mem_id,
+                            uint64_t *mapped_sz_ptr, uint32_t *flags_ptr, int32_t *fd_ptr) {
+    icd_ensure_ckpt_table_registered();
+    icd_lock(&g_icd_ckpt_table.lock);
+    int slot = -1;
+    for (uint32_t i = 0; i < VGPU_ICD_MAX_MEM_SLOTS; i++) {
+        if (!g_icd_ckpt_table.mems[i].in_use) {
+            struct vgpu_icd_mem_slot *ms = &g_icd_ckpt_table.mems[i];
+            ms->in_use = 1U;
+            ms->session_id = session_id;
+            ms->device_id = device_id;
+            ms->mem_id = mem_id;
+            ms->mapped_size = *mapped_sz_ptr;
+            ms->base_addr = 0;
+            ms->mem_flags = *flags_ptr;
+            ms->fd = *fd_ptr;
+            ms->fd_ptr_addr = (uint64_t)(uintptr_t)fd_ptr;
+            ms->flags_ptr_addr = (uint64_t)(uintptr_t)flags_ptr;
+            ms->mapped_sz_ptr_addr = (uint64_t)(uintptr_t)mapped_sz_ptr;
+            slot = (int)i;
+            break;
+        }
+    }
+    icd_unlock(&g_icd_ckpt_table.lock);
+    return slot;
+}
+
+static void icd_ckpt_set_mem_map(int slot, void *base_ptr) {
+    if (slot < 0 || (uint32_t)slot >= VGPU_ICD_MAX_MEM_SLOTS) return;
+    icd_lock(&g_icd_ckpt_table.lock);
+    if (g_icd_ckpt_table.mems[slot].in_use) {
+        g_icd_ckpt_table.mems[slot].base_addr = (uint64_t)(uintptr_t)base_ptr;
+    }
+    icd_unlock(&g_icd_ckpt_table.lock);
+}
+
+static void icd_ckpt_unreg_mem(int slot) {
+    if (slot < 0 || (uint32_t)slot >= VGPU_ICD_MAX_MEM_SLOTS) return;
+    icd_lock(&g_icd_ckpt_table.lock);
+    icd_memset(&g_icd_ckpt_table.mems[slot], 0, sizeof(g_icd_ckpt_table.mems[slot]));
+    icd_unlock(&g_icd_ckpt_table.lock);
+}
+
 static int icd_rpc_call_fd(int fd, uint32_t op, const void *req, uint32_t req_len,
                            void *resp, uint32_t resp_cap, uint32_t *resp_len_out,
                            int32_t *status_out, int *out_fd) {
+    __atomic_add_fetch(&g_icd_ckpt_table.rpc_inflight, 1, __ATOMIC_ACQ_REL);
+    int rc = -1;
     struct vgpu_vk_hdr hdr = {
         .magic = VGPU_VK_MAGIC,
         .opcode = op,
         .payload_len = req_len,
         .status = 0,
     };
-    if (icd_write_exact(fd, &hdr, sizeof(hdr)) != 0) return -1;
-    if (req_len > 0 && req && icd_write_exact(fd, req, req_len) != 0) return -1;
+    if (icd_write_exact(fd, &hdr, sizeof(hdr)) != 0) goto out;
+    if (req_len > 0 && req && icd_write_exact(fd, req, req_len) != 0) goto out;
 
     if (out_fd) *out_fd = -1;
     struct vgpu_vk_hdr rh;
     if (icd_read_exact_fd(fd, &rh, sizeof(rh), out_fd) != 0) {
         if (out_fd && *out_fd >= 0) { vk_svc1(SYS_close, *out_fd); *out_fd = -1; }
-        return -1;
+        goto out;
     }
     if (rh.magic != VGPU_VK_MAGIC || rh.opcode != op) {
         if (out_fd && *out_fd >= 0) { vk_svc1(SYS_close, *out_fd); *out_fd = -1; }
-        return -1;
+        goto out;
     }
     if (status_out) *status_out = rh.status;
     if (resp_len_out) *resp_len_out = rh.payload_len;
@@ -336,7 +436,7 @@ static int icd_rpc_call_fd(int fd, uint32_t op, const void *req, uint32_t req_le
         if (to_read > 0) {
             if (icd_read_exact(fd, resp, to_read) != 0) {
                 if (out_fd && *out_fd >= 0) { vk_svc1(SYS_close, *out_fd); *out_fd = -1; }
-                return -1;
+                goto out;
             }
         }
         uint32_t drain = rh.payload_len - to_read;
@@ -345,12 +445,15 @@ static int icd_rpc_call_fd(int fd, uint32_t op, const void *req, uint32_t req_le
             uint32_t chunk = (drain < sizeof(sink)) ? drain : (uint32_t)sizeof(sink);
             if (icd_read_exact(fd, sink, chunk) != 0) {
                 if (out_fd && *out_fd >= 0) { vk_svc1(SYS_close, *out_fd); *out_fd = -1; }
-                return -1;
+                goto out;
             }
             drain -= chunk;
         }
     }
-    return 0;
+    rc = 0;
+out:
+    __atomic_sub_fetch(&g_icd_ckpt_table.rpc_inflight, 1, __ATOMIC_RELEASE);
+    return rc;
 }
 
 static int icd_rpc_call(int fd, uint32_t op, const void *req, uint32_t req_len,
@@ -396,11 +499,16 @@ static int icd_rpc_call_parts(int fd, uint32_t op,
     hdr.opcode = op;
     hdr.payload_len = (uint32_t)total;
     hdr.status = 0;
-    if (icd_write_exact(fd, &hdr, sizeof(hdr)) != 0) return -1;
-    if (l1 > 0 && p1 && icd_write_exact(fd, p1, l1) != 0) return -1;
-    if (l2 > 0 && p2 && icd_write_exact(fd, p2, l2) != 0) return -1;
-    if (l3 > 0 && p3 && icd_write_exact(fd, p3, l3) != 0) return -1;
-    return icd_rpc_finish_reply(fd, op, resp, resp_cap, resp_len_out, status_out);
+    __atomic_add_fetch(&g_icd_ckpt_table.rpc_inflight, 1, __ATOMIC_ACQ_REL);
+    int rc = -1;
+    if (icd_write_exact(fd, &hdr, sizeof(hdr)) != 0) goto out;
+    if (l1 > 0 && p1 && icd_write_exact(fd, p1, l1) != 0) goto out;
+    if (l2 > 0 && p2 && icd_write_exact(fd, p2, l2) != 0) goto out;
+    if (l3 > 0 && p3 && icd_write_exact(fd, p3, l3) != 0) goto out;
+    rc = icd_rpc_finish_reply(fd, op, resp, resp_cap, resp_len_out, status_out);
+out:
+    __atomic_sub_fetch(&g_icd_ckpt_table.rpc_inflight, 1, __ATOMIC_RELEASE);
+    return rc;
 }
 
 // --- Dispatchable Vulkan Objects (OFFSET 0 MUST BE ICD_LOADER_MAGIC = 0x01CDC0DE!) ---
@@ -420,6 +528,8 @@ struct vroot_vk_instance {
     uint64_t host_inst_id;
     uint32_t host_api_version;
     uint32_t caps_flags;
+    uint32_t session_id;
+    int      ckpt_sock_slot;
     uint32_t phys_count;
     struct vroot_vk_phys_dev phys[1];
     int have_props;
@@ -606,6 +716,8 @@ static int32_t vroot_vkCreateInstance(const struct vk_inst_create_info *pCreateI
     inst->host_inst_id = cresp.inst_id;
     inst->host_api_version = hresp.host_api_version;
     inst->caps_flags = hresp.caps_flags;
+    inst->session_id = hresp.session_id;
+    inst->ckpt_sock_slot = icd_ckpt_reg_sock(inst->session_id, &inst->sock_fd);
 
     struct vgpu_vk_id_req ereq = { .id = cresp.inst_id };
     struct vgpu_vk_enum_phys_resp eresp;
@@ -625,6 +737,8 @@ static int32_t vroot_vkCreateInstance(const struct vk_inst_create_info *pCreateI
 static void vroot_vkDestroyInstance(struct vroot_vk_instance *inst, const void *pAllocator) {
     (void)pAllocator;
     if (!inst) return;
+    icd_ckpt_unreg_sock(inst->ckpt_sock_slot);
+    inst->ckpt_sock_slot = -1;
     if (inst->sock_fd >= 0) {
         struct vgpu_vk_id_req dreq = { .id = inst->host_inst_id };
         uint32_t rlen = 0;
@@ -1124,10 +1238,11 @@ struct vroot_vk_memory {
     struct vroot_vk_mem_slab *slab;
     uint32_t slab_idx;
     uint32_t is_mapped;
+    int      ckpt_mem_slot;
 };
 
 #define VROOT_MEM_SLAB_BYTES 65536UL
-#define VROOT_MEM_SLAB_CAP   896U
+#define VROOT_MEM_SLAB_CAP   800U
 struct vroot_vk_mem_slab {
     struct vroot_vk_mem_slab *next;
     uint32_t used_count;
@@ -1150,6 +1265,7 @@ static struct vroot_vk_memory *icd_alloc_mem_wrapper(struct vroot_vk_device *dev
                     m->fd = -1;
                     m->slab = s;
                     m->slab_idx = i;
+                    m->ckpt_mem_slot = -1;
                     icd_unlock(&dev->mem_slab_lock);
                     return m;
                 }
@@ -1171,6 +1287,7 @@ static struct vroot_vk_memory *icd_alloc_mem_wrapper(struct vroot_vk_device *dev
     m->fd = -1;
     m->slab = ns;
     m->slab_idx = 0;
+    m->ckpt_mem_slot = -1;
     icd_unlock(&dev->mem_slab_lock);
     return m;
 }
@@ -1337,6 +1454,8 @@ static void vroot_vkDestroyDevice(struct vroot_vk_device *dev, const void *al) {
         for (uint32_t i = 0; i < VROOT_MEM_SLAB_CAP; i++) {
             if (s->used[i]) {
                 struct vroot_vk_memory *m = &s->slots[i];
+                icd_ckpt_unreg_mem(m->ckpt_mem_slot);
+                m->ckpt_mem_slot = -1;
                 if (m->base_ptr && m->mapped_size > 0) {
                     vk_svc2(SYS_munmap, (long)(uintptr_t)m->base_ptr, (long)m->mapped_size);
                 }
@@ -1496,6 +1615,8 @@ static int32_t vroot_vkAllocateMemory(struct vroot_vk_device *dev, const struct 
     mem->mem_flags = r.mem_flags;
     mem->fd = rx_fd;
     mem->base_ptr = NULL;
+    mem->ckpt_mem_slot = icd_ckpt_reg_mem(dev->inst->session_id, dev->host_id, mem->host_id,
+                                          &mem->mapped_size, &mem->mem_flags, &mem->fd);
     *pMemory = (uint64_t)(uintptr_t)mem;
     return VGPU_VK_SUCCESS;
 }
@@ -1504,6 +1625,8 @@ static void vroot_vkFreeMemory(struct vroot_vk_device *dev, uint64_t memory, con
     (void)al;
     if (!dev || !dev->inst || !memory) return;
     struct vroot_vk_memory *mem = (struct vroot_vk_memory *)(uintptr_t)memory;
+    icd_ckpt_unreg_mem(mem->ckpt_mem_slot);
+    mem->ckpt_mem_slot = -1;
     if (mem->base_ptr && mem->mapped_size > 0) {
         vk_svc2(SYS_munmap, (long)(uintptr_t)mem->base_ptr, (long)mem->mapped_size);
         mem->base_ptr = NULL;
@@ -1569,6 +1692,7 @@ static int32_t vroot_vkMapMemory(struct vroot_vk_device *dev, uint64_t memory,
         long m = vk_svc6(SYS_mmap, 0, (long)mem->mapped_size, PROT_RW_VAL, MAP_SHARED_VAL, mem->fd, 0);
         if (m < 0 && m > -4096) return VGPU_VK_ERROR_OUT_OF_HOST_MEMORY;
         mem->base_ptr = (void *)(uintptr_t)m;
+        icd_ckpt_set_mem_map(mem->ckpt_mem_slot, mem->base_ptr);
     }
     uint64_t eff_limit = (mem->alloc_size > 0 && mem->alloc_size <= mem->mapped_size)
                              ? mem->alloc_size
@@ -2601,6 +2725,7 @@ static int32_t vroot_vkQueueSubmit(struct vroot_vk_queue *queue, uint32_t submit
     uint32_t rlen = 0;
     int32_t st = VGPU_VK_ERROR_DEVICE_LOST;
     icd_lock(&dev->inst->lock);
+    __atomic_add_fetch(&g_icd_ckpt_table.rpc_inflight, 1, __ATOMIC_ACQ_REL);
     int wrc = icd_write_exact(dev->inst->sock_fd, &hdr, sizeof(hdr));
     if (wrc == 0) wrc = icd_write_exact(dev->inst->sock_fd, &q, sizeof(q));
     for (uint32_t s = 0; wrc == 0 && s < submitCount && pSubmits; s++) {
@@ -2614,6 +2739,7 @@ static int32_t vroot_vkQueueSubmit(struct vroot_vk_queue *queue, uint32_t submit
     if (wrc == 0) {
         wrc = icd_rpc_finish_reply(dev->inst->sock_fd, VGPU_VK_OP_QUEUE_SUBMIT, NULL, 0, &rlen, &st);
     }
+    __atomic_sub_fetch(&g_icd_ckpt_table.rpc_inflight, 1, __ATOMIC_RELEASE);
     icd_unlock(&dev->inst->lock);
     return (wrc == 0) ? st : VGPU_VK_ERROR_DEVICE_LOST;
 }

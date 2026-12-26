@@ -2,6 +2,29 @@
 
 All notable changes to `vroot` / `vrun` are documented in this file.
 
+## [4.3.0] — 2026-12-26 (Unified `.vckpt v7`, `vmeta v3` & 7 Lab Integrations)
+### Added
+- **Unified `.vckpt v7` Checkpoint Format & Multi-Feature Engine (`src/checkpoint.c`, `vrun.py`)**:
+  - Defined `struct ckpt_v7_ext` (`32 B`, `_Static_assert` checked) with deterministic trailing section framing (`vtids` → `spairs` → `shmanons` → `holds` → optional 8 B `gpu_table_addr` → `pipe`/`memfd`/`spair`/`hold RX` payloads → raw VMA pages), separated `CKPT_FD_TCP_HOLD = 8` from `CKPT_FD_SOCKPAIR = 9` and `CKPT_VMA_SHMANON = 2U` from `CKPT_VMA_VGPU_MEM = 3U`, and preserved full backward compatibility reading `.vckpt v5`/`v6` images.
+- **OverlayFS Virtual Hardlinks & `vmeta v3` (`exp8`, `src/overlayfs.c`, `src/vmeta.c`, `src/vkernel.c`, `src/sandbox.c`)**:
+  - Added non-root virtual hardlinks backed by `.vroot_hl/` + `vmeta v3` (automatic `v2 -> v3` migration) so `link()`/`linkat()` inside containers preserve shared inodes and `st_nlink > 1` on SELinux-restricted Android without host `linkat()`, with prioritized `.vroot_hl` reverse-mapping in `host_to_guest()` before parent `--bind` mounts and strict `sandbox.c` blocking of guest symlinks/mknods/renames targeting `.vroot_hl*`.
+- **Opt-In Anonymous ELF & `mmap(PROT_EXEC)` Loader (`exp15`, `src/elf_loader.c`, `src/rewriter.c`, `src/vkernel.c`, `src/main.c`)**:
+  - Added `--anon-exec` (`VROOT_ANON_EXEC=1`) mapping guest executable segments, shared libraries, and `mmap(PROT_EXEC)` regions anonymously (`MAP_PRIVATE | MAP_ANONYMOUS`) for Android `targetSdk 35+` compatibility while keeping outer `--sandbox` / BPF policies intact.
+- **Virtual TID Table (`exp1`, `src/vtid.c`, `src/vproc.c`, `src/trampoline.S`, `src/checkpoint.c`)**:
+  - Added `vtid <-> host_tid` virtualization across `clone(CLONE_THREAD)`, `tgkill`, `sched_*`/`getpriority`, and `/proc/self/task` so restored multithreaded processes keep identical TIDs without drift across `.vckpt v7`, including Go `runtime.clone` 128 B red-zone protection around guest stack frames.
+- **Multi-Process Process-Tree CRIU, `vpid`, `socketpair` & `shmanon` (`exp4`, `src/vproc.c`, `src/vkernel.c`, `src/rewriter.c`, `src/checkpoint.c`)**:
+  - Added `MTREE` multi-process freeze/restore (`MAX_CKPT_PROCS = 16`), virtual PID lineage (`vpid`), `socketpair` and shared `memfd:vroot-shma` snapshot/replay, and unified `__NR_mmap` dispatch composing `exp15` `--anon-exec` with `exp4` `shmanon` + `fork()`.
+- **`vwake` TCP Connection Hold/Reattach & Dual-Signal `--idle-freeze` (`exp3` + `exp12`, `src/vwake.c`, `src/checkpoint.c`, `src/sandbox.c`, `vrun.py`)**:
+  - Added `vwake` zero-drop TCP hold/reattach (`--vwake-reattach`, `VWH1` protocol, `MSG_PEEK` RX payload preservation, `VW_HOLD`) and dual-signal CPU+I/O `--idle-freeze` (`HOLD`/`STAY_FROZEN`) resilient to Android Phantom Process Killer / LMKD eviction on both `USER_NOTIF` and `ptrace`.
+- **Atomic `vrun savepoint`, `savepoints`, and `rewind` (`exp17`, `src/checkpoint.c`, `vrun.py`)**:
+  - Added `vrun savepoint <name> -m <msg>`, `vrun savepoints`, and atomic `vrun rewind` time-travel rollback using `HOLD`-quiesced `.vckpt v7` + `upper/`/`rw/`/`meta/` snapshots.
+- **Live GPU Vulkan/VRAM Quiesce-and-Replay (`exp2`, `src/vgpud.c`, `src/vgpud_ckpt.h`, `src/vgpud_ckpt_engine.inc`, `src/libvulkan_vroot.c`, `src/vgpu_proto.h`, `src/checkpoint.c`, `src/vkernel.c`, `vrun.py`)**:
+  - Added live Vulkan session quiesce (`GPU_HOLD`/`GPU_RESUME`, `--ctl-socket`, `VGCKPT01` CRC-32 + LZ4 `ckpt_gpu.img`) and Zero-Libc ICD FD/VMA rebinding (`VROOT_PR_SET_GPU_TABLE`, `VGPU_VK_OP_ATTACH_SESSION`, `VGPU_VK_OP_REBIND_MEM_FD`, `CKPT_V7_HAS_GPU_TABLE`) with full `v4.2.6` F-05 `doffs[]` bounds parity (ascending `.binding` layout sort + `VK_WHOLE_SIZE` preservation during replay).
+
+### Security & Testing
+- **Virtual Kernel & Fuzzing Coverage**: Virtualized syscall count increased `vk: 113 -> 126` (`docs/SYSCALL_COVERAGE.md`); expanded `tests/fuzz_checkpoint.c` (`v6` backward-compat, full combined `v7`, `MTREE`, `holds`, and `CKPT_V7_HAS_GPU_TABLE` negative/mutation tests) and `tests/fuzz_vgpud.c` (`ATTACH_SESSION` / `REBIND_MEM_FD` pre-auth & post-auth fuzzing).
+- **Regression & Portability Verification**: Added `test_lab_exp1`, `test_lab_exp2`, `test_lab_exp3`, `test_lab_exp4`, `test_lab_exp8`, `test_lab_exp12`, `test_lab_exp15`, `test_lab_exp17`, and `test_v430_wave1..4_integration.py` (expanding `make test-security` from `205` to `262+` tests), hardened `ASLR` `EX_TEMPFAIL` (`rc=75`) restore retries, and ensured clean CI portability across glibc/musl ARM64 runners and `< 5.9` `ptrace` kernels.
+
 ## [4.2.6] — 2026-12-25 (Sandbox `O_PATH` Pinning & Audit Hardening)
 ### Security
 - **Closed `< 5.9` `ptrace` `CLONE_FILES` FD-Swap TOCTOU on `fchmod` / `utimensat(fd)` (PR #27 / Issue #26, `src/sandbox.c`, `tests/test_issue26_fdswap_opath.py`)**:

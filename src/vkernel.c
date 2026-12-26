@@ -6,6 +6,20 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 #include "vroot.h"
+#include "vgpu_proto.h"
+#include <sys/wait.h>
+#ifndef __NR_memfd_create
+#define __NR_memfd_create 279
+#endif
+#ifndef MFD_CLOEXEC
+#define MFD_CLOEXEC 1U
+#endif
+#ifndef MAP_SHARED
+#define MAP_SHARED 0x01
+#endif
+#ifndef MAP_ANONYMOUS
+#define MAP_ANONYMOUS 0x20
+#endif
 
 // --- Port Mapping Helpers (IPv4 + IPv6!) ---
 static uint16_t map_guest_to_host_port(uint16_t gport) {
@@ -157,6 +171,400 @@ static __attribute__((noinline)) void vk_pids_record_child(pid_t child) {
     k_async_sig_shield_exit(sm);
 }
 
+// --- Exp #4: Virtual PID Table & Socketpair Registry (shared MAP_SHARED g_vstate) ---
+static __attribute__((noinline)) void vpid_prune_dead_locked(void) {
+    if (!g_vstate) return;
+    for (int i = 1; i < MAX_VPIDS; i++) {
+        pid_t hp = g_vstate->vpids[i].host_pid;
+        if (hp <= 0) continue;
+        // Skip reserved slots whose clone hasn't committed host_pid yet (host_pid == -1)
+        if (hp == -1) continue;
+        if (svc_no_eintr2(__NR_kill, (long)hp, 0) == -ESRCH) {
+            k_memset(&g_vstate->vpids[i], 0, sizeof(g_vstate->vpids[i]));
+        }
+    }
+}
+
+static __attribute__((noinline)) pid_t vpid_from_host_locked(pid_t hpid) {
+    if (!g_vstate || hpid <= 0) return 0;
+    if (g_vstate->init_pid > 0 && hpid == g_vstate->init_pid) return 1;
+    for (int i = 0; i < MAX_VPIDS; i++) {
+        if (g_vstate->vpids[i].vpid > 0 && g_vstate->vpids[i].host_pid == hpid) {
+            return g_vstate->vpids[i].vpid;
+        }
+    }
+    return 0;
+}
+
+static __attribute__((noinline)) pid_t vpid_to_host_locked(pid_t vpid) {
+    if (!g_vstate || vpid <= 0) return 0;
+    if (vpid == 1 && g_vstate->init_pid > 0) return g_vstate->init_pid;
+    for (int i = 0; i < MAX_VPIDS; i++) {
+        if (g_vstate->vpids[i].vpid == vpid && g_vstate->vpids[i].host_pid > 0) {
+            return g_vstate->vpids[i].host_pid;
+        }
+    }
+    return 0;
+}
+
+pid_t vpid_from_host(pid_t hpid) {
+    if (!g_vstate || g_vstate->init_pid <= 0 || hpid <= 0) return hpid;
+    if (hpid == g_vstate->init_pid) return 1;
+    uint64_t _sm;
+    k_lock_shared_shield(&g_vstate->vpid_lock, &_sm);
+    pid_t vp = vpid_from_host_locked(hpid);
+    k_unlock_shared_shield(&g_vstate->vpid_lock, _sm);
+    return (vp > 0) ? vp : hpid;
+}
+
+pid_t vpid_to_host(pid_t vpid) {
+    if (!g_vstate || g_vstate->init_pid <= 0 || vpid <= 0) return vpid;
+    if (vpid == 1) return g_vstate->init_pid;
+    uint64_t _sm;
+    k_lock_shared_shield(&g_vstate->vpid_lock, &_sm);
+    pid_t hp = vpid_to_host_locked(vpid);
+    k_unlock_shared_shield(&g_vstate->vpid_lock, _sm);
+    return hp;
+}
+
+int vpid_is_tracked_host(pid_t hpid) {
+    if (!g_vstate || g_vstate->init_pid <= 0 || hpid <= 0) return 0;
+    if (hpid == g_vstate->init_pid) return 1;
+    uint64_t _sm;
+    k_lock_shared_shield(&g_vstate->vpid_lock, &_sm);
+    pid_t vp = vpid_from_host_locked(hpid);
+    k_unlock_shared_shield(&g_vstate->vpid_lock, _sm);
+    return (vp > 0) ? 1 : 0;
+}
+
+__attribute__((noinline)) int vpid_host_is_zombie(pid_t hpid) {
+    if (hpid <= 0) return 1;
+    char sp[64], nb[16];
+    k_utoa((unsigned long)(unsigned int)hpid, nb);
+    k_strlcpy(sp, "/proc/", sizeof(sp));
+    k_strlcpy(sp + 6, nb, sizeof(sp) - 6);
+    k_strlcpy(sp + k_strlen(sp), "/stat", sizeof(sp) - k_strlen(sp));
+    long fd = svc4(__NR_openat, AT_FDCWD, (long)sp, O_RDONLY | O_CLOEXEC, 0);
+    if (fd < 0) return (fd == -ENOENT) ? 1 : 0;
+    char buf[128];
+    long n = svc3(__NR_read, fd, (long)buf, (long)(sizeof(buf) - 1));
+    svc1(__NR_close, fd);
+    if (n <= 0) return 0;
+    buf[n] = '\0';
+    const char *rp = NULL;
+    for (long i = 0; i < n; i++) {
+        if (buf[i] == ')') rp = &buf[i];
+    }
+    if (rp && rp[1] == ' ' && (rp[2] == 'Z' || rp[2] == 'X')) return 1;
+    return 0;
+}
+
+int vpid_snapshot_tree(struct vpid_entry *out, int max_n) {
+    if (!g_vstate || g_vstate->init_pid <= 0 || !out || max_n <= 0) return 0;
+    uint64_t _sm;
+    k_lock_shared_shield(&g_vstate->vpid_lock, &_sm);
+    vpid_prune_dead_locked();
+    int cnt = 0;
+    for (int i = 0; i < MAX_VPIDS && cnt < max_n; i++) {
+        if (g_vstate->vpids[i].vpid > 0 && g_vstate->vpids[i].host_pid > 0) {
+            if (i > 0 && vpid_host_is_zombie(g_vstate->vpids[i].host_pid)) continue;
+            out[cnt++] = g_vstate->vpids[i];
+        }
+    }
+    k_unlock_shared_shield(&g_vstate->vpid_lock, _sm);
+    // Insertion sort ascending by vpid so topology is always parent-before-child
+    for (int i = 1; i < cnt; i++) {
+        struct vpid_entry key = out[i];
+        int j = i - 1;
+        while (j >= 0 && out[j].vpid > key.vpid) {
+            out[j + 1] = out[j];
+            j--;
+        }
+        out[j + 1] = key;
+    }
+    return cnt;
+}
+
+void vpid_reset_for_restore(pid_t init_hpid, int32_t next_vpid) {
+    if (!g_vstate) return;
+    uint64_t _sm;
+    k_lock_shared_shield(&g_vstate->vpid_lock, &_sm);
+    k_memset(g_vstate->vpids, 0, sizeof(g_vstate->vpids));
+    g_vstate->init_pid = init_hpid;
+    g_vstate->next_vpid = (next_vpid >= 2) ? next_vpid : 2;
+    g_vstate->vpids[0].host_pid = init_hpid;
+    g_vstate->vpids[0].vpid = 1;
+    g_vstate->vpids[0].parent_vpid = 0;
+    g_vstate->vpids[0].pgid_vpid = 1;
+    g_vstate->vpids[0].sid_vpid = 1;
+    g_vstate->vpids[0].flags = 1;
+    k_unlock_shared_shield(&g_vstate->vpid_lock, _sm);
+}
+
+int vpid_register_restored(pid_t hpid, pid_t vpid, pid_t parent_vpid, pid_t pgid_vpid, pid_t sid_vpid) {
+    if (!g_vstate || hpid <= 0 || vpid <= 0) return -1;
+    uint64_t _sm;
+    k_lock_shared_shield(&g_vstate->vpid_lock, &_sm);
+    int slot = -1;
+    for (int i = 0; i < MAX_VPIDS; i++) {
+        if (g_vstate->vpids[i].vpid == vpid) {
+            slot = i;
+            break;
+        }
+        if (slot < 0 && g_vstate->vpids[i].vpid == 0) slot = i;
+    }
+    if (slot >= 0) {
+        g_vstate->vpids[slot].host_pid = hpid;
+        g_vstate->vpids[slot].vpid = vpid;
+        g_vstate->vpids[slot].parent_vpid = parent_vpid;
+        g_vstate->vpids[slot].pgid_vpid = pgid_vpid;
+        g_vstate->vpids[slot].sid_vpid = sid_vpid;
+        g_vstate->vpids[slot].flags = 1;
+        if (g_vstate->next_vpid <= vpid) g_vstate->next_vpid = vpid + 1;
+    }
+    k_unlock_shared_shield(&g_vstate->vpid_lock, _sm);
+    return (slot >= 0) ? 0 : -1;
+}
+
+static __attribute__((noinline)) int vpid_reserve_child(pid_t parent_hpid, pid_t *out_vpid) {
+    if (!g_vstate || g_vstate->init_pid <= 0) return -1;
+    uint64_t _sm;
+    k_lock_shared_shield(&g_vstate->vpid_lock, &_sm);
+    int slot = -1;
+    for (int pass = 0; pass < 2 && slot < 0; pass++) {
+        if (pass == 1) vpid_prune_dead_locked();
+        for (int i = 1; i < MAX_VPIDS; i++) {
+            if (g_vstate->vpids[i].vpid == 0) { slot = i; break; }
+        }
+    }
+    if (slot >= 0) {
+        if (g_vstate->next_vpid < 2 || g_vstate->next_vpid > 10000000) g_vstate->next_vpid = 2;
+        pid_t new_vp = 0;
+        for (int tries = 0; tries < 1024; tries++) {
+            pid_t cand = g_vstate->next_vpid++;
+            if (g_vstate->next_vpid > 10000000) g_vstate->next_vpid = 2;
+            int collision = 0;
+            for (int k = 0; k < MAX_VPIDS; k++) {
+                if (g_vstate->vpids[k].vpid == cand) { collision = 1; break; }
+            }
+            if (!collision) { new_vp = cand; break; }
+        }
+        if (new_vp <= 0) {
+            slot = -1;
+        } else {
+            pid_t pvp = vpid_from_host_locked(parent_hpid);
+            if (pvp <= 0) pvp = 1;
+            pid_t pg = pvp, sid = pvp;
+            for (int k = 0; k < MAX_VPIDS; k++) {
+                if (g_vstate->vpids[k].vpid == pvp) {
+                    pg = g_vstate->vpids[k].pgid_vpid ? g_vstate->vpids[k].pgid_vpid : pvp;
+                    sid = g_vstate->vpids[k].sid_vpid ? g_vstate->vpids[k].sid_vpid : pvp;
+                    break;
+                }
+            }
+            g_vstate->vpids[slot].host_pid = -1;
+            g_vstate->vpids[slot].vpid = new_vp;
+            g_vstate->vpids[slot].parent_vpid = pvp;
+            g_vstate->vpids[slot].pgid_vpid = pg;
+            g_vstate->vpids[slot].sid_vpid = sid;
+            g_vstate->vpids[slot].flags = 0;
+            if (out_vpid) *out_vpid = new_vp;
+        }
+    }
+    k_unlock_shared_shield(&g_vstate->vpid_lock, _sm);
+    return slot;
+}
+
+static __attribute__((noinline)) void vpid_commit_child(int slot, pid_t child_hpid) {
+    if (!g_vstate || slot <= 0 || slot >= MAX_VPIDS || child_hpid <= 0) return;
+    uint64_t _sm;
+    k_lock_shared_shield(&g_vstate->vpid_lock, &_sm);
+    if (g_vstate->vpids[slot].vpid > 0) {
+        g_vstate->vpids[slot].host_pid = child_hpid;
+        g_vstate->vpids[slot].flags = 1;
+    }
+    k_unlock_shared_shield(&g_vstate->vpid_lock, _sm);
+}
+
+static __attribute__((noinline)) void vpid_abort_child(int slot) {
+    if (!g_vstate || slot <= 0 || slot >= MAX_VPIDS) return;
+    uint64_t _sm;
+    k_lock_shared_shield(&g_vstate->vpid_lock, &_sm);
+    k_memset(&g_vstate->vpids[slot], 0, sizeof(g_vstate->vpids[slot]));
+    k_unlock_shared_shield(&g_vstate->vpid_lock, _sm);
+}
+
+static __attribute__((noinline)) void vpid_retire_host(pid_t child_hpid) {
+    if (!g_vstate || child_hpid <= 0 || child_hpid == g_vstate->init_pid) return;
+    uint64_t _sm;
+    k_lock_shared_shield(&g_vstate->vpid_lock, &_sm);
+    for (int i = 1; i < MAX_VPIDS; i++) {
+        if (g_vstate->vpids[i].host_pid == child_hpid) {
+            k_memset(&g_vstate->vpids[i], 0, sizeof(g_vstate->vpids[i]));
+            break;
+        }
+    }
+    k_unlock_shared_shield(&g_vstate->vpid_lock, _sm);
+}
+
+void vspair_record(uint64_t ino0, uint64_t ino1, int type, int proto) {
+    if (!g_vstate || ino0 == 0 || ino1 == 0) return;
+    uint64_t _sm;
+    k_lock_shared_shield(&g_vstate->spair_lock, &_sm);
+    if (g_vstate->next_spair_id == 0) g_vstate->next_spair_id = 1;
+    int slot = -1;
+    for (int i = 0; i < MAX_VSPAIRS; i++) {
+        if (g_vstate->spairs[i].pair_id == 0) { slot = i; break; }
+    }
+    if (slot < 0) slot = (int)(g_vstate->next_spair_id % MAX_VSPAIRS);
+    g_vstate->spairs[slot].pair_id = g_vstate->next_spair_id++;
+    g_vstate->spairs[slot].ino0 = ino0;
+    g_vstate->spairs[slot].ino1 = ino1;
+    g_vstate->spairs[slot].type = type;
+    g_vstate->spairs[slot].protocol = proto;
+    k_unlock_shared_shield(&g_vstate->spair_lock, _sm);
+}
+
+void vspair_record_with_id(uint64_t pair_id, uint64_t ino0, uint64_t ino1, int type, int proto) {
+    if (!g_vstate || pair_id == 0 || ino0 == 0 || ino1 == 0) return;
+    uint64_t _sm;
+    k_lock_shared_shield(&g_vstate->spair_lock, &_sm);
+    int slot = -1;
+    for (int i = 0; i < MAX_VSPAIRS; i++) {
+        if (g_vstate->spairs[i].pair_id == pair_id) { slot = i; break; }
+        if (slot < 0 && g_vstate->spairs[i].pair_id == 0) slot = i;
+    }
+    if (slot >= 0) {
+        g_vstate->spairs[slot].pair_id = pair_id;
+        g_vstate->spairs[slot].ino0 = ino0;
+        g_vstate->spairs[slot].ino1 = ino1;
+        g_vstate->spairs[slot].type = type;
+        g_vstate->spairs[slot].protocol = proto;
+        if (g_vstate->next_spair_id <= pair_id) g_vstate->next_spair_id = pair_id + 1;
+    }
+    k_unlock_shared_shield(&g_vstate->spair_lock, _sm);
+}
+
+int vspair_lookup_ino(uint64_t ino, uint64_t *pair_id_out, uint32_t *end_out, int *type_out, int *proto_out) {
+    if (!g_vstate || ino == 0) return 0;
+    uint64_t _sm;
+    k_lock_shared_shield(&g_vstate->spair_lock, &_sm);
+    int found = 0;
+    for (int i = 0; i < MAX_VSPAIRS; i++) {
+        if (g_vstate->spairs[i].pair_id == 0) continue;
+        if (g_vstate->spairs[i].ino0 == ino || g_vstate->spairs[i].ino1 == ino) {
+            if (pair_id_out) *pair_id_out = g_vstate->spairs[i].pair_id;
+            if (end_out) *end_out = (g_vstate->spairs[i].ino0 == ino) ? 0U : 1U;
+            if (type_out) *type_out = g_vstate->spairs[i].type;
+            if (proto_out) *proto_out = g_vstate->spairs[i].protocol;
+            found = 1;
+            break;
+        }
+    }
+    k_unlock_shared_shield(&g_vstate->spair_lock, _sm);
+    return found;
+}
+
+long __attribute__((noinline)) vk_mmap_shmanon(long a0, long a1, long a2, long a3, long a4, long a5) {
+    if (g_vstate && (a3 & (MAP_SHARED | MAP_ANONYMOUS)) == (MAP_SHARED | MAP_ANONYMOUS) &&
+        a4 == -1 && a1 > 0) {
+        size_t pg = g_page_size ? g_page_size : 4096U;
+        uint64_t ulen = (uint64_t)a1;
+        uint64_t alen = (ulen + (uint64_t)pg - 1ULL) & ~((uint64_t)pg - 1ULL);
+        if (alen >= ulen && alen <= (256ULL * 1024ULL * 1024ULL)) {
+            int mfd = (int)svc2(__NR_memfd_create, (long)"vroot-shma", MFD_CLOEXEC);
+            if (mfd >= 0) {
+                if (svc2(__NR_ftruncate, mfd, (long)alen) == 0) {
+                    long mflags = a3 & ~(long)MAP_ANONYMOUS;
+                    long addr = svc6(__NR_mmap, a0, (long)alen, a2, mflags, mfd, 0);
+                    svc1(__NR_close, mfd);
+                    return addr;
+                }
+                svc1(__NR_close, mfd);
+            }
+        }
+    }
+    return svc6(__NR_mmap, a0, a1, a2, a3, a4, a5);
+}
+
+static __attribute__((noinline)) long vk_handle_wait4(ucontext_t *uc, long a0, long a1, long a2, long a3) {
+    long qpid = a0;
+    if (g_vstate && g_vstate->init_pid > 0) {
+        if (qpid > 0) {
+            pid_t hp = vpid_to_host((pid_t)qpid);
+            if (hp <= 0) return -ECHILD;
+            qpid = (long)hp;
+        } else if (qpid < -1) {
+            pid_t hp = vpid_to_host((pid_t)(-qpid));
+            if (hp <= 0) return -ECHILD;
+            qpid = -(long)hp;
+        }
+    }
+    long ret;
+    if (uc != NULL && (a2 & WNOHANG) == 0) {
+        ckpt_wait_uc_push(uc);
+        uint64_t wmask = 0;
+        k_memcpy(&wmask, &uc->uc_sigmask, 8);
+        wmask &= ~(1ULL << (VROOT_CKPT_SIG - 1));
+        uint64_t smask = 0;
+        svc4(__NR_rt_sigprocmask, SIG_SETMASK, (long)&wmask, (long)&smask, 8);
+        ret = svc4(__NR_wait4, qpid, a1, a2, a3);
+        svc4(__NR_rt_sigprocmask, SIG_SETMASK, (long)&smask, 0, 8);
+        ckpt_wait_uc_pop();
+    } else {
+        ret = svc4(__NR_wait4, qpid, a1, a2, a3);
+    }
+    if (ret > 0 && g_vstate && g_vstate->init_pid > 0) {
+        pid_t hchild = (pid_t)ret;
+        pid_t vchild = vpid_from_host(hchild);
+        int stopped_or_cont = 0;
+        if (a1 != 0) {
+            int st = *(int *)a1;
+            if (WIFSTOPPED(st) || WIFCONTINUED(st)) stopped_or_cont = 1;
+        } else if ((a2 & (WUNTRACED | WCONTINUED)) != 0) {
+            stopped_or_cont = 1;
+        }
+        if (!stopped_or_cont) vpid_retire_host(hchild);
+        ret = (long)vchild;
+    }
+    return ret;
+}
+
+static __attribute__((noinline)) long vk_handle_waitid(ucontext_t *uc, long a0, long a1, long a2, long a3, long a4) {
+    long qid = a1;
+    if (g_vstate && g_vstate->init_pid > 0 && (a0 == P_PID || a0 == P_PGID)) {
+        pid_t hp = vpid_to_host((pid_t)qid);
+        if (hp <= 0) return -ECHILD;
+        qid = (long)hp;
+    }
+    long ret;
+    if (uc != NULL && (a3 & WNOHANG) == 0) {
+        ckpt_wait_uc_push(uc);
+        uint64_t wmask = 0;
+        k_memcpy(&wmask, &uc->uc_sigmask, 8);
+        wmask &= ~(1ULL << (VROOT_CKPT_SIG - 1));
+        uint64_t smask = 0;
+        svc4(__NR_rt_sigprocmask, SIG_SETMASK, (long)&wmask, (long)&smask, 8);
+        ret = svc5(__NR_waitid, a0, qid, a2, a3, a4);
+        svc4(__NR_rt_sigprocmask, SIG_SETMASK, (long)&smask, 0, 8);
+        ckpt_wait_uc_pop();
+    } else {
+        ret = svc5(__NR_waitid, a0, qid, a2, a3, a4);
+    }
+    if (ret == 0 && a2 != 0 && g_vstate && g_vstate->init_pid > 0) {
+        siginfo_t *si = (siginfo_t *)a2;
+        if (si->si_pid > 0) {
+            pid_t hchild = si->si_pid;
+            si->si_pid = vpid_from_host(hchild);
+            if (!(a3 & WNOWAIT) &&
+                (si->si_code == CLD_EXITED || si->si_code == CLD_KILLED || si->si_code == CLD_DUMPED)) {
+                vpid_retire_host(hchild);
+            }
+        }
+    }
+    return ret;
+}
+
 // --- Built-in Non-Root Syscall Tracer (--trace) ---
 static const char *vtrace_name(long nr) {
     switch (nr) {
@@ -267,10 +675,15 @@ static void apply_vmeta_stat(const char *gpath, struct stat *st) {
     st->st_uid = __atomic_load_n(&g_virt_euid, __ATOMIC_RELAXED);
     st->st_gid = __atomic_load_n(&g_virt_egid, __ATOMIC_RELAXED);
     uint32_t u = 0, g = 0, m = 0, fl = 0;
-    if (gpath && gpath[0] && vmeta_lookup(gpath, &u, &g, &m, &fl)) {
+    uint64_t hl_ino = 0, hl_nlink = 0;
+    if (gpath && gpath[0] && vmeta_lookup_ext(gpath, &u, &g, &m, &fl, &hl_ino, &hl_nlink)) {
         if (fl & VMETA_HAS_UID)  st->st_uid  = (uid_t)u;
         if (fl & VMETA_HAS_GID)  st->st_gid  = (gid_t)g;
         if (fl & VMETA_HAS_MODE) st->st_mode = (st->st_mode & (mode_t)S_IFMT) | (mode_t)(m & 07777U);
+        if (fl & VMETA_HAS_HL) {
+            if (hl_ino != 0) st->st_ino = (ino_t)hl_ino;
+            if (hl_nlink > 0) st->st_nlink = (nlink_t)hl_nlink;
+        }
     }
 }
 
@@ -278,11 +691,28 @@ static void apply_vmeta_statx(const char *gpath, struct statx *sx) {
     sx->stx_uid = __atomic_load_n(&g_virt_euid, __ATOMIC_RELAXED);
     sx->stx_gid = __atomic_load_n(&g_virt_egid, __ATOMIC_RELAXED);
     uint32_t u = 0, g = 0, m = 0, fl = 0;
-    if (gpath && gpath[0] && vmeta_lookup(gpath, &u, &g, &m, &fl)) {
+    uint64_t hl_ino = 0, hl_nlink = 0;
+    if (gpath && gpath[0] && vmeta_lookup_ext(gpath, &u, &g, &m, &fl, &hl_ino, &hl_nlink)) {
         if (fl & VMETA_HAS_UID)  sx->stx_uid  = u;
         if (fl & VMETA_HAS_GID)  sx->stx_gid  = g;
         if (fl & VMETA_HAS_MODE) sx->stx_mode = (uint16_t)((sx->stx_mode & S_IFMT) | (m & 07777U));
+        if (fl & VMETA_HAS_HL) {
+            if (hl_ino != 0) sx->stx_ino = hl_ino;
+            if (hl_nlink > 0) sx->stx_nlink = (uint32_t)hl_nlink;
+        }
     }
+}
+
+static __attribute__((noinline)) uint64_t vk_hl_dirent_ino(const char *dir_gpath, const char *name) {
+    if (!dir_gpath || !name || !name[0]) return 0;
+    char child_g[MAX_PATH];
+    k_strlcpy(child_g, dir_gpath, sizeof(child_g));
+    size_t cl = k_strlen(child_g);
+    while (cl > 1 && child_g[cl - 1] == '/') cl--;
+    child_g[cl] = '\0';
+    if (cl > 1 && cl + 1 < sizeof(child_g)) { child_g[cl++] = '/'; child_g[cl] = '\0'; }
+    k_strlcpy(child_g + cl, name, sizeof(child_g) - cl);
+    return vmeta_hl_lookup_path(child_g);
 }
 
 static __attribute__((noinline)) long vk_handle_getdents64(long a0, long a1, long a2) {
@@ -361,6 +791,10 @@ static __attribute__((noinline)) long vk_handle_getdents64(long a0, long a1, lon
                     ovl_seen_add(slot, d->d_name);
                     if (out_pos + d->d_reclen <= out_cap) {
                         k_memcpy(out_buf + out_pos, d, d->d_reclen);
+                        if (vmeta_has_hl() && (d->d_type == 8 /* DT_REG */ || d->d_type == 0 /* DT_UNKNOWN */)) {
+                            uint64_t hl_ino = vk_hl_dirent_ino(slot->guest_path, d->d_name);
+                            if (hl_ino != 0) ((struct v_dirent64 *)(out_buf + out_pos))->d_ino = hl_ino;
+                        }
                         out_pos += d->d_reclen;
                     }
                 }
@@ -941,6 +1375,154 @@ static __attribute__((noinline)) long vk_linkat_copy_fallback(const char *p1, co
     return 0;
 }
 
+static __attribute__((noinline)) void vk_unlink_vhl_blob(uint64_t hl_ino) {
+    if (hl_ino == 0 || g_upper_len == 0) return;
+    char blob[MAX_PATH];
+    ovl_hl_backing_path(hl_ino, blob, sizeof(blob));
+    svc_no_eintr3(__NR_unlinkat, AT_FDCWD, (long)blob, 0);
+}
+
+static __attribute__((noinline)) long vk_linkat_virtual(
+    const char *g1, const char *g2, const char *p1, const char *p2, int follow
+) {
+    char blob[MAX_PATH];
+    struct stat st;
+    uint64_t sm = vmeta_hl_lock_enter();
+    uint64_t existing_ino = vmeta_hl_lookup_path_locked(g1);
+    if (!vmeta_hl_path_ok(g1) || !vmeta_hl_path_ok(g2)) {
+        if (existing_ino != 0) {
+            ovl_hl_backing_path(existing_ino, blob, sizeof(blob));
+            vmeta_hl_lock_exit(sm);
+            long cr = vk_linkat_copy_fallback(blob, p2, 1);
+            if (cr == 0) {
+                ovl_clear_whiteout(g2);
+                ovl_bump_gen();
+            }
+            return cr;
+        }
+        vmeta_hl_lock_exit(sm);
+        long cr = vk_linkat_copy_fallback(p1, p2, follow);
+        if (cr == 0) {
+            ovl_clear_whiteout(g2);
+            ovl_bump_gen();
+        }
+        return cr;
+    }
+    if (existing_ino == 0) {
+        int st_flags = follow ? 0 : AT_SYMLINK_NOFOLLOW;
+        long sr = svc_no_eintr4(__NR_newfstatat, AT_FDCWD, (long)p1, (long)&st, st_flags);
+        if (sr < 0) {
+            vmeta_hl_lock_exit(sm);
+            return sr;
+        }
+        if (!follow && S_ISLNK(st.st_mode)) {
+            vmeta_hl_lock_exit(sm);
+            long cr = vk_linkat_copy_fallback(p1, p2, 0);
+            if (cr == 0) {
+                ovl_clear_whiteout(g2);
+                ovl_bump_gen();
+            }
+            return cr;
+        }
+        if (S_ISDIR(st.st_mode)) {
+            vmeta_hl_lock_exit(sm);
+            return -EPERM;
+        }
+        if (!S_ISREG(st.st_mode)) {
+            vmeta_hl_lock_exit(sm);
+            return -EACCES;
+        }
+    }
+
+    int rsv = vmeta_hl_reserve_slots_locked(existing_ino != 0 ? 1U : 3U);
+    if (rsv < 0) {
+        vmeta_hl_lock_exit(sm);
+        return rsv;
+    }
+
+    ovl_join(g_upper, g_upper_len, "/.vroot_hl", blob, sizeof(blob));
+    long mkr = svc_no_eintr3(__NR_mkdirat, AT_FDCWD, (long)blob, 0700);
+    if (mkr < 0 && mkr != -EEXIST) {
+        vmeta_hl_lock_exit(sm);
+        return mkr;
+    }
+
+    // Atomically claim destination stub so concurrent O_EXCL / linkat races yield strict 1 winner!
+    int fd2 = (int)svc4(__NR_openat, AT_FDCWD, (long)p2,
+                        O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd2 < 0) {
+        vmeta_hl_lock_exit(sm);
+        return fd2;
+    }
+    svc1(__NR_close, fd2);
+
+    if (existing_ino != 0) {
+        int ar = vmeta_hl_add_link_locked(g2, existing_ino);
+        if (ar < 0) {
+            svc_no_eintr3(__NR_unlinkat, AT_FDCWD, (long)p2, 0);
+            vmeta_hl_lock_exit(sm);
+            return ar;
+        }
+    } else {
+        uint64_t new_ino = vmeta_hl_alloc_ino_locked();
+        if (new_ino == 0) {
+            svc_no_eintr3(__NR_unlinkat, AT_FDCWD, (long)p2, 0);
+            vmeta_hl_lock_exit(sm);
+            return -EIO;
+        }
+        ovl_hl_backing_path(new_ino, blob, sizeof(blob));
+        int stub_fd = (int)svc4(__NR_openat, AT_FDCWD, (long)blob,
+                                O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (stub_fd < 0) {
+            svc_no_eintr3(__NR_unlinkat, AT_FDCWD, (long)p2, 0);
+            vmeta_hl_lock_exit(sm);
+            return stub_fd;
+        }
+        svc1(__NR_close, stub_fd);
+        // Atomic RENAME_EXCHANGE keeps stub at p1 continuously present (0-ns disappearance window
+        // under concurrent --sandbox-strict ptrace/USER_NOTIF races on shared source paths!).
+        long rr = svc_no_eintr5(__NR_renameat2, AT_FDCWD, (long)p1, AT_FDCWD, (long)blob, 2 /* RENAME_EXCHANGE */);
+        if (rr == -EINVAL || rr == -ENOSYS || rr == -EOPNOTSUPP) {
+            svc_no_eintr3(__NR_unlinkat, AT_FDCWD, (long)blob, 0);
+            rr = svc_no_eintr5(__NR_renameat2, AT_FDCWD, (long)p1, AT_FDCWD, (long)blob, 0);
+            if (rr >= 0) {
+                int fd1 = (int)svc4(__NR_openat, AT_FDCWD, (long)p1,
+                                    O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+                if (fd1 < 0) {
+                    (void)svc_no_eintr5(__NR_renameat2, AT_FDCWD, (long)blob, AT_FDCWD, (long)p1, 0);
+                    rr = fd1;
+                } else {
+                    svc1(__NR_close, fd1);
+                }
+            }
+        } else if (rr < 0) {
+            svc_no_eintr3(__NR_unlinkat, AT_FDCWD, (long)blob, 0);
+        }
+        if (rr < 0) {
+            svc_no_eintr3(__NR_unlinkat, AT_FDCWD, (long)p2, 0);
+            vmeta_hl_lock_exit(sm);
+            return rr;
+        }
+        int pr = vmeta_hl_promote_and_link_locked(g1, g2, new_ino);
+        if (pr < 0) {
+            if (svc_no_eintr5(__NR_renameat2, AT_FDCWD, (long)blob, AT_FDCWD, (long)p1, 2 /* RENAME_EXCHANGE */) == 0) {
+                svc_no_eintr3(__NR_unlinkat, AT_FDCWD, (long)blob, 0);
+            } else {
+                svc_no_eintr3(__NR_unlinkat, AT_FDCWD, (long)p1, 0);
+                (void)svc_no_eintr5(__NR_renameat2, AT_FDCWD, (long)blob, AT_FDCWD, (long)p1, 0);
+            }
+            svc_no_eintr3(__NR_unlinkat, AT_FDCWD, (long)p2, 0);
+            vmeta_hl_lock_exit(sm);
+            return pr;
+        }
+    }
+
+    ovl_clear_whiteout(g2);
+    ovl_bump_gen();
+    vmeta_hl_lock_exit(sm);
+    return 0;
+}
+
 static __attribute__((noinline)) long vk_handle_sendmmsg(long a0, long a1, long a2, long a3) {
     if (a1 && a2 > 0 && a2 <= 32) {
         struct mmsghdr *vec = (struct mmsghdr *)a1;
@@ -1007,7 +1589,7 @@ static __attribute__((noinline)) int vk_ops_proc_sig(
     switch (nr) {
     case __NR_getpid: {
         long p = svc1(__NR_getpid, 0);
-        if (g_vstate && g_vstate->init_pid > 0 && p == (long)g_vstate->init_pid) ret = 1;
+        if (g_vstate && g_vstate->init_pid > 0) ret = (long)vpid_from_host((pid_t)p);
         else ret = p;
         break;
     }
@@ -1016,8 +1598,10 @@ static __attribute__((noinline)) int vk_ops_proc_sig(
         if (g_vstate && g_vstate->init_pid > 0) {
             long me = svc1(__NR_getpid, 0);
             if (me == (long)g_vstate->init_pid) ret = 0;
-            else if (p == (long)g_vstate->init_pid) ret = 1;
-            else ret = p;
+            else {
+                pid_t vp = vpid_from_host((pid_t)p);
+                ret = (vp > 0 && vp != (pid_t)p) ? (long)vp : ((p == (long)g_vstate->init_pid) ? 1 : p);
+            }
         } else {
             ret = p;
         }
@@ -1025,52 +1609,131 @@ static __attribute__((noinline)) int vk_ops_proc_sig(
     }
     case __NR_kill: {
         long target = a0;
-        if (g_vstate && g_vstate->init_pid > 0 && target == 1) target = (long)g_vstate->init_pid;
+        if (g_vstate && g_vstate->init_pid > 0) {
+            if (target > 0) {
+                pid_t hp = vpid_to_host((pid_t)target);
+                if (hp <= 0) { ret = -ESRCH; break; }
+                target = (long)hp;
+            } else if (target < -1) {
+                pid_t hp = vpid_to_host((pid_t)(-target));
+                if (hp > 0) target = -(long)hp;
+            }
+        }
         ret = svc_no_eintr2(__NR_kill, target, a1);
         break;
     }
+    case __NR_gettid:
+        ret = (long)vtid_current();
+        break;
+    case __NR_set_tid_address:
+        (void)svc1(__NR_set_tid_address, a0);
+        vtid_set_clear_child_tid((uint64_t)a0);
+        ret = (long)vtid_current();
+        break;
     case __NR_tgkill: {
         long tgid = a0, tid = a1;
-        if (g_vstate && g_vstate->init_pid > 0) {
-            if (tgid == 1) tgid = (long)g_vstate->init_pid;
-            if (tid == 1) tid = (long)g_vstate->init_pid;
+        if (tgid > 0 && (tgid == (long)vtid_main_vtid() || tgid == (long)vtid_main_host_tid())) {
+            tgid = (long)vtid_main_host_tid();
+            tid = (long)vtid_to_host((int32_t)tid);
+        } else if (g_vstate && g_vstate->init_pid > 0 && tgid > 0) {
+            pid_t hp = vpid_to_host((pid_t)tgid);
+            if (hp <= 0) { ret = -ESRCH; break; }
+            tgid = (long)hp;
+            if (tid == a0) tid = tgid;
+        } else {
+            tid = (long)vtid_to_host((int32_t)tid);
         }
         ret = svc_no_eintr3(__NR_tgkill, tgid, tid, a2);
         break;
     }
+    case __NR_tkill: {
+        // Promote verified in-process tkill(vtid, sig) (e.g. musl pthread_kill) to
+        // tgkill(my_real_pid, host_tid, sig) — strictly safer (pins tgid) and works under
+        // --sandbox-strict while foreign/raw tkill() still hits --sandbox's -EPERM!
+        int32_t own_htid = 0;
+        if (vtid_lookup_own_host((int32_t)a0, &own_htid)) {
+            ret = svc_no_eintr3(__NR_tgkill, (long)vtid_main_host_tid(), (long)own_htid, a1);
+        } else {
+            ret = svc2(__NR_tkill, a0, a1);
+        }
+        break;
+    }
+    case __NR_rt_tgsigqueueinfo: {
+        long tgid = a0, tid = a1;
+        if (tgid > 0 && (tgid == (long)vtid_main_vtid() || tgid == (long)vtid_main_host_tid())) {
+            tgid = (long)vtid_main_host_tid();
+            tid = (long)vtid_to_host((int32_t)tid);
+        } else if (g_vstate && g_vstate->init_pid > 0 && tgid > 0) {
+            pid_t hp = vpid_to_host((pid_t)tgid);
+            if (hp <= 0) { ret = -ESRCH; break; }
+            tgid = (long)hp;
+            if (tid == a0) tid = tgid;
+        } else {
+            tid = (long)vtid_to_host((int32_t)tid);
+        }
+        ret = svc4(__NR_rt_tgsigqueueinfo, tgid, tid, a2, a3);
+        break;
+    }
     case __NR_getpgid: {
         long target = a0;
-        if (g_vstate && g_vstate->init_pid > 0 && target == 1) target = (long)g_vstate->init_pid;
+        if (g_vstate && g_vstate->init_pid > 0 && target > 0) {
+            pid_t hp = vpid_to_host((pid_t)target);
+            if (hp <= 0) { ret = -ESRCH; break; }
+            target = (long)hp;
+        }
         long pg = svc1(__NR_getpgid, target);
-        ret = (pg > 0 && g_vstate && g_vstate->init_pid > 0 && pg == (long)g_vstate->init_pid) ? 1 : pg;
+        ret = (pg > 0 && g_vstate && g_vstate->init_pid > 0) ? (long)vpid_from_host((pid_t)pg) : pg;
         break;
     }
     case __NR_setpgid: {
         long pid = a0, pgid = a1;
         if (g_vstate && g_vstate->init_pid > 0) {
-            if (pid == 1) pid = (long)g_vstate->init_pid;
-            if (pgid == 1) pgid = (long)g_vstate->init_pid;
+            if (pid > 0) {
+                pid_t hp = vpid_to_host((pid_t)pid);
+                if (hp <= 0) { ret = -ESRCH; break; }
+                pid = (long)hp;
+            }
+            if (pgid > 0) {
+                pid_t hp = vpid_to_host((pid_t)pgid);
+                if (hp > 0) pgid = (long)hp;
+            }
         }
         ret = svc2(__NR_setpgid, pid, pgid);
         break;
     }
     case __NR_getsid: {
         long target = a0;
-        if (g_vstate && g_vstate->init_pid > 0 && target == 1) target = (long)g_vstate->init_pid;
+        if (g_vstate && g_vstate->init_pid > 0 && target > 0) {
+            pid_t hp = vpid_to_host((pid_t)target);
+            if (hp <= 0) { ret = -ESRCH; break; }
+            target = (long)hp;
+        }
         long sid = svc1(__NR_getsid, target);
-        ret = (sid > 0 && g_vstate && g_vstate->init_pid > 0 && sid == (long)g_vstate->init_pid) ? 1 : sid;
+        ret = (sid > 0 && g_vstate && g_vstate->init_pid > 0) ? (long)vpid_from_host((pid_t)sid) : sid;
         break;
     }
+    case __NR_wait4:
+        if (is_fast_path || !uc) { if (need_fallback) *need_fallback = 1; *ret_out = 0; return 1; }
+        ret = vk_handle_wait4(uc, a0, a1, a2, a3);
+        break;
+    case __NR_waitid:
+        if (is_fast_path || !uc) { if (need_fallback) *need_fallback = 1; *ret_out = 0; return 1; }
+        ret = vk_handle_waitid(uc, a0, a1, a2, a3, a4);
+        break;
+    case __NR_mmap:
+        ret = vk_handle_mmap(a0, a1, a2, a3, a4, a5);
+        break;
     case __NR_ioctl: {
         unsigned int req = (unsigned int)a1;
         if (g_vstate && g_vstate->init_pid > 0 && a2) {
             if (req == 0x540FU) {
                 ret = svc3(__NR_ioctl, a0, a1, a2);
-                if (ret == 0 && *(pid_t *)a2 == (pid_t)g_vstate->init_pid) *(pid_t *)a2 = 1;
+                if (ret == 0) *(pid_t *)a2 = vpid_from_host(*(pid_t *)a2);
                 break;
             }
-            if (req == 0x5410U && *(pid_t *)a2 == 1) {
-                pid_t pg = (pid_t)g_vstate->init_pid;
+            if (req == 0x5410U) {
+                pid_t pg = vpid_to_host(*(pid_t *)a2);
+                if (pg <= 0) pg = *(pid_t *)a2;
                 ret = svc3(__NR_ioctl, a0, a1, (long)&pg);
                 break;
             }
@@ -1264,12 +1927,53 @@ static __attribute__((noinline)) int vk_ops_proc_sig(
             break;
         }
         if (flags & CLONE_THREAD) {
-            // C-13: Executed when guest seccomp traps clone(CLONE_THREAD) via SIGSYS and allows it!
-            uint64_t regs32[32];
-            for (int r = 0; r < 31; r++) regs32[r] = uc->uc_mcontext.regs[r];
-            regs32[31] = uc->uc_mcontext.pc;
-            volatile int child_done = 0;
-            ret = real_svc_clone_thread((long)flags, orig_stack, a2, a3, a4, regs32, &child_done);
+            // Lab Exp #1: Intercept CLONE_THREAD to allocate a stable Virtual TID, record
+            // CLONE_CHILD_CLEARTID for restore, write vtid to *ptid/*ctid, and restore uc_sigmask!
+            int32_t vtid = 0;
+            volatile int32_t *slot_htid_ptr = NULL;
+            uint64_t clear_ctid = (flags & CLONE_CHILD_CLEARTID) ? (uint64_t)a4 : 0ULL;
+            int vslot = vtid_reserve_slot(clear_ctid, &vtid, &slot_htid_ptr);
+            if (vslot < 0) {
+                ret = -EAGAIN;
+                break;
+            }
+            struct clone_thr_ctx ctx;
+            k_memset(&ctx, 0, sizeof(ctx));
+            for (int r = 0; r < 31; r++) ctx.regs32[r] = uc->uc_mcontext.regs[r];
+            ctx.regs32[31] = uc->uc_mcontext.pc;
+            volatile int32_t child_done = 0;
+            ctx.slot_host_tid = slot_htid_ptr;
+            ctx.ptid = (flags & CLONE_PARENT_SETTID) ? (int32_t *)(uintptr_t)a2 : NULL;
+            ctx.ctid = (flags & CLONE_CHILD_SETTID) ? (int32_t *)(uintptr_t)a4 : NULL;
+            ctx.done = &child_done;
+            ctx.vtid = vtid;
+            uint64_t csm = 0;
+            k_memcpy(&csm, &uc->uc_sigmask, 8);
+            csm &= ~((1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)) |
+                     (1ULL << (SIGSYS - 1))  | (1ULL << (VROOT_CKPT_SIG - 1)) |
+                     (1ULL << (VROOT_KILL_THREAD_SIG - 1)));
+            ctx.child_sigmask = csm;
+            uintptr_t bss = vtid_boot_altstack_for_slot(vslot);
+            if (bss) {
+                ctx.boot_ss.ss_sp = (void *)bss;
+                ctx.boot_ss.ss_flags = 0;
+                ctx.boot_ss.ss_size = VTID_BOOT_ALTSTACK_SLOT_SZ;
+            } else {
+                ctx.boot_ss.ss_sp = NULL;
+                ctx.boot_ss.ss_flags = SS_DISABLE;
+                ctx.boot_ss.ss_size = 0;
+            }
+            // Strip kernel SETTID flags so kernel does not overwrite our vtid with raw host_tid;
+            // keep CLONE_CHILD_CLEARTID intact so kernel still clears *ctid + futex_wake on exit!
+            unsigned long kflags = flags & ~(unsigned long)(CLONE_PARENT_SETTID | CLONE_CHILD_SETTID);
+            long hret = real_svc_clone_thread((long)kflags, orig_stack, a2, a3, a4, &ctx);
+            if (hret > 0) {
+                vtid_commit_or_abort_slot(vslot, (int32_t)hret);
+                ret = (long)vtid;
+            } else {
+                vtid_commit_or_abort_slot(vslot, 0);
+                ret = hret;
+            }
             break;
         }
         if ((flags & CLONE_VFORK) && !(flags & CLONE_THREAD)) {
@@ -1278,9 +1982,44 @@ static __attribute__((noinline)) int vk_ops_proc_sig(
         } else if (!(flags & (CLONE_THREAD | CLONE_VM)) && orig_stack != 0) {
             a1 = 0; // Non-VM clone with custom stack: switch SP safely in uc on rt_sigreturn!
         }
+        // Exp #4: Pause fork() while multi-process checkpoint freeze barrier is active;
+        // park directly at backed-up guest `svc #0` PC so concurrent fork churn never traps in vroot!
+        if (g_vstate && __atomic_load_n(&g_vstate->tree.freeze_in_progress, __ATOMIC_ACQUIRE)) {
+            ckpt_tree_wait_freeze_at_clone(uc);
+            *ret_out = 0;
+            return 1;
+        }
+        int vpid_slot = -1;
+        pid_t res_vpid = 0;
+        if (g_vstate && g_vstate->init_pid > 0) {
+            vpid_slot = vpid_reserve_child((pid_t)svc1(__NR_getpid, 0), &res_vpid);
+            if (vpid_slot < 0) {
+                ret = -EAGAIN;
+                break;
+            }
+        }
         ret = svc5(__NR_clone, (long)flags, a1, a2, a3, a4);
-        if (ret > 0 && g_vstate && !g_vstate->sandbox) {
-            vk_pids_record_child((pid_t)ret);
+        if (ret < 0) {
+            if (vpid_slot >= 0) vpid_abort_child(vpid_slot);
+            break;
+        }
+        if (ret > 0) {
+            if (vpid_slot >= 0) {
+                vpid_commit_child(vpid_slot, (pid_t)ret);
+                if ((flags & CLONE_PARENT_SETTID) && a2 != 0) *(pid_t *)a2 = res_vpid;
+                ret = (long)res_vpid;
+            }
+            if (g_vstate && !g_vstate->sandbox) {
+                // Keep real host child PID inside tracked_pids[]? Wait: vkernel_state tracked_pids stores host PIDs
+                // because vk_pids_prune_locked calls kill(p, 0); pass committed host_pid (via vpid_to_host if mapped)
+                pid_t hp_track = (vpid_slot >= 0) ? vpid_to_host(res_vpid) : (pid_t)ret;
+                if (hp_track > 1) vk_pids_record_child(hp_track);
+            }
+        } else if (ret == 0) {
+            if (vpid_slot >= 0) {
+                vpid_commit_child(vpid_slot, (pid_t)svc1(__NR_getpid, 0));
+                if ((flags & CLONE_CHILD_SETTID) && a4 != 0) *(pid_t *)a4 = res_vpid;
+            }
         }
         if (ret == 0 && !(flags & (CLONE_THREAD | CLONE_VM))) {
             // C-14: Reset all process-local spinlocks in newly forked child so any lock held by
@@ -1292,6 +2031,9 @@ static __attribute__((noinline)) int vk_ops_proc_sig(
             vseccomp_reset_lock();
             vroot_rewriter_reset_lock();
             vroot_exec_stage_reset_lock();
+            __atomic_store_n(&g_vgpu_icd_table, 0ULL, __ATOMIC_RELEASE);
+            vtid_reset_on_fork_or_exec();
+            ckpt_wait_uc_reset_all();
             vproc_record_cmdline(NULL, 0);
             // H-08: Record child PID in vshm attach_pids[] across fork() ONLY if process actually has attached SHM!
             if (g_vstate) {
@@ -1397,10 +2139,74 @@ static __attribute__((noinline)) int vk_ops_proc_sig(
         ret = svc4(__NR_prlimit64, a0, a1, a2, a3);
         if (ret == -EPERM && (a0 == 0 || a0 == svc1(__NR_getpid, 0))) ret = 0; // Nginx/Redis try raising own RLIMIT_NOFILE
         break;
-    case __NR_setpriority:
-    case __NR_sched_setscheduler:
-    case __NR_sched_setparam:
-    case __NR_sched_setaffinity:
+    case __NR_getpriority: {
+        long who = a1;
+        if (a0 == 0 /* PRIO_PROCESS */ && who > 0) who = (long)vtid_to_host((int32_t)who);
+        ret = svc2(__NR_getpriority, a0, who);
+        break;
+    }
+    case __NR_setpriority: {
+        long who = a1;
+        if (a0 == 0 /* PRIO_PROCESS */ && who > 0) who = (long)vtid_to_host((int32_t)who);
+        ret = svc3(__NR_setpriority, a0, who, a2);
+        break;
+    }
+    case __NR_sched_getscheduler: {
+        long pid = (a0 > 0) ? (long)vtid_to_host((int32_t)a0) : a0;
+        ret = svc1(__NR_sched_getscheduler, pid);
+        break;
+    }
+    case __NR_sched_setscheduler: {
+        long pid = (a0 > 0) ? (long)vtid_to_host((int32_t)a0) : a0;
+        ret = svc3(__NR_sched_setscheduler, pid, a1, a2);
+        break;
+    }
+    case __NR_sched_getparam: {
+        long pid = (a0 > 0) ? (long)vtid_to_host((int32_t)a0) : a0;
+        ret = svc2(__NR_sched_getparam, pid, a1);
+        break;
+    }
+    case __NR_sched_setparam: {
+        long pid = (a0 > 0) ? (long)vtid_to_host((int32_t)a0) : a0;
+        ret = svc2(__NR_sched_setparam, pid, a1);
+        break;
+    }
+    case __NR_sched_getaffinity: {
+        long pid = (a0 > 0) ? (long)vtid_to_host((int32_t)a0) : a0;
+        ret = svc3(__NR_sched_getaffinity, pid, a1, a2);
+        break;
+    }
+    case __NR_sched_setaffinity: {
+        long pid = (a0 > 0) ? (long)vtid_to_host((int32_t)a0) : a0;
+        ret = svc3(__NR_sched_setaffinity, pid, a1, a2);
+        break;
+    }
+    case __NR_sigaltstack: {
+        ret = svc2(__NR_sigaltstack, a0, a1);
+        if (ret == 0) {
+            if (a1 != 0) {
+                stack_t *oss = (stack_t *)(uintptr_t)a1;
+                if (!(oss->ss_flags & SS_DISABLE) && vtid_is_boot_altstack((uintptr_t)oss->ss_sp)) {
+                    oss->ss_sp = NULL;
+                    oss->ss_flags = SS_DISABLE;
+                    oss->ss_size = 0;
+                }
+            }
+            if (a0 != 0 && uc != NULL) {
+                const stack_t *nss = (const stack_t *)(uintptr_t)a0;
+                if (nss->ss_flags & SS_DISABLE) {
+                    uc->uc_stack.ss_sp = NULL;
+                    uc->uc_stack.ss_flags = SS_DISABLE;
+                    uc->uc_stack.ss_size = 0;
+                } else {
+                    uc->uc_stack.ss_sp = nss->ss_sp;
+                    uc->uc_stack.ss_flags = nss->ss_flags;
+                    uc->uc_stack.ss_size = nss->ss_size;
+                }
+            }
+        }
+        break;
+    }
     case __NR_mlock:
     case __NR_mlockall:
     case __NR_set_robust_list:
@@ -1408,7 +2214,19 @@ static __attribute__((noinline)) int vk_ops_proc_sig(
         ret = 0;
         break;
     case __NR_prctl:
-        if (a0 == PR_SET_NO_NEW_PRIVS) {
+        if (a0 == VROOT_PR_SET_GPU_TABLE) {
+            uintptr_t tbl = (uintptr_t)a1;
+            if (tbl == 0) {
+                __atomic_store_n(&g_vgpu_icd_table, 0ULL, __ATOMIC_RELEASE);
+                ret = 0;
+            } else if ((tbl & 7UL) != 0 || tbl >= (1ULL << 52) ||
+                       vroot_vma_overlaps_protected(tbl, tbl + sizeof(struct vgpu_icd_ckpt_table))) {
+                ret = -EFAULT;
+            } else {
+                __atomic_store_n(&g_vgpu_icd_table, tbl, __ATOMIC_RELEASE);
+                ret = 0;
+            }
+        } else if (a0 == PR_SET_NO_NEW_PRIVS) {
             ret = vseccomp_prctl_nnp(1, a1, a2, a3, a4);
         } else if (a0 == PR_GET_NO_NEW_PRIVS) {
             ret = vseccomp_prctl_nnp(0, a1, a2, a3, a4);
@@ -1534,6 +2352,9 @@ static __attribute__((noinline)) int vk_ops_fs_read_fd(
                         if (!ovl_parent_exists(gpath)) { ret = -ENOENT; break; }
                         ovl_mkdir_parents(up);
                     }
+                } else if (vmeta_has_hl()) {
+                    uint64_t hl_ino = vmeta_hl_lookup_path(gpath);
+                    if (hl_ino != 0) ovl_hl_backing_path(hl_ino, up, sizeof(up));
                 }
                 ret = svc4(__NR_openat, AT_FDCWD, (long)up, a2, a3);
                 if (ret >= 0 && !up_ex) {
@@ -1571,7 +2392,23 @@ static __attribute__((noinline)) int vk_ops_fs_read_fd(
         ret = svc4(__NR_openat, AT_FDCWD, (long)p1, a2, a3);
         if (ret >= 0 && g_vstate && g_vstate->init_pid > 0 &&
             (k_strcmp(gpath, "/proc") == 0 || k_strcmp(gpath, "/proc/") == 0)) {
-            vproc_dir_track((int)ret);
+            vproc_dir_track_kind((int)ret, VPROC_DIR_ROOT);
+        } else if (ret >= 0 && k_strncmp(gpath, "/proc/", 6) == 0) {
+            const char *pp = gpath + 6;
+            const char *psl = NULL;
+            for (size_t pi = 0; pp[pi]; pi++) {
+                if (pp[pi] == '/') { psl = pp + pi; break; }
+            }
+            if (psl && (k_strcmp(psl, "/task") == 0 || k_strcmp(psl, "/task/") == 0)) {
+                size_t plen = (size_t)(psl - pp);
+                int is_my_task = ((plen == 4 && k_strncmp(pp, "self", 4) == 0) ||
+                                  (plen == 11 && k_strncmp(pp, "thread-self", 11) == 0));
+                if (!is_my_task && plen > 0 && pp[0] >= '0' && pp[0] <= '9') {
+                    int32_t qpid = (int32_t)k_atou(pp);
+                    if (qpid == vtid_main_vtid() || qpid == vtid_main_host_tid()) is_my_task = 1;
+                }
+                if (is_my_task) vproc_dir_track_kind((int)ret, VPROC_DIR_TASK);
+            }
         } else if (ret >= 0 && ovl_has_child_bind(gpath)) {
             struct stat ost;
             if (svc2(__NR_fstat, ret, (long)&ost) == 0 && S_ISDIR(ost.st_mode)) {
@@ -1685,6 +2522,7 @@ static __attribute__((noinline)) int vk_ops_fs_read_fd(
         int follow = (nr == __NR_faccessat2) ? !((a3 & AT_SYMLINK_NOFOLLOW) != 0) : 1;
         char gpath[MAX_PATH];
         int rc = resolve_path((int)a0, (const char *)a1, p1, sizeof(p1), gpath, sizeof(gpath), follow);
+        if (rc == 0 && is_vroot_hl_path(gpath)) { ret = -EACCES; break; }
         if (rc == 0) rc = vproc_check_guest_path(gpath);
         ret = (rc < 0) ? rc : svc_no_eintr3(__NR_faccessat, AT_FDCWD, (long)p1, a2);
         if (ret == -EACCES && k_strcmp(gpath, "/proc/stat") == 0 && (a2 & (W_OK | X_OK)) == 0) {
@@ -1699,13 +2537,14 @@ static __attribute__((noinline)) int vk_ops_fs_read_fd(
             ret = svc_no_eintr4(__NR_newfstatat, a0, a1, a2, a3);
             if (ret == 0 && a2) {
                 struct stat *st = (struct stat *)a2;
-                if (vmeta_has_entries() || (S_ISREG(st->st_mode) && st->st_size == 0)) {
+                if (vmeta_has_entries() || vmeta_ever_had_hl() || (S_ISREG(st->st_mode) && st->st_size == 0)) {
                     (void)get_dirfd_guest_path((int)a0, gpath, sizeof(gpath));
                 }
             }
         } else {
             int follow = !((a3 & AT_SYMLINK_NOFOLLOW) != 0);
             int rc = resolve_path((int)a0, (const char *)a1, p1, sizeof(p1), gpath, sizeof(gpath), follow);
+            if (rc == 0 && is_vroot_hl_path(gpath)) { ret = -EACCES; break; }
             if (rc == 0) rc = vproc_check_guest_path(gpath);
             ret = (rc < 0) ? rc : svc_no_eintr4(__NR_newfstatat, AT_FDCWD, (long)p1, a2, a3);
         }
@@ -1732,7 +2571,7 @@ static __attribute__((noinline)) int vk_ops_fs_read_fd(
             struct stat *st = (struct stat *)a1;
             char gpath[MAX_PATH];
             gpath[0] = '\0';
-            if (vmeta_has_entries() || (S_ISREG(st->st_mode) && st->st_size == 0)) {
+            if (vmeta_has_entries() || vmeta_ever_had_hl() || (S_ISREG(st->st_mode) && st->st_size == 0)) {
                 (void)get_dirfd_guest_path((int)a0, gpath, sizeof(gpath));
             }
             apply_vmeta_stat(gpath, st);
@@ -1748,13 +2587,14 @@ static __attribute__((noinline)) int vk_ops_fs_read_fd(
             ret = svc_no_eintr5(__NR_statx, a0, a1, a2, a3, a4);
             if (ret == 0 && a4) {
                 struct statx *sx = (struct statx *)a4;
-                if (vmeta_has_entries() || (S_ISREG(sx->stx_mode) && sx->stx_size == 0)) {
+                if (vmeta_has_entries() || vmeta_ever_had_hl() || (S_ISREG(sx->stx_mode) && sx->stx_size == 0)) {
                     (void)get_dirfd_guest_path((int)a0, gpath, sizeof(gpath));
                 }
             }
         } else {
             int follow = !((a2 & AT_SYMLINK_NOFOLLOW) != 0);
             int rc = resolve_path((int)a0, (const char *)a1, p1, sizeof(p1), gpath, sizeof(gpath), follow);
+            if (rc == 0 && is_vroot_hl_path(gpath)) { ret = -EACCES; break; }
             if (rc == 0) rc = vproc_check_guest_path(gpath);
             ret = (rc < 0) ? rc : svc_no_eintr5(__NR_statx, AT_FDCWD, (long)p1, a2, a3, a4);
         }
@@ -1795,6 +2635,7 @@ static __attribute__((noinline)) int vk_ops_fs_read_fd(
         }
         char gpath[MAX_PATH];
         int rc = resolve_path((int)a0, in, p1, sizeof(p1), gpath, sizeof(gpath), 0);
+        if (rc == 0 && is_vroot_hl_path(gpath)) { ret = -EACCES; break; }
         if (rc == 0) rc = vproc_check_guest_path(gpath);
         if (rc < 0) { ret = rc; break; }
         char tmp[MAX_PATH];
@@ -1811,12 +2652,16 @@ static __attribute__((noinline)) int vk_ops_fs_read_fd(
     }
 
     case __NR_statfs: {
-        int rc = resolve_path(AT_FDCWD, (const char *)a0, p1, sizeof(p1), NULL, 0, 1);
+        char gpath[MAX_PATH];
+        int rc = resolve_path(AT_FDCWD, (const char *)a0, p1, sizeof(p1), gpath, sizeof(gpath), 1);
+        if (rc == 0 && is_vroot_hl_path(gpath)) { ret = -EACCES; break; }
         ret = (rc < 0) ? rc : svc_no_eintr2(__NR_statfs, (long)p1, a1);
         break;
     }
     case __NR_chdir: {
-        int rc = resolve_path(AT_FDCWD, (const char *)a0, p1, sizeof(p1), NULL, 0, 1);
+        char gpath[MAX_PATH];
+        int rc = resolve_path(AT_FDCWD, (const char *)a0, p1, sizeof(p1), gpath, sizeof(gpath), 1);
+        if (rc == 0 && is_vroot_hl_path(gpath)) { ret = -EACCES; break; }
         ret = (rc < 0) ? rc : k_chdir_path(p1);
         break;
     }
@@ -1874,6 +2719,11 @@ static __attribute__((noinline)) int vk_fd_prepare_lower_copyup(
         long fl = svc3(__NR_fcntl, fd, F_GETFL, 0);
         if (fl < 0) return (int)fl;
         if (fl & O_PATH) return -EBADF;
+        uint64_t hl_ino = vmeta_has_hl() ? vmeta_hl_lookup_path(gp_out) : 0;
+        if (hl_ino != 0) {
+            ovl_hl_backing_path(hl_ino, up_out, usz);
+            return 1;
+        }
         int cu = ovl_copy_up(gp_out, 0);
         if (cu == -ENOENT) return 2;
         if (cu < 0) return cu;
@@ -1988,6 +2838,22 @@ static __attribute__((noinline)) int vk_ops_fs_mutate(
             } else {
                 int is_dir = up_ex ? S_ISDIR(ust.st_mode) : S_ISDIR(lst.st_mode);
                 if (is_dir) { ret = -EISDIR; break; }
+                if (up_ex && vmeta_has_hl()) {
+                    uint64_t sm = vmeta_hl_lock_enter();
+                    long r2 = svc_no_eintr3(__NR_unlinkat, AT_FDCWD, (long)up, 0);
+                    if (r2 < 0) {
+                        vmeta_hl_lock_exit(sm);
+                        ret = r2;
+                        break;
+                    }
+                    uint64_t drop_ino = vmeta_hl_unlink_locked(gpath);
+                    if (drop_ino != 0) vk_unlink_vhl_blob(drop_ino);
+                    if (lo_ex || ovl_lstat_exists(lo, NULL)) ovl_create_whiteout(gpath);
+                    else ovl_bump_gen();
+                    vmeta_hl_lock_exit(sm);
+                    ret = 0;
+                    break;
+                }
                 if (up_ex) {
                     long r2 = svc_no_eintr3(__NR_unlinkat, AT_FDCWD, (long)up, 0);
                     if (r2 < 0) { ret = r2; break; }
@@ -2097,9 +2963,14 @@ static __attribute__((noinline)) int vk_ops_fs_mutate(
             break;
         }
         if (g_upper_len > 0 && is_overlay_path(gpath)) {
-            int cu = ovl_copy_up(gpath, 0);
-            if (cu < 0) { ret = cu; break; }
-            ovl_join(g_upper, g_upper_len, gpath, p1, sizeof(p1));
+            uint64_t hl_ino = vmeta_has_hl() ? vmeta_hl_lookup_path(gpath) : 0;
+            if (hl_ino != 0) {
+                ovl_hl_backing_path(hl_ino, p1, sizeof(p1));
+            } else {
+                int cu = ovl_copy_up(gpath, 0);
+                if (cu < 0) { ret = cu; break; }
+                ovl_join(g_upper, g_upper_len, gpath, p1, sizeof(p1));
+            }
         }
         if (nr == __NR_setxattr || nr == __NR_lsetxattr) {
             ret = svc5(nr, (long)p1, a1, a2, a3, a4);
@@ -2179,12 +3050,14 @@ static __attribute__((noinline)) int vk_ops_fs_mutate(
         if (vk_is_ro_guest(g1) || vk_is_ro_guest(g2)) { ret = -EROFS; break; }
         // C-02: Copy up lower overlay source before hardlinking so linkat() NEVER shares an inode
         // with the read-only OCI base image!
-        if (g_upper_len > 0 && is_overlay_path(g1)) {
+        int link_src_ovl = (g_upper_len > 0 && is_overlay_path(g1));
+        int link_dst_ovl = (g_upper_len > 0 && is_overlay_path(g2));
+        uint64_t existing_src_hl = (link_src_ovl && vmeta_has_hl()) ? vmeta_hl_lookup_path(g1) : 0;
+        if (link_src_ovl && existing_src_hl == 0) {
             int crc = ovl_copy_up(g1, 0);
             if (crc < 0) { ret = crc; break; }
             ovl_join(g_upper, g_upper_len, g1, p1, sizeof(p1));
         }
-        int link_dst_ovl = (g_upper_len > 0 && is_overlay_path(g2));
         if (link_dst_ovl) {
             char up2[MAX_PATH], lo2[MAX_PATH];
             ovl_join(g_upper, g_upper_len, g2, up2, sizeof(up2));
@@ -2197,11 +3070,24 @@ static __attribute__((noinline)) int vk_ops_fs_mutate(
             ovl_mkdir_parents(up2);
             k_strlcpy(p2, up2, sizeof(p2));
         }
-        // Strip AT_SYMLINK_FOLLOW since resolve_path() already dereferenced container symlinks!
-        ret = svc_no_eintr5(__NR_linkat, AT_FDCWD, (long)p1, AT_FDCWD, (long)p2, a4 & ~AT_SYMLINK_FOLLOW);
-        // Android SELinux blocks hardlinks (EACCES/EPERM) -> fallback to copy (or symlink clone)!
-        if (ret == -EACCES || ret == -EPERM) {
-            ret = vk_linkat_copy_fallback(p1, p2, follow);
+        if (link_src_ovl && link_dst_ovl) {
+            int force_vhl = (g_vstate && g_vstate->force_vhl);
+            ret = -EACCES;
+            if (existing_src_hl == 0 && !force_vhl) {
+                ret = svc_no_eintr5(__NR_linkat, AT_FDCWD, (long)p1, AT_FDCWD, (long)p2, a4 & ~AT_SYMLINK_FOLLOW);
+            }
+            if (existing_src_hl != 0 || force_vhl || ret == -EACCES || ret == -EPERM) {
+                ret = vk_linkat_virtual(g1, g2, p1, p2, follow);
+                break;
+            }
+        } else {
+            // Strip AT_SYMLINK_FOLLOW since resolve_path() already dereferenced container symlinks!
+            ret = svc_no_eintr5(__NR_linkat, AT_FDCWD, (long)p1, AT_FDCWD, (long)p2, a4 & ~AT_SYMLINK_FOLLOW);
+            // Android SELinux blocks hardlinks (EACCES/EPERM) -> fallback to copy (or symlink clone)!
+            if ((ret == -EACCES || ret == -EPERM) &&
+                !ovl_is_host_vhl_path(p1) && !ovl_is_host_vhl_path(p2)) {
+                ret = vk_linkat_copy_fallback(p1, p2, follow);
+            }
         }
         if (ret == 0) {
             if (link_dst_ovl) ovl_clear_whiteout(g2);
@@ -2237,6 +3123,13 @@ static __attribute__((noinline)) int vk_ops_fs_mutate(
             int dst_ovl = is_overlay_path(g2);
             int src_lo_ex = 0;
             struct stat st1;
+            if (vmeta_has_hl() && (src_ovl != dst_ovl)) {
+                if ((src_ovl && vmeta_hl_lookup_path(g1) != 0) ||
+                    (dst_ovl && vmeta_hl_lookup_path(g2) != 0)) {
+                    ret = -EXDEV;
+                    break;
+                }
+            }
             if (dst_ovl && is_noreplace) {
                 char up2_chk[MAX_PATH], lo2_chk[MAX_PATH];
                 ovl_join(g_upper, g_upper_len, g2, up2_chk, sizeof(up2_chk));
@@ -2295,6 +3188,40 @@ static __attribute__((noinline)) int vk_ops_fs_mutate(
                 }
                 k_strlcpy(p2, up2, sizeof(p2));
             }
+            if (vmeta_has_hl()) {
+                uint64_t sm = vmeta_hl_lock_enter();
+                if (!is_exchange) {
+                    uint64_t hl1 = src_ovl ? vmeta_hl_lookup_path_locked(g1) : 0;
+                    uint64_t hl2 = dst_ovl ? vmeta_hl_lookup_path_locked(g2) : 0;
+                    if (hl1 != 0 && hl1 == hl2) {
+                        vmeta_hl_lock_exit(sm);
+                        ret = 0;
+                        break;
+                    }
+                }
+                int cr = vmeta_hl_can_rename_locked(g1, g2, is_exchange);
+                if (cr < 0) {
+                    vmeta_hl_lock_exit(sm);
+                    ret = cr;
+                    break;
+                }
+                ret = svc_no_eintr5(nr, AT_FDCWD, (long)p1, AT_FDCWD, (long)p2, a4);
+                if (ret == 0) {
+                    if (is_exchange) {
+                        vmeta_swap_locked(g1, g2);
+                    } else {
+                        if (dst_ovl) ovl_clear_whiteout(g2);
+                        if (src_ovl && src_lo_ex) ovl_create_whiteout(g1);
+                        if (dst_ovl && dst_lo_dir && S_ISDIR(st1.st_mode)) ovl_mark_opaque(g2);
+                        uint64_t drop_ino = vmeta_rename_hl_locked(g1, g2);
+                        if (drop_ino != 0) vk_unlink_vhl_blob(drop_ino);
+                    }
+                    vunix_rename_or_swap(g1, g2, is_exchange);
+                    ovl_bump_gen();
+                }
+                vmeta_hl_lock_exit(sm);
+                break;
+            }
             ret = svc_no_eintr5(nr, AT_FDCWD, (long)p1, AT_FDCWD, (long)p2, a4);
             if (ret == 0) {
                 if (is_exchange) {
@@ -2338,6 +3265,7 @@ static __attribute__((noinline)) int vk_ops_fs_mutate(
         char gpath[MAX_PATH];
         int rc = resolve_path((int)a0, (const char *)a1, p1, sizeof(p1), gpath, sizeof(gpath), !nofollow);
         if (rc < 0) { ret = rc; break; }
+        if (is_vroot_hl_path(gpath)) { ret = -EACCES; break; }
         if (nofollow) {
             struct stat cst;
             long sr = svc_no_eintr4(__NR_newfstatat, AT_FDCWD, (long)p1, (long)&cst, AT_SYMLINK_NOFOLLOW);
@@ -2346,9 +3274,14 @@ static __attribute__((noinline)) int vk_ops_fs_mutate(
         }
         if (vk_is_ro_guest(gpath)) { ret = -EROFS; break; }
         if (g_upper_len > 0 && is_overlay_path(gpath)) {
-            int cu = ovl_copy_up(gpath, 0);
-            if (cu < 0) { ret = cu; break; }
-            ovl_join(g_upper, g_upper_len, gpath, p1, sizeof(p1));
+            uint64_t hl_ino = vmeta_has_hl() ? vmeta_hl_lookup_path(gpath) : 0;
+            if (hl_ino != 0) {
+                ovl_hl_backing_path(hl_ino, p1, sizeof(p1));
+            } else {
+                int cu = ovl_copy_up(gpath, 0);
+                if (cu < 0) { ret = cu; break; }
+                ovl_join(g_upper, g_upper_len, gpath, p1, sizeof(p1));
+            }
         }
         long mode = (a2 & 0777) | 0600;
         ret = svc_no_eintr4(__NR_fchmodat, AT_FDCWD, (long)p1, mode, 0);
@@ -2373,6 +3306,7 @@ static __attribute__((noinline)) int vk_ops_fs_mutate(
         }
         int rc = resolve_path((int)a0, (const char *)a1, p1, sizeof(p1), gpath, sizeof(gpath), follow);
         if (rc < 0) { ret = rc; break; }
+        if (is_vroot_hl_path(gpath)) { ret = -EACCES; break; }
         if (vk_is_ro_guest(gpath)) { ret = -EROFS; break; }
         struct stat cst;
         if (svc_no_eintr4(__NR_newfstatat, AT_FDCWD, (long)p1, (long)&cst, follow ? 0 : AT_SYMLINK_NOFOLLOW) != 0) {
@@ -2400,11 +3334,17 @@ static __attribute__((noinline)) int vk_ops_fs_mutate(
             char gpath[MAX_PATH];
             int rc = resolve_path((int)a0, (const char *)a1, p1, sizeof(p1), gpath, sizeof(gpath), follow);
             if (rc < 0) { ret = rc; break; }
+            if (is_vroot_hl_path(gpath)) { ret = -EACCES; break; }
             if (vk_is_ro_guest(gpath)) { ret = -EROFS; break; }
             if (g_upper_len > 0 && is_overlay_path(gpath)) {
-                int cu = ovl_copy_up(gpath, 0);
-                if (cu < 0) { ret = cu; break; }
-                ovl_join(g_upper, g_upper_len, gpath, p1, sizeof(p1));
+                uint64_t hl_ino = vmeta_has_hl() ? vmeta_hl_lookup_path(gpath) : 0;
+                if (hl_ino != 0) {
+                    ovl_hl_backing_path(hl_ino, p1, sizeof(p1));
+                } else {
+                    int cu = ovl_copy_up(gpath, 0);
+                    if (cu < 0) { ret = cu; break; }
+                    ovl_join(g_upper, g_upper_len, gpath, p1, sizeof(p1));
+                }
             }
             ret = svc_no_eintr4(__NR_utimensat, AT_FDCWD, (long)p1, a2, a3);
         }
@@ -2417,9 +3357,14 @@ static __attribute__((noinline)) int vk_ops_fs_mutate(
         if (is_vroot_internal_sidecar(gpath)) { ret = -EACCES; break; }
         if (vk_is_ro_guest(gpath)) { ret = -EROFS; break; }
         if (g_upper_len > 0 && is_overlay_path(gpath)) {
-            int cu = ovl_copy_up(gpath, (a1 == 0));
-            if (cu < 0) { ret = cu; break; }
-            ovl_join(g_upper, g_upper_len, gpath, p1, sizeof(p1));
+            uint64_t hl_ino = vmeta_has_hl() ? vmeta_hl_lookup_path(gpath) : 0;
+            if (hl_ino != 0) {
+                ovl_hl_backing_path(hl_ino, p1, sizeof(p1));
+            } else {
+                int cu = ovl_copy_up(gpath, (a1 == 0));
+                if (cu < 0) { ret = cu; break; }
+                ovl_join(g_upper, g_upper_len, gpath, p1, sizeof(p1));
+            }
         }
         ret = svc2(__NR_truncate, (long)p1, a1);
         break;
@@ -2838,6 +3783,19 @@ static __attribute__((noinline)) int vk_ops_net(
         break;
     }
 
+    case __NR_socketpair: {
+        ret = svc4(__NR_socketpair, a0, a1, a2, a3);
+        if (ret == 0 && a0 == AF_UNIX && a3 != 0 && g_vstate) {
+            int *sv = (int *)a3;
+            struct stat st0, st1;
+            if (svc2(__NR_fstat, sv[0], (long)&st0) == 0 &&
+                svc2(__NR_fstat, sv[1], (long)&st1) == 0) {
+                vspair_record((uint64_t)st0.st_ino, (uint64_t)st1.st_ino, (int)(a1 & 0xf), (int)a2);
+            }
+        }
+        break;
+    }
+
     // --- Virtual SysV Shared Memory (vshm) for PostgreSQL & IPC (atomic spinlock-protected!) ---
     default:
         return 0;
@@ -3097,6 +4055,96 @@ static __attribute__((noinline)) int vk_ops_ipc_shm(
     return 1;
 }
 
+// Exp #15: Anon ELF Loader helper for dynamic shared library mmap(..., PROT_EXEC, fd >= 0).
+// Note: preserves MAP_SHARED/MAP_SHARED_VALIDATE semantics unmodified. Loaders that map fd PROT_READ
+// first and only later upgrade via mprotect(PROT_EXEC) without a PROT_EXEC mmap stay file-backed.
+long __attribute__((noinline)) vk_do_mmap(long addr, long len, long prot, long flags, long fd, long offset) {
+#ifndef MAP_TYPE
+#define MAP_TYPE 0x0f
+#endif
+#ifndef MAP_FIXED_NOREPLACE
+#define MAP_FIXED_NOREPLACE 0x100000
+#endif
+#ifndef O_PATH
+#define O_PATH 010000000
+#endif
+    if (!g_vstate || !g_vstate->anon_exec || !(prot & PROT_EXEC) ||
+        (flags & MAP_ANONYMOUS) || (flags & MAP_TYPE) != MAP_PRIVATE || fd < 0) {
+        return svc6(__NR_mmap, addr, len, prot, flags, fd, offset);
+    }
+    if (len <= 0 || offset < 0 || ((uint64_t)offset & (uint64_t)(g_page_size - 1)) != 0) {
+        return -EINVAL;
+    }
+    if ((flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) &&
+        ((uintptr_t)addr & (uintptr_t)(g_page_size - 1)) != 0) {
+        return -EINVAL;
+    }
+    uintptr_t ulen = (uintptr_t)len;
+    size_t map_len = (size_t)k_page_up(ulen);
+    if (map_len < (size_t)ulen || map_len > (size_t)0x80000000UL) {
+        return -ENOMEM;
+    }
+    if (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) {
+        uintptr_t uaddr = (uintptr_t)addr;
+        if (uaddr + map_len < uaddr || vroot_vma_overlaps_protected(uaddr, uaddr + map_len) ||
+            (g_pt_scratch_lo && g_pt_scratch_hi && uaddr < g_pt_scratch_hi && uaddr + map_len > g_pt_scratch_lo)) {
+            return -EACCES;
+        }
+    }
+    // Validate fd type and read permissions BEFORE MAP_FIXED so invalid fds never unmap guest VMAs!
+    struct stat st;
+    if (svc2(__NR_fstat, fd, (long)&st) != 0 || !S_ISREG(st.st_mode)) {
+        return svc6(__NR_mmap, addr, len, prot, flags, fd, offset);
+    }
+    long fl = svc2(__NR_fcntl, fd, F_GETFL);
+    if (fl < 0) return -EBADF;
+    if ((fl & O_PATH) || (fl & O_ACCMODE) == O_WRONLY) return -EACCES;
+
+    long anon_flags = MAP_PRIVATE | MAP_ANONYMOUS | (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE));
+    long mapped = svc6(__NR_mmap, addr, (long)map_len, PROT_READ | PROT_WRITE, anon_flags, -1, 0);
+    if (mapped < 0 && mapped > -4096) {
+        return mapped;
+    }
+    size_t bytes_read = 0;
+    if (st.st_size > 0 && (uint64_t)offset < (uint64_t)st.st_size) {
+        uint64_t avail = (uint64_t)st.st_size - (uint64_t)offset;
+        size_t to_read = (avail < (uint64_t)map_len) ? (size_t)avail : map_len;
+        while (bytes_read < to_read) {
+            long r = svc4(__NR_pread64, fd, (long)((uintptr_t)mapped + bytes_read),
+                          (long)(to_read - bytes_read), (long)((uint64_t)offset + bytes_read));
+            if (r < 0) {
+                if (r == -EINTR) continue;
+                if (!(flags & MAP_FIXED)) svc2(__NR_munmap, mapped, (long)map_len);
+                return r;
+            }
+            if (r == 0) break;
+            bytes_read += (size_t)r;
+        }
+    }
+    // Flush ARM64 D/I cache ONLY across touched file pages so untouched EOF tail pages stay lazy!
+    if (bytes_read > 0) {
+        size_t flush_len = (size_t)k_page_up((uintptr_t)bytes_read);
+        if (flush_len > map_len) flush_len = map_len;
+        __builtin___clear_cache((char *)mapped, (char *)(mapped + flush_len));
+    }
+    long mr = svc3(__NR_mprotect, mapped, (long)map_len, prot);
+    if (mr < 0) {
+        if (!(flags & MAP_FIXED)) svc2(__NR_munmap, mapped, (long)map_len);
+        return mr;
+    }
+    return mapped;
+}
+
+long __attribute__((noinline)) vk_handle_mmap(long a0, long a1, long a2, long a3, long a4, long a5) {
+    if ((a3 & MAP_SHARED) && (a3 & MAP_ANONYMOUS)) {
+        return vk_mmap_shmanon(a0, a1, a2, a3, a4, a5);
+    }
+    if (g_vstate && g_vstate->anon_exec) {
+        return vk_do_mmap(a0, a1, a2, a3, a4, a5);
+    }
+    return svc6(__NR_mmap, a0, a1, a2, a3, a4, a5);
+}
+
 // --- Virtual Kernel Syscall Core Router (shared by Zero-SIGSYS Rewriter & SIGSYS Fallback) ---
 long vroot_dispatch_core(long nr, long a0, long a1, long a2, long a3, long a4, long a5,
                          int is_fast_path, int *need_fallback, ucontext_t *uc) {
@@ -3196,6 +4244,12 @@ int install_vroot_seccomp(void) {
 
     static const uint32_t trapped_syscalls[] = {
         __NR_getpid, __NR_getppid, __NR_getpgid, __NR_setpgid, __NR_getsid, __NR_kill, __NR_tgkill,
+        __NR_gettid, __NR_set_tid_address, __NR_tkill, __NR_rt_tgsigqueueinfo,
+        __NR_sched_getaffinity, __NR_sched_setaffinity,
+        __NR_sched_getparam, __NR_sched_setparam,
+        __NR_sched_getscheduler, __NR_sched_setscheduler,
+        __NR_getpriority, __NR_setpriority,
+        __NR_wait4, __NR_waitid, __NR_socketpair,
         __NR_getuid, __NR_geteuid, __NR_getgid, __NR_getegid,
         __NR_getresuid, __NR_getresgid,
         __NR_setuid, __NR_setgid, __NR_setreuid, __NR_setregid,
@@ -3204,7 +4258,7 @@ int install_vroot_seccomp(void) {
         __NR_uname, __NR_sethostname,
         __NR_mount, __NR_umount2, __NR_chroot,
         __NR_brk,
-        __NR_rt_sigaction, __NR_rt_sigprocmask,
+        __NR_rt_sigaction, __NR_rt_sigprocmask, __NR_sigaltstack,
         __NR_clone, __NR_clone3, __NR_execve, __NR_execveat,
         __NR_openat, __NR_faccessat, __NR_faccessat2,
         __NR_newfstatat, __NR_fstat, __NR_statx, __NR_readlinkat,
@@ -3223,7 +4277,7 @@ int install_vroot_seccomp(void) {
     };
     const size_t n_trapped = sizeof(trapped_syscalls) / sizeof(trapped_syscalls[0]);
 
-    struct sock_filter f[384];
+    struct sock_filter f[512];
     size_t idx = 0;
 
 #ifndef AUDIT_ARCH_AARCH64
@@ -3251,21 +4305,13 @@ int install_vroot_seccomp(void) {
     f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
 
     f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
-    // Trap all non-CLONE_THREAD clone() calls so child processes ALWAYS run atfork lock resets (C-14),
-    // vshm nattch accounting (H-08), CLONE_VFORK handling, and --pids-limit accounting;
-    // CLONE_THREAD stays native so pthread child_stack stays intact!
-    f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_clone, 0, 4);
-    f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0]));
-    f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, CLONE_THREAD, 1, 0);
-    f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP);
-    f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
-
+    // Trap ALL clone() calls (including CLONE_THREAD for Lab Exp #1 Virtual TID Table!)
+    // so both processes and worker threads run through vkernel.c cleanly.
     for (size_t i = 0; i < n_trapped; i++) {
-        if (trapped_syscalls[i] == __NR_clone) continue;
         f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, trapped_syscalls[i], 0, 1);
         f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP);
     }
-    int need_dir_traps = (g_upper_len > 0) || (g_vstate && (g_vstate->init_pid > 0 || g_vstate->bind_count > 0));
+    int need_dir_traps = 1;
     if (need_dir_traps) {
         f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_getdents64, 0, 1);
         f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP);
@@ -3293,6 +4339,31 @@ int install_vroot_seccomp(void) {
         f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[1]));
         f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0x540FU, 1, 0);
         f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0x5410U, 0, 1);
+        f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP);
+    }
+    if (g_vstate && g_vstate->anon_exec) {
+        // Trap only (flags & MAP_TYPE) == MAP_PRIVATE file-backed PROT_EXEC mmap() so
+        // MAP_SHARED_VALIDATE (0x03) and anonymous mappings stay native with zero trap overhead.
+#ifndef MAP_TYPE
+#define MAP_TYPE 0x0f
+#endif
+        f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
+        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_mmap, 0, 7);
+        f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[2]));
+        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, PROT_EXEC, 0, 5);
+        f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[3]));
+        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, MAP_ANONYMOUS, 3, 0);
+        f[idx++] = (struct sock_filter)BPF_STMT(BPF_ALU | BPF_AND | BPF_K, MAP_TYPE);
+        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, MAP_PRIVATE, 0, 1);
+        f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP);
+    }
+    if (g_vstate) {
+        // Trap mmap ONLY when BOTH MAP_SHARED (0x01) AND MAP_ANONYMOUS (0x20) are set
+        f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
+        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_mmap, 0, 4);
+        f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[3]));
+        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, MAP_SHARED, 0, 2);
+        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, MAP_ANONYMOUS, 0, 1);
         f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP);
     }
 

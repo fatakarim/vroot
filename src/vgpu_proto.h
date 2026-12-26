@@ -117,6 +117,57 @@
 #define VGPU_VK_OP_GET_FENCE_STATUS           0x0232U
 #define VGPU_VK_OP_QUEUE_SUBMIT               0x0233U
 
+// Lab Exp #2: GPU Checkpoint Session Attach & Memory FD Rebind (0x0240..0x024F)
+#define VGPU_VK_OP_ATTACH_SESSION             0x0240U
+#define VGPU_VK_OP_REBIND_MEM_FD              0x0241U
+
+// Host-only control socket protocol (--ctl-socket, mode 0600, NEVER bind-mounted into container!)
+#define VGPU_CTL_MAGIC                        0x5643544CU // "VCTL"
+#define VGPU_CTL_OP_STATUS                    1U
+#define VGPU_CTL_OP_DUMP_SESSIONS             2U /* payload: NUL-terminated output file path */
+#define VGPU_CTL_OP_RESTORE_REPLAY            3U /* payload: NUL-terminated input file path */
+#define VGPU_CTL_OP_DROP_STAGED               4U /* drop unclaimed staged replay sessions */
+
+// Guest ICD -> vroot prctl registration code & shared checkpoint metadata table (Lab Exp #2 Phase 2)
+#define VROOT_PR_SET_GPU_TABLE                0x56524750UL // "VRGP"
+#define VGPU_ICD_CKPT_MAGIC                   0x56475442U  // "VGTB"
+#define VGPU_ICD_CKPT_VERSION                 1U
+#define VGPU_ICD_MAX_SOCK_SLOTS               16U
+#define VGPU_ICD_MAX_MEM_SLOTS                2048U
+
+struct vgpu_icd_sock_slot {
+    uint32_t in_use;
+    uint32_t session_id;
+    int32_t  sock_fd;
+    uint32_t _pad;
+    uint64_t sock_fd_ptr_addr; /* &inst->sock_fd inside guest VMA */
+};
+
+struct vgpu_icd_mem_slot {
+    uint32_t in_use;
+    uint32_t session_id;
+    uint64_t device_id;
+    uint64_t mem_id;
+    uint64_t mapped_size;
+    uint64_t base_addr;         /* cached vkMapMemory address (0 if unmapped) */
+    uint32_t mem_flags;
+    int32_t  fd;
+    uint64_t fd_ptr_addr;       /* &mem->fd inside guest VMA */
+    uint64_t flags_ptr_addr;    /* &mem->mem_flags inside guest VMA */
+    uint64_t mapped_sz_ptr_addr;/* &mem->mapped_size inside guest VMA */
+};
+
+struct vgpu_icd_ckpt_table {
+    uint32_t magic;        /* VGPU_ICD_CKPT_MAGIC */
+    uint32_t version;      /* VGPU_ICD_CKPT_VERSION */
+    uint32_t struct_bytes; /* sizeof(struct vgpu_icd_ckpt_table) */
+    volatile int32_t rpc_inflight;
+    volatile int     lock;
+    uint32_t _pad;
+    struct vgpu_icd_sock_slot socks[VGPU_ICD_MAX_SOCK_SLOTS];
+    struct vgpu_icd_mem_slot  mems[VGPU_ICD_MAX_MEM_SLOTS];
+};
+
 // Memory allocation response flags
 #define VGPU_MEM_FLAG_HAS_FD             (1U << 0) /* Host sent shm/dma-buf fd via SCM_RIGHTS */
 #define VGPU_MEM_FLAG_ZERO_COPY          (1U << 1) /* FD is native DMA-BUF (no staging memcpy) */
@@ -148,8 +199,8 @@ struct vgpu_vk_hello_auth_req {
 struct vgpu_vk_hello_resp {
     uint32_t proto_ver;
     uint32_t host_api_version;
-    uint32_t caps_flags;  // bit0: dmabuf_zero_copy, bit1: has_props2, bit2: has_feats2
-    uint32_t reserved;
+    uint32_t caps_flags;  // bit0: dmabuf_zero_copy, bit1: has_props2, bit2: has_feats2, bit3: ckpt_ready
+    uint32_t session_id;  // Lab Exp #2: unique non-zero session ID (identical 16-byte ABI!)
 };
 
 struct vgpu_vk_create_inst_req {
@@ -548,6 +599,43 @@ struct vgpu_vk_queue_submit_req {
     uint64_t fence_id;     /* 0 if VK_NULL_HANDLE */
     uint32_t stream_bytes; /* concatenated command stream bytes following this struct */
     uint32_t _pad;
+};
+
+// Lab Exp #2: Guest session re-attach & memory FD rebind payloads
+struct vgpu_vk_attach_sess_req {
+    uint32_t session_id;
+    uint32_t flags;
+};
+
+struct vgpu_vk_attach_sess_resp {
+    uint32_t session_id;
+    uint32_t dev_count;
+    uint32_t mem_count;
+    uint32_t reserved;
+};
+
+struct vgpu_vk_rebind_mem_resp {
+    uint64_t mem_id;
+    uint64_t mapped_size;
+    uint32_t mem_flags;   /* VGPU_MEM_FLAG_* */
+    uint32_t _pad;
+};
+
+// Lab Exp #2: Host-only control socket header & stats response
+struct vgpu_ctl_hdr {
+    uint32_t magic;       // VGPU_CTL_MAGIC
+    uint32_t op;          // VGPU_CTL_OP_*
+    uint32_t payload_len; // bytes following header (<= 4096)
+    int32_t  status;      // 0 on success, negative errno / VkResult on failure
+};
+
+struct vgpu_ctl_stats_resp {
+    uint32_t active_sessions;
+    uint32_t staged_sessions;
+    uint32_t mem_count;
+    uint32_t _pad;
+    uint64_t total_vram_orig;
+    uint64_t img_bytes;
 };
 
 #endif // VGPU_PROTO_H

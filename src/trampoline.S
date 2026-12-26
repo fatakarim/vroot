@@ -47,18 +47,6 @@ real_svc_ckpt_start:
     ret
 real_svc_ckpt_end:
 
-// long real_svc_clone_thread(long flags, long stack, long ptid, long tls, long ctid,
-//                            const uint64_t *regs32, volatile int *done)
-// C-13: Safely executes CLONE_THREAD from SIGSYS handler when guest seccomp traps clone().
-.balign 16
-.global real_svc_clone_thread
-real_svc_clone_thread:
-    stp x19, x20, [sp, #-32]!
-    stp x29, x30, [sp, #16]
-    mov x19, x5
-    mov x20, x6
-    mov x8, #220
-    svc #0
 // long real_svc_maps6(long nr, long a0, long a1, long a2, long a3, long a4, long a5)
 // Dedicated internal syscall site for opening /proc/<pid>/maps from vroot internals ONLY.
 real_svc_maps6:
@@ -73,7 +61,20 @@ real_svc_maps_start:
     svc  #0
     ret
 real_svc_maps_end:
-real_svc_end:
+
+// long real_svc_clone_thread(long flags, long stack, long ptid, long tls, long ctid,
+//                            struct clone_thr_ctx *ctx)
+// Executes CLONE_THREAD from SIGSYS handler with Virtual TID Table registration,
+// CLONE_PARENT_SETTID/CLONE_CHILD_SETTID vtid writes, and exact guest uc_sigmask restore.
+.balign 16
+.global real_svc_clone_thread
+real_svc_clone_thread:
+    stp x19, x20, [sp, #-32]!
+    stp x29, x30, [sp, #16]
+    mov x19, x5                 // x19 = ctx
+    ldr x20, [x19, #280]        // x20 = ctx->done
+    mov x8, #220                // __NR_clone
+    svc #0
     cbz x0, .L_clone_thr_child
     cmp x0, #0
     b.lt .L_clone_thr_parent_ret
@@ -87,10 +88,42 @@ real_svc_end:
     ldp x19, x20, [sp], #32
     ret
 .L_clone_thr_child:
-    ldr x16, [x19, #248]        // regs32[31] = guest pc
-    ldp x9,  x10, [x19, #152]   // guest x19, x20
-    stp x9,  x10, [sp, #-32]!
-    str x16, [sp, #16]
+    // 1) Record child's real kernel host_tid into g_vtid_table[slot].host_tid
+    mov x8, #178                // __NR_gettid
+    svc #0
+    ldr x9, [x19, #256]         // ctx->slot_host_tid
+    cbz x9, .L_clone_no_slot
+    stlr w0, [x9]
+.L_clone_no_slot:
+    // 2) Write virtual TID into *ptid (CLONE_PARENT_SETTID) and *ctid (CLONE_CHILD_SETTID)
+    ldr w10, [x19, #296]        // ctx->vtid
+    ldr x9,  [x19, #264]        // ctx->ptid
+    cbz x9, .L_clone_no_ptid
+    str w10, [x9]
+.L_clone_no_ptid:
+    ldr x9,  [x19, #272]        // ctx->ctid
+    cbz x9, .L_clone_no_ctid
+    str w10, [x9]
+.L_clone_no_ctid:
+    // 3) Restore parent guest's uc->uc_sigmask (unblocking SIGSYS & VROOT_CKPT_SIG!)
+    mov x0, #2                  // SIG_SETMASK
+    add x1, x19, #288           // &ctx->child_sigmask
+    mov x2, #0
+    mov x3, #8
+    mov x8, #135                // __NR_rt_sigprocmask
+    svc #0
+    // 4) Arm per-slot bootstrap sigaltstack so first SIGSYS (e.g. Go runtime.clone gettid!)
+    //    never pushes rt_sigframe onto child's guest red-zone [sp - 32 .. sp - 1]!
+    ldr x9, [x19, #304]         // ctx->boot_ss.ss_sp
+    cbz x9, .L_clone_no_altstk
+    add x0, x19, #304           // &ctx->boot_ss
+    mov x1, #0
+    mov x8, #132                // __NR_sigaltstack
+    svc #0
+.L_clone_no_altstk:
+real_svc_end:
+    mov x17, x20                // x17 = ctx->done
+    ldr x16, [x19, #248]        // x16 = regs32[31] = guest pc
     ldp x0,  x1,  [x19, #0]
     ldp x2,  x3,  [x19, #16]
     ldp x4,  x5,  [x19, #32]
@@ -100,16 +133,16 @@ real_svc_end:
     ldp x12, x13, [x19, #96]
     ldp x14, x15, [x19, #112]
     ldr x18, [x19, #144]
+    ldr x20, [x19, #160]
     ldp x21, x22, [x19, #168]
     ldp x23, x24, [x19, #184]
     ldp x25, x26, [x19, #200]
     ldp x27, x28, [x19, #216]
     ldp x29, x30, [x19, #232]
-    mov w17, #1
-    stlr w17, [x20]             // Release parent stack frame
-    ldr x16, [sp, #16]
-    ldp x19, x20, [sp], #32
-    mov x0, #0
+    ldr x19, [x19, #152]        // last read of ctx; restores guest x19 with 0 child stack writes!
+    mov w0,  #1
+    stlr w0, [x17]              // Release parent stack frame
+    mov x0,  #0                 // Child clone() return value
     br  x16
 
 // void jump_to_guest(uintptr_t entry, uintptr_t guest_sp)
@@ -191,8 +224,7 @@ vroot_rewriter_bridge:
     cmp  w17, #2                        // RW_CLASS_LEAF (pure-ASM leaf fast-path)
     b.eq .L_leaf_asm
     cmp  w17, #3                        // RW_CLASS_EXEC_HOOK (mmap / mprotect)
-    b.ne .L_enter_vkernel
-    tbz  x2, #2, .L_fast_fallback       // !(prot & PROT_EXEC) -> instant fallback (~10 ns)!
+    b.eq .L_exec_hook_chk
 
 .L_enter_vkernel:
     stp  x10, x11, [sp, #-16]!
@@ -231,6 +263,14 @@ vroot_rewriter_bridge:
     msr  nzcv, x14
     ldp  x14, x15, [sp], #16
     br   x16                            // stub_ret (skip fallback svc #0)
+
+.L_exec_hook_chk:
+    tbnz x2, #2, .L_enter_vkernel       // PROT_EXEC -> hook
+    cmp  x8, #222                       // __NR_mmap
+    b.ne .L_fast_fallback
+    tbz  x3, #0, .L_fast_fallback       // !(flags & MAP_SHARED)
+    tbz  x3, #5, .L_fast_fallback       // !(flags & MAP_ANONYMOUS)
+    b    .L_enter_vkernel
 
 // Pure-ARM64 Leaf Syscall Fast-Path (0 stack pivot, 0 slot lock, 0 NEON spill):
 // Handles trivial read/stub syscalls directly when !vseccomp_active() && !trace.
