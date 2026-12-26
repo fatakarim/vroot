@@ -139,6 +139,10 @@ long real_svc6(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
 
 int vmeta_has_hl(void) { return 0; }
 uint64_t vmeta_hl_lookup_path(const char *p) { (void)p; return 0; }
+int32_t vtid_main_vtid(void) { return 1; }
+int32_t vtid_main_host_tid(void) { return (int32_t)getpid(); }
+int32_t vtid_to_host(int32_t vtid) { return vtid; }
+pid_t vpid_to_host(pid_t vpid) { return vpid; }
 
 #include "../src/overlayfs.c"
 
