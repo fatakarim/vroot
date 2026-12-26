@@ -10,7 +10,7 @@ all: vroot vgpud vwake libvulkan_vroot.so
 vroot: $(SRCS) $(HDRS)
 	$(CC) $(CFLAGS) $(SRCS) $(LDFLAGS) -o vroot
 
-vgpud: src/vgpud.c src/vgpu_proto.h
+vgpud: src/vgpud.c src/vgpu_proto.h src/vgpud_ckpt.h src/vgpud_ckpt_engine.inc
 	$(CC) -O2 -Wall -Wextra -Isrc src/vgpud.c $(LDFLAGS) -ldl -pthread -o vgpud
 
 vwake: src/vwake.c
