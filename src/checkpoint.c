@@ -5930,14 +5930,21 @@ static __attribute__((noinline)) int restore_proc_v6_slice(
             }
         }
         static char hpath[MAX_PATH], gpath[MAX_PATH];
-        if (resolve_path(AT_FDCWD, fds[i].guest_path, hpath, sizeof(hpath), gpath, sizeof(gpath), 1) != 0 ||
-            is_vroot_internal_sidecar(gpath) ||
-            (k_strcmp(gpath, "/dev/kgsl-3d0") == 0 && !(g_vstate && g_vstate->gpu))) {
+        uint64_t hl_ino = 0;
+        int is_hl_blob = (!fds[i].is_dir && g_upper_len > 0 &&
+                          vmeta_parse_hl_gpath(fds[i].guest_path, &hl_ino) == 1);
+        if (is_hl_blob) {
+            ovl_hl_backing_path(hl_ino, hpath, sizeof(hpath));
+            k_strlcpy(gpath, fds[i].guest_path, sizeof(gpath));
+        } else if (resolve_path(AT_FDCWD, fds[i].guest_path, hpath, sizeof(hpath), gpath, sizeof(gpath), 1) != 0 ||
+                   is_vroot_internal_sidecar(gpath) ||
+                   (k_strcmp(gpath, "/dev/kgsl-3d0") == 0 && !(g_vstate && g_vstate->gpu))) {
             k_write_str(2, "vroot-restore: rejected or unresolvable file FD path\n");
             return 125;
         }
         int ofl = fds[i].open_flags & ~(O_CREAT | O_EXCL | O_TRUNC | O_CLOEXEC | O_NOCTTY | O_TMPFILE);
         if (fds[i].is_dir) ofl |= O_DIRECTORY;
+        if (is_hl_blob) ofl |= O_NOFOLLOW;
         int acc = ofl & O_ACCMODE;
         int want_write = (acc == O_WRONLY || acc == O_RDWR || (ofl & O_APPEND) != 0);
         if (want_write && ckpt_is_ro_guest(gpath)) {
@@ -5965,6 +5972,14 @@ static __attribute__((noinline)) int restore_proc_v6_slice(
         if (nfd < 0) {
             k_write_str(2, "vroot-restore: failed to reopen file FD\n");
             return 125;
+        }
+        if (is_hl_blob) {
+            static struct stat hlst;
+            if (svc2(__NR_fstat, nfd, (long)&hlst) != 0 || !S_ISREG(hlst.st_mode)) {
+                svc1(__NR_close, nfd);
+                k_write_str(2, "vroot-restore: rejected non-regular .vroot_hl FD\n");
+                return 125;
+            }
         }
         if (nfd != fds[i].fd) {
             int dflags = (fds[i].fd_flags & FD_CLOEXEC) ? O_CLOEXEC : 0;

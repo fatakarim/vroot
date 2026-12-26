@@ -3420,8 +3420,8 @@ static __attribute__((noinline)) int vk_ops_fs_mutate(
             int src_lo_ex = 0;
             struct stat st1;
             if (vmeta_has_hl() && (src_ovl != dst_ovl)) {
-                if ((src_ovl && vmeta_hl_lookup_path(g1) != 0) ||
-                    (dst_ovl && vmeta_hl_lookup_path(g2) != 0)) {
+                if ((src_ovl && vmeta_hl_has_subtree(g1)) ||
+                    (dst_ovl && vmeta_hl_has_subtree(g2))) {
                     ret = -EXDEV;
                     break;
                 }

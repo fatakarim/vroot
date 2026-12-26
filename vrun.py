@@ -2137,6 +2137,25 @@ def _is_special_file(path: Path) -> bool:
     return False
 
 
+def _sanitize_vmeta_snapshot_locks(snap_dir: Path) -> None:
+    """Clear any live vmeta spinlock fields in copied .vroot_meta snapshots (offset 12 lock, offset 48 lock_tok)."""
+    for sub in ("meta", "upper"):
+        mpath = snap_dir / sub / ".vroot_meta"
+        try:
+            if not mpath.exists() or mpath.is_symlink() or not mpath.is_file():
+                continue
+            with open(mpath, "r+b") as mf:
+                hdr = mf.read(56)
+                if len(hdr) >= 56 and hdr[:8] == b"VRMETA3\x00":
+                    mf.seek(12)
+                    mf.write(b"\x00\x00\x00\x00")
+                    mf.seek(48)
+                    mf.write(b"\x00" * 8)
+                    mf.flush()
+        except OSError:
+            pass
+
+
 def safe_copytree(src: Path, dst: Path):
     """Copy a directory tree preserving symlinks while skipping sockets/FIFOs/ephemeral runtime files."""
     if dst.exists():
@@ -2264,6 +2283,9 @@ def cmd_snapshot(args):
             safe_copytree(cdir / "upper", sdir / "upper")
         if (cdir / "rw").exists():
             safe_copytree(cdir / "rw", sdir / "rw")
+        if (cdir / "meta").exists() and not (cdir / "meta").is_symlink():
+            safe_copytree(cdir / "meta", sdir / "meta")
+        _sanitize_vmeta_snapshot_locks(sdir)
 
         # Save writable directory bind volumes unless --no-volumes (M-10: skip :ro binds!)
         backed_vols = []
@@ -2404,6 +2426,7 @@ def cmd_clone(args):
             os.chmod(dst_dir / "meta", 0o700)
         except OSError:
             pass
+    _sanitize_vmeta_snapshot_locks(dst_dir)
 
     # 2. Clone directory volumes into private dst_dir/vols/ so clone is 100% isolated from source!
     new_user_vols = []
@@ -3990,72 +4013,84 @@ def cmd_checkpoint(args):
     max_attempts = 40 if vgpu_ctl is not None else 25
     t0 = time.monotonic()
 
-    # Trigger cooperative in-process live dump via VROOT_CKPT_SIG (63)
+    # Trigger cooperative in-process live dump via VROOT_CKPT_SIG (63), keeping HOLD (and GPU_HOLD
+    # if --gpu is active) armed until both GPU state and upper/meta/rw disk snapshot complete!
     status_line = ""
-    for attempt in range(max_attempts):
+    hold_armed = False
+    gpu_held = False
+    try:
+        for attempt in range(max_attempts):
+            ckpt_done.unlink(missing_ok=True)
+            ctl_payload = str(img_file) + "\nHOLD\n"
+            if vgpu_ctl is not None:
+                ctl_payload += "GPU_HOLD\n"
+            if vwake_hold_lines:
+                ctl_payload += "\n".join(vwake_hold_lines) + "\n"
+            ckpt_ctl.write_text(ctl_payload)
+            try:
+                os.kill(pid, VROOT_CKPT_SIG)
+            except OSError as e:
+                _vwake_resume_once()
+                shutil.rmtree(stage_dir, ignore_errors=True)
+                print(f"vrun checkpoint: signal failed: {e}", file=sys.stderr)
+                sys.exit(1)
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                if ckpt_done.exists():
+                    txt = ckpt_done.read_text().strip()
+                    if txt:
+                        status_line = txt
+                        break
+                time.sleep(0.005)
+            if status_line.startswith("OK"):
+                hold_armed = ("held=1" in status_line)
+                gpu_held = (vgpu_ctl is not None)
+                break
+            if status_line.startswith("RETRY"):
+                time.sleep(0.005)
+                continue
+            break
+
         ckpt_done.unlink(missing_ok=True)
-        ctl_payload = str(img_file) + "\n"
-        if vgpu_ctl is not None:
-            ctl_payload += "GPU_HOLD\n"
-        if vwake_hold_lines:
-            ctl_payload += "\n".join(vwake_hold_lines) + "\n"
-        ckpt_ctl.write_text(ctl_payload)
-        try:
-            os.kill(pid, VROOT_CKPT_SIG)
-        except OSError as e:
+        if not status_line.startswith("OK") or not img_file.exists():
             _vwake_resume_once()
             shutil.rmtree(stage_dir, ignore_errors=True)
-            print(f"vrun checkpoint: signal failed: {e}", file=sys.stderr)
+            print(f"vrun checkpoint: dump failed (status='{status_line or 'TIMEOUT'}')", file=sys.stderr)
             sys.exit(1)
-        deadline = time.monotonic() + 2.0
-        while time.monotonic() < deadline:
-            if ckpt_done.exists():
-                txt = ckpt_done.read_text().strip()
-                if txt:
-                    status_line = txt
-                    break
-            time.sleep(0.005)
-        if status_line.startswith("OK"):
-            break
-        if status_line.startswith("RETRY"):
-            time.sleep(0.005)
-            continue
-        break
 
-    ckpt_done.unlink(missing_ok=True)
-    if not status_line.startswith("OK") or not img_file.exists():
-        _vwake_resume_once()
-        shutil.rmtree(stage_dir, ignore_errors=True)
-        print(f"vrun checkpoint: dump failed (status='{status_line or 'TIMEOUT'}')", file=sys.stderr)
-        sys.exit(1)
+        gpu_stats = None
+        if vgpu_ctl is not None:
+            try:
+                gpu_stats = _vgpu_ctl_call(vgpu_ctl, VGPU_CTL_OP_DUMP_SESSIONS, str(gpu_img_file))
+            except Exception as e:
+                _vwake_resume_once()
+                shutil.rmtree(stage_dir, ignore_errors=True)
+                print(f"vrun checkpoint: GPU state dump failed: {e}", file=sys.stderr)
+                sys.exit(1)
 
-    gpu_stats = None
-    if vgpu_ctl is not None:
-        gpu_dump_err = None
-        try:
-            gpu_stats = _vgpu_ctl_call(vgpu_ctl, VGPU_CTL_OP_DUMP_SESSIONS, str(gpu_img_file))
-        except Exception as e:
-            gpu_dump_err = e
-        finally:
+        # Snapshot OverlayFS upper/, rw/, and host-only meta/ WHILE guest & GPU remain quiesced!
+        shutil.copy2(sf, stage_dir / "state.json")
+        if (cdir / "upper").exists():
+            safe_copytree(cdir / "upper", stage_dir / "upper")
+        if (cdir / "rw").exists():
+            safe_copytree(cdir / "rw", stage_dir / "rw")
+        if (cdir / "meta").exists() and not (cdir / "meta").is_symlink():
+            safe_copytree(cdir / "meta", stage_dir / "meta")
+        _sanitize_vmeta_snapshot_locks(stage_dir)
+    finally:
+        if gpu_held:
             try:
                 ckpt_ctl.write_text("GPU_RESUME\n")
                 os.kill(pid, VROOT_CKPT_SIG)
             except OSError:
                 pass
-        if gpu_dump_err is not None:
-            _vwake_resume_once()
-            shutil.rmtree(stage_dir, ignore_errors=True)
-            print(f"vrun checkpoint: GPU state dump failed: {gpu_dump_err}", file=sys.stderr)
-            sys.exit(1)
-
-    # Snapshot OverlayFS upper/, rw/, and host-only meta/ right alongside live RAM image
-    shutil.copy2(sf, stage_dir / "state.json")
-    if (cdir / "upper").exists():
-        safe_copytree(cdir / "upper", stage_dir / "upper")
-    if (cdir / "rw").exists():
-        safe_copytree(cdir / "rw", stage_dir / "rw")
-    if (cdir / "meta").exists() and not (cdir / "meta").is_symlink():
-        safe_copytree(cdir / "meta", stage_dir / "meta")
+        if hold_armed or gpu_held:
+            try:
+                if ckpt_ctl.exists() and not ckpt_ctl.is_symlink():
+                    ckpt_ctl.write_bytes(b"")
+            except OSError:
+                pass
+            ckpt_ctl.unlink(missing_ok=True)
 
     parent_id = getattr(args, "parent", None)
     full_img_bytes = img_file.stat().st_size
@@ -5414,6 +5449,7 @@ def cmd_savepoint(args):
         _copy_tree_strict(cdir / "upper", stage_dir / "upper", "upper")
         _copy_tree_strict(cdir / "meta", stage_dir / "meta", "meta")
         _copy_tree_strict(cdir / "rw", stage_dir / "rw", "rw")
+        _sanitize_vmeta_snapshot_locks(stage_dir)
         fs_copy_ms = (time.monotonic() - fs_t0) * 1000
         hold_elapsed = time.monotonic() - hold_t0
 

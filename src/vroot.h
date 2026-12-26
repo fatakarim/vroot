@@ -887,6 +887,7 @@ int vmeta_ever_had_hl(void);
 int vmeta_hl_path_ok(const char *gpath);
 int vmeta_parse_hl_gpath(const char *gpath, uint64_t *ino_out);
 uint64_t vmeta_hl_lookup_path(const char *gpath);
+int vmeta_hl_has_subtree(const char *gpath);
 int vmeta_lookup_ext(const char *gpath, uint32_t *uid_out, uint32_t *gid_out,
                      uint32_t *mode_out, uint32_t *flags_out,
                      uint64_t *hl_ino_out, uint64_t *hl_nlink_out);

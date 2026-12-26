@@ -95,6 +95,12 @@ void vkernel_mark_devfull_fd(int fd) { (void)fd; }
 void vkernel_clear_devfull_fd(int fd) { (void)fd; }
 int vkernel_ckpt_get_sigaction(int sig, void *ka_out) { (void)sig; (void)ka_out; return -1; }
 void vkernel_ckpt_set_sigaction(int sig, const void *ka_in) { (void)sig; (void)ka_in; }
+int vmeta_parse_hl_gpath(const char *gpath, uint64_t *ino_out) {
+    (void)gpath; if (ino_out) *ino_out = 0; return 0;
+}
+void ovl_hl_backing_path(uint64_t hl_ino, char *out, size_t osz) {
+    (void)hl_ino; if (out && osz > 0) out[0] = '\0';
+}
 int vtid_lookup_by_host_for_ckpt(int32_t host_tid, int32_t *vtid_out, uint64_t *ctid_out) {
     if (vtid_out) *vtid_out = host_tid;
     if (ctid_out) *ctid_out = 0;
