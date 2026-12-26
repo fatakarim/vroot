@@ -986,6 +986,19 @@ static void ckpt_pause_us(long us) {
     svc2(__NR_nanosleep, (long)&ts, 0);
 }
 
+static __attribute__((noinline)) void ckpt_wait_hold_release(int hold_fd) {
+    // Keep coordinator and parked sibling threads/procs quiesced while host vrun.py
+    // copies OverlayFS upper/, meta/, and rw/ with zero FS/memory skew.
+    // Host releases by truncating and unlinking ckpt.ctl; 15s cap prevents deadlock.
+    for (int i = 0; i < 7500; i++) {
+        struct stat hst;
+        if (svc2(__NR_fstat, hold_fd, (long)&hst) < 0 || hst.st_nlink == 0 || hst.st_size == 0) {
+            break;
+        }
+        ckpt_pause_us(2000);
+    }
+}
+
 static int scan_proc_tasks(int my_tid, int *sib_tids, int max_sibs, int *total_out) {
     int tfd = (int)svc4(__NR_openat, AT_FDCWD, (long)"/proc/self/task", O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
     if (tfd < 0) return -1;
@@ -1511,9 +1524,11 @@ static int ckpt_sig_is_internal(int sig) {
 static __attribute__((noinline)) int parse_ckpt_ctl_with_holds(
     char *out_path, size_t out_sz,
     struct vwake_hold_hint *hints, uint32_t max_hints, uint32_t *hint_cnt_out,
-    int *stay_frozen_out) {
+    int *stay_frozen_out, int *hold_after_dump_out, int *hold_fd_out) {
     *hint_cnt_out = 0;
     if (stay_frozen_out) *stay_frozen_out = 0;
+    if (hold_after_dump_out) *hold_after_dump_out = 0;
+    if (hold_fd_out) *hold_fd_out = -1;
     if (!out_path || out_sz < 2) return -2;
     k_memset(out_path, 0, out_sz);
 
@@ -1529,8 +1544,10 @@ static __attribute__((noinline)) int parse_ckpt_ctl_with_holds(
         if (r <= 0) break;
         total += (size_t)r;
     }
-    svc1(__NR_close, cfd);
-    if (total == 0) return -2;
+    if (total == 0) {
+        svc1(__NR_close, cfd);
+        return -2;
+    }
     ctl_buf[total] = '\0';
 
     const char *p = ctl_buf;
@@ -1538,7 +1555,10 @@ static __attribute__((noinline)) int parse_ckpt_ctl_with_holds(
     while (*nl && *nl != '\n') nl++;
     size_t l1 = (size_t)(nl - p);
     while (l1 > 0 && (p[l1 - 1] == '\r' || p[l1 - 1] == ' ')) l1--;
-    if (l1 == 0) return -2;
+    if (l1 == 0) {
+        svc1(__NR_close, cfd);
+        return -2;
+    }
     if (l1 >= out_sz) l1 = out_sz - 1;
     k_memcpy(out_path, p, l1);
     out_path[l1] = '\0';
@@ -1549,7 +1569,11 @@ static __attribute__((noinline)) int parse_ckpt_ctl_with_holds(
         if (!*p) break;
         const char *le = p;
         while (*le && *le != '\n') le++;
-        if (stay_frozen_out && k_strncmp(p, "STAY_FROZEN", 11) == 0) {
+        if (hold_after_dump_out && k_strncmp(p, "HOLD", 4) == 0) {
+            const char *q = p + 4;
+            while (*q == ' ' || *q == '\r') q++;
+            if (*q == '\0' || *q == '\n') *hold_after_dump_out = 1;
+        } else if (stay_frozen_out && k_strncmp(p, "STAY_FROZEN", 11) == 0) {
             const char *q = p + 11;
             while (*q == ' ' || *q == '\r') q++;
             if (*q == '\0' || *q == '\n') *stay_frozen_out = 1;
@@ -1584,6 +1608,11 @@ static __attribute__((noinline)) int parse_ckpt_ctl_with_holds(
             }
         }
         p = (*le == '\n') ? (le + 1) : le;
+    }
+    if (hold_after_dump_out && *hold_after_dump_out && hold_fd_out) {
+        *hold_fd_out = cfd;
+    } else {
+        svc1(__NR_close, cfd);
     }
     return 0;
 }
@@ -2561,7 +2590,7 @@ static __attribute__((noinline)) int mt_quiesce_own_threads(ucontext_t *uc, int3
 
 static __attribute__((noinline)) int dump_proc_v6_to_sink(
     int out_fd, int via_xfer, int is_tree_member, uint32_t thread_cnt,
-    const char *skip_path,
+    const char *skip_path, int skip_fd,
     const struct vwake_hold_hint *hold_hints, uint32_t hold_hint_cnt,
     uint64_t *bytes_written_out,
     struct ckpt_dump_stats *st_out, const char **err_status_out) {
@@ -2705,7 +2734,7 @@ static __attribute__((noinline)) int dump_proc_v6_to_sink(
                 struct v_dirent64 *d = (struct v_dirent64 *)(dbuf + pos);
                 if (d->d_name[0] >= '0' && d->d_name[0] <= '9') {
                     int gfd = (int)k_atou(d->d_name);
-                    if (gfd >= 3 && gfd != dfd && gfd != out_fd &&
+                    if (gfd >= 3 && gfd != dfd && gfd != out_fd && gfd != skip_fd &&
                         gfd != vmeta_internal_fd() && !ckpt_is_ovl_internal_fd(gfd)) {
                         if (fd_cnt >= MAX_CKPT_FDS || gfd >= CKPT_STAGE_FD_BASE) {
                             fd_overflow = 1;
@@ -3339,7 +3368,7 @@ static __attribute__((noinline)) void tree_checkpoint_child(ucontext_t *uc, int3
             uint64_t bw = 0;
             struct ckpt_dump_stats ds;
             const char *es = NULL;
-            int drc = dump_proc_v6_to_sink(-1, 1, 1, (uint32_t)tcnt, NULL, NULL, 0, &bw, &ds, &es);
+            int drc = dump_proc_v6_to_sink(-1, 1, 1, (uint32_t)tcnt, NULL, -1, NULL, 0, &bw, &ds, &es);
             for (int w = 0; w < 50000; w++) {
                 if (__atomic_load_n(&g_vstate->tree.xfer_state, __ATOMIC_ACQUIRE) == XFER_EMPTY) break;
                 if (__atomic_load_n(&g_vstate->tree.phase, __ATOMIC_ACQUIRE) != PTREE_FREEZE) break;
@@ -3384,16 +3413,19 @@ static __attribute__((noinline)) void perform_live_checkpoint_coord(ucontext_t *
         return;
     }
 
-    // 2. Read target checkpoint output file path (+ optional vwake VW_HOLD / STAY_FROZEN hints) from control file
+    // 2. Read target checkpoint output file path (+ optional HOLD / STAY_FROZEN / VW_HOLD hints) from control file
     static char out_path[MAX_PATH];
     static struct vwake_hold_hint hold_hints[MAX_CKPT_HOLDS];
     static int stay_frozen = 0;
+    int hold_after_dump = 0;
+    int hold_fd = -1;
     uint32_t hold_hint_cnt = 0;
     stay_frozen = 0;
     int ctl_rc = parse_ckpt_ctl_with_holds(out_path, sizeof(out_path),
                                            hold_hints, MAX_CKPT_HOLDS, &hold_hint_cnt,
-                                           &stay_frozen);
+                                           &stay_frozen, &hold_after_dump, &hold_fd);
     if (ctl_rc < 0) {
+        if (hold_fd >= 0) svc1(__NR_close, hold_fd);
         mt_release_and_reset(MT_RELEASE);
         write_ctl_status((ctl_rc == -1) ? "ERR_NO_CTL\n" : "ERR_EMPTY_CTL\n");
         return;
@@ -3429,12 +3461,14 @@ static __attribute__((noinline)) void perform_live_checkpoint_coord(ucontext_t *
             }
             if (tree_cnt >= 2 && !stable) {
                 __atomic_store_n(&g_vstate->tree.freeze_in_progress, 0, __ATOMIC_RELEASE);
+                if (hold_fd >= 0) svc1(__NR_close, hold_fd);
                 mt_release_and_reset(MT_ABORT);
                 write_ctl_status("RETRY\n");
                 return;
             }
             if (tree_cnt > MAX_CKPT_PROCS) {
                 __atomic_store_n(&g_vstate->tree.freeze_in_progress, 0, __ATOMIC_RELEASE);
+                if (hold_fd >= 0) svc1(__NR_close, hold_fd);
                 mt_release_and_reset(MT_RELEASE);
                 write_ctl_status("ERR_TOO_MANY_PROCS\n");
                 return;
@@ -3446,6 +3480,7 @@ static __attribute__((noinline)) void perform_live_checkpoint_coord(ucontext_t *
         if (g_vstate) __atomic_store_n(&g_vstate->tree.freeze_in_progress, 0, __ATOMIC_RELEASE);
         int out_fd = (int)svc_ckpt_open(out_path, O_RDWR | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
         if (out_fd < 0) {
+            if (hold_fd >= 0) svc1(__NR_close, hold_fd);
             mt_release_and_reset(MT_RELEASE);
             write_ctl_status("ERR_OPEN_OUT\n");
             return;
@@ -3453,7 +3488,7 @@ static __attribute__((noinline)) void perform_live_checkpoint_coord(ucontext_t *
         static struct ckpt_dump_stats ds;
         uint64_t bw = 0;
         const char *es = "ERR_WRITE\n";
-        int drc = dump_proc_v6_to_sink(out_fd, 0, 0, (uint32_t)tcnt, out_path,
+        int drc = dump_proc_v6_to_sink(out_fd, 0, 0, (uint32_t)tcnt, out_path, hold_fd,
                                        hold_hints, hold_hint_cnt, &bw, &ds, &es);
         int ok = (drc == 0 && stamp_file_crc32(out_fd, (uint64_t)VROOT_CKPT_CRC_OFF) == 0);
         svc1(__NR_close, out_fd);
@@ -3479,9 +3514,14 @@ static __attribute__((noinline)) void perform_live_checkpoint_coord(ucontext_t *
             k_utoa(ds.memfd_cnt, nb); k_strlcpy(msg + k_strlen(msg), nb, sizeof(msg) - k_strlen(msg));
             k_strlcpy(msg + k_strlen(msg), " threads=", sizeof(msg) - k_strlen(msg));
             k_utoa(ds.thread_cnt, nb); k_strlcpy(msg + k_strlen(msg), nb, sizeof(msg) - k_strlen(msg));
+            if (hold_after_dump && hold_fd >= 0) {
+                k_strlcpy(msg + k_strlen(msg), " held=1", sizeof(msg) - k_strlen(msg));
+            }
             k_strlcpy(msg + k_strlen(msg), "\n", sizeof(msg) - k_strlen(msg));
             write_ctl_status(msg);
-            if (stay_frozen) {
+            if (hold_after_dump && hold_fd >= 0) {
+                ckpt_wait_hold_release(hold_fd);
+            } else if (stay_frozen) {
                 for (int sw = 0; sw < 1500; sw++) {
                     ckpt_pause_us(10000);
                 }
@@ -3489,6 +3529,7 @@ static __attribute__((noinline)) void perform_live_checkpoint_coord(ucontext_t *
         } else {
             write_ctl_status(es);
         }
+        if (hold_fd >= 0) svc1(__NR_close, hold_fd);
         mt_release_and_reset(MT_RELEASE);
         return;
     }
@@ -3544,6 +3585,7 @@ static __attribute__((noinline)) void perform_live_checkpoint_coord(ucontext_t *
         }
         __atomic_store_n(&g_vstate->tree.phase, PTREE_IDLE, __ATOMIC_RELEASE);
         __atomic_store_n(&g_vstate->tree.freeze_in_progress, 0, __ATOMIC_RELEASE);
+        if (hold_fd >= 0) svc1(__NR_close, hold_fd);
         mt_release_and_reset(MT_ABORT);
         write_ctl_status("RETRY\n");
         return;
@@ -3559,6 +3601,7 @@ static __attribute__((noinline)) void perform_live_checkpoint_coord(ucontext_t *
         }
         __atomic_store_n(&g_vstate->tree.phase, PTREE_IDLE, __ATOMIC_RELEASE);
         __atomic_store_n(&g_vstate->tree.freeze_in_progress, 0, __ATOMIC_RELEASE);
+        if (hold_fd >= 0) svc1(__NR_close, hold_fd);
         mt_release_and_reset(MT_RELEASE);
         write_ctl_status("ERR_OPEN_OUT\n");
         return;
@@ -3589,7 +3632,7 @@ static __attribute__((noinline)) void perform_live_checkpoint_coord(ucontext_t *
         mt_procs[0].sid_vpid = tree_procs[0].sid_vpid;
         mt_procs[0].flags = tree_procs[0].flags;
         mt_procs[0].img_off = cur_off;
-        if (dump_proc_v6_to_sink(out_fd, 0, 1, (uint32_t)tcnt, out_path,
+        if (dump_proc_v6_to_sink(out_fd, 0, 1, (uint32_t)tcnt, out_path, hold_fd,
                                  hold_hints, hold_hint_cnt, &bw, &ds0, &es) != 0) ok = 0;
         mt_procs[0].img_size = bw;
         cur_off += bw;
@@ -3657,9 +3700,14 @@ static __attribute__((noinline)) void perform_live_checkpoint_coord(ucontext_t *
         k_utoa(ds0.vma_cnt, nb); k_strlcpy(msg + k_strlen(msg), nb, sizeof(msg) - k_strlen(msg));
         k_strlcpy(msg + k_strlen(msg), " threads=", sizeof(msg) - k_strlen(msg));
         k_utoa(ds0.thread_cnt, nb); k_strlcpy(msg + k_strlen(msg), nb, sizeof(msg) - k_strlen(msg));
+        if (hold_after_dump && hold_fd >= 0) {
+            k_strlcpy(msg + k_strlen(msg), " held=1", sizeof(msg) - k_strlen(msg));
+        }
         k_strlcpy(msg + k_strlen(msg), "\n", sizeof(msg) - k_strlen(msg));
         write_ctl_status(msg);
-        if (stay_frozen) {
+        if (hold_after_dump && hold_fd >= 0) {
+            ckpt_wait_hold_release(hold_fd);
+        } else if (stay_frozen) {
             for (int sw = 0; sw < 1500; sw++) {
                 ckpt_pause_us(10000);
             }
@@ -3667,6 +3715,7 @@ static __attribute__((noinline)) void perform_live_checkpoint_coord(ucontext_t *
     } else {
         write_ctl_status(es);
     }
+    if (hold_fd >= 0) svc1(__NR_close, hold_fd);
 
     __atomic_store_n(&g_vstate->tree.phase, PTREE_RELEASE, __ATOMIC_RELEASE);
     for (int w = 0; w < 40000 && __atomic_load_n(&g_vstate->tree.released_procs, __ATOMIC_ACQUIRE) <
