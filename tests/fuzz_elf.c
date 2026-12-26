@@ -31,6 +31,7 @@ size_t g_current_cmdline_len = 8;
 void vproc_record_cmdline(char *const argv[], int argc) { (void)argv; (void)argc; }
 void vkernel_on_exec_devfull(void) {}
 void vkernel_detach_shm_on_exec(void) {}
+void vkernel_reset_sigactions_on_exec(void) {}
 void vmeta_reset_local_lock(void) {}
 void vseccomp_reset_lock(void) {}
 void vtid_reset_on_fork_or_exec(void) {}

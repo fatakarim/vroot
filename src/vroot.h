@@ -52,8 +52,11 @@ struct clone_thr_ctx {
     int32_t  vtid;                   // offset 296: allocated virtual TID
     int32_t  _pad;                   // offset 300
     stack_t  boot_ss;                // offset 304: per-slot bootstrap sigaltstack (Go runtime.clone red-zone)
+    uint64_t *boot_buf;              // offset 328: child-owned {sigmask, x1, x2, x3, x8} read after *done = 1
 };
 _Static_assert(offsetof(struct clone_thr_ctx, boot_ss) == 304, "clone_thr_ctx.boot_ss offset mismatch");
+_Static_assert(offsetof(struct clone_thr_ctx, boot_buf) == 328, "clone_thr_ctx.boot_buf offset mismatch");
+#define VTID_BOOT_BUF_WORDS 5
 
 extern long real_svc6(long nr, long a0, long a1, long a2, long a3, long a4, long a5);
 long real_svc_clone_thread(long flags, long stack, long ptid, long tls, long ctid,
@@ -800,8 +803,9 @@ int32_t vtid_current(void);
 int32_t vtid_to_host(int32_t vtid);
 int vtid_lookup_own_host(int32_t vtid, int32_t *host_out);
 int32_t vtid_from_host(int32_t host_tid);
-int vtid_reserve_slot(uint64_t clear_child_tid, int32_t *vtid_out, volatile int32_t **host_tid_ptr_out);
-void vtid_commit_or_abort_slot(int slot, int32_t host_tid);
+int vtid_reserve_slot(uint64_t clear_child_tid, int32_t *vtid_out, uint64_t *gen_out,
+                      volatile int32_t **host_tid_ptr_out, uint64_t **boot_buf_out);
+void vtid_commit_or_abort_slot(int slot, int32_t expected_vtid, uint64_t expected_gen, int32_t host_tid);
 void vtid_set_clear_child_tid(uint64_t ctid_addr);
 int vtid_lookup_by_host_for_ckpt(int32_t host_tid, int32_t *vtid_out, uint64_t *ctid_out);
 void vtid_restore_begin(int32_t main_vtid, int32_t main_host_tid, uint64_t main_ctid, int32_t max_vtid);
@@ -841,6 +845,10 @@ void vkernel_clear_devfull_fd(int fd);
 void vkernel_detach_shm_on_exec(void);
 void vkernel_install_vseccomp_trap(void);
 void vroot_ckpt_reset_on_exec(void);
+int ckpt_is_restore_stack_addr(uintptr_t addr);
+void vkernel_reset_sigactions_on_exec(void);
+int vkernel_ckpt_get_sigaction(int sig, void *ka_out);
+void vkernel_ckpt_set_sigaction(int sig, const void *ka_in);
 int vroot_vma_overlaps_protected(uintptr_t start, uintptr_t end);
 void vmeta_reset_local_lock(void);
 void vseccomp_reset_lock(void);

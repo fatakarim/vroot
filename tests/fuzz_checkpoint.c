@@ -93,6 +93,8 @@ int vkernel_is_devfull_fd(int fd) { (void)fd; return 0; }
 long vkernel_open_virtual_devfull(long flags) { (void)flags; return -ENOENT; }
 void vkernel_mark_devfull_fd(int fd) { (void)fd; }
 void vkernel_clear_devfull_fd(int fd) { (void)fd; }
+int vkernel_ckpt_get_sigaction(int sig, void *ka_out) { (void)sig; (void)ka_out; return -1; }
+void vkernel_ckpt_set_sigaction(int sig, const void *ka_in) { (void)sig; (void)ka_in; }
 int vtid_lookup_by_host_for_ckpt(int32_t host_tid, int32_t *vtid_out, uint64_t *ctid_out) {
     if (vtid_out) *vtid_out = host_tid;
     if (ctid_out) *ctid_out = 0;

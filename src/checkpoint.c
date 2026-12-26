@@ -2843,7 +2843,7 @@ static __attribute__((noinline)) int dump_proc_v6_to_sink(
         if (ckpt_sig_is_internal(sig)) continue;
         struct ckpt_k_sigaction ka;
         k_memset(&ka, 0, sizeof(ka));
-        if (svc4(__NR_rt_sigaction, sig, 0, (long)&ka, 8) == 0 && ka.handler != 0) {
+        if (vkernel_ckpt_get_sigaction(sig, &ka) == 0 && ka.handler != 0) {
             struct ckpt_sigaction_desc *sd = &sigacts[sigact_cnt++];
             k_memset(sd, 0, sizeof(*sd));
             sd->signum = sig;
@@ -4007,6 +4007,12 @@ static void __attribute__((noreturn, used)) restore_sibling_entry(int slot) {
     svc3(__NR_tgkill, pid, tid, VROOT_CKPT_SIG);
     svc1(__NR_exit_group, 124);
     for (;;) {}
+}
+
+int ckpt_is_restore_stack_addr(uintptr_t addr) {
+    uintptr_t lo = (uintptr_t)&g_restore_stacks[0][0];
+    uintptr_t hi = lo + sizeof(g_restore_stacks);
+    return (addr >= lo && addr < hi);
 }
 
 static long spawn_restore_sibling(int slot) {
@@ -5649,7 +5655,7 @@ static __attribute__((noinline)) int restore_proc_v6_slice(
             ~((1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)) |
               (1ULL << (SIGSYS - 1))  | (1ULL << (VROOT_CKPT_SIG - 1)) |
               (1ULL << (VROOT_KILL_THREAD_SIG - 1)));
-        (void)svc4(__NR_rt_sigaction, sig, (long)&ka, 0, 8);
+        vkernel_ckpt_set_sigaction(sig, &ka);
     }
 
     // 4. Restore open Guest FDs in two passes (fail-closed on any duplicate/unrestorable FD):

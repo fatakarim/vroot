@@ -1727,6 +1727,123 @@ static __attribute__((noinline)) void vk_trace_emit_host(long nr, const char *p1
     vtrace_emit(nr, g_hint, ret);
 }
 
+#ifndef SA_RESTORER
+#define SA_RESTORER 0x04000000UL
+#endif
+
+struct vk_k_sigaction {
+    void *handler;
+    unsigned long flags;
+    void *restorer;
+    uint64_t mask;
+};
+
+static struct vk_k_sigaction g_guest_sigact[65];
+static volatile int g_guest_sigact_lock = 0;
+
+static void vroot_sig_trampoline(int sig, siginfo_t *info, void *uctx) {
+    if (sig <= 0 || sig > 64) return;
+    struct vk_k_sigaction gs;
+    k_memcpy(&gs, &g_guest_sigact[sig], sizeof(gs));
+    void (*fn3)(int, siginfo_t *, void *) = (void (*)(int, siginfo_t *, void *))gs.handler;
+    void (*fn1)(int) = (void (*)(int))gs.handler;
+    if (!fn3 || gs.handler == (void *)SIG_DFL || gs.handler == (void *)SIG_IGN) return;
+
+    ucontext_t *uc = (ucontext_t *)uctx;
+    stack_t saved_ss;
+    int hid_boot_ss = 0;
+    if (uc && !(uc->uc_stack.ss_flags & SS_DISABLE) &&
+        vtid_is_boot_altstack((uintptr_t)uc->uc_stack.ss_sp)) {
+        saved_ss = uc->uc_stack;
+        uc->uc_stack.ss_sp = NULL;
+        uc->uc_stack.ss_flags = SS_DISABLE;
+        uc->uc_stack.ss_size = 0;
+        hid_boot_ss = 1;
+    }
+
+    if (gs.flags & SA_SIGINFO) fn3(sig, info, uctx);
+    else fn1(sig);
+
+    // Keep boot_ss armed across rt_sigreturn unless the guest handler installed a new altstack.
+    if (hid_boot_ss && uc && (uc->uc_stack.ss_flags & SS_DISABLE) && uc->uc_stack.ss_sp == NULL) {
+        stack_t cur_ss;
+        k_memset(&cur_ss, 0, sizeof(cur_ss));
+        if (svc2(__NR_sigaltstack, 0, (long)&cur_ss) == 0 &&
+            !(cur_ss.ss_flags & SS_DISABLE) &&
+            vtid_is_boot_altstack((uintptr_t)cur_ss.ss_sp)) {
+            uc->uc_stack = saved_ss;
+        }
+    }
+}
+
+void vkernel_reset_sigactions_on_exec(void) {
+    g_guest_sigact_lock = 0;
+    for (int sig = 1; sig <= 64; sig++) {
+        if (g_guest_sigact[sig].handler != (void *)SIG_IGN) {
+            k_memset(&g_guest_sigact[sig], 0, sizeof(g_guest_sigact[sig]));
+        }
+    }
+}
+
+static long vk_rt_sigaction_impl(int sig, const void *act, void *oldact, size_t sigsetsize) {
+    if (sig <= 0 || sig > 64 || sigsetsize != 8) return -EINVAL;
+    struct vk_k_sigaction in_ksa, reg_ksa, kern_old, prev_saved;
+    int wrap = 0;
+    if (act) {
+        k_memcpy(&in_ksa, act, sizeof(in_ksa));
+        reg_ksa = in_ksa;
+        // Never allow guest signal handlers to block SIGSYS, checkpoint, or thread-reap signals!
+        reg_ksa.mask &= ~(1ULL << (SIGSYS - 1));
+        reg_ksa.mask &= ~(1ULL << (VROOT_CKPT_SIG - 1));
+        reg_ksa.mask &= ~(1ULL << (VROOT_KILL_THREAD_SIG - 1));
+        if (in_ksa.handler != (void *)SIG_DFL && in_ksa.handler != (void *)SIG_IGN &&
+            (in_ksa.flags & SA_SIGINFO)) {
+            wrap = 1;
+            reg_ksa.handler = (void *)vroot_sig_trampoline;
+            reg_ksa.flags = (reg_ksa.flags | SA_SIGINFO) & ~(unsigned long)SA_RESTORER;
+            reg_ksa.restorer = NULL;
+        }
+    }
+    k_memset(&kern_old, 0, sizeof(kern_old));
+    uint64_t sm;
+    k_lock_shield(&g_guest_sigact_lock, &sm);
+    prev_saved = g_guest_sigact[sig];
+    long r = svc4(__NR_rt_sigaction, sig, act ? (long)&reg_ksa : 0,
+                  oldact ? (long)&kern_old : 0, (long)sigsetsize);
+    if (r == 0 && act) {
+        if (wrap) g_guest_sigact[sig] = in_ksa;
+        else k_memset(&g_guest_sigact[sig], 0, sizeof(g_guest_sigact[sig]));
+    }
+    k_unlock_shield(&g_guest_sigact_lock, sm);
+    if (r == 0 && oldact) {
+        if (kern_old.handler == (void *)vroot_sig_trampoline) {
+            k_memcpy(oldact, &prev_saved, sizeof(prev_saved));
+        } else {
+            k_memcpy(oldact, &kern_old, sizeof(kern_old));
+        }
+    }
+    return r;
+}
+
+int vkernel_ckpt_get_sigaction(int sig, void *ka_out) {
+    if (sig <= 0 || sig > 64 || !ka_out) return -1;
+    struct vk_k_sigaction kern_ka, saved;
+    k_memset(&kern_ka, 0, sizeof(kern_ka));
+    if (svc4(__NR_rt_sigaction, sig, 0, (long)&kern_ka, 8) != 0) return -1;
+    if (kern_ka.handler == (void *)vroot_sig_trampoline) {
+        k_memcpy(&saved, &g_guest_sigact[sig], sizeof(saved));
+        k_memcpy(ka_out, &saved, sizeof(saved));
+    } else {
+        k_memcpy(ka_out, &kern_ka, sizeof(kern_ka));
+    }
+    return 0;
+}
+
+void vkernel_ckpt_set_sigaction(int sig, const void *ka_in) {
+    if (sig <= 0 || sig > 64 || !ka_in) return;
+    (void)vk_rt_sigaction_impl(sig, ka_in, NULL, 8);
+}
+
 static __attribute__((noinline)) int vk_ops_proc_sig(
     long nr, long a0, long a1, long a2, long a3, long a4, long a5,
     int is_fast_path, int *need_fallback, ucontext_t *uc, long *ret_out
@@ -2013,21 +2130,8 @@ static __attribute__((noinline)) int vk_ops_proc_sig(
         } else if (a0 == VROOT_CKPT_SIG || a0 == VROOT_KILL_THREAD_SIG ||
             (g_vstate && g_vstate->debug && a0 == SIGTRAP)) {
             ret = 0;
-        } else if (a1) {
-            struct {
-                void *handler;
-                unsigned long flags;
-                void *restorer;
-                uint64_t mask;
-            } ksa;
-            k_memcpy(&ksa, (const void *)a1, sizeof(ksa));
-            // Never allow guest signal handlers to block SIGSYS, checkpoint, or thread-reap signals!
-            ksa.mask &= ~(1ULL << (SIGSYS - 1));
-            ksa.mask &= ~(1ULL << (VROOT_CKPT_SIG - 1));
-            ksa.mask &= ~(1ULL << (VROOT_KILL_THREAD_SIG - 1));
-            ret = svc4(__NR_rt_sigaction, a0, (long)&ksa, a2, a3);
         } else {
-            ret = svc4(__NR_rt_sigaction, a0, a1, a2, a3);
+            ret = vk_rt_sigaction_impl((int)a0, (const void *)a1, (void *)a2, (size_t)a3);
         }
         break;
     case __NR_rt_sigprocmask: {
@@ -2076,10 +2180,30 @@ static __attribute__((noinline)) int vk_ops_proc_sig(
         if (flags & CLONE_THREAD) {
             // Lab Exp #1: Intercept CLONE_THREAD to allocate a stable Virtual TID, record
             // CLONE_CHILD_CLEARTID for restore, write vtid to *ptid/*ctid, and restore uc_sigmask!
+            // If orig_stack == 0, resolve the guest SP (never inherit real_svc_clone_thread's
+            // g_vk_stack_arena frame!) and forbid targeting protected vroot VMAs.
+            size_t pg = g_page_size ? g_page_size : 4096U;
+            uint64_t child_stack = (orig_stack != 0) ? (uint64_t)orig_stack : uc->uc_mcontext.sp;
+            if (child_stack == 0) {
+                ret = -EINVAL;
+                break;
+            }
+            uintptr_t cs_lo = k_page_down((uintptr_t)child_stack);
+            uintptr_t cs_hi = cs_lo + pg;
+            int is_internal_restore = (g_self_lo && g_self_hi &&
+                                       uc->uc_mcontext.pc >= g_self_lo &&
+                                       uc->uc_mcontext.pc < g_self_hi &&
+                                       ckpt_is_restore_stack_addr((uintptr_t)child_stack));
+            if (cs_hi < cs_lo || (!is_internal_restore && vroot_vma_overlaps_protected(cs_lo, cs_hi))) {
+                ret = -EFAULT;
+                break;
+            }
             int32_t vtid = 0;
+            uint64_t vtid_gen = 0;
             volatile int32_t *slot_htid_ptr = NULL;
+            uint64_t *boot_buf_ptr = NULL;
             uint64_t clear_ctid = (flags & CLONE_CHILD_CLEARTID) ? (uint64_t)a4 : 0ULL;
-            int vslot = vtid_reserve_slot(clear_ctid, &vtid, &slot_htid_ptr);
+            int vslot = vtid_reserve_slot(clear_ctid, &vtid, &vtid_gen, &slot_htid_ptr, &boot_buf_ptr);
             if (vslot < 0) {
                 ret = -EAGAIN;
                 break;
@@ -2100,6 +2224,12 @@ static __attribute__((noinline)) int vk_ops_proc_sig(
                      (1ULL << (SIGSYS - 1))  | (1ULL << (VROOT_CKPT_SIG - 1)) |
                      (1ULL << (VROOT_KILL_THREAD_SIG - 1)));
             ctx.child_sigmask = csm;
+            ctx.boot_buf = boot_buf_ptr;
+            boot_buf_ptr[0] = csm;
+            boot_buf_ptr[1] = uc->uc_mcontext.regs[1];
+            boot_buf_ptr[2] = uc->uc_mcontext.regs[2];
+            boot_buf_ptr[3] = uc->uc_mcontext.regs[3];
+            boot_buf_ptr[4] = uc->uc_mcontext.regs[8];
             uintptr_t bss = vtid_boot_altstack_for_slot(vslot);
             if (bss) {
                 ctx.boot_ss.ss_sp = (void *)bss;
@@ -2113,14 +2243,18 @@ static __attribute__((noinline)) int vk_ops_proc_sig(
             // Strip kernel SETTID flags so kernel does not overwrite our vtid with raw host_tid;
             // keep CLONE_CHILD_CLEARTID intact so kernel still clears *ctid + futex_wake on exit!
             unsigned long kflags = flags & ~(unsigned long)(CLONE_PARENT_SETTID | CLONE_CHILD_SETTID);
-            long hret = real_svc_clone_thread((long)kflags, orig_stack, a2, a3, a4, &ctx);
+            long hret = real_svc_clone_thread((long)kflags, (long)child_stack, a2, a3, a4, &ctx);
             if (hret > 0) {
-                vtid_commit_or_abort_slot(vslot, (int32_t)hret);
+                vtid_commit_or_abort_slot(vslot, vtid, vtid_gen, (int32_t)hret);
                 ret = (long)vtid;
             } else {
-                vtid_commit_or_abort_slot(vslot, 0);
+                vtid_commit_or_abort_slot(vslot, vtid, vtid_gen, 0);
                 ret = hret;
             }
+            break;
+        }
+        if ((flags & CLONE_VM) && !(flags & CLONE_VFORK) && orig_stack == 0) {
+            ret = -EINVAL; // Never let bare CLONE_VM inherit vroot's SIGSYS stack slot!
             break;
         }
         if ((flags & CLONE_VFORK) && !(flags & CLONE_THREAD)) {
@@ -2176,6 +2310,7 @@ static __attribute__((noinline)) int vk_ops_proc_sig(
             g_devfull_lock = 0;
             vmeta_reset_local_lock();
             vseccomp_reset_lock();
+            g_guest_sigact_lock = 0;
             vroot_rewriter_reset_lock();
             vroot_exec_stage_reset_lock();
             __atomic_store_n(&g_vgpu_icd_table, 0ULL, __ATOMIC_RELEASE);

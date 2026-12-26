@@ -753,6 +753,7 @@ void __attribute__((noreturn)) in_process_execve_trampoline(void) {
     uint64_t exec_sm = k_async_sig_shield_enter();
     terminate_sibling_threads();
     reset_signals_on_exec();
+    vkernel_reset_sigactions_on_exec();
     {
         stack_t ss = { .ss_sp = NULL, .ss_flags = SS_DISABLE, .ss_size = 0 };
         svc2(__NR_sigaltstack, (long)&ss, 0);
