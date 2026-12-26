@@ -1818,7 +1818,7 @@ static int sup_check_owned_fd_writable(const struct sandbox_policy *pol, pid_t r
             tgt[tl - 10] = '\0';
         }
         int al = sandbox_path_allowed(pol, rpid, tgt, 1);
-        if (al == 1 && sup_is_upper_sidecar(pol, tgt)) al = 0;
+        if (al == 1 && (sup_is_upper_sidecar(pol, tgt) || sup_is_vroot_hl_dir(pol, tgt))) al = 0;
         if (al != 1) {
             if (al == 0 || pol->debug) supervisor_log_block(pol, rpid, op_name, tgt);
             return (al < 0) ? al : -EACCES;

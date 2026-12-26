@@ -2059,6 +2059,11 @@ static __attribute__((noinline)) int vk_fd_prepare_lower_copyup(
         long fl = svc3(__NR_fcntl, fd, F_GETFL, 0);
         if (fl < 0) return (int)fl;
         if (fl & O_PATH) return -EBADF;
+        uint64_t hl_ino = vmeta_has_hl() ? vmeta_hl_lookup_path(gp_out) : 0;
+        if (hl_ino != 0) {
+            ovl_hl_backing_path(hl_ino, up_out, usz);
+            return 1;
+        }
         int cu = ovl_copy_up(gp_out, 0);
         if (cu == -ENOENT) return 2;
         if (cu < 0) return cu;
