@@ -874,6 +874,7 @@ int vmeta_internal_fd(void);
 int vmeta_is_internal_vma(uintptr_t start, uintptr_t end);
 int vmeta_has_entries(void);
 int vmeta_has_hl(void);
+int vmeta_is_writable_ready(void);
 int vmeta_ever_had_hl(void);
 int vmeta_hl_path_ok(const char *gpath);
 int vmeta_parse_hl_gpath(const char *gpath, uint64_t *ino_out);
@@ -891,6 +892,8 @@ int vmeta_hl_promote_and_link_locked(const char *g1, const char *g2, uint64_t ne
 int vmeta_hl_add_link_locked(const char *g2, uint64_t hl_ino);
 uint64_t vmeta_hl_unlink_locked(const char *gpath);
 uint64_t vmeta_rename_hl_locked(const char *old_gpath, const char *new_gpath);
+void vmeta_set_owner_locked(const char *gpath, uid_t uid, gid_t gid);
+void vmeta_set_mode_locked(const char *gpath, uint32_t mode_bits);
 void vmeta_set_owner(const char *gpath, uid_t uid, gid_t gid);
 void vmeta_set_mode(const char *gpath, uint32_t mode_bits);
 int vmeta_lookup(const char *gpath, uint32_t *uid_out, uint32_t *gid_out,

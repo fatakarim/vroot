@@ -54,6 +54,7 @@ struct vmeta_header {
     uint32_t hl_count;
     uint32_t _pad;
     uint64_t next_hl_ino;
+    volatile uint64_t lock_tok;
 };
 
 static struct vmeta_header *g_vmeta_hdr = NULL;
@@ -87,32 +88,29 @@ void vmeta_reset_local_lock(void) {
 static void vmeta_lock(void) {
     k_lock(&g_vmeta_local_lock);
     if (g_vmeta_readonly || !g_vmeta_hdr) return;
-    int32_t my_pid = (int32_t)svc1(__NR_getpid, 0);
-    if (my_pid <= 0) my_pid = 1;
-    int spins = 0;
+    uint64_t my_tok = k_self_shared_token();
+    int32_t my_pid = (int32_t)(uint32_t)(my_tok >> 32);
+    unsigned int spins = 0;
     for (;;) {
-        int32_t zero = 0;
-        if (__atomic_compare_exchange_n(&g_vmeta_hdr->lock, &zero, my_pid,
+        uint64_t zero = 0ULL;
+        if (__atomic_compare_exchange_n(&g_vmeta_hdr->lock_tok, &zero, my_tok,
                                         1, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+            __atomic_store_n(&g_vmeta_hdr->lock, my_pid, __ATOMIC_RELAXED);
             return;
         }
-        if (++spins >= 20000) {
-            int32_t holder = __atomic_load_n(&g_vmeta_hdr->lock, __ATOMIC_RELAXED);
-            int dead = (holder < 0);
-            if (!dead && holder > 0 && holder != my_pid) {
-                char pst = 0;
-                int s_rc = k_read_pid_stat(holder, &pst, NULL);
-                if (s_rc == -ENOENT || (s_rc == 0 && (pst == 'Z' || pst == 'X' || pst == 'x'))) {
-                    dead = 1;
-                } else if (svc_no_eintr2(__NR_kill, holder, 0) == -ESRCH) {
-                    dead = 1;
-                }
-            }
-            if (dead) {
-                // Previous lock holder died/zombied (or corrupted lock to negative) — recover instead of deadlocking.
-                if (__atomic_compare_exchange_n(&g_vmeta_hdr->lock, &holder, my_pid,
-                                                0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
-                    return;
+        if (++spins >= 20000U) {
+            uint64_t holder = __atomic_load_n(&g_vmeta_hdr->lock_tok, __ATOMIC_RELAXED);
+            if (holder != 0ULL) {
+                int32_t hpid = (int32_t)(uint32_t)(holder >> 32);
+                // g_vmeta_local_lock is held by this thread, so hpid == my_pid means a stale on-disk lock
+                // from a crashed/rewound previous incarnation of the same PID.
+                int dead = (hpid <= 1 || hpid == my_pid || k_owner_is_dead_or_recycled(holder));
+                if (dead) {
+                    if (__atomic_compare_exchange_n(&g_vmeta_hdr->lock_tok, &holder, my_tok,
+                                                    0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+                        __atomic_store_n(&g_vmeta_hdr->lock, my_pid, __ATOMIC_RELAXED);
+                        return;
+                    }
                 }
             }
             svc1(__NR_sched_yield, 0);
@@ -124,6 +122,7 @@ static void vmeta_lock(void) {
 static void vmeta_unlock(void) {
     if (!g_vmeta_readonly && g_vmeta_hdr) {
         __atomic_store_n(&g_vmeta_hdr->lock, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_vmeta_hdr->lock_tok, 0ULL, __ATOMIC_RELEASE);
     }
     k_unlock(&g_vmeta_local_lock);
 }
@@ -170,6 +169,12 @@ int vmeta_has_entries(void) {
 int vmeta_has_hl(void) {
     if (!g_vmeta_hdr) return 0;
     return __atomic_load_n(&g_vmeta_hdr->hl_count, __ATOMIC_ACQUIRE) > 0;
+}
+
+int vmeta_is_writable_ready(void) {
+    if (!g_vmeta_hdr || g_vmeta_readonly) return 0;
+    if (g_vstate && g_vstate->read_only) return 0;
+    return 1;
 }
 
 int vmeta_ever_had_hl(void) {
@@ -905,7 +910,7 @@ uint64_t vmeta_hl_unlink_locked(const char *gpath) {
     return 0;
 }
 
-void vmeta_set_owner(const char *gpath, uid_t uid, gid_t gid) {
+void vmeta_set_owner_locked(const char *gpath, uid_t uid, gid_t gid) {
     if (!g_vmeta_hdr || g_vmeta_readonly || !gpath || !gpath[0]) return;
     if (g_vstate && g_vstate->read_only) return;
     if (uid == (uid_t)-1 && gid == (gid_t)-1) return;
@@ -919,8 +924,6 @@ void vmeta_set_owner(const char *gpath, uid_t uid, gid_t gid) {
     uint64_t h = is_hl_fd ? vmeta_hl_inode_key(direct_ino, key) : vmeta_norm_hash(gpath, key);
     if (!h) return;
 
-    uint64_t sm = k_async_sig_shield_enter();
-    vmeta_lock();
     if (vmeta_ensure_slots_locked() == 0) {
         int pos = -1;
         if (is_hl_fd) {
@@ -949,11 +952,21 @@ void vmeta_set_owner(const char *gpath, uid_t uid, gid_t gid) {
             }
         }
     }
+}
+
+void vmeta_set_owner(const char *gpath, uid_t uid, gid_t gid) {
+    if (!g_vmeta_hdr || g_vmeta_readonly || !gpath || !gpath[0]) return;
+    if (g_vstate && g_vstate->read_only) return;
+    if (uid == (uid_t)-1 && gid == (gid_t)-1) return;
+
+    uint64_t sm = k_async_sig_shield_enter();
+    vmeta_lock();
+    vmeta_set_owner_locked(gpath, uid, gid);
     vmeta_unlock();
     k_async_sig_shield_exit(sm);
 }
 
-void vmeta_set_mode(const char *gpath, uint32_t mode_bits) {
+void vmeta_set_mode_locked(const char *gpath, uint32_t mode_bits) {
     if (!g_vmeta_hdr || g_vmeta_readonly || !gpath || !gpath[0]) return;
     if (g_vstate && g_vstate->read_only) return;
 
@@ -966,8 +979,6 @@ void vmeta_set_mode(const char *gpath, uint32_t mode_bits) {
     uint64_t h = is_hl_fd ? vmeta_hl_inode_key(direct_ino, key) : vmeta_norm_hash(gpath, key);
     if (!h) return;
 
-    uint64_t sm = k_async_sig_shield_enter();
-    vmeta_lock();
     if (vmeta_ensure_slots_locked() == 0) {
         int pos = -1;
         if (is_hl_fd) {
@@ -990,6 +1001,15 @@ void vmeta_set_mode(const char *gpath, uint32_t mode_bits) {
             g_vmeta_slots[pos].flags |= VMETA_HAS_MODE;
         }
     }
+}
+
+void vmeta_set_mode(const char *gpath, uint32_t mode_bits) {
+    if (!g_vmeta_hdr || g_vmeta_readonly || !gpath || !gpath[0]) return;
+    if (g_vstate && g_vstate->read_only) return;
+
+    uint64_t sm = k_async_sig_shield_enter();
+    vmeta_lock();
+    vmeta_set_mode_locked(gpath, mode_bits);
     vmeta_unlock();
     k_async_sig_shield_exit(sm);
 }
