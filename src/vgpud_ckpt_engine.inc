@@ -1857,26 +1857,86 @@ static int vgpu_ckpt_restore_replay(const char *in_path, struct vgpu_ctl_stats_r
             sess->ds_meta[i].dsl_id = lo->id;
 
             if (dsr.write_count > 0) {
+                ptrdiff_t dsl_idx = lo - sess->dsls;
+                if (dsl_idx < 0 || dsl_idx >= VGPU_SESS_MAX_DSLS) {
+                    rc = -EINVAL;
+                    break;
+                }
+                const struct vgpu_sess_dsl_meta *dsl_m = &sess->dsl_meta[dsl_idx];
                 VkWriteDescriptorSet writes[VGPU_CKPT_MAX_DS_WRITES];
                 VkDescriptorBufferInfo binfos[VGPU_CKPT_MAX_DS_WRITES];
                 uint32_t nw = 0;
                 for (uint32_t w = 0; w < dsr.write_count; w++) {
                     const struct vgpu_ckpt_desc_write_rec *wr = &wrecs[w];
-                    if (wr->buf_id == UINT64_MAX) {
-                        if (sess->ds_meta[i].count < VGPU_DS_TRACK_MAX) {
-                            struct vgpu_ds_binding *be = &sess->ds_meta[i].ents[sess->ds_meta[i].count++];
-                            be->buf_id = UINT64_MAX;
-                            be->binding = wr->binding;
-                            be->elem = wr->elem;
-                            be->whole_size = 0;
+                    int dsl_match = 0;
+                    uint32_t expected_dtype = 0;
+                    for (uint32_t bi = 0; bi < dsl_m->count; bi++) {
+                        if (dsl_m->ents[bi].binding == wr->binding) {
+                            if (wr->elem < dsl_m->ents[bi].descriptor_count) {
+                                expected_dtype = dsl_m->ents[bi].descriptor_type;
+                                dsl_match = 1;
+                            }
+                            break;
                         }
+                    }
+                    if (!dsl_match) {
+                        rc = -EINVAL;
+                        break;
+                    }
+                    if (wr->buf_id == UINT64_MAX) {
+                        struct vgpu_ds_binding *be = NULL;
+                        for (uint32_t j = 0; j < sess->ds_meta[i].count; j++) {
+                            if (sess->ds_meta[i].ents[j].binding == wr->binding &&
+                                sess->ds_meta[i].ents[j].elem == wr->elem) {
+                                be = &sess->ds_meta[i].ents[j];
+                                break;
+                            }
+                        }
+                        if (!be) {
+                            if (sess->ds_meta[i].count >= VGPU_DS_TRACK_MAX) {
+                                rc = -EINVAL;
+                                break;
+                            }
+                            be = &sess->ds_meta[i].ents[sess->ds_meta[i].count++];
+                        }
+                        be->buf_id = UINT64_MAX;
+                        be->offset = 0;
+                        be->range = 0;
+                        be->binding = wr->binding;
+                        be->elem = wr->elem;
+                        be->whole_size = 0;
                         continue;
                     }
                     struct vgpu_sess_buf *bo = sess_find_buf(sess, d->id, wr->buf_id);
-                    if (!bo || !bo->buf || bo->mem_id == 0) continue;
-                    if (wr->descriptor_type < 6U || wr->descriptor_type > 9U) continue;
-                    if (wr->offset > bo->size) continue;
-                    if (wr->range != UINT64_MAX && (wr->range == 0 || wr->range > bo->size - wr->offset)) continue;
+                    if (!bo || !bo->buf || bo->mem_id == 0) {
+                        rc = -EINVAL;
+                        break;
+                    }
+                    if (wr->descriptor_type < 6U || wr->descriptor_type > 9U ||
+                        wr->descriptor_type != expected_dtype) {
+                        rc = -EINVAL;
+                        break;
+                    }
+                    if (wr->offset > bo->size ||
+                        (wr->range != UINT64_MAX && (wr->range == 0 || wr->range > bo->size - wr->offset))) {
+                        rc = -EINVAL;
+                        break;
+                    }
+                    struct vgpu_ds_binding *be = NULL;
+                    for (uint32_t j = 0; j < sess->ds_meta[i].count; j++) {
+                        if (sess->ds_meta[i].ents[j].binding == wr->binding &&
+                            sess->ds_meta[i].ents[j].elem == wr->elem) {
+                            be = &sess->ds_meta[i].ents[j];
+                            break;
+                        }
+                    }
+                    if (!be) {
+                        if (sess->ds_meta[i].count >= VGPU_DS_TRACK_MAX) {
+                            rc = -EINVAL;
+                            break;
+                        }
+                        be = &sess->ds_meta[i].ents[sess->ds_meta[i].count++];
+                    }
                     binfos[nw] = (VkDescriptorBufferInfo){ .buffer = bo->buf, .offset = wr->offset, .range = wr->range };
                     writes[nw] = (VkWriteDescriptorSet){
                         .sType = 35, .pNext = NULL, .dstSet = hset,
@@ -1885,20 +1945,15 @@ static int vgpu_ckpt_restore_replay(const char *in_path, struct vgpu_ctl_stats_r
                         .pImageInfo = NULL, .pBufferInfo = &binfos[nw], .pTexelBufferView = NULL,
                     };
                     uint64_t rsz = (wr->range == UINT64_MAX) ? (bo->size - wr->offset) : wr->range;
-                    if (sess->ds_meta[i].count < VGPU_DS_TRACK_MAX) {
-                        struct vgpu_ds_binding *be = &sess->ds_meta[i].ents[sess->ds_meta[i].count++];
-                        be->buf_id = wr->buf_id;
-                        be->offset = wr->offset;
-                        be->range = rsz;
-                        be->binding = wr->binding;
-                        be->elem = wr->elem;
-                        be->whole_size = (wr->range == UINT64_MAX) ? 1U : 0U;
-                    } else {
-                        sess->ds_meta[i].overflow = 1;
-                    }
+                    be->buf_id = wr->buf_id;
+                    be->offset = wr->offset;
+                    be->range = rsz;
+                    be->binding = wr->binding;
+                    be->elem = wr->elem;
+                    be->whole_size = (wr->range == UINT64_MAX) ? 1U : 0U;
                     nw++;
                 }
-                if (nw > 0) vk.UpdateDescriptorSets(d->dev, nw, writes, 0, NULL);
+                if (rc == 0 && nw > 0) vk.UpdateDescriptorSets(d->dev, nw, writes, 0, NULL);
             }
         }
 

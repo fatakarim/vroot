@@ -4164,26 +4164,42 @@ CKPT_MTREE_PROC_SZ = struct.calcsize(CKPT_MTREE_PROC_FMT)  # 40
 DELTA_MAGIC = b"VRDELTA1"
 
 
-def parse_ckpt_v5_layout(img_bytes: bytes):
+def parse_ckpt_v5_layout(img_bytes: bytes, _depth: int = 0):
     """Parse Mini-CRIU v5/v6/v7 (or multi-process mtree) image into (prefix_bytes, vmas_list[(start, end, data_bytes)], raw_vma_offset)."""
     if len(img_bytes) >= 8:
         top_magic = struct.unpack_from("<Q", img_bytes, 0)[0]
         if top_magic == CKPT_MTREE_MAGIC:
+            if _depth > 0:
+                raise ValueError("nested mtree image not allowed")
             if len(img_bytes) < CKPT_MTREE_HDR_SZ:
                 raise ValueError("checkpoint mtree image shorter than 64-byte header")
             _m, ver, proc_c, _nvpid, _fl, _crc, _pad, *_rsv = struct.unpack_from(CKPT_MTREE_HDR_FMT, img_bytes, 0)
-            if ver < 6 or proc_c < 2:
+            if ver not in (6, 7) or proc_c < 2 or proc_c > 16:
                 raise ValueError(f"invalid mtree header ver={ver} proc_count={proc_c}")
             tbl_end = CKPT_MTREE_HDR_SZ + proc_c * CKPT_MTREE_PROC_SZ
             if len(img_bytes) < tbl_end:
                 raise ValueError("truncated mtree process table")
             all_vmas = []
+            seen_vpids = set()
+            slices = []
             for p_i in range(proc_c):
                 p_off = CKPT_MTREE_HDR_SZ + p_i * CKPT_MTREE_PROC_SZ
                 _vp, _pvp, _pg, _sid, _pfl, _pp, img_off, img_sz = struct.unpack_from(CKPT_MTREE_PROC_FMT, img_bytes, p_off)
                 if img_off < tbl_end or img_sz == 0 or img_off + img_sz > len(img_bytes):
                     raise ValueError(f"invalid mtree slice bounds at proc {p_i}")
-                _spfx, pvmas, _soff = parse_ckpt_v5_layout(img_bytes[img_off : img_off + img_sz])
+                if p_i == 0:
+                    if _vp != 1 or _pvp != 0:
+                        raise ValueError(f"invalid mtree root entry vpid={_vp} parent={_pvp}")
+                else:
+                    if _vp <= 1 or _vp == _pvp or _vp in seen_vpids or _pvp not in seen_vpids:
+                        raise ValueError(f"invalid mtree topology vpid={_vp} parent={_pvp}")
+                seen_vpids.add(_vp)
+                s_end = img_off + img_sz
+                for o_lo, o_hi in slices:
+                    if img_off < o_hi and s_end > o_lo:
+                        raise ValueError(f"overlapping mtree slice at proc {p_i}")
+                slices.append((img_off, s_end))
+                _spfx, pvmas, _soff = parse_ckpt_v5_layout(img_bytes[img_off : s_end], _depth + 1)
                 all_vmas.extend(pvmas)
             return img_bytes[:tbl_end], all_vmas, tbl_end
     if len(img_bytes) < CKPT_V5_HDR_SZ:

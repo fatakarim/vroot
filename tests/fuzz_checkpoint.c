@@ -1055,6 +1055,69 @@ int main(void) {
             }
         }
 
+        // Illegal spair type / protocol / end_idx must be rejected
+        {
+            const size_t spair_off = v7_hold_tbl_off - sizeof(struct ckpt_shmanon_desc) - sizeof(struct ckpt_spair_desc);
+            const size_t shmanon_off = v7_hold_tbl_off - sizeof(struct ckpt_shmanon_desc);
+            struct ckpt_spair_desc bad_sp;
+            memcpy(mut_img, valid_img, v7_len);
+            memcpy(&bad_sp, mut_img + spair_off, sizeof(bad_sp));
+            bad_sp.type = 999;
+            memcpy(mut_img + spair_off, &bad_sp, sizeof(bad_sp));
+            fuzz_recompute_crc32(mut_img, v7_len);
+            if (ckpt_validate_image_buf(mut_img, v7_len, 65536, 4096, &err) == 0) {
+                fprintf(stderr, "FAIL: illegal spair type accepted\n");
+                return 1;
+            }
+            memcpy(mut_img, valid_img, v7_len);
+            memcpy(&bad_sp, mut_img + spair_off, sizeof(bad_sp));
+            bad_sp.protocol = 7;
+            memcpy(mut_img + spair_off, &bad_sp, sizeof(bad_sp));
+            fuzz_recompute_crc32(mut_img, v7_len);
+            if (ckpt_validate_image_buf(mut_img, v7_len, 65536, 4096, &err) == 0) {
+                fprintf(stderr, "FAIL: illegal spair protocol accepted\n");
+                return 1;
+            }
+            memcpy(mut_img, valid_img, v7_len);
+            memcpy(&bad_sp, mut_img + spair_off, sizeof(bad_sp));
+            bad_sp.end_idx = 2;
+            memcpy(mut_img + spair_off, &bad_sp, sizeof(bad_sp));
+            fuzz_recompute_crc32(mut_img, v7_len);
+            if (ckpt_validate_image_buf(mut_img, v7_len, 65536, 4096, &err) == 0) {
+                fprintf(stderr, "FAIL: illegal spair end_idx accepted\n");
+                return 1;
+            }
+            // Orphan CKPT_VMA_SHMANON (shmanon.vma_start != VMA start) & shmanon 64-bit wrap / > 2 GiB
+            struct ckpt_shmanon_desc bad_sh;
+            memcpy(mut_img, valid_img, v7_len);
+            memcpy(&bad_sh, mut_img + shmanon_off, sizeof(bad_sh));
+            bad_sh.vma_start = 0x30001000ULL;
+            memcpy(mut_img + shmanon_off, &bad_sh, sizeof(bad_sh));
+            fuzz_recompute_crc32(mut_img, v7_len);
+            if (ckpt_validate_image_buf(mut_img, v7_len, 65536, 4096, &err) == 0) {
+                fprintf(stderr, "FAIL: orphan CKPT_VMA_SHMANON accepted\n");
+                return 1;
+            }
+            memcpy(mut_img, valid_img, v7_len);
+            memcpy(&bad_sh, mut_img + shmanon_off, sizeof(bad_sh));
+            bad_sh.pgoff = UINT64_MAX - 4095ULL;
+            memcpy(mut_img + shmanon_off, &bad_sh, sizeof(bad_sh));
+            fuzz_recompute_crc32(mut_img, v7_len);
+            if (ckpt_validate_image_buf(mut_img, v7_len, 65536, 4096, &err) == 0) {
+                fprintf(stderr, "FAIL: shmanon 64-bit pgoff wrap accepted\n");
+                return 1;
+            }
+            memcpy(mut_img, valid_img, v7_len);
+            memcpy(&bad_sh, mut_img + shmanon_off, sizeof(bad_sh));
+            bad_sh.pgoff = (2ULL * 1024ULL * 1024ULL * 1024ULL);
+            memcpy(mut_img + shmanon_off, &bad_sh, sizeof(bad_sh));
+            fuzz_recompute_crc32(mut_img, v7_len);
+            if (ckpt_validate_image_buf(mut_img, v7_len, 65536, 4096, &err) == 0) {
+                fprintf(stderr, "FAIL: shmanon >2 GiB accepted\n");
+                return 1;
+            }
+        }
+
         int v7_val_ok = 0;
         for (int i = 0; i < 10000; i++) {
             size_t tlen = v7_len;
@@ -1078,6 +1141,25 @@ int main(void) {
         (void)v7_val_ok;
 
         // 3c. MTREE v7 validation + negative tests + bit-flip fuzzing (5,000 iters)
+        {
+            struct ckpt_mtree_header mh3;
+            struct ckpt_mtree_proc_entry mp3[3];
+            memset(&mh3, 0, sizeof(mh3));
+            memset(mp3, 0, sizeof(mp3));
+            mh3.magic = VROOT_MTREE_MAGIC;
+            mh3.version = VROOT_CKPT_VERSION;
+            mh3.proc_count = 3;
+            mh3.next_vpid = 4;
+            uint64_t base_off = sizeof(mh3) + sizeof(mp3);
+            mp3[0].vpid = 1; mp3[0].parent_vpid = 0; mp3[0].img_off = base_off; mp3[0].img_size = 512;
+            mp3[1].vpid = 2; mp3[1].parent_vpid = 1; mp3[1].img_off = base_off + 512; mp3[1].img_size = 512;
+            mp3[2].vpid = 2; mp3[2].parent_vpid = 1; mp3[2].img_off = base_off + 1024; mp3[2].img_size = 512;
+            if (ckpt_validate_mtree_table(&mh3, mp3, 0, &err) == 0 ||
+                !err || strcmp(err, "duplicate mtree vpid") != 0) {
+                fprintf(stderr, "FAIL: duplicate child mtree vpid not rejected cleanly: %s\n", err ? err : "none");
+                return 1;
+            }
+        }
         size_t mt_len = build_valid_mtree_v7_image(valid_img, img_cap, 0x20000000ULL, 65536);
         if (mt_len == 0 || ckpt_validate_mtree_buf(valid_img, mt_len, 65536, 4096, &err) != 0) {
             fprintf(stderr, "FAIL: valid mtree v7 rejected: %s\n", err ? err : "unknown");
@@ -1126,6 +1208,50 @@ int main(void) {
             fuzz_recompute_crc32_at(mut_img, mt_len, CKPT_MTREE_CRC_OFF);
             if (ckpt_validate_mtree_buf(mut_img, mt_len, 65536, 4096, &err) == 0) {
                 fprintf(stderr, "FAIL: mtree overlapping img_off accepted\n");
+                return 1;
+            }
+        }
+        // MTREE duplicate vpid (mp1.vpid == mp0.vpid == 1, or child dup)
+        memcpy(mut_img, valid_img, mt_len);
+        {
+            size_t mp1_off = sizeof(struct ckpt_mtree_header) + sizeof(struct ckpt_mtree_proc_entry);
+            struct ckpt_mtree_proc_entry mp1;
+            memcpy(&mp1, mut_img + mp1_off, sizeof(mp1));
+            mp1.vpid = 1;
+            memcpy(mut_img + mp1_off, &mp1, sizeof(mp1));
+            fuzz_recompute_crc32_at(mut_img, mt_len, CKPT_MTREE_CRC_OFF);
+            if (ckpt_validate_mtree_buf(mut_img, mt_len, 65536, 4096, &err) == 0) {
+                fprintf(stderr, "FAIL: mtree duplicate vpid=1 accepted\n");
+                return 1;
+            }
+        }
+        // MTREE self-parent (mp1.vpid == mp1.parent_vpid)
+        memcpy(mut_img, valid_img, mt_len);
+        {
+            size_t mp1_off = sizeof(struct ckpt_mtree_header) + sizeof(struct ckpt_mtree_proc_entry);
+            struct ckpt_mtree_proc_entry mp1;
+            memcpy(&mp1, mut_img + mp1_off, sizeof(mp1));
+            mp1.parent_vpid = mp1.vpid;
+            memcpy(mut_img + mp1_off, &mp1, sizeof(mp1));
+            fuzz_recompute_crc32_at(mut_img, mt_len, CKPT_MTREE_CRC_OFF);
+            if (ckpt_validate_mtree_buf(mut_img, mt_len, 65536, 4096, &err) == 0) {
+                fprintf(stderr, "FAIL: mtree self-parent cycle accepted\n");
+                return 1;
+            }
+        }
+        // MTREE overlapping slices (mp1.img_off overlaps mp0 slice)
+        memcpy(mut_img, valid_img, mt_len);
+        {
+            struct ckpt_mtree_proc_entry mp0, mp1;
+            memcpy(&mp0, mut_img + sizeof(struct ckpt_mtree_header), sizeof(mp0));
+            size_t mp1_off = sizeof(struct ckpt_mtree_header) + sizeof(struct ckpt_mtree_proc_entry);
+            memcpy(&mp1, mut_img + mp1_off, sizeof(mp1));
+            mp1.img_off = mp0.img_off + 64;
+            mp1.img_size = 64;
+            memcpy(mut_img + mp1_off, &mp1, sizeof(mp1));
+            fuzz_recompute_crc32_at(mut_img, mt_len, CKPT_MTREE_CRC_OFF);
+            if (ckpt_validate_mtree_buf(mut_img, mt_len, 65536, 4096, &err) == 0) {
+                fprintf(stderr, "FAIL: mtree overlapping slices accepted\n");
                 return 1;
             }
         }
