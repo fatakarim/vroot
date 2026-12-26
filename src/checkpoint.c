@@ -11,7 +11,7 @@
 #endif
 #include <sys/epoll.h>
 
-// --- Rootless Live Process Checkpoint & Restore Engine (Mini-CRIU v6) ---
+// --- Rootless Live Process Checkpoint & Restore Engine (Mini-CRIU v7) ---
 // Captures and restores a live running ARM64 Linux container completely in userspace
 // (zero root, zero CAP_SYS_ADMIN, zero kernel CONFIG_CHECKPOINT_RESTORE):
 //   - Full ARM64 CPU context: x0..x30, sp, pc, pstate, TPIDR_EL0 (TLS), NEON v0..v31, fpsr, fpcr
@@ -21,8 +21,19 @@
 //   - Guest rt_sigaction dispositions (signals 1..64, excluding internal vroot signals)
 //   - Process metadata (cwd, /proc/self/exe, PR_SET_NAME, virtual UID/GID, hostname)
 
-#define VROOT_CKPT_MAGIC   0x3154504B435256ULL // "VRCKPT01"
-#define VROOT_CKPT_VERSION 6U
+#define VROOT_CKPT_MAGIC      0x3154504B435256ULL // "VRCKPT01"
+#define VROOT_CKPT_VERSION    7U
+#define CKPT_VMA_NORMAL       0U
+#define CKPT_VMA_ISLAND       1U
+#define CKPT_VMA_SHMANON      2U // Wave 2b (Exp #4)
+#define CKPT_VMA_VGPU_MEM     3U // Reserved Wave 4 (Exp #2)
+#define MAX_CKPT_HOLDS        32
+#define MAX_CKPT_SPAIRS       64
+#define MAX_CKPT_SHMA         64
+#define CKPT_TCP_HOLD_DESC_SZ 104U
+#define CKPT_GPU_TABLE_SZ     8U
+#define CKPT_V7_HAS_GPU_TABLE (1U << 0)
+#define CKPT_V7_KNOWN_FLAGS   (CKPT_V7_HAS_GPU_TABLE)
 
 // Standard reflected CRC-32 (poly 0xEDB88320). 'crc' is the RUNNING value:
 // start each stream at 0xFFFFFFFF and finish with crc ^ 0xFFFFFFFF. Used as a
@@ -158,14 +169,16 @@ static uint32_t ckpt_crc32_update(uint32_t crc, const uint8_t *buf, size_t n) {
 #endif
 
 enum {
-    CKPT_FD_FILE    = 0,
-    CKPT_FD_PIPE_RD = 1,
-    CKPT_FD_PIPE_WR = 2,
-    CKPT_FD_SOCKET  = 3,
-    CKPT_FD_EPOLL   = 4,
-    CKPT_FD_EVENTFD = 5,
-    CKPT_FD_TIMERFD = 6,
-    CKPT_FD_MEMFD   = 7,
+    CKPT_FD_FILE     = 0,
+    CKPT_FD_PIPE_RD  = 1,
+    CKPT_FD_PIPE_WR  = 2,
+    CKPT_FD_SOCKET   = 3,
+    CKPT_FD_EPOLL    = 4,
+    CKPT_FD_EVENTFD  = 5,
+    CKPT_FD_TIMERFD  = 6,
+    CKPT_FD_MEMFD    = 7,
+    CKPT_FD_TCP_HOLD = 8, // Reserved Wave 3 (Exp #3/12)
+    CKPT_FD_SOCKPAIR = 9, // Wave 2b (Exp #4)
 };
 
 #ifndef CLONE_VM
@@ -269,13 +282,28 @@ struct ckpt_fd_desc {
     char     guest_path[CKPT_MAX_PATH];
 };
 
-// Mini-CRIU v6 extension header (immediately follows ckpt_header when hdr.version == 6)
+// Mini-CRIU v6 extension header (16 bytes, legacy read compat when hdr.version == 6)
 struct ckpt_v6_ext {
     uint32_t sigact_count;
     uint32_t timerfd_count;
     uint32_t memfd_count;
-    uint32_t vtid_count; // Lab Exp #1: per-thread (vtid, is_main, clear_child_tid) table (0 in pre-Exp1 v6 images)
+    uint32_t vtid_count;
 };
+_Static_assert(sizeof(struct ckpt_v6_ext) == 16, "ckpt_v6_ext must be 16 bytes");
+
+// Mini-CRIU v7 unified extension header (immediately follows ckpt_header when hdr.version == 7)
+struct ckpt_v7_ext {
+    uint32_t sigact_count;
+    uint32_t timerfd_count;
+    uint32_t memfd_count;
+    uint32_t vtid_count;    // Wave 2a (Exp #1): ckpt_vtid_desc[vtid_count] (16 B each)
+    uint32_t hold_count;    // Reserved Wave 3 (Exp #3/12): 104 B each
+    uint16_t spair_count;   // Wave 2b (Exp #4): 32 B each
+    uint16_t shmanon_count; // Wave 2b (Exp #4): 32 B each
+    uint32_t flags;         // CKPT_V7_HAS_GPU_TABLE (Wave 4 Exp #2); unknown bits rejected
+    uint32_t _reserved;     // Must be 0 in v7
+};
+_Static_assert(sizeof(struct ckpt_v7_ext) == 32, "ckpt_v7_ext must be 32 bytes");
 
 struct ckpt_vtid_desc {
     int32_t  vtid;
@@ -2256,12 +2284,12 @@ static __attribute__((noinline)) void perform_live_checkpoint_coord(ucontext_t *
         pipes[p].data_bytes = (uint32_t)avail;
     }
 
-    // 6. Populate checkpoint header + v6 extension header + Lab Exp #1 vtid table
+    // 6. Populate checkpoint header + v7 extension header + Lab Exp #1 vtid table
     static struct ckpt_header hdr;
-    static struct ckpt_v6_ext v6_ext;
+    static struct ckpt_v7_ext v7_ext;
     static struct ckpt_vtid_desc vtids[MAX_CKPT_THREADS];
     k_memset(&hdr, 0, sizeof(hdr));
-    k_memset(&v6_ext, 0, sizeof(v6_ext));
+    k_memset(&v7_ext, 0, sizeof(v7_ext));
     for (uint32_t t = 0; t < thread_cnt; t++) {
         int32_t vt = 0;
         uint64_t ctid = 0;
@@ -2279,10 +2307,10 @@ static __attribute__((noinline)) void perform_live_checkpoint_coord(ucontext_t *
     hdr.pipe_count = pipe_cnt;
     hdr.sock_count = sock_cnt;
     hdr.epoll_count = epoll_cnt;
-    v6_ext.sigact_count = sigact_cnt;
-    v6_ext.timerfd_count = timerfd_cnt;
-    v6_ext.memfd_count = memfd_cnt;
-    v6_ext.vtid_count = thread_cnt;
+    v7_ext.sigact_count = sigact_cnt;
+    v7_ext.timerfd_count = timerfd_cnt;
+    v7_ext.memfd_count = memfd_cnt;
+    v7_ext.vtid_count = thread_cnt;
 
     hdr.virt_uid = __atomic_load_n(&g_virt_uid, __ATOMIC_RELAXED);
     hdr.virt_euid = __atomic_load_n(&g_virt_euid, __ATOMIC_RELAXED);
@@ -2299,12 +2327,12 @@ static __attribute__((noinline)) void perform_live_checkpoint_coord(ucontext_t *
     }
     if (g_vstate) k_strlcpy(hdr.hostname, g_vstate->hostname, sizeof(hdr.hostname));
 
-    // 7. Write Header + v6_ext + Thread/Pipe/Socket/Epoll/FD/VMA/Sigact/Timerfd/Memfd tables +
-    //    Pipe payloads + Memfd payloads + Raw VMA Pages!
+    // 7. Write Header + v7_ext + Core Tables + v7 Extension Tables (vtids -> spairs -> shmanons -> holds -> gpu_table) +
+    //    Non-VMA Payloads (pipe -> memfd -> spair -> hold RX) + Raw VMA Pages!
     int ok = 1;
     const char *write_err = "ERR_WRITE\n";
     if (write_all_svc(out_fd, &hdr, sizeof(hdr)) < 0) ok = 0;
-    if (ok && write_all_svc(out_fd, &v6_ext, sizeof(v6_ext)) < 0) ok = 0;
+    if (ok && write_all_svc(out_fd, &v7_ext, sizeof(v7_ext)) < 0) ok = 0;
     if (ok && write_all_svc(out_fd, g_ckpt_threads, (size_t)thread_cnt * sizeof(g_ckpt_threads[0])) < 0) ok = 0;
     if (ok && pipe_cnt > 0 && write_all_svc(out_fd, pipes, pipe_cnt * sizeof(pipes[0])) < 0) ok = 0;
     if (ok && sock_cnt > 0 && write_all_svc(out_fd, socks, sock_cnt * sizeof(socks[0])) < 0) ok = 0;
@@ -2314,7 +2342,7 @@ static __attribute__((noinline)) void perform_live_checkpoint_coord(ucontext_t *
     if (ok && sigact_cnt > 0 && write_all_svc(out_fd, sigacts, sigact_cnt * sizeof(sigacts[0])) < 0) ok = 0;
     if (ok && timerfd_cnt > 0 && write_all_svc(out_fd, timers, timerfd_cnt * sizeof(timers[0])) < 0) ok = 0;
     if (ok && memfd_cnt > 0 && write_all_svc(out_fd, memfds, memfd_cnt * sizeof(memfds[0])) < 0) ok = 0;
-    if (ok && v6_ext.vtid_count > 0 && write_all_svc(out_fd, vtids, (size_t)v6_ext.vtid_count * sizeof(vtids[0])) < 0) ok = 0;
+    if (ok && v7_ext.vtid_count > 0 && write_all_svc(out_fd, vtids, (size_t)v7_ext.vtid_count * sizeof(vtids[0])) < 0) ok = 0;
 
     // Peek & serialize in-flight anonymous pipe bytes non-destructively via tee(2)
     // (100% lossless even for half-closed pipes under --leave-running / atomic rollback!)
@@ -2580,7 +2608,7 @@ static void ckpt_ensure_stage_nofile(int img_fd) {
 static int ckpt_validate_header(const struct ckpt_header *hdr) {
     if (!hdr) return -1;
     if (hdr->magic != VROOT_CKPT_MAGIC ||
-        (hdr->version != 5U && hdr->version != VROOT_CKPT_VERSION) ||
+        (hdr->version != 5U && hdr->version != 6U && hdr->version != VROOT_CKPT_VERSION) ||
         hdr->thread_count == 0 || hdr->thread_count > MAX_CKPT_THREADS ||
         hdr->vma_count > MAX_CKPT_VMAS || hdr->island_count > RW_MAX_ISLANDS ||
         hdr->fd_count > MAX_CKPT_FDS ||
@@ -2591,12 +2619,20 @@ static int ckpt_validate_header(const struct ckpt_header *hdr) {
     return 0;
 }
 
-static int ckpt_validate_v6_ext(const struct ckpt_v6_ext *ext) {
+static int ckpt_validate_v7_ext(const struct ckpt_header *hdr, const struct ckpt_v7_ext *ext) {
     if (!ext) return -1;
     if (ext->sigact_count > MAX_CKPT_SIGACTIONS ||
         ext->timerfd_count > MAX_CKPT_TIMERS ||
         ext->memfd_count > MAX_CKPT_MEMFDS ||
-        ext->vtid_count > MAX_CKPT_THREADS) {
+        ext->vtid_count > MAX_CKPT_THREADS ||
+        ext->hold_count > MAX_CKPT_HOLDS ||
+        ext->spair_count > MAX_CKPT_SPAIRS ||
+        ext->shmanon_count > MAX_CKPT_SHMA ||
+        (ext->flags & ~CKPT_V7_KNOWN_FLAGS) != 0 ||
+        ext->_reserved != 0U) {
+        return -1;
+    }
+    if (ext->vtid_count > 0 && hdr && ext->vtid_count != hdr->thread_count) {
         return -1;
     }
     return 0;
@@ -2612,7 +2648,7 @@ static int ckpt_clockid_valid(int32_t cid) {
 
 static int ckpt_validate_tables(
     const struct ckpt_header *hdr,
-    const struct ckpt_v6_ext *v6_ext,
+    const struct ckpt_v7_ext *v7_ext,
     uint64_t expected_isl_sz,
     size_t page_size,
     const struct ckpt_pipe_desc *pipes,
@@ -2629,8 +2665,8 @@ static int ckpt_validate_tables(
         if (err_out) *err_out = "invalid checkpoint header";
         return -1;
     }
-    if (hdr->version >= 6U && ckpt_validate_v6_ext(v6_ext) != 0) {
-        if (err_out) *err_out = "invalid v6 extension header";
+    if (hdr->version >= 6U && ckpt_validate_v7_ext(hdr, v7_ext) != 0) {
+        if (err_out) *err_out = "invalid checkpoint extension header";
         return -1;
     }
     if (page_size < 4096 || (page_size & (page_size - 1U)) != 0) {
@@ -2762,13 +2798,13 @@ static int ckpt_validate_tables(
             }
             break;
         case CKPT_FD_TIMERFD:
-            if (fds[i].pipe_idx < 0 || (uint32_t)fds[i].pipe_idx >= v6_ext->timerfd_count) {
+            if (fds[i].pipe_idx < 0 || (uint32_t)fds[i].pipe_idx >= v7_ext->timerfd_count) {
                 if (err_out) *err_out = "invalid timerfd index";
                 return -1;
             }
             break;
         case CKPT_FD_MEMFD:
-            if (fds[i].pipe_idx < 0 || (uint32_t)fds[i].pipe_idx >= v6_ext->memfd_count ||
+            if (fds[i].pipe_idx < 0 || (uint32_t)fds[i].pipe_idx >= v7_ext->memfd_count ||
                 fds[i].offset < 0) {
                 if (err_out) *err_out = "invalid memfd descriptor";
                 return -1;
@@ -2780,7 +2816,7 @@ static int ckpt_validate_tables(
         }
     }
 
-    for (uint32_t i = 0; i < v6_ext->sigact_count; i++) {
+    for (uint32_t i = 0; i < v7_ext->sigact_count; i++) {
         int sig = sigacts[i].signum;
         if (sig < 1 || sig > 64 || ckpt_sig_is_internal(sig)) {
             if (err_out) *err_out = "invalid sigaction descriptor";
@@ -2788,7 +2824,7 @@ static int ckpt_validate_tables(
         }
     }
 
-    for (uint32_t i = 0; i < v6_ext->timerfd_count; i++) {
+    for (uint32_t i = 0; i < v7_ext->timerfd_count; i++) {
         if (!ckpt_clockid_valid(timers[i].clockid)) {
             if (err_out) *err_out = "invalid timerfd clockid";
             return -1;
@@ -2802,7 +2838,7 @@ static int ckpt_validate_tables(
     }
 
     uint64_t memfd_total = 0;
-    for (uint32_t i = 0; i < v6_ext->memfd_count; i++) {
+    for (uint32_t i = 0; i < v7_ext->memfd_count; i++) {
         uint32_t mb = memfds[i].data_bytes;
         if (memfds[i].is_memfd > 1U || mb > MAX_CKPT_MEMFD_BYTES ||
             memfd_total + mb > MAX_CKPT_MEMFD_TOTAL) {
@@ -2855,19 +2891,31 @@ static int ckpt_validate_image_buf(const uint8_t *buf, size_t len, uint64_t expe
     }
 
     size_t off = sizeof(hdr);
-    struct ckpt_v6_ext v6_ext;
-    k_memset(&v6_ext, 0, sizeof(v6_ext));
-    if (hdr.version >= 6U) {
-        if (len - off < sizeof(v6_ext)) {
+    struct ckpt_v7_ext v7_ext;
+    k_memset(&v7_ext, 0, sizeof(v7_ext));
+    if (hdr.version == 6U) {
+        struct ckpt_v6_ext v6_legacy;
+        if (len - off < sizeof(v6_legacy)) {
             if (err_out) *err_out = "truncated v6 extension header";
             return -1;
         }
-        k_memcpy(&v6_ext, buf + off, sizeof(v6_ext));
-        off += sizeof(v6_ext);
-        if (ckpt_validate_v6_ext(&v6_ext) != 0) {
-            if (err_out) *err_out = "invalid v6 extension header";
+        k_memcpy(&v6_legacy, buf + off, sizeof(v6_legacy));
+        off += sizeof(v6_legacy);
+        v7_ext.sigact_count = v6_legacy.sigact_count;
+        v7_ext.timerfd_count = v6_legacy.timerfd_count;
+        v7_ext.memfd_count = v6_legacy.memfd_count;
+        v7_ext.vtid_count = v6_legacy.vtid_count;
+    } else if (hdr.version >= 7U) {
+        if (len - off < sizeof(v7_ext)) {
+            if (err_out) *err_out = "truncated v7 extension header";
             return -1;
         }
+        k_memcpy(&v7_ext, buf + off, sizeof(v7_ext));
+        off += sizeof(v7_ext);
+    }
+    if (hdr.version >= 6U && ckpt_validate_v7_ext(&hdr, &v7_ext) != 0) {
+        if (err_out) *err_out = "invalid checkpoint extension header";
+        return -1;
     }
 
     size_t tsz = (size_t)hdr.thread_count * sizeof(struct ckpt_thread_desc);
@@ -2908,26 +2956,32 @@ static int ckpt_validate_image_buf(const uint8_t *buf, size_t len, uint64_t expe
     if (vsz) k_memcpy(vmas, buf + off, vsz);
     off += vsz;
 
-    size_t sasz = (size_t)v6_ext.sigact_count * sizeof(sigacts[0]);
+    size_t sasz = (size_t)v7_ext.sigact_count * sizeof(sigacts[0]);
     if (len - off < sasz) { if (err_out) *err_out = "truncated sigaction table"; return -1; }
     if (sasz) k_memcpy(sigacts, buf + off, sasz);
     off += sasz;
 
-    size_t tmsz = (size_t)v6_ext.timerfd_count * sizeof(timers[0]);
+    size_t tmsz = (size_t)v7_ext.timerfd_count * sizeof(timers[0]);
     if (len - off < tmsz) { if (err_out) *err_out = "truncated timerfd table"; return -1; }
     if (tmsz) k_memcpy(timers, buf + off, tmsz);
     off += tmsz;
 
-    size_t mfsz = (size_t)v6_ext.memfd_count * sizeof(memfds[0]);
+    size_t mfsz = (size_t)v7_ext.memfd_count * sizeof(memfds[0]);
     if (len - off < mfsz) { if (err_out) *err_out = "truncated memfd table"; return -1; }
     if (mfsz) k_memcpy(memfds, buf + off, mfsz);
     off += mfsz;
 
-    size_t vtsz = (size_t)v6_ext.vtid_count * sizeof(struct ckpt_vtid_desc);
+    size_t vtsz = (size_t)v7_ext.vtid_count * sizeof(struct ckpt_vtid_desc);
     if (len - off < vtsz) { if (err_out) *err_out = "truncated vtid table"; return -1; }
     off += vtsz;
 
-    if (ckpt_validate_tables(&hdr, &v6_ext, expected_isl_sz, page_size,
+    if (v7_ext.spair_count > 0 || v7_ext.shmanon_count > 0 ||
+        v7_ext.hold_count > 0 || (v7_ext.flags & CKPT_V7_HAS_GPU_TABLE)) {
+        if (err_out) *err_out = "unsupported unintegrated v7 extension section";
+        return -1;
+    }
+
+    if (ckpt_validate_tables(&hdr, &v7_ext, expected_isl_sz, page_size,
                              pipes, socks, epolls, fds, vmas, sigacts, timers, memfds, err_out) != 0) {
         return -1;
     }
@@ -2939,7 +2993,7 @@ static int ckpt_validate_image_buf(const uint8_t *buf, size_t len, uint64_t expe
         }
         off += pipes[p].data_bytes;
     }
-    for (uint32_t m = 0; m < v6_ext.memfd_count; m++) {
+    for (uint32_t m = 0; m < v7_ext.memfd_count; m++) {
         if (len - off < memfds[m].data_bytes) {
             if (err_out) *err_out = "truncated memfd payload";
             return -1;
@@ -3052,15 +3106,36 @@ static void __attribute__((noreturn)) restore_on_loader_stack(void) {
         }
     }
 
-    static struct ckpt_v6_ext v6_ext;
-    k_memset(&v6_ext, 0, sizeof(v6_ext));
-    if (g_restore_hdr.version >= 6U) {
-        if (read_all_svc(fd, &v6_ext, sizeof(v6_ext)) != (long)sizeof(v6_ext) ||
-            ckpt_validate_v6_ext(&v6_ext) != 0) {
-            k_write_str(2, "vroot-restore: invalid v6 extension header\n");
+    static struct ckpt_v7_ext v7_ext;
+    k_memset(&v7_ext, 0, sizeof(v7_ext));
+    if (g_restore_hdr.version == 6U) {
+        static struct ckpt_v6_ext v6_legacy;
+        if (read_all_svc(fd, &v6_legacy, sizeof(v6_legacy)) != (long)sizeof(v6_legacy)) {
+            k_write_str(2, "vroot-restore: truncated v6 extension header\n");
             svc1(__NR_close, fd);
             svc1(__NR_exit_group, 125);
         }
+        v7_ext.sigact_count = v6_legacy.sigact_count;
+        v7_ext.timerfd_count = v6_legacy.timerfd_count;
+        v7_ext.memfd_count = v6_legacy.memfd_count;
+        v7_ext.vtid_count = v6_legacy.vtid_count;
+    } else if (g_restore_hdr.version >= 7U) {
+        if (read_all_svc(fd, &v7_ext, sizeof(v7_ext)) != (long)sizeof(v7_ext)) {
+            k_write_str(2, "vroot-restore: truncated v7 extension header\n");
+            svc1(__NR_close, fd);
+            svc1(__NR_exit_group, 125);
+        }
+    }
+    if (g_restore_hdr.version >= 6U && ckpt_validate_v7_ext(&g_restore_hdr, &v7_ext) != 0) {
+        k_write_str(2, "vroot-restore: invalid checkpoint extension header\n");
+        svc1(__NR_close, fd);
+        svc1(__NR_exit_group, 125);
+    }
+    if (v7_ext.spair_count > 0 || v7_ext.shmanon_count > 0 ||
+        v7_ext.hold_count > 0 || (v7_ext.flags & CKPT_V7_HAS_GPU_TABLE)) {
+        k_write_str(2, "vroot-restore: unsupported v7 extension section in this build\n");
+        svc1(__NR_close, fd);
+        svc1(__NR_exit_group, 125);
     }
 
     {
@@ -3115,30 +3190,30 @@ static void __attribute__((noreturn)) restore_on_loader_stack(void) {
             svc1(__NR_exit_group, 125);
         }
     }
-    if (v6_ext.sigact_count > 0) {
-        size_t sasz = (size_t)v6_ext.sigact_count * sizeof(sigacts[0]);
+    if (v7_ext.sigact_count > 0) {
+        size_t sasz = (size_t)v7_ext.sigact_count * sizeof(sigacts[0]);
         if (read_all_svc(fd, sigacts, sasz) != (long)sasz) {
             k_write_str(2, "vroot-restore: truncated sigaction table\n");
             svc1(__NR_exit_group, 125);
         }
     }
-    if (v6_ext.timerfd_count > 0) {
-        size_t tmsz = (size_t)v6_ext.timerfd_count * sizeof(timers[0]);
+    if (v7_ext.timerfd_count > 0) {
+        size_t tmsz = (size_t)v7_ext.timerfd_count * sizeof(timers[0]);
         if (read_all_svc(fd, timers, tmsz) != (long)tmsz) {
             k_write_str(2, "vroot-restore: truncated timerfd table\n");
             svc1(__NR_exit_group, 125);
         }
     }
-    if (v6_ext.memfd_count > 0) {
-        size_t mfsz = (size_t)v6_ext.memfd_count * sizeof(memfds[0]);
+    if (v7_ext.memfd_count > 0) {
+        size_t mfsz = (size_t)v7_ext.memfd_count * sizeof(memfds[0]);
         if (read_all_svc(fd, memfds, mfsz) != (long)mfsz) {
             k_write_str(2, "vroot-restore: truncated memfd table\n");
             svc1(__NR_exit_group, 125);
         }
     }
-    g_restore_vtid_count = v6_ext.vtid_count;
-    if (v6_ext.vtid_count > 0) {
-        size_t vtsz = (size_t)v6_ext.vtid_count * sizeof(g_restore_vtids[0]);
+    g_restore_vtid_count = v7_ext.vtid_count;
+    if (v7_ext.vtid_count > 0) {
+        size_t vtsz = (size_t)v7_ext.vtid_count * sizeof(g_restore_vtids[0]);
         if (read_all_svc(fd, g_restore_vtids, vtsz) != (long)vtsz) {
             k_write_str(2, "vroot-restore: truncated vtid table\n");
             svc1(__NR_close, fd);
@@ -3168,7 +3243,7 @@ static void __attribute__((noreturn)) restore_on_loader_stack(void) {
     // 1. Strict header/table validation (bounds, alignment, islands, non-overlap, FDs, sockets, epolls)
     {
         const char *val_err = "invalid checkpoint image";
-        if (ckpt_validate_tables(&g_restore_hdr, &v6_ext, (uint64_t)vroot_rw_island_size(), g_page_size,
+        if (ckpt_validate_tables(&g_restore_hdr, &v7_ext, (uint64_t)vroot_rw_island_size(), g_page_size,
                                  pipes, socks, epolls, fds, vmas, sigacts, timers, memfds, &val_err) != 0) {
             k_write_str(2, "vroot-restore: ");
             k_write_str(2, val_err);
@@ -3277,7 +3352,7 @@ static void __attribute__((noreturn)) restore_on_loader_stack(void) {
     static int rmfd[MAX_CKPT_MEMFDS];
     for (uint32_t m = 0; m < MAX_CKPT_MEMFDS; m++) rmfd[m] = -1;
     uint64_t rmfd_total = 0;
-    for (uint32_t m = 0; m < v6_ext.memfd_count; m++) {
+    for (uint32_t m = 0; m < v7_ext.memfd_count; m++) {
         uint32_t mbytes = memfds[m].data_bytes;
         if (mbytes > MAX_CKPT_MEMFD_BYTES || rmfd_total + mbytes > MAX_CKPT_MEMFD_TOTAL) {
             k_write_str(2, "vroot-restore: invalid memfd size\n");
@@ -3425,7 +3500,7 @@ static void __attribute__((noreturn)) restore_on_loader_stack(void) {
     }
 
     // 3b. Restore guest rt_sigaction dispositions (after guest code VMAs are mapped, before resuming!)
-    for (uint32_t i = 0; i < v6_ext.sigact_count; i++) {
+    for (uint32_t i = 0; i < v7_ext.sigact_count; i++) {
         int sig = sigacts[i].signum;
         if (sig < 1 || sig > 64 || ckpt_sig_is_internal(sig)) continue;
         struct ckpt_k_sigaction ka;
@@ -3560,7 +3635,7 @@ static void __attribute__((noreturn)) restore_on_loader_stack(void) {
         }
         if (fds[i].kind == CKPT_FD_TIMERFD) {
             int ti = fds[i].pipe_idx;
-            if (ti < 0 || (uint32_t)ti >= v6_ext.timerfd_count) {
+            if (ti < 0 || (uint32_t)ti >= v7_ext.timerfd_count) {
                 k_write_str(2, "vroot-restore: invalid timerfd index\n");
                 svc1(__NR_exit_group, 125);
             }
@@ -3608,7 +3683,7 @@ static void __attribute__((noreturn)) restore_on_loader_stack(void) {
         }
         if (fds[i].kind == CKPT_FD_MEMFD) {
             int mi = fds[i].pipe_idx;
-            if (mi < 0 || (uint32_t)mi >= v6_ext.memfd_count) {
+            if (mi < 0 || (uint32_t)mi >= v7_ext.memfd_count) {
                 k_write_str(2, "vroot-restore: invalid memfd index\n");
                 svc1(__NR_exit_group, 125);
             }
@@ -3728,7 +3803,7 @@ static void __attribute__((noreturn)) restore_on_loader_stack(void) {
         if (rpfd[p][0] >= 0) svc1(__NR_close, rpfd[p][0]);
         if (rpfd[p][1] >= 0) svc1(__NR_close, rpfd[p][1]);
     }
-    for (uint32_t m = 0; m < v6_ext.memfd_count; m++) {
+    for (uint32_t m = 0; m < v7_ext.memfd_count; m++) {
         if (rmfd[m] >= 0) svc1(__NR_close, rmfd[m]);
     }
     for (uint32_t s = 0; s < g_restore_hdr.sock_count; s++) {

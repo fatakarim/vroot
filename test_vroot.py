@@ -928,7 +928,7 @@ __asm__(".global _start\n_start:\n  mov x0, sp\n  bl _start_c\n");
         print("\n[5/11] Verifying vroot --version, vrun doctor, vroot --probe-kernel, vrun strace, vrun top, --cores 0-3, and vrootd watchdog...")
         ver_r = run_cmd([str(VROOT_BIN), "--version"]).stdout.strip()
         vrun_ver = run_cmd([sys.executable, str(VRUN_PY), "--version"]).stdout.strip()
-        assert "vroot " in ver_r and "ckpt=v6" in ver_r and "vmeta=v3" in ver_r and ver_r == vrun_ver, (ver_r, vrun_ver)
+        assert "vroot " in ver_r and "ckpt=v7" in ver_r and "vmeta=v3" in ver_r and ver_r == vrun_ver, (ver_r, vrun_ver)
         probe = run_cmd([str(VROOT_BIN), "--probe-kernel"])
         kp = json.loads(probe.stdout.strip())
         for k_req in ("trap", "memfd", "user_notif", "pidfd_open", "pidfd_getfd", "addfd", "addfd_send", "statx", "faccessat2", "page_size"):

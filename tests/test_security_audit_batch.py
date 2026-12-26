@@ -802,10 +802,11 @@ def _recompute_ckpt_crc32(raw: bytearray) -> bytes:
 def _find_ckpt_sock_table_offset(raw: bytes):
     hdr_fmt = "<Q8I"
     magic, ver, thr_c, _vma_c, _isl_c, _fd_c, pipe_c, sock_c, _epoll_c = struct.unpack_from(hdr_fmt, raw, 0)
-    if magic != 0x3154504B435256 or ver != 6:
+    if magic != 0x3154504B435256 or ver not in (6, 7):
         raise ValueError(f"unexpected ckpt header magic={magic:#x} ver={ver}")
     import vrun  # noqa: E402
-    off = vrun.CKPT_V5_HDR_SZ + vrun.CKPT_V6_EXT_SZ + thr_c * vrun.CKPT_V5_THREAD_SZ + pipe_c * vrun.CKPT_V5_PIPE_SZ
+    ext_sz = vrun.CKPT_V7_EXT_SZ if ver >= 7 else vrun.CKPT_V6_EXT_SZ
+    off = vrun.CKPT_V5_HDR_SZ + ext_sz + thr_c * vrun.CKPT_V5_THREAD_SZ + pipe_c * vrun.CKPT_V5_PIPE_SZ
     return off, sock_c, vrun.CKPT_V5_SOCK_SZ
 
 

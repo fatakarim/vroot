@@ -159,7 +159,7 @@ static size_t build_valid_v6_image(uint8_t *buf, size_t cap, uint64_t isl_base, 
     memset(&mf, 0, sizeof(mf));
 
     hdr.magic = VROOT_CKPT_MAGIC;
-    hdr.version = VROOT_CKPT_VERSION;
+    hdr.version = 6U;
     hdr.thread_count = 1;
     hdr.vma_count = 2;
     hdr.island_count = 1;
@@ -437,7 +437,7 @@ int main(void) {
             return 1;
         }
 
-        // Duplicate FD rejection with recomputed CRC-32
+        // Duplicate FD rejection with recomputed CRC-32 (legacy v6 layout)
         size_t fd_tbl_off = sizeof(struct ckpt_header) + sizeof(struct ckpt_v6_ext) +
                             sizeof(struct ckpt_thread_desc) + sizeof(struct ckpt_pipe_desc) +
                             sizeof(struct ckpt_sock_desc) + sizeof(struct ckpt_epoll_desc);

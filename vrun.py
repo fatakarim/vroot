@@ -3965,29 +3965,45 @@ CKPT_V5_VMA_FMT = "<QQIIQ"
 CKPT_V5_VMA_SZ = struct.calcsize(CKPT_V5_VMA_FMT)  # 32
 CKPT_V6_EXT_FMT = "<IIII"
 CKPT_V6_EXT_SZ = struct.calcsize(CKPT_V6_EXT_FMT)  # 16
+CKPT_V7_EXT_FMT = "<IIIIIHHII"
+CKPT_V7_EXT_SZ = struct.calcsize(CKPT_V7_EXT_FMT)  # 32
+CKPT_V7_HAS_GPU_TABLE = 1 << 0
 CKPT_V6_SIGACT_SZ = 40
 CKPT_V6_TIMERFD_SZ = 40
 CKPT_V6_MEMFD_FMT = "<QQQII"
 CKPT_V6_MEMFD_SZ = struct.calcsize(CKPT_V6_MEMFD_FMT)  # 32
 CKPT_V6_VTID_SZ = 16
+CKPT_V7_VTID_SZ = 16
+CKPT_V7_SPAIR_FMT = "<QQiiII"
+CKPT_V7_SPAIR_SZ = struct.calcsize(CKPT_V7_SPAIR_FMT)  # 32
+CKPT_V7_SHMA_FMT = "<QQQQ"
+CKPT_V7_SHMA_SZ = struct.calcsize(CKPT_V7_SHMA_FMT)    # 32
+CKPT_V7_HOLD_FMT = "<QQQiiiHHIiiiiiIIqqqq"
+CKPT_V7_HOLD_SZ = struct.calcsize(CKPT_V7_HOLD_FMT)    # 104
 DELTA_MAGIC = b"VRDELTA1"
 
 
 def parse_ckpt_v5_layout(img_bytes: bytes):
-    """Parse Mini-CRIU v5/v6 image into (prefix_bytes, vmas_list[(start, end, data_bytes)], raw_vma_offset)."""
+    """Parse Mini-CRIU v5/v6/v7 image into (prefix_bytes, vmas_list[(start, end, data_bytes)], raw_vma_offset)."""
     if len(img_bytes) < CKPT_V5_HDR_SZ:
-        raise ValueError("checkpoint image shorter than v5/v6 header")
+        raise ValueError("checkpoint image shorter than v5/v6/v7 header")
     hdr = struct.unpack_from(CKPT_V5_HDR_FMT, img_bytes, 0)
     magic, ver, thr_c, vma_c, _isl_c, fd_c, pipe_c, sock_c, epoll_c = hdr[:9]
-    if magic != 0x3154504B435256 or ver not in (5, 6):
-        raise ValueError(f"unsupported checkpoint version={ver} (expected v5 or v6)")
+    if magic != 0x3154504B435256 or ver not in (5, 6, 7):
+        raise ValueError(f"unsupported checkpoint version={ver} (expected v5, v6, or v7)")
     off = CKPT_V5_HDR_SZ
-    sigact_c = timerfd_c = memfd_c = vtid_c = 0
+    sigact_c = timerfd_c = memfd_c = vtid_c = hold_c = spair_c = shma_c = ext_flags = 0
     if ver == 6:
         if len(img_bytes) < off + CKPT_V6_EXT_SZ:
             raise ValueError("checkpoint image shorter than v6 extension header")
         sigact_c, timerfd_c, memfd_c, vtid_c = struct.unpack_from(CKPT_V6_EXT_FMT, img_bytes, off)
         off += CKPT_V6_EXT_SZ
+    elif ver >= 7:
+        if len(img_bytes) < off + CKPT_V7_EXT_SZ:
+            raise ValueError("checkpoint image shorter than v7 extension header")
+        (sigact_c, timerfd_c, memfd_c, vtid_c, hold_c,
+         spair_c, shma_c, ext_flags, _rsv) = struct.unpack_from(CKPT_V7_EXT_FMT, img_bytes, off)
+        off += CKPT_V7_EXT_SZ
     off += thr_c * CKPT_V5_THREAD_SZ
     pipe_payload_total = 0
     for _ in range(pipe_c):
@@ -4003,15 +4019,28 @@ def parse_ckpt_v5_layout(img_bytes: bytes):
         vmas.append((vs, ve, vdb))
         off += CKPT_V5_VMA_SZ
     memfd_payload_total = 0
-    if ver == 6:
+    spair_payload_total = 0
+    hold_rx_total = 0
+    if ver >= 6:
         off += sigact_c * CKPT_V6_SIGACT_SZ
         off += timerfd_c * CKPT_V6_TIMERFD_SZ
         for _ in range(memfd_c):
             _mdev, _mino, _msz, mbytes, _ism = struct.unpack_from(CKPT_V6_MEMFD_FMT, img_bytes, off)
             memfd_payload_total += mbytes
             off += CKPT_V6_MEMFD_SZ
-        off += vtid_c * CKPT_V6_VTID_SZ
-    off += pipe_payload_total + memfd_payload_total
+        off += vtid_c * CKPT_V7_VTID_SZ
+        for _ in range(spair_c):
+            _pid, _ino, _t, _pr, _end, spbytes = struct.unpack_from(CKPT_V7_SPAIR_FMT, img_bytes, off)
+            spair_payload_total += spbytes
+            off += CKPT_V7_SPAIR_SZ
+        off += shma_c * CKPT_V7_SHMA_SZ
+        for _ in range(hold_c):
+            hvals = struct.unpack_from(CKPT_V7_HOLD_FMT, img_bytes, off)
+            hold_rx_total += hvals[14]
+            off += CKPT_V7_HOLD_SZ
+        if ext_flags & CKPT_V7_HAS_GPU_TABLE:
+            off += 8
+    off += pipe_payload_total + memfd_payload_total + spair_payload_total + hold_rx_total
     return img_bytes[:off], vmas, off
 
 
