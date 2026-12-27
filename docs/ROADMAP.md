@@ -37,12 +37,18 @@
 
 - **`< 5.9` `ptrace` Backend Optimization (Refs Issue #25 / #30):** Single-shot `process_vm_readv()` path/struct copies and reduced stop round-trips for legacy Android 8–13 kernels (`4.14–5.8`).
 - **Mali GPU Path 3 & `vgpud` Diagnostics:** Staging slab reuse + RPC command batching for non-`DMA-BUF` Android GPUs, plus a lightweight `vgpud` wire/flight recorder for field debugging.
-- **Scale-to-Zero Defaults, Modern Syscalls & Overlay Dedup:** Enable `--idle-freeze` defaults in `vcompose`/`vrootd` recipes, evaluate `openat2`/`close_range` emulation where safe, and explore cross-image `.vroot_hl` layer deduplication.
-- **Android 14–16+ Modernization:** Synthetic `NETLINK_ROUTE` loopback interface emulation, `__NR_accept` → `__NR_accept4` remap, and standalone APK packaging research (`targetSdk=35/36`) atop `--anon-exec`.
+- **Scale-to-Zero Defaults, Modern Syscalls & Metadata Fast-Paths:** Enable `--idle-freeze` defaults in `vcompose`/`vrootd` recipes, evaluate `openat2`/`close_range` emulation where safe, explore cross-image `.vroot_hl` layer deduplication, and evaluate lock-free `seqlock` guest-to-host path lookup caching in `overlayfs.c` for metadata-heavy builds.
+- **Android 14–16+ Modernization (`targetSdk=35/36` & Zygote Compatibility):**
+  - Synthetic `NETLINK_ROUTE` loopback interface emulation (`socketpair` fallback when SELinux denies `NETLINK_ROUTE` so Node.js `os.networkInterfaces()` / Go `net.Interfaces()` succeed).
+  - Trap and remap `__NR_accept` → `__NR_accept4` inside both `vkernel.c` seccomp filters and `sandbox.c` supervisors (already translated in `vroot_dispatch_core`, pending filter intercept) for Android Zygote seccomp compatibility (enabling native `adb` server & wireless pairing).
+  - On-demand `memfd` synthesis fallback for restricted `/proc` entries when blocked by modern Android SELinux / `hidepid` rules.
+  - Zero-friction `proot-distro` backup `.l2s` two-stage hardlink translation into `.vroot_hl` + `vmeta v3` during image/rootfs import.
+  - Standalone Android APK host packaging research (`targetSdk=35/36`) atop `--anon-exec`: bundling 16 KB-aligned `vroot` binary in `nativeLibraryDir` (`apk_data_file`), zero-Bionic-`$PREFIX` upstream rootfs streaming via SAF FIFO / `AssetManager` (zero storage permissions, zero `hiddenapibypass` / hidden SELinux reflection), while keeping any GPLv3 terminal UI shell in a separate companion repo from `vroot`'s MPL-2.0 core.
 - **`vswarm` Security Hardening & Cross-Page-Size `.vckpt`:** Optional TLS/encrypted transport hardening for `--host 0.0.0.0` LAN clusters, explicit `page_size` header relocation (`4K <-> 16K`), and `dup`-shared open file description tables.
 
 ## Longer-Term Exploration
 
+- Standalone companion Android terminal app (Android 14–16+, `DocumentsProvider`, Android 16 Predictive Back & Edge-to-Edge, self-contained seed rootfs streaming) consuming `vroot` as a native 16 KB-aligned library binary.
 - Field profiling (`tok/s`) of `llama.cpp` `ggml-vulkan` on hardware GPUs with `VK_KHR_16bit_storage` (`Adreno 618+/640+/650+/7xx` & newer Mali) and physical Android 15/16 `16 KiB` page-size phones.
 - Optional `x86_64` backend (`trampoline.S`, `rewriter.c`, `checkpoint.c`) for unprivileged Linux servers, WSL, and Chromebooks.
 - Optional Termux APT repository hosting (GitHub Pages) alongside signed `.deb` releases.
