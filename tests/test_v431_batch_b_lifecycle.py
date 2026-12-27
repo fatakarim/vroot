@@ -609,11 +609,18 @@ class TestV431BatchBLifecycle(unittest.TestCase):
                 timeout=30,
             )
             (td / "ro_so.c").write_text(RO_SO_C, encoding="utf-8")
-            subprocess.check_call(
-                [cls.cc, "-O2", "-shared", "-fPIC", "-Wl,--no-rosegment", "-Wl,-z,max-page-size=16384",
-                 str(td / "ro_so.c"), "-o", str(cls.ro_so)],
-                timeout=30,
-            )
+            ro_built = False
+            for ro_flag in (["-Wl,--no-rosegment"], ["-Wl,-z,noseparate-code"], []):
+                r_so = subprocess.run(
+                    [cls.cc, "-O2", "-shared", "-fPIC", *ro_flag, "-Wl,-z,max-page-size=16384",
+                     str(td / "ro_so.c"), "-o", str(cls.ro_so)],
+                    capture_output=True, text=True, timeout=30,
+                )
+                if r_so.returncode == 0:
+                    ro_built = True
+                    break
+            if not ro_built:
+                raise RuntimeError(f"failed building ro_so: {r_so.stderr}")
             (td / "ro_host.c").write_text(RO_HOST_C, encoding="utf-8")
             subprocess.check_call(
                 [cls.cc, "-O2", "-Wl,-z,max-page-size=16384", str(td / "ro_host.c"), "-ldl", "-o", str(cls.ro_host)],
