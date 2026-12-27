@@ -44,7 +44,7 @@ vrun top
 
 ---
 
-## 3. Serverless Scale-to-Zero (`vrun wake`) & Incremental Delta Time-Travel (`Mini-CRIU v6`)
+## 3. Serverless Scale-to-Zero (`vrun wake`), Time-Travel (`savepoint`/`rewind`) & Incremental Delta (`Mini-CRIU v7`)
 
 Freeze a listening HTTP server (`nginx:alpine`, `python:3-alpine`, etc.) so the container sleeps at `0 B` RAM, then put `vrun wake` in front of it (by default `vrun wake` `execve`s into the `18 KB` native C non-blocking `vwake` proxy — `~560 kB` private RSS, `0` resident Python): incoming requests are buffered cleanly while the container wakes inside `--sandbox`, served with `HTTP 200 OK`, and automatically stopped back to `0 B` container RAM after idle timeout:
 
