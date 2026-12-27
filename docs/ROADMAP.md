@@ -36,7 +36,7 @@
 ## Next Up — `v4.4.0` Backlog & R&D Parking Lot
 
 - **`< 5.9` `ptrace` Backend Optimization (Refs Issue #25 / #30):** Single-shot `process_vm_readv()` path/struct copies and reduced stop round-trips for legacy Android 8–13 kernels (`4.14–5.8`).
-- **Mali GPU Path 3 & `vgpud` Diagnostics:** Staging slab reuse + RPC command batching for non-`DMA-BUF` Android GPUs, plus a lightweight `vgpud` wire/flight recorder for field debugging.
+- **Mali GPU Path 3 Optimization:** Staging slab reuse + RPC command batching for non-`DMA-BUF` Android GPUs (profiled via the `vgpud` wire/flight recorder below).
 - **Scale-to-Zero Defaults, Modern Syscalls & Metadata Fast-Paths:** Enable `--idle-freeze` defaults in `vcompose`/`vrootd` recipes, evaluate `openat2`/`close_range` emulation where safe, explore cross-image `.vroot_hl` layer deduplication, and evaluate lock-free `seqlock` guest-to-host path lookup caching in `overlayfs.c` for metadata-heavy builds.
 - **Android 14–16+ Modernization (`targetSdk=35/36` & Zygote Compatibility):**
   - Synthetic `NETLINK_ROUTE` loopback interface emulation (`socketpair` fallback when SELinux denies `NETLINK_ROUTE` so Node.js `os.networkInterfaces()` / Go `net.Interfaces()` succeed).
@@ -45,6 +45,14 @@
   - Zero-friction `proot-distro` backup `.l2s` two-stage hardlink translation into `.vroot_hl` + `vmeta v3` during image/rootfs import.
   - Standalone Android APK host packaging research (`targetSdk=35/36`) atop `--anon-exec`: bundling 16 KB-aligned `vroot` binary in `nativeLibraryDir` (`apk_data_file`), zero-Bionic-`$PREFIX` upstream rootfs streaming via SAF FIFO / `AssetManager` (zero storage permissions, zero `hiddenapibypass` / hidden SELinux reflection), while keeping any GPLv3 terminal UI shell in a separate companion repo from `vroot`'s MPL-2.0 core.
 - **`vswarm` Security Hardening & Cross-Page-Size `.vckpt`:** Optional TLS/encrypted transport hardening for `--host 0.0.0.0` LAN clusters, explicit `page_size` header relocation (`4K <-> 16K`), and `dup`-shared open file description tables.
+
+### `m1n1`-Inspired Diagnostics & Experimental R&D (`v4.4.x` / `v4.5+`)
+
+- [ ] **`vgpud` Wire / Flight Recorder (`v4.4.x`):** Lightweight RPC (`VKV4`) & `vkernel` ring-buffer trace recorder between `libvulkan_vroot.so` and `vgpud` for field black-box bug reproduction, Mali Path 3 staging/batching profiling, and automated `fuzz_vgpud` corpus generation.
+- [ ] **Differential Oracle (`v4.4.x`):** Automated side-by-side execution harness comparing normalized syscall traces, return values, and `errno` semantics across Native Host, `vroot` Fast Mode, and `--sandbox` (`USER_NOTIF`/`ptrace`) to surface subtle behavioral drift.
+- [ ] **Time-Travel Debugging (R&D):** Combine Mini-CRIU v7 `savepoint`/`rewind` with deterministic syscall/entropy/I/O logging (`clock_gettime`, `getrandom`, signals) for replayable post-mortem debugging (starting with single-thread / `futex`-serialized replay).
+- [ ] **GPU Teleportation via `vgpud` (R&D):** Extend the `libvulkan_vroot.so` <-> `vgpud` RPC + `ckpt_gpu.img` boundary over authenticated/encrypted network tunnels for async compute offloading and cross-device cold/warm GPU container migration.
+- [ ] **Virtual `/dev/*` Userspace Bridge (R&D):** Intercept `open`/`ioctl`/`mmap` on synthetic `/dev/*` nodes (e.g., `/dev/fb0`, virtual serial, or headless mock `/dev/dri/*` for CI) inside `vkernel` and route them to rootless userspace device handlers.
 
 ## Longer-Term Exploration
 
