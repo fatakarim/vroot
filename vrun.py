@@ -39,7 +39,7 @@ from pathlib import Path, PurePosixPath
 BASE_DIR = Path(__file__).resolve().parent
 VROOT_BIN = BASE_DIR / "vroot"
 VWAKE_BIN = BASE_DIR / "vwake"
-VROOT_VERSION = "4.3.0"
+VROOT_VERSION = "4.3.1"
 
 
 def resolve_store_dir(base_dir: Path) -> Path:
@@ -966,6 +966,62 @@ def _cleanup_container_vgpu(st: dict):
     vgpu_dir = _safe_vgpu_dir(st.get("vgpu_dir"))
     if vgpu_dir:
         shutil.rmtree(vgpu_dir, ignore_errors=True)
+
+
+def _cleanup_container_vgpu_from_sf(sf: Path):
+    """Best-effort cleanup of a previous container's vgpud from its state.json."""
+    if not sf.exists():
+        return
+    try:
+        old_st = json.loads(sf.read_text(encoding="utf-8"))
+        if isinstance(old_st, dict):
+            _cleanup_container_vgpu(old_st)
+    except Exception:
+        pass
+
+
+def _vgpu_replay_reset(vgpu_meta: dict, gpu_img_file: Path) -> None:
+    """Drop staged GPU replay slots and re-stage ckpt_gpu.img before retrying an rc=75 restore."""
+    if not gpu_img_file.exists():
+        return
+    vctl = vgpu_meta.get("vgpu_ctl") if vgpu_meta else None
+    if not vctl:
+        return
+    _vgpu_ctl_call(Path(vctl), VGPU_CTL_OP_DROP_STAGED, timeout=5.0)
+    _vgpu_ctl_call(Path(vctl), VGPU_CTL_OP_RESTORE_REPLAY, str(gpu_img_file.resolve()))
+
+
+def _pause_vwake_for_ckpt(vwake_ctl: str):
+    """Pause vwake backend sockets and return (VW_HOLD lines, idempotent resume callback)."""
+    paused = False
+    hold_lines = []
+    if vwake_ctl and os.path.exists(vwake_ctl):
+        try:
+            presp = _vwake_ctl_send(vwake_ctl, "PAUSE\n")
+            plines = [ln.strip() for ln in presp.splitlines() if ln.strip()]
+            if plines and plines[0].startswith("OK "):
+                parts = plines[0].split()
+                if len(parts) >= 3:
+                    rport = int(parts[1])
+                    paused = True
+                    for hln in plines[1:]:
+                        hp = hln.split()
+                        if len(hp) >= 5 and hp[0] == "HOLD":
+                            hold_lines.append(f"VW_HOLD {rport} {hp[1]} {hp[2]} {hp[3]} {hp[4]}")
+        except (OSError, ValueError):
+            paused = False
+            hold_lines = []
+
+    def _resume_once():
+        nonlocal paused
+        if paused and vwake_ctl:
+            paused = False
+            try:
+                _vwake_ctl_send(vwake_ctl, "RESUME\n")
+            except OSError:
+                pass
+
+    return hold_lines, (lambda: paused), _resume_once
 
 
 def _stop_one_container(cname: str, timeout: int = 10) -> bool:
@@ -2137,6 +2193,25 @@ def _is_special_file(path: Path) -> bool:
     return False
 
 
+def _sanitize_vmeta_snapshot_locks(snap_dir: Path) -> None:
+    """Clear any live vmeta spinlock fields in copied .vroot_meta snapshots (offset 12 lock, offset 48 lock_tok)."""
+    for sub in ("meta", "upper"):
+        mpath = snap_dir / sub / ".vroot_meta"
+        try:
+            if not mpath.exists() or mpath.is_symlink() or not mpath.is_file():
+                continue
+            with open(mpath, "r+b") as mf:
+                hdr = mf.read(56)
+                if len(hdr) >= 56 and hdr[:8] == b"VRMETA3\x00":
+                    mf.seek(12)
+                    mf.write(b"\x00\x00\x00\x00")
+                    mf.seek(48)
+                    mf.write(b"\x00" * 8)
+                    mf.flush()
+        except OSError:
+            pass
+
+
 def safe_copytree(src: Path, dst: Path):
     """Copy a directory tree preserving symlinks while skipping sockets/FIFOs/ephemeral runtime files."""
     if dst.exists():
@@ -2264,6 +2339,9 @@ def cmd_snapshot(args):
             safe_copytree(cdir / "upper", sdir / "upper")
         if (cdir / "rw").exists():
             safe_copytree(cdir / "rw", sdir / "rw")
+        if (cdir / "meta").exists() and not (cdir / "meta").is_symlink():
+            safe_copytree(cdir / "meta", sdir / "meta")
+        _sanitize_vmeta_snapshot_locks(sdir)
 
         # Save writable directory bind volumes unless --no-volumes (M-10: skip :ro binds!)
         backed_vols = []
@@ -2404,6 +2482,7 @@ def cmd_clone(args):
             os.chmod(dst_dir / "meta", 0o700)
         except OSError:
             pass
+    _sanitize_vmeta_snapshot_locks(dst_dir)
 
     # 2. Clone directory volumes into private dst_dir/vols/ so clone is 100% isolated from source!
     new_user_vols = []
@@ -3944,34 +4023,7 @@ def cmd_checkpoint(args):
     vwake_ctl = getattr(args, "vwake_ctl", None) or st.get("vwake_ctl") or ""
     if not vwake_ctl and (cdir / "vwake.ctl").exists():
         vwake_ctl = str(cdir / "vwake.ctl")
-    vwake_paused = False
-    vwake_hold_lines = []
-
-    def _vwake_resume_once():
-        nonlocal vwake_paused
-        if vwake_paused and vwake_ctl:
-            vwake_paused = False
-            try:
-                _vwake_ctl_send(vwake_ctl, "RESUME\n")
-            except OSError:
-                pass
-
-    if vwake_ctl and os.path.exists(vwake_ctl):
-        try:
-            presp = _vwake_ctl_send(vwake_ctl, "PAUSE\n")
-            plines = [ln.strip() for ln in presp.splitlines() if ln.strip()]
-            if plines and plines[0].startswith("OK "):
-                parts = plines[0].split()
-                if len(parts) >= 3:
-                    rport = int(parts[1])
-                    vwake_paused = True
-                    for hln in plines[1:]:
-                        hp = hln.split()
-                        if len(hp) >= 5 and hp[0] == "HOLD":
-                            vwake_hold_lines.append(f"VW_HOLD {rport} {hp[1]} {hp[2]} {hp[3]} {hp[4]}")
-        except (OSError, ValueError):
-            vwake_paused = False
-            vwake_hold_lines = []
+    vwake_hold_lines, _is_vwake_paused, _vwake_resume_once = _pause_vwake_for_ckpt(vwake_ctl)
     ckpt_id = validate_safe_name(args.name or f"{cname}-ckpt-{time.strftime('%Y%m%d-%H%M%S')}", "checkpoint name")
     ckdir = CHECKPOINTS_DIR / ckpt_id
     # H6.3: Stage into a temporary directory and atomically swap ONLY after dump succeeds!
@@ -3990,72 +4042,85 @@ def cmd_checkpoint(args):
     max_attempts = 40 if vgpu_ctl is not None else 25
     t0 = time.monotonic()
 
-    # Trigger cooperative in-process live dump via VROOT_CKPT_SIG (63)
+    # Trigger cooperative in-process live dump via VROOT_CKPT_SIG (63), keeping HOLD (and GPU_HOLD
+    # if --gpu is active) armed until both GPU state and upper/meta/rw disk snapshot complete!
     status_line = ""
-    for attempt in range(max_attempts):
+    hold_armed = False
+    gpu_held = False
+    try:
+        for attempt in range(max_attempts):
+            status_line = ""
+            ckpt_done.unlink(missing_ok=True)
+            ctl_payload = str(img_file) + "\nHOLD\n"
+            if vgpu_ctl is not None:
+                ctl_payload += "GPU_HOLD\n"
+            if vwake_hold_lines:
+                ctl_payload += "\n".join(vwake_hold_lines) + "\n"
+            ckpt_ctl.write_text(ctl_payload)
+            try:
+                os.kill(pid, VROOT_CKPT_SIG)
+            except OSError as e:
+                _vwake_resume_once()
+                shutil.rmtree(stage_dir, ignore_errors=True)
+                print(f"vrun checkpoint: signal failed: {e}", file=sys.stderr)
+                sys.exit(1)
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                if ckpt_done.exists():
+                    txt = ckpt_done.read_text().strip()
+                    if txt:
+                        status_line = txt
+                        break
+                time.sleep(0.005)
+            if status_line.startswith("OK"):
+                hold_armed = ("held=1" in status_line)
+                gpu_held = (vgpu_ctl is not None)
+                break
+            if status_line.startswith("RETRY"):
+                time.sleep(0.007 + 0.002 * (attempt % 4))
+                continue
+            break
+
         ckpt_done.unlink(missing_ok=True)
-        ctl_payload = str(img_file) + "\n"
-        if vgpu_ctl is not None:
-            ctl_payload += "GPU_HOLD\n"
-        if vwake_hold_lines:
-            ctl_payload += "\n".join(vwake_hold_lines) + "\n"
-        ckpt_ctl.write_text(ctl_payload)
-        try:
-            os.kill(pid, VROOT_CKPT_SIG)
-        except OSError as e:
+        if not status_line.startswith("OK") or not img_file.exists():
             _vwake_resume_once()
             shutil.rmtree(stage_dir, ignore_errors=True)
-            print(f"vrun checkpoint: signal failed: {e}", file=sys.stderr)
+            print(f"vrun checkpoint: dump failed (status='{status_line or 'TIMEOUT'}')", file=sys.stderr)
             sys.exit(1)
-        deadline = time.monotonic() + 2.0
-        while time.monotonic() < deadline:
-            if ckpt_done.exists():
-                txt = ckpt_done.read_text().strip()
-                if txt:
-                    status_line = txt
-                    break
-            time.sleep(0.005)
-        if status_line.startswith("OK"):
-            break
-        if status_line.startswith("RETRY"):
-            time.sleep(0.005)
-            continue
-        break
 
-    ckpt_done.unlink(missing_ok=True)
-    if not status_line.startswith("OK") or not img_file.exists():
-        _vwake_resume_once()
-        shutil.rmtree(stage_dir, ignore_errors=True)
-        print(f"vrun checkpoint: dump failed (status='{status_line or 'TIMEOUT'}')", file=sys.stderr)
-        sys.exit(1)
+        gpu_stats = None
+        if vgpu_ctl is not None:
+            try:
+                gpu_stats = _vgpu_ctl_call(vgpu_ctl, VGPU_CTL_OP_DUMP_SESSIONS, str(gpu_img_file))
+            except Exception as e:
+                _vwake_resume_once()
+                shutil.rmtree(stage_dir, ignore_errors=True)
+                print(f"vrun checkpoint: GPU state dump failed: {e}", file=sys.stderr)
+                sys.exit(1)
 
-    gpu_stats = None
-    if vgpu_ctl is not None:
-        gpu_dump_err = None
-        try:
-            gpu_stats = _vgpu_ctl_call(vgpu_ctl, VGPU_CTL_OP_DUMP_SESSIONS, str(gpu_img_file))
-        except Exception as e:
-            gpu_dump_err = e
-        finally:
+        # Snapshot OverlayFS upper/, rw/, and host-only meta/ WHILE guest & GPU remain quiesced!
+        shutil.copy2(sf, stage_dir / "state.json")
+        if (cdir / "upper").exists():
+            safe_copytree(cdir / "upper", stage_dir / "upper")
+        if (cdir / "rw").exists():
+            safe_copytree(cdir / "rw", stage_dir / "rw")
+        if (cdir / "meta").exists() and not (cdir / "meta").is_symlink():
+            safe_copytree(cdir / "meta", stage_dir / "meta")
+        _sanitize_vmeta_snapshot_locks(stage_dir)
+    finally:
+        if gpu_held:
             try:
                 ckpt_ctl.write_text("GPU_RESUME\n")
                 os.kill(pid, VROOT_CKPT_SIG)
             except OSError:
                 pass
-        if gpu_dump_err is not None:
-            _vwake_resume_once()
-            shutil.rmtree(stage_dir, ignore_errors=True)
-            print(f"vrun checkpoint: GPU state dump failed: {gpu_dump_err}", file=sys.stderr)
-            sys.exit(1)
-
-    # Snapshot OverlayFS upper/, rw/, and host-only meta/ right alongside live RAM image
-    shutil.copy2(sf, stage_dir / "state.json")
-    if (cdir / "upper").exists():
-        safe_copytree(cdir / "upper", stage_dir / "upper")
-    if (cdir / "rw").exists():
-        safe_copytree(cdir / "rw", stage_dir / "rw")
-    if (cdir / "meta").exists() and not (cdir / "meta").is_symlink():
-        safe_copytree(cdir / "meta", stage_dir / "meta")
+        if hold_armed or gpu_held:
+            try:
+                if ckpt_ctl.exists() and not ckpt_ctl.is_symlink():
+                    ckpt_ctl.write_bytes(b"")
+            except OSError:
+                pass
+            ckpt_ctl.unlink(missing_ok=True)
 
     parent_id = getattr(args, "parent", None)
     full_img_bytes = img_file.stat().st_size
@@ -4103,8 +4168,9 @@ def cmd_checkpoint(args):
     dt_ms = (time.monotonic() - t0) * 1000
 
     if not args.leave_running:
+        vwake_was_paused = _is_vwake_paused()
         cmd_stop(argparse.Namespace(name=cname))
-        if vwake_paused:
+        if vwake_was_paused:
             # Allow vwake epoll loop to observe backend EOF while hold_paused==1 -> waiting_reattach=1
             time.sleep(0.03)
             _vwake_resume_once()
@@ -4164,26 +4230,42 @@ CKPT_MTREE_PROC_SZ = struct.calcsize(CKPT_MTREE_PROC_FMT)  # 40
 DELTA_MAGIC = b"VRDELTA1"
 
 
-def parse_ckpt_v5_layout(img_bytes: bytes):
+def parse_ckpt_v5_layout(img_bytes: bytes, _depth: int = 0):
     """Parse Mini-CRIU v5/v6/v7 (or multi-process mtree) image into (prefix_bytes, vmas_list[(start, end, data_bytes)], raw_vma_offset)."""
     if len(img_bytes) >= 8:
         top_magic = struct.unpack_from("<Q", img_bytes, 0)[0]
         if top_magic == CKPT_MTREE_MAGIC:
+            if _depth > 0:
+                raise ValueError("nested mtree image not allowed")
             if len(img_bytes) < CKPT_MTREE_HDR_SZ:
                 raise ValueError("checkpoint mtree image shorter than 64-byte header")
             _m, ver, proc_c, _nvpid, _fl, _crc, _pad, *_rsv = struct.unpack_from(CKPT_MTREE_HDR_FMT, img_bytes, 0)
-            if ver < 6 or proc_c < 2:
+            if ver not in (6, 7) or proc_c < 2 or proc_c > 16:
                 raise ValueError(f"invalid mtree header ver={ver} proc_count={proc_c}")
             tbl_end = CKPT_MTREE_HDR_SZ + proc_c * CKPT_MTREE_PROC_SZ
             if len(img_bytes) < tbl_end:
                 raise ValueError("truncated mtree process table")
             all_vmas = []
+            seen_vpids = set()
+            slices = []
             for p_i in range(proc_c):
                 p_off = CKPT_MTREE_HDR_SZ + p_i * CKPT_MTREE_PROC_SZ
                 _vp, _pvp, _pg, _sid, _pfl, _pp, img_off, img_sz = struct.unpack_from(CKPT_MTREE_PROC_FMT, img_bytes, p_off)
                 if img_off < tbl_end or img_sz == 0 or img_off + img_sz > len(img_bytes):
                     raise ValueError(f"invalid mtree slice bounds at proc {p_i}")
-                _spfx, pvmas, _soff = parse_ckpt_v5_layout(img_bytes[img_off : img_off + img_sz])
+                if p_i == 0:
+                    if _vp != 1 or _pvp != 0:
+                        raise ValueError(f"invalid mtree root entry vpid={_vp} parent={_pvp}")
+                else:
+                    if _vp <= 1 or _vp == _pvp or _vp in seen_vpids or _pvp not in seen_vpids:
+                        raise ValueError(f"invalid mtree topology vpid={_vp} parent={_pvp}")
+                seen_vpids.add(_vp)
+                s_end = img_off + img_sz
+                for o_lo, o_hi in slices:
+                    if img_off < o_hi and s_end > o_lo:
+                        raise ValueError(f"overlapping mtree slice at proc {p_i}")
+                slices.append((img_off, s_end))
+                _spfx, pvmas, _soff = parse_ckpt_v5_layout(img_bytes[img_off : s_end], _depth + 1)
                 all_vmas.extend(pvmas)
             return img_bytes[:tbl_end], all_vmas, tbl_end
     if len(img_bytes) < CKPT_V5_HDR_SZ:
@@ -4744,6 +4826,8 @@ def cmd_restore(args):
         cur_st = json.loads((cdir / "state.json").read_text())
         if pid_alive(cur_st.get("pid", 0)):
             cmd_stop(argparse.Namespace(name=cname))
+        else:
+            _cleanup_container_vgpu(cur_st)
     cdir.mkdir(parents=True, exist_ok=True)
 
     t0 = time.monotonic()
@@ -4932,6 +5016,8 @@ def cmd_restore(args):
                             pass
                     time.sleep(0.015 if ready_port > 0 else 0.02)
                 if rc == 75:
+                    if use_gpu_compute and gpu_img_file.exists():
+                        _vgpu_replay_reset(vgpu_meta, gpu_img_file)
                     continue
                 break
             if mat_img is not None:
@@ -5268,6 +5354,18 @@ def _validate_savepoint_bundle(sp_dir: Path, expected_container: str = "") -> tu
         raise RuntimeError(f"process.vckpt header validation failed: {e}") from e
     check_ckpt_va_compat(vckpt)
 
+    gpu_img = sp_dir / "ckpt_gpu.img"
+    ginfo = payload.get("ckpt_gpu")
+    if ginfo is not None:
+        if not gpu_img.exists() or gpu_img.is_symlink() or not gpu_img.is_file():
+            raise RuntimeError("savepoint missing ckpt_gpu.img")
+        if gpu_img.stat().st_size != int(ginfo.get("size", -1)):
+            raise RuntimeError("ckpt_gpu.img size mismatch")
+        if _sha256_file(gpu_img) != ginfo.get("sha256"):
+            raise RuntimeError("ckpt_gpu.img SHA-256 mismatch")
+    elif gpu_img.exists() or gpu_img.is_symlink():
+        raise RuntimeError("unexpected unsealed ckpt_gpu.img in savepoint")
+
     st_file = sp_dir / "state.json"
     if not st_file.exists() or st_file.is_symlink() or not st_file.is_file():
         raise RuntimeError("savepoint missing state.json")
@@ -5350,18 +5448,40 @@ def cmd_savepoint(args):
     ckpt_ctl = Path(st.get("ckpt_ctl") or (cdir / "ckpt.ctl"))
     ckpt_done = Path(str(ckpt_ctl) + ".done")
     img_file = stage_dir / "process.vckpt"
+    gpu_img_file = stage_dir / "ckpt_gpu.img"
+    vwake_ctl = getattr(args, "vwake_ctl", None) or st.get("vwake_ctl") or ""
+    if not vwake_ctl and (cdir / "vwake.ctl").exists():
+        vwake_ctl = str(cdir / "vwake.ctl")
+    vwake_hold_lines, _is_vwake_paused, _vwake_resume_once = _pause_vwake_for_ckpt(vwake_ctl)
+
+    vgpu_ctl = None
+    if st.get("gpu") and st.get("vgpu_dir"):
+        cand_ctl = Path(st["vgpu_dir"]) / "ctl.sock"
+        if unix_sock_alive(cand_ctl):
+            vgpu_ctl = cand_ctl
+    max_attempts = 40 if vgpu_ctl is not None else 25
 
     t0 = time.monotonic()
     status_line = ""
     held_active = False
+    gpu_held = False
+    killed_quiesced = False
     hold_t0 = 0.0
+    gpu_stats = None
     try:
-        for _attempt in range(25):
+        for _attempt in range(max_attempts):
+            status_line = ""
             ckpt_done.unlink(missing_ok=True)
-            ckpt_ctl.write_text(f"{img_file}\nHOLD\n")
+            ctl_payload = f"{img_file}\nHOLD\n"
+            if vgpu_ctl is not None:
+                ctl_payload += "GPU_HOLD\n"
+            if vwake_hold_lines:
+                ctl_payload += "\n".join(vwake_hold_lines) + "\n"
+            ckpt_ctl.write_text(ctl_payload)
             try:
                 os.kill(pid, VROOT_CKPT_SIG)
             except OSError as e:
+                _vwake_resume_once()
                 shutil.rmtree(stage_dir, ignore_errors=True)
                 print(f"vrun savepoint: signal failed: {e}", file=sys.stderr)
                 sys.exit(1)
@@ -5375,16 +5495,18 @@ def cmd_savepoint(args):
                 time.sleep(0.005)
             if status_line.startswith("OK"):
                 held_active = ("held=1" in status_line)
+                gpu_held = (vgpu_ctl is not None)
                 hold_t0 = time.monotonic()
                 break
             if status_line.startswith("RETRY"):
-                time.sleep(0.005)
+                time.sleep(0.007 + 0.002 * (_attempt % 4))
                 continue
             break
 
         ckpt_done.unlink(missing_ok=True)
         dump_ms = (time.monotonic() - t0) * 1000
         if not status_line.startswith("OK") or not held_active or not img_file.exists():
+            _vwake_resume_once()
             shutil.rmtree(stage_dir, ignore_errors=True)
             print(
                 f"vrun savepoint: live memory dump or HOLD quiesce failed (status='{status_line or 'TIMEOUT'}')",
@@ -5392,12 +5514,22 @@ def cmd_savepoint(args):
             )
             sys.exit(1)
 
-        # Guest remains quiesced via HOLD until we kill (--stop) or truncate/unlink ckpt.ctl below.
+        if vgpu_ctl is not None:
+            try:
+                gpu_stats = _vgpu_ctl_call(vgpu_ctl, VGPU_CTL_OP_DUMP_SESSIONS, str(gpu_img_file))
+            except Exception as e:
+                _vwake_resume_once()
+                shutil.rmtree(stage_dir, ignore_errors=True)
+                print(f"vrun savepoint: GPU state dump failed: {e}", file=sys.stderr)
+                sys.exit(1)
+
+        # Guest & GPU remain quiesced via HOLD + GPU_HOLD until --stop or finally release below.
         fs_t0 = time.monotonic()
         shutil.copy2(sf, stage_dir / "state.json")
         _copy_tree_strict(cdir / "upper", stage_dir / "upper", "upper")
         _copy_tree_strict(cdir / "meta", stage_dir / "meta", "meta")
         _copy_tree_strict(cdir / "rw", stage_dir / "rw", "rw")
+        _sanitize_vmeta_snapshot_locks(stage_dir)
         fs_copy_ms = (time.monotonic() - fs_t0) * 1000
         hold_elapsed = time.monotonic() - hold_t0
 
@@ -5406,6 +5538,7 @@ def cmd_savepoint(args):
         except OSError:
             ctl_ok = False
         if hold_elapsed >= SAVEPOINT_HOLD_SAFE_SEC or not pid_alive(pid) or not ctl_ok:
+            _vwake_resume_once()
             shutil.rmtree(stage_dir, ignore_errors=True)
             print(
                 f"vrun savepoint: aborted (fail-closed) due to HOLD timeout/skew risk "
@@ -5415,15 +5548,26 @@ def cmd_savepoint(args):
             sys.exit(1)
 
         if getattr(args, "stop", False):
-            # Kill quiesced guest BEFORE releasing HOLD so zero instructions run post-snapshot.
+            # Kill quiesced guest BEFORE releasing HOLD/GPU_HOLD so zero instructions run post-snapshot.
             _kill_container_quiesced(cname, pid, cdir, st)
+            killed_quiesced = True
     finally:
+        if gpu_held and not killed_quiesced:
+            try:
+                ckpt_ctl.write_text("GPU_RESUME\n")
+                os.kill(pid, VROOT_CKPT_SIG)
+            except OSError:
+                pass
         try:
             if ckpt_ctl.exists() and not ckpt_ctl.is_symlink():
                 ckpt_ctl.write_bytes(b"")
         except OSError:
             pass
         ckpt_ctl.unlink(missing_ok=True)
+    if _is_vwake_paused():
+        if killed_quiesced:
+            time.sleep(0.03)
+        _vwake_resume_once()
 
     payload = {
         "id": sp_name,
@@ -5447,6 +5591,12 @@ def cmd_savepoint(args):
             "rw": _hash_tree_manifest(stage_dir / "rw"),
         },
     }
+    if gpu_img_file.exists():
+        payload["ckpt_gpu"] = {
+            "size": int(gpu_img_file.stat().st_size),
+            "sha256": _sha256_file(gpu_img_file),
+        }
+        payload["gpu"] = gpu_stats
     manifest = {
         "version": 1,
         "payload": payload,
@@ -5673,8 +5823,10 @@ def cmd_rewind(args):
             cur_st = json.loads(cur_sf.read_text())
             if _collect_container_pids(cur_st.get("pid", 0), cdir):
                 _stop_one_container(cname, timeout=10)
+            else:
+                _cleanup_container_vgpu(cur_st)
         except Exception:
-            pass
+            _cleanup_container_vgpu_from_sf(cur_sf)
     ckpt_ctl = cdir / "ckpt.ctl"
     ckpt_done = Path(str(ckpt_ctl) + ".done")
     ckpt_ctl.unlink(missing_ok=True)
@@ -5718,7 +5870,8 @@ def cmd_rewind(args):
     use_hardened = bool(getattr(args, "hardened", False) or orig_st.get("hardened", False))
     use_sandbox = bool(getattr(args, "sandbox", False) or orig_st.get("sandbox", False) or use_sandbox_strict or use_sandbox_audit)
     use_no_net = bool(getattr(args, "no_net", False) or orig_st.get("no_net", False))
-    use_gpu_raw = bool(getattr(args, "gpu", False) or orig_st.get("gpu_raw_kgsl", False))
+    gpu_img_file = sp_dir / "ckpt_gpu.img"
+    use_gpu_compute = bool(getattr(args, "gpu", False) or orig_st.get("gpu", False) or gpu_img_file.exists())
     use_anon_exec = bool(getattr(args, "anon_exec", False) or orig_st.get("anon_exec", False))
     if use_sandbox_strict:
         vroot_cmd.append("--sandbox-strict")
@@ -5738,24 +5891,9 @@ def cmd_rewind(args):
     allow_lb = [int(p) for p in (getattr(args, "allow_loopback", None) or orig_st.get("allow_loopback") or [])]
     for lp in allow_lb:
         vroot_cmd.extend(["--allow-loopback", str(lp)])
-    if use_gpu_raw:
-        vroot_cmd.append("--gpu")
-    if getattr(args, "no_rewrite", False) or orig_st.get("no_rewrite", False):
-        vroot_cmd.append("--no-rewrite")
-    if use_anon_exec:
-        vroot_cmd.append("--anon-exec")
-    if getattr(args, "debug", False):
-        vroot_cmd.append("--debug")
-
-    ports = args.publish if args.publish is not None else (orig_st.get("ports") or [])
-    for pm in ports:
-        parsed = parse_publish_spec(pm)
-        if parsed:
-            bip, hp, gp = parsed
-            vroot_cmd.extend(["--map-port", f"{gp}:{hp}:{bip}"])
-    for b in binds:
-        vroot_cmd.extend(["--bind", b])
-    vroot_cmd.append(orig_st["rootfs"])
+    vwake_rp = int(getattr(args, "vwake_reattach", 0) or 0)
+    if vwake_rp > 0:
+        vroot_cmd.extend(["--vwake-reattach", str(vwake_rp)])
 
     _default_env = {
         "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
@@ -5766,52 +5904,109 @@ def cmd_rewind(args):
     raw_env = orig_st.get("env") if isinstance(orig_st.get("env"), dict) else dict(_default_env)
     env = _safe_host_exec_env(raw_env)
 
-    if getattr(args, "foreground", False):
-        shutil.rmtree(rewind_bak, ignore_errors=True)
-        print(f"[vrun rewind] Rewinding '{cname}' <- '{sp_name}' (foreground)...")
-        sys.stdout.flush()
-        os.execve(str(VROOT_BIN), vroot_cmd, _with_host_vroot_env(env))
-
-    rest_t0 = time.monotonic()
-    log_path = cdir / "container.log"
-    proc = None
-    rc = None
-    attempts = 0
-    for _retry in range(8):
-        attempts += 1
-        log_f = open(log_path, "wb")
-        proc = subprocess.Popen(
-            vroot_cmd, env=_with_host_vroot_env(env), stdin=subprocess.DEVNULL,
-            stdout=log_f, stderr=subprocess.STDOUT, start_new_session=True,
+    vgpu_meta = {}
+    use_gpu_raw = False
+    is_fg = bool(getattr(args, "foreground", False))
+    if use_gpu_compute:
+        need_raw_kgsl, vgpu_meta = _wire_vgpu_compute(
+            binds,
+            env,
+            is_sandbox=bool(use_sandbox or use_no_net),
+            is_gui=bool(orig_st.get("gui", False)),
+            watch_pid=(os.getpid() if is_fg else 0),
         )
-        log_f.close()
-        attempt_t0 = time.monotonic()
-        settle_deadline = attempt_t0 + 0.6
-        rc = None
-        while time.monotonic() < settle_deadline:
-            rc = proc.poll()
-            if rc is not None:
-                break
-            if (time.monotonic() - attempt_t0) >= 0.08 and log_path.exists() and log_path.stat().st_size > 0:
-                try:
-                    head = log_path.read_bytes()[:24]
-                    if not head.startswith(b"vroot-restore:"):
-                        break
-                except OSError:
-                    pass
-            time.sleep(0.02)
-        if rc == 75:
-            continue
-        break
+        use_gpu_raw = bool(need_raw_kgsl)
 
-    if proc is None or rc is not None:
-        log_tail = ""
-        try:
-            log_tail = log_path.read_text(errors="replace")[-500:].strip()
-        except OSError:
-            pass
+    def _drop_staged_and_cleanup_vgpu():
+        vctl = vgpu_meta.get("vgpu_ctl") if vgpu_meta else None
+        if vctl:
+            try:
+                _vgpu_ctl_call(Path(vctl), VGPU_CTL_OP_DROP_STAGED, timeout=5.0)
+            except Exception:
+                pass
+        if vgpu_meta:
+            _cleanup_container_vgpu(vgpu_meta)
+
+    try:
+        if use_gpu_compute and gpu_img_file.exists():
+            vctl = vgpu_meta.get("vgpu_ctl")
+            if not vctl:
+                raise RuntimeError("vgpu control socket unavailable for ckpt_gpu.img replay")
+            _vgpu_ctl_call(Path(vctl), VGPU_CTL_OP_RESTORE_REPLAY, str(gpu_img_file.resolve()))
+
+        if use_gpu_raw:
+            vroot_cmd.append("--gpu")
+        if getattr(args, "no_rewrite", False) or orig_st.get("no_rewrite", False):
+            vroot_cmd.append("--no-rewrite")
+        if use_anon_exec:
+            vroot_cmd.append("--anon-exec")
+        if getattr(args, "debug", False):
+            vroot_cmd.append("--debug")
+
+        ports = args.publish if args.publish is not None else (orig_st.get("ports") or [])
+        for pm in ports:
+            parsed = parse_publish_spec(pm)
+            if parsed:
+                bip, hp, gp = parsed
+                vroot_cmd.extend(["--map-port", f"{gp}:{hp}:{bip}"])
+        for b in binds:
+            vroot_cmd.extend(["--bind", b])
+        vroot_cmd.append(orig_st["rootfs"])
+
+        if is_fg:
+            shutil.rmtree(rewind_bak, ignore_errors=True)
+            print(f"[vrun rewind] Rewinding '{cname}' <- '{sp_name}' (foreground)...")
+            sys.stdout.flush()
+            os.execve(str(VROOT_BIN), vroot_cmd, _with_host_vroot_env(env))
+
+        rest_t0 = time.monotonic()
+        log_path = cdir / "container.log"
+        proc = None
+        rc = None
+        attempts = 0
+        for _retry in range(8):
+            attempts += 1
+            log_f = open(log_path, "wb")
+            proc = subprocess.Popen(
+                vroot_cmd, env=_with_host_vroot_env(env), stdin=subprocess.DEVNULL,
+                stdout=log_f, stderr=subprocess.STDOUT, start_new_session=True,
+            )
+            log_f.close()
+            attempt_t0 = time.monotonic()
+            settle_deadline = attempt_t0 + 0.6
+            rc = None
+            while time.monotonic() < settle_deadline:
+                rc = proc.poll()
+                if rc is not None:
+                    break
+                if (time.monotonic() - attempt_t0) >= 0.08 and log_path.exists() and log_path.stat().st_size > 0:
+                    try:
+                        head = log_path.read_bytes()[:24]
+                        if not head.startswith(b"vroot-restore:"):
+                            break
+                    except OSError:
+                        pass
+                time.sleep(0.02)
+            if rc == 75:
+                if use_gpu_compute and gpu_img_file.exists():
+                    _vgpu_replay_reset(vgpu_meta, gpu_img_file)
+                continue
+            break
+
+        if proc is None or rc is not None:
+            log_tail = ""
+            try:
+                log_tail = log_path.read_text(errors="replace")[-500:].strip()
+            except OSError:
+                pass
+            _drop_staged_and_cleanup_vgpu()
+            _rollback_container_dirs(cdir, rewind_bak)
+            print(f"vrun rewind: process restore failed (rc={rc}), rolled back filesystem\n{log_tail}", file=sys.stderr)
+            sys.exit(1)
+    except Exception as e:
+        _drop_staged_and_cleanup_vgpu()
         _rollback_container_dirs(cdir, rewind_bak)
-        print(f"vrun rewind: process restore failed (rc={rc}), rolled back filesystem\n{log_tail}", file=sys.stderr)
+        print(f"vrun rewind: {e}", file=sys.stderr)
         sys.exit(1)
 
     rest_ms = (time.monotonic() - rest_t0) * 1000
@@ -5827,7 +6022,7 @@ def cmd_rewind(args):
         "ports": ports,
         "volumes": binds,
         "ckpt_ctl": str(ckpt_ctl),
-        "vwake_ctl": orig_st.get("vwake_ctl") or "",
+        "vwake_ctl": getattr(args, "vwake_ctl", None) or orig_st.get("vwake_ctl") or "",
         "sandbox": bool(use_sandbox or use_no_net),
         "sandbox_strict": use_sandbox_strict,
         "sandbox_audit": use_sandbox_audit,
@@ -5836,8 +6031,10 @@ def cmd_rewind(args):
         "read_only": bool(getattr(args, "read_only", False) or orig_st.get("read_only", False)),
         "pids_limit": pl,
         "allow_loopback": allow_lb,
-        "gpu": use_gpu_raw,
+        "gpu": bool(use_gpu_compute),
         "gpu_raw_kgsl": use_gpu_raw,
+        "vgpud_pid": int(vgpu_meta.get("vgpud_pid", 0) or 0),
+        "vgpu_dir": str(vgpu_meta.get("vgpu_dir", "")),
         "no_rewrite": bool(getattr(args, "no_rewrite", False) or orig_st.get("no_rewrite", False)),
         "anon_exec": use_anon_exec,
         "stopped_by_user": False,
@@ -6167,6 +6364,12 @@ def cmd_wake(args):
             vroot_cmd.extend(["--pids-limit", str(int(args.pids_limit))])
         wake_gpu_vols = []
         if getattr(args, "gpu", False):
+            if float(getattr(args, "idle_freeze", 0.0) or 0.0) > 0.0:
+                print(
+                    "vrun wake: --idle-freeze is not supported together with --gpu (use --idle without --idle-freeze)",
+                    file=sys.stderr,
+                )
+                sys.exit(2)
             need_raw_kgsl, _ = _wire_vgpu_compute(
                 wake_gpu_vols, env, is_sandbox=eff_sandbox, is_gui=False, watch_pid=os.getpid()
             )
@@ -6249,10 +6452,17 @@ def cmd_wake(args):
         sys.exit(1)
 
     cname = validate_safe_name(args.name or f"wake-{ckpt_id}", "container name")
+    has_gpu_ckpt = bool(getattr(args, "gpu", False) or orig_st.get("gpu", False) or (ckdir / "ckpt_gpu.img").exists())
+    if has_gpu_ckpt and float(getattr(args, "idle_freeze", 0.0) or 0.0) > 0.0:
+        print(
+            "vrun wake: --idle-freeze is not supported together with --gpu checkpoints (use --idle without --idle-freeze)",
+            file=sys.stderr,
+        )
+        sys.exit(2)
 
-    # Fast native C vwake path (default when --save-on-idle is off): materialize once, then execv() into
-    # vwake (< 1 MB RSS) so Python exits completely and every cold wake forks vroot in milliseconds!
-    if not save_on_idle and VWAKE_BIN.exists():
+    # Fast native C vwake path (default when --save-on-idle and GPU are off): materialize once, then
+    # execv() into vwake (< 1 MB RSS) so Python exits completely and every cold wake forks vroot in milliseconds!
+    if not save_on_idle and not has_gpu_ckpt and VWAKE_BIN.exists():
         if (CONTAINERS_DIR / cname / "state.json").exists():
             cmd_rm(argparse.Namespace(name=cname, force=True))
         cdir = CONTAINERS_DIR / cname
@@ -6404,6 +6614,10 @@ def cmd_wake(args):
                 state["awake"] = False
 
             t0 = time.monotonic()
+            eff_sb_strict = bool(getattr(args, "sandbox_strict", False) or orig_st.get("sandbox_strict", False))
+            eff_sb_audit = bool(getattr(args, "sandbox_audit", False) or orig_st.get("sandbox_audit", False))
+            eff_hardened = bool(getattr(args, "hardened", False) or orig_st.get("hardened", False))
+            eff_sb = bool(use_sandbox or orig_st.get("sandbox", False) or eff_sb_strict or eff_sb_audit)
             rns = argparse.Namespace(
                 checkpoint=ckpt_id,
                 from_bundle=None,
@@ -6412,9 +6626,15 @@ def cmd_wake(args):
                 ip=orig_st.get("ip"),
                 publish=orig_st.get("ports") or [],
                 detach=True,
-                sandbox=use_sandbox,
-                no_net=False,
-                gpu=False,
+                sandbox=eff_sb,
+                sandbox_strict=eff_sb_strict,
+                sandbox_audit=eff_sb_audit,
+                hardened=eff_hardened,
+                no_net=bool(getattr(args, "no_net", False) or orig_st.get("no_net", False)),
+                read_only=bool(getattr(args, "read_only", False) or orig_st.get("read_only", False)),
+                pids_limit=int(getattr(args, "pids_limit", 0) or orig_st.get("pids_limit") or 0),
+                allow_loopback=(getattr(args, "allow_loopback", None) or orig_st.get("allow_loopback") or []),
+                gpu=has_gpu_ckpt,
                 no_rewrite=bool(args.no_rewrite),
                 debug=bool(args.debug),
                 ready_port=backend_port,
@@ -6732,6 +6952,7 @@ def main():
     sp_sp.add_argument("container", help="Running container name")
     sp_sp.add_argument("name", nargs="?", help="Savepoint name")
     sp_sp.add_argument("-m", "--message", default="", help="Optional savepoint note")
+    sp_sp.add_argument("--vwake-ctl", help="Pause held TCP connections on vwake control socket while saving")
     sp_sp.add_argument("--stop", action="store_true", help="Stop container after creating savepoint")
 
     sp_sps = sub.add_parser("savepoints", help="List or delete time-travel savepoints")
@@ -6753,6 +6974,8 @@ def main():
     sp_rew.add_argument("--read-only", action="store_true")
     sp_rew.add_argument("--pids-limit", type=int, default=0)
     sp_rew.add_argument("--allow-loopback", type=int, action="append")
+    sp_rew.add_argument("--vwake-reattach", type=int, default=0, help="Reattach held TCP connections to vwake listener port")
+    sp_rew.add_argument("--vwake-ctl", help="Associate rewound container with vwake control socket")
     sp_rew.add_argument("--no-net", action="store_true")
     sp_rew.add_argument("--gpu", action="store_true")
     sp_rew.add_argument("--no-rewrite", action="store_true")

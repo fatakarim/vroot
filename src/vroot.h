@@ -52,8 +52,11 @@ struct clone_thr_ctx {
     int32_t  vtid;                   // offset 296: allocated virtual TID
     int32_t  _pad;                   // offset 300
     stack_t  boot_ss;                // offset 304: per-slot bootstrap sigaltstack (Go runtime.clone red-zone)
+    uint64_t *boot_buf;              // offset 328: child-owned {sigmask, x1, x2, x3, x8} read after *done = 1
 };
 _Static_assert(offsetof(struct clone_thr_ctx, boot_ss) == 304, "clone_thr_ctx.boot_ss offset mismatch");
+_Static_assert(offsetof(struct clone_thr_ctx, boot_buf) == 328, "clone_thr_ctx.boot_buf offset mismatch");
+#define VTID_BOOT_BUF_WORDS 5
 
 extern long real_svc6(long nr, long a0, long a1, long a2, long a3, long a4, long a5);
 long real_svc_clone_thread(long flags, long stack, long ptid, long tls, long ctid,
@@ -252,7 +255,7 @@ static inline int k_read_pid_stat(int pid, char *state_out, uint64_t *starttime_
         size_t pl = k_strlen(pbuf);
         pbuf[pl] = '/'; pbuf[pl + 1] = 's'; pbuf[pl + 2] = 't'; pbuf[pl + 3] = 'a'; pbuf[pl + 4] = 't'; pbuf[pl + 5] = '\0';
     }
-    int fd = (int)svc4(__NR_openat, AT_FDCWD, (long)pbuf, O_RDONLY | O_CLOEXEC, 0);
+    int fd = (int)svc4(__NR_openat, AT_FDCWD, (long)pbuf, O_RDONLY | O_CLOEXEC | O_NONBLOCK, 0);
     if (fd < 0) return fd;
     char sb[512];
     long n = svc3(__NR_read, fd, (long)sb, (long)(sizeof(sb) - 1));
@@ -402,7 +405,7 @@ static inline void k_hex64(uint64_t v, char *buf) {
 #endif
 
 // --- Virtual Kernel Constants & State ---
-#define VROOT_VERSION "4.3.0"
+#define VROOT_VERSION "4.3.1"
 #define MAX_PATH 4096
 #define CKPT_MAX_PATH 1024
 #define MAX_VPROC_CMDS 64
@@ -440,11 +443,23 @@ enum {
     PTREE_RELEASE = 3,
 };
 
+#define MAX_CKPT_HOLDS 32
+
+struct vwake_hold_hint {
+    uint16_t local_port;
+    uint16_t peer_port;
+    uint16_t reattach_port;
+    uint16_t _pad;
+    uint64_t conn_id;
+    uint64_t hold_token;
+};
+
 enum {
     XFER_EMPTY = 0,
     XFER_FULL  = 1,
     XFER_EOF   = 2,
     XFER_ERR   = 3,
+    XFER_RETRY = 4,
 };
 
 struct ckpt_tree_ctl {
@@ -459,14 +474,15 @@ struct ckpt_tree_ctl {
     volatile int32_t  active_dump_vpid;
     volatile int32_t  restore_failed;
     volatile int32_t  restore_fail_rc;
-    int32_t           _pad0;
+    volatile uint32_t vma_ready_procs;
     uint32_t          seen_pipe_cnt;
     uint32_t          seen_spair_cnt;
     uint32_t          seen_shma_cnt;
-    uint32_t          _pad1;
+    uint32_t          hold_hint_cnt;
     uint64_t          seen_pipes[MAX_TREE_SHARED];
     uint64_t          seen_spairs[MAX_TREE_SHARED];
     uint64_t          seen_shma[MAX_TREE_SHARED];
+    struct vwake_hold_hint hold_hints[MAX_CKPT_HOLDS];
     volatile uint32_t xfer_len;
     volatile uint32_t xfer_state;
     uint8_t           xfer_buf[TREE_XFER_BUF_SZ];
@@ -800,8 +816,9 @@ int32_t vtid_current(void);
 int32_t vtid_to_host(int32_t vtid);
 int vtid_lookup_own_host(int32_t vtid, int32_t *host_out);
 int32_t vtid_from_host(int32_t host_tid);
-int vtid_reserve_slot(uint64_t clear_child_tid, int32_t *vtid_out, volatile int32_t **host_tid_ptr_out);
-void vtid_commit_or_abort_slot(int slot, int32_t host_tid);
+int vtid_reserve_slot(uint64_t clear_child_tid, int32_t *vtid_out, uint64_t *gen_out,
+                      volatile int32_t **host_tid_ptr_out, uint64_t **boot_buf_out);
+void vtid_commit_or_abort_slot(int slot, int32_t expected_vtid, uint64_t expected_gen, int32_t host_tid);
 void vtid_set_clear_child_tid(uint64_t ctid_addr);
 int vtid_lookup_by_host_for_ckpt(int32_t host_tid, int32_t *vtid_out, uint64_t *ctid_out);
 void vtid_restore_begin(int32_t main_vtid, int32_t main_host_tid, uint64_t main_ctid, int32_t max_vtid);
@@ -841,6 +858,10 @@ void vkernel_clear_devfull_fd(int fd);
 void vkernel_detach_shm_on_exec(void);
 void vkernel_install_vseccomp_trap(void);
 void vroot_ckpt_reset_on_exec(void);
+int ckpt_is_restore_stack_addr(uintptr_t addr);
+void vkernel_reset_sigactions_on_exec(void);
+int vkernel_ckpt_get_sigaction(int sig, void *ka_out);
+void vkernel_ckpt_set_sigaction(int sig, const void *ka_in);
 int vroot_vma_overlaps_protected(uintptr_t start, uintptr_t end);
 void vmeta_reset_local_lock(void);
 void vseccomp_reset_lock(void);
@@ -874,10 +895,12 @@ int vmeta_internal_fd(void);
 int vmeta_is_internal_vma(uintptr_t start, uintptr_t end);
 int vmeta_has_entries(void);
 int vmeta_has_hl(void);
+int vmeta_is_writable_ready(void);
 int vmeta_ever_had_hl(void);
 int vmeta_hl_path_ok(const char *gpath);
 int vmeta_parse_hl_gpath(const char *gpath, uint64_t *ino_out);
 uint64_t vmeta_hl_lookup_path(const char *gpath);
+int vmeta_hl_has_subtree(const char *gpath);
 int vmeta_lookup_ext(const char *gpath, uint32_t *uid_out, uint32_t *gid_out,
                      uint32_t *mode_out, uint32_t *flags_out,
                      uint64_t *hl_ino_out, uint64_t *hl_nlink_out);
@@ -891,6 +914,8 @@ int vmeta_hl_promote_and_link_locked(const char *g1, const char *g2, uint64_t ne
 int vmeta_hl_add_link_locked(const char *g2, uint64_t hl_ino);
 uint64_t vmeta_hl_unlink_locked(const char *gpath);
 uint64_t vmeta_rename_hl_locked(const char *old_gpath, const char *new_gpath);
+void vmeta_set_owner_locked(const char *gpath, uid_t uid, gid_t gid);
+void vmeta_set_mode_locked(const char *gpath, uint32_t mode_bits);
 void vmeta_set_owner(const char *gpath, uid_t uid, gid_t gid);
 void vmeta_set_mode(const char *gpath, uint32_t mode_bits);
 int vmeta_lookup(const char *gpath, uint32_t *uid_out, uint32_t *gid_out,
@@ -954,6 +979,9 @@ int vroot_rw_island_count(void);
 uintptr_t vroot_rw_island_base(int idx);
 uint32_t vroot_rw_island_size(void);
 void vroot_rw_register_restored_island(uintptr_t base);
+void vroot_rw_register_anon_elf(uintptr_t vma_lo, uintptr_t vma_hi, size_t map_off,
+                                int use_vaddr, uintptr_t load_bias, int fd, size_t file_sz);
+void vroot_rw_invalidate_anon_range(uintptr_t lo, uintptr_t hi);
 
 // --- src/checkpoint.c (Rootless Live Checkpoint & Restore / Mini-CRIU) ---
 extern char g_ckpt_ctl_path[MAX_PATH];

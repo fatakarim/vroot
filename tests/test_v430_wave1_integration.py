@@ -250,6 +250,7 @@ __attribute__((used)) static void main_entry(long *sp) {
     if (k_streq(mode, "sbx_hldir")) {
         int b_hldir = (int)sc4(__NR_openat, AT_FDCWD, (long)"/host_vhl", O_RDONLY | O_DIRECTORY, 0);
         w_kv("b_hldir_ok", b_hldir >= 0 ? 1 : 0);
+        w_kv("b_hldir_rc", b_hldir);
         if (b_hldir >= 0) {
             long fc_dir = sc2(__NR_fchmod, b_hldir, 0777);
             long fc2_dir = sc4(__NR_fchmodat2, b_hldir, (long)"", 0777, AT_EMPTY_PATH);
@@ -469,9 +470,8 @@ class TestV430Wave1Integration(unittest.TestCase):
                 )
                 self.assertEqual(r2.returncode, 0, f"[{backend}] sbx_hldir failed: {r2.stderr}\n{r2.stdout}")
                 kv2 = _parse_kv(r2.stdout)
-                self.assertEqual(int(kv2["b_hldir_ok"]), 1, (backend, kv2))
-                self.assertEqual(int(kv2["fc_hldir"]), -13, (backend, kv2))
-                self.assertEqual(int(kv2["fc2_hldir"]), -13, (backend, kv2))
+                self.assertEqual(int(kv2["b_hldir_ok"]), 0, (backend, kv2))
+                self.assertEqual(int(kv2["b_hldir_rc"]), -13, (backend, kv2))
                 hl_dir_mode_after = stat.S_IMODE((up / ".vroot_hl").stat().st_mode)
                 self.assertEqual(hl_dir_mode_after, hl_dir_mode_before, (backend, kv))
             finally:

@@ -463,7 +463,8 @@ def _wait_file(path: Path, proc: subprocess.Popen = None, timeout: float = 6.0):
 def _trigger_ckpt(pid: int, ctl_path: Path, img_path: Path):
     done_path = Path(str(ctl_path) + ".done")
     status = ""
-    for _ in range(30):
+    for attempt in range(40):
+        status = ""
         done_path.unlink(missing_ok=True)
         ctl_path.write_text(str(img_path) + "\n", encoding="utf-8")
         os.kill(pid, 63)  # VROOT_CKPT_SIG
@@ -478,7 +479,7 @@ def _trigger_ckpt(pid: int, ctl_path: Path, img_path: Path):
         if status.startswith("OK"):
             break
         if status.startswith("RETRY"):
-            time.sleep(0.01)
+            time.sleep(0.007 + 0.003 * (attempt % 5))
             continue
         break
     done_path.unlink(missing_ok=True)

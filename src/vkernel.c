@@ -14,6 +14,9 @@
 #ifndef MFD_CLOEXEC
 #define MFD_CLOEXEC 1U
 #endif
+#ifndef MFD_EXEC
+#define MFD_EXEC 0x0010U
+#endif
 #ifndef MAP_SHARED
 #define MAP_SHARED 0x01
 #endif
@@ -244,7 +247,7 @@ __attribute__((noinline)) int vpid_host_is_zombie(pid_t hpid) {
     k_strlcpy(sp, "/proc/", sizeof(sp));
     k_strlcpy(sp + 6, nb, sizeof(sp) - 6);
     k_strlcpy(sp + k_strlen(sp), "/stat", sizeof(sp) - k_strlen(sp));
-    long fd = svc4(__NR_openat, AT_FDCWD, (long)sp, O_RDONLY | O_CLOEXEC, 0);
+    long fd = svc4(__NR_openat, AT_FDCWD, (long)sp, O_RDONLY | O_CLOEXEC | O_NONBLOCK, 0);
     if (fd < 0) return (fd == -ENOENT) ? 1 : 0;
     char buf[128];
     long n = svc3(__NR_read, fd, (long)buf, (long)(sizeof(buf) - 1));
@@ -466,17 +469,25 @@ int vspair_lookup_ino(uint64_t ino, uint64_t *pair_id_out, uint32_t *end_out, in
 }
 
 long __attribute__((noinline)) vk_mmap_shmanon(long a0, long a1, long a2, long a3, long a4, long a5) {
-    if (g_vstate && (a3 & (MAP_SHARED | MAP_ANONYMOUS)) == (MAP_SHARED | MAP_ANONYMOUS) &&
-        a4 == -1 && a1 > 0) {
+    (void)a4;
+    if (g_vstate && (a3 & MAP_TYPE) == MAP_SHARED && (a3 & MAP_ANONYMOUS) && a1 > 0) {
         size_t pg = g_page_size ? g_page_size : 4096U;
+        uint64_t pmask = (uint64_t)pg - 1ULL;
+        if (a5 < 0 || ((uint64_t)a5 & pmask) != 0) {
+            return -EINVAL;
+        }
         uint64_t ulen = (uint64_t)a1;
-        uint64_t alen = (ulen + (uint64_t)pg - 1ULL) & ~((uint64_t)pg - 1ULL);
+        uint64_t alen = (ulen + pmask) & ~pmask;
         if (alen >= ulen && alen <= (256ULL * 1024ULL * 1024ULL)) {
-            int mfd = (int)svc2(__NR_memfd_create, (long)"vroot-shma", MFD_CLOEXEC);
+            unsigned int mflags = MFD_CLOEXEC | ((a2 & PROT_EXEC) ? MFD_EXEC : 0U);
+            int mfd = (int)svc2(__NR_memfd_create, (long)"vroot-shma", (long)mflags);
+            if (mfd == -EINVAL && (mflags & MFD_EXEC)) {
+                mfd = (int)svc2(__NR_memfd_create, (long)"vroot-shma", MFD_CLOEXEC);
+            }
             if (mfd >= 0) {
                 if (svc2(__NR_ftruncate, mfd, (long)alen) == 0) {
-                    long mflags = a3 & ~(long)MAP_ANONYMOUS;
-                    long addr = svc6(__NR_mmap, a0, (long)alen, a2, mflags, mfd, 0);
+                    long mflags_map = a3 & ~(long)MAP_ANONYMOUS;
+                    long addr = svc6(__NR_mmap, a0, (long)alen, a2, mflags_map, mfd, 0);
                     svc1(__NR_close, mfd);
                     return addr;
                 }
@@ -1385,7 +1396,8 @@ static __attribute__((noinline)) void vk_unlink_vhl_blob(uint64_t hl_ino) {
 static __attribute__((noinline)) long vk_linkat_virtual(
     const char *g1, const char *g2, const char *p1, const char *p2, int follow
 ) {
-    char blob[MAX_PATH];
+    (void)p1;
+    char blob[MAX_PATH], src_up[MAX_PATH];
     struct stat st;
     uint64_t sm = vmeta_hl_lock_enter();
     uint64_t existing_ino = vmeta_hl_lookup_path_locked(g1);
@@ -1400,17 +1412,27 @@ static __attribute__((noinline)) long vk_linkat_virtual(
             }
             return cr;
         }
+        ovl_join(g_upper, g_upper_len, g1, src_up, sizeof(src_up));
         vmeta_hl_lock_exit(sm);
-        long cr = vk_linkat_copy_fallback(p1, p2, follow);
+        if (ovl_is_host_vhl_path(src_up)) return -ENOENT;
+        long cr = vk_linkat_copy_fallback(src_up, p2, follow);
         if (cr == 0) {
             ovl_clear_whiteout(g2);
             ovl_bump_gen();
         }
         return cr;
     }
+    src_up[0] = '\0';
     if (existing_ino == 0) {
+        // Re-resolve non-VHL source path inside <upper> under vmeta_hl_lock so a concurrent
+        // unlink/rename cannot leave p1 pointing at a sibling's .vroot_hl/<X> blob during RENAME_EXCHANGE!
+        ovl_join(g_upper, g_upper_len, g1, src_up, sizeof(src_up));
+        if (ovl_is_host_vhl_path(src_up)) {
+            vmeta_hl_lock_exit(sm);
+            return -ENOENT;
+        }
         int st_flags = follow ? 0 : AT_SYMLINK_NOFOLLOW;
-        long sr = svc_no_eintr4(__NR_newfstatat, AT_FDCWD, (long)p1, (long)&st, st_flags);
+        long sr = svc_no_eintr4(__NR_newfstatat, AT_FDCWD, (long)src_up, (long)&st, st_flags);
         if (sr < 0) {
             vmeta_hl_lock_exit(sm);
             return sr;
@@ -1479,17 +1501,17 @@ static __attribute__((noinline)) long vk_linkat_virtual(
             return stub_fd;
         }
         svc1(__NR_close, stub_fd);
-        // Atomic RENAME_EXCHANGE keeps stub at p1 continuously present (0-ns disappearance window
+        // Atomic RENAME_EXCHANGE keeps stub at src_up continuously present (0-ns disappearance window
         // under concurrent --sandbox-strict ptrace/USER_NOTIF races on shared source paths!).
-        long rr = svc_no_eintr5(__NR_renameat2, AT_FDCWD, (long)p1, AT_FDCWD, (long)blob, 2 /* RENAME_EXCHANGE */);
+        long rr = svc_no_eintr5(__NR_renameat2, AT_FDCWD, (long)src_up, AT_FDCWD, (long)blob, 2 /* RENAME_EXCHANGE */);
         if (rr == -EINVAL || rr == -ENOSYS || rr == -EOPNOTSUPP) {
             svc_no_eintr3(__NR_unlinkat, AT_FDCWD, (long)blob, 0);
-            rr = svc_no_eintr5(__NR_renameat2, AT_FDCWD, (long)p1, AT_FDCWD, (long)blob, 0);
+            rr = svc_no_eintr5(__NR_renameat2, AT_FDCWD, (long)src_up, AT_FDCWD, (long)blob, 0);
             if (rr >= 0) {
-                int fd1 = (int)svc4(__NR_openat, AT_FDCWD, (long)p1,
+                int fd1 = (int)svc4(__NR_openat, AT_FDCWD, (long)src_up,
                                     O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
                 if (fd1 < 0) {
-                    (void)svc_no_eintr5(__NR_renameat2, AT_FDCWD, (long)blob, AT_FDCWD, (long)p1, 0);
+                    (void)svc_no_eintr5(__NR_renameat2, AT_FDCWD, (long)blob, AT_FDCWD, (long)src_up, 0);
                     rr = fd1;
                 } else {
                     svc1(__NR_close, fd1);
@@ -1505,11 +1527,11 @@ static __attribute__((noinline)) long vk_linkat_virtual(
         }
         int pr = vmeta_hl_promote_and_link_locked(g1, g2, new_ino);
         if (pr < 0) {
-            if (svc_no_eintr5(__NR_renameat2, AT_FDCWD, (long)blob, AT_FDCWD, (long)p1, 2 /* RENAME_EXCHANGE */) == 0) {
+            if (svc_no_eintr5(__NR_renameat2, AT_FDCWD, (long)blob, AT_FDCWD, (long)src_up, 2 /* RENAME_EXCHANGE */) == 0) {
                 svc_no_eintr3(__NR_unlinkat, AT_FDCWD, (long)blob, 0);
             } else {
-                svc_no_eintr3(__NR_unlinkat, AT_FDCWD, (long)p1, 0);
-                (void)svc_no_eintr5(__NR_renameat2, AT_FDCWD, (long)blob, AT_FDCWD, (long)p1, 0);
+                svc_no_eintr3(__NR_unlinkat, AT_FDCWD, (long)src_up, 0);
+                (void)svc_no_eintr5(__NR_renameat2, AT_FDCWD, (long)blob, AT_FDCWD, (long)src_up, 0);
             }
             svc_no_eintr3(__NR_unlinkat, AT_FDCWD, (long)p2, 0);
             vmeta_hl_lock_exit(sm);
@@ -1521,6 +1543,142 @@ static __attribute__((noinline)) long vk_linkat_virtual(
     ovl_bump_gen();
     vmeta_hl_lock_exit(sm);
     return 0;
+}
+
+static __attribute__((noinline)) long vk_ovl_open_write_locked(
+    const char *gpath, char *up, size_t up_sz, long flags, long mode, int *need_clear_wh_out
+) {
+    if (need_clear_wh_out) *need_clear_wh_out = 0;
+    uint64_t sm = vmeta_hl_lock_enter();
+    uint64_t hl_ino = vmeta_hl_lookup_path_locked(gpath);
+    long open_flags = flags;
+    int was_absent = 0;
+    if (hl_ino != 0) {
+        if ((flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL)) {
+            vmeta_hl_lock_exit(sm);
+            return -EEXIST;
+        }
+        ovl_hl_backing_path(hl_ino, up, up_sz);
+        // Strip O_CREAT so a concurrent unlink cannot cause openat() to recreate an orphan .vroot_hl blob.
+        open_flags &= ~(long)(O_CREAT | O_EXCL);
+    } else {
+        struct stat ust;
+        if (!ovl_lstat_exists(up, &ust)) {
+            was_absent = 1;
+        } else if ((flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL)) {
+            vmeta_hl_lock_exit(sm);
+            return -EEXIST;
+        }
+    }
+    long ret = svc4(__NR_openat, AT_FDCWD, (long)up, open_flags, mode);
+    vmeta_hl_lock_exit(sm);
+    if (ret >= 0 && was_absent && need_clear_wh_out) *need_clear_wh_out = 1;
+    return ret;
+}
+
+static __attribute__((noinline)) long vk_ovl_open_read_locked(
+    const char *gpath, const char *p1, char *up, size_t up_sz, long flags, long mode
+) {
+    uint64_t sm = vmeta_hl_lock_enter();
+    uint64_t hl_ino = vmeta_hl_lookup_path_locked(gpath);
+    const char *target = p1;
+    long open_flags = flags;
+    if (hl_ino != 0) {
+        ovl_hl_backing_path(hl_ino, up, up_sz);
+        target = up;
+        open_flags &= ~(long)(O_CREAT | O_EXCL);
+    } else if (ovl_is_host_vhl_path(p1)) {
+        struct stat ust;
+        if (ovl_lstat_exists(up, &ust)) {
+            target = up;
+        } else {
+            vmeta_hl_lock_exit(sm);
+            return -ENOENT;
+        }
+    } else if (ovl_lstat_exists(up, NULL)) {
+        target = up;
+    }
+    long ret = svc4(__NR_openat, AT_FDCWD, (long)target, open_flags, mode);
+    vmeta_hl_lock_exit(sm);
+    return ret;
+}
+
+static __attribute__((noinline)) long vk_ovl_fchmodat_locked(
+    const char *gpath, char *p1, size_t p1_sz, long mode, uint32_t vmeta_mode
+) {
+    if (vmeta_hl_lookup_path(gpath) == 0) {
+        int cu = ovl_copy_up(gpath, 0);
+        if (cu < 0) return cu;
+    }
+    uint64_t sm = vmeta_hl_lock_enter();
+    uint64_t hl_ino = vmeta_hl_lookup_path_locked(gpath);
+    if (hl_ino != 0) ovl_hl_backing_path(hl_ino, p1, p1_sz);
+    else ovl_join(g_upper, g_upper_len, gpath, p1, p1_sz);
+    long ret = svc_no_eintr4(__NR_fchmodat, AT_FDCWD, (long)p1, mode, 0);
+    if (ret == -EPERM) ret = 0;
+    if (ret == 0) vmeta_set_mode_locked(gpath, vmeta_mode);
+    vmeta_hl_lock_exit(sm);
+    return ret;
+}
+
+static __attribute__((noinline)) long vk_ovl_fchownat_locked(
+    const char *gpath, char *p1, size_t p1_sz, int follow, uid_t uid, gid_t gid
+) {
+    uint64_t sm = vmeta_hl_lock_enter();
+    uint64_t hl_ino = vmeta_hl_lookup_path_locked(gpath);
+    if (hl_ino == 0) {
+        struct stat cst;
+        int st_flags = follow ? 0 : AT_SYMLINK_NOFOLLOW;
+        ovl_join(g_upper, g_upper_len, gpath, p1, p1_sz);
+        if (svc_no_eintr4(__NR_newfstatat, AT_FDCWD, (long)p1, (long)&cst, st_flags) != 0) {
+            int ok_lower = 0;
+            if (!ovl_is_hidden_lower(gpath)) {
+                ovl_join(g_rootfs, g_rootfs_len, gpath, p1, p1_sz);
+                if (svc_no_eintr4(__NR_newfstatat, AT_FDCWD, (long)p1, (long)&cst, st_flags) == 0) {
+                    ok_lower = 1;
+                }
+            }
+            if (!ok_lower) {
+                vmeta_hl_lock_exit(sm);
+                return -ENOENT;
+            }
+        }
+    }
+    vmeta_set_owner_locked(gpath, uid, gid);
+    vmeta_hl_lock_exit(sm);
+    return 0;
+}
+
+static __attribute__((noinline)) long vk_ovl_utimensat_locked(
+    const char *gpath, char *p1, size_t p1_sz, long times_ptr, long flags
+) {
+    if (vmeta_hl_lookup_path(gpath) == 0) {
+        int cu = ovl_copy_up(gpath, 0);
+        if (cu < 0) return cu;
+    }
+    uint64_t sm = vmeta_hl_lock_enter();
+    uint64_t hl_ino = vmeta_hl_lookup_path_locked(gpath);
+    if (hl_ino != 0) ovl_hl_backing_path(hl_ino, p1, p1_sz);
+    else ovl_join(g_upper, g_upper_len, gpath, p1, p1_sz);
+    long ret = svc_no_eintr4(__NR_utimensat, AT_FDCWD, (long)p1, times_ptr, flags);
+    vmeta_hl_lock_exit(sm);
+    return ret;
+}
+
+static __attribute__((noinline)) long vk_ovl_truncate_locked(
+    const char *gpath, char *p1, size_t p1_sz, long length
+) {
+    if (vmeta_hl_lookup_path(gpath) == 0) {
+        int cu = ovl_copy_up(gpath, (length == 0));
+        if (cu < 0) return cu;
+    }
+    uint64_t sm = vmeta_hl_lock_enter();
+    uint64_t hl_ino = vmeta_hl_lookup_path_locked(gpath);
+    if (hl_ino != 0) ovl_hl_backing_path(hl_ino, p1, p1_sz);
+    else ovl_join(g_upper, g_upper_len, gpath, p1, p1_sz);
+    long ret = svc2(__NR_truncate, (long)p1, length);
+    vmeta_hl_lock_exit(sm);
+    return ret;
 }
 
 static __attribute__((noinline)) long vk_handle_sendmmsg(long a0, long a1, long a2, long a3) {
@@ -1578,6 +1736,123 @@ static __attribute__((noinline)) void vk_trace_emit_host(long nr, const char *p1
     g_hint[0] = '\0';
     if (p1 && p1[0]) host_to_guest(p1, g_hint, sizeof(g_hint));
     vtrace_emit(nr, g_hint, ret);
+}
+
+#ifndef SA_RESTORER
+#define SA_RESTORER 0x04000000UL
+#endif
+
+struct vk_k_sigaction {
+    void *handler;
+    unsigned long flags;
+    void *restorer;
+    uint64_t mask;
+};
+
+static struct vk_k_sigaction g_guest_sigact[65];
+static volatile int g_guest_sigact_lock = 0;
+
+static void vroot_sig_trampoline(int sig, siginfo_t *info, void *uctx) {
+    if (sig <= 0 || sig > 64) return;
+    struct vk_k_sigaction gs;
+    k_memcpy(&gs, &g_guest_sigact[sig], sizeof(gs));
+    void (*fn3)(int, siginfo_t *, void *) = (void (*)(int, siginfo_t *, void *))gs.handler;
+    void (*fn1)(int) = (void (*)(int))gs.handler;
+    if (!fn3 || gs.handler == (void *)SIG_DFL || gs.handler == (void *)SIG_IGN) return;
+
+    ucontext_t *uc = (ucontext_t *)uctx;
+    stack_t saved_ss;
+    int hid_boot_ss = 0;
+    if (uc && !(uc->uc_stack.ss_flags & SS_DISABLE) &&
+        vtid_is_boot_altstack((uintptr_t)uc->uc_stack.ss_sp)) {
+        saved_ss = uc->uc_stack;
+        uc->uc_stack.ss_sp = NULL;
+        uc->uc_stack.ss_flags = SS_DISABLE;
+        uc->uc_stack.ss_size = 0;
+        hid_boot_ss = 1;
+    }
+
+    if (gs.flags & SA_SIGINFO) fn3(sig, info, uctx);
+    else fn1(sig);
+
+    // Keep boot_ss armed across rt_sigreturn unless the guest handler installed a new altstack.
+    if (hid_boot_ss && uc && (uc->uc_stack.ss_flags & SS_DISABLE) && uc->uc_stack.ss_sp == NULL) {
+        stack_t cur_ss;
+        k_memset(&cur_ss, 0, sizeof(cur_ss));
+        if (svc2(__NR_sigaltstack, 0, (long)&cur_ss) == 0 &&
+            !(cur_ss.ss_flags & SS_DISABLE) &&
+            vtid_is_boot_altstack((uintptr_t)cur_ss.ss_sp)) {
+            uc->uc_stack = saved_ss;
+        }
+    }
+}
+
+void vkernel_reset_sigactions_on_exec(void) {
+    g_guest_sigact_lock = 0;
+    for (int sig = 1; sig <= 64; sig++) {
+        if (g_guest_sigact[sig].handler != (void *)SIG_IGN) {
+            k_memset(&g_guest_sigact[sig], 0, sizeof(g_guest_sigact[sig]));
+        }
+    }
+}
+
+static long vk_rt_sigaction_impl(int sig, const void *act, void *oldact, size_t sigsetsize) {
+    if (sig <= 0 || sig > 64 || sigsetsize != 8) return -EINVAL;
+    struct vk_k_sigaction in_ksa, reg_ksa, kern_old, prev_saved;
+    int wrap = 0;
+    if (act) {
+        k_memcpy(&in_ksa, act, sizeof(in_ksa));
+        reg_ksa = in_ksa;
+        // Never allow guest signal handlers to block SIGSYS, checkpoint, or thread-reap signals!
+        reg_ksa.mask &= ~(1ULL << (SIGSYS - 1));
+        reg_ksa.mask &= ~(1ULL << (VROOT_CKPT_SIG - 1));
+        reg_ksa.mask &= ~(1ULL << (VROOT_KILL_THREAD_SIG - 1));
+        if (in_ksa.handler != (void *)SIG_DFL && in_ksa.handler != (void *)SIG_IGN &&
+            (in_ksa.flags & SA_SIGINFO)) {
+            wrap = 1;
+            reg_ksa.handler = (void *)vroot_sig_trampoline;
+            reg_ksa.flags = (reg_ksa.flags | SA_SIGINFO) & ~(unsigned long)SA_RESTORER;
+            reg_ksa.restorer = NULL;
+        }
+    }
+    k_memset(&kern_old, 0, sizeof(kern_old));
+    uint64_t sm;
+    k_lock_shield(&g_guest_sigact_lock, &sm);
+    prev_saved = g_guest_sigact[sig];
+    long r = svc4(__NR_rt_sigaction, sig, act ? (long)&reg_ksa : 0,
+                  oldact ? (long)&kern_old : 0, (long)sigsetsize);
+    if (r == 0 && act) {
+        if (wrap) g_guest_sigact[sig] = in_ksa;
+        else k_memset(&g_guest_sigact[sig], 0, sizeof(g_guest_sigact[sig]));
+    }
+    k_unlock_shield(&g_guest_sigact_lock, sm);
+    if (r == 0 && oldact) {
+        if (kern_old.handler == (void *)vroot_sig_trampoline) {
+            k_memcpy(oldact, &prev_saved, sizeof(prev_saved));
+        } else {
+            k_memcpy(oldact, &kern_old, sizeof(kern_old));
+        }
+    }
+    return r;
+}
+
+int vkernel_ckpt_get_sigaction(int sig, void *ka_out) {
+    if (sig <= 0 || sig > 64 || !ka_out) return -1;
+    struct vk_k_sigaction kern_ka, saved;
+    k_memset(&kern_ka, 0, sizeof(kern_ka));
+    if (svc4(__NR_rt_sigaction, sig, 0, (long)&kern_ka, 8) != 0) return -1;
+    if (kern_ka.handler == (void *)vroot_sig_trampoline) {
+        k_memcpy(&saved, &g_guest_sigact[sig], sizeof(saved));
+        k_memcpy(ka_out, &saved, sizeof(saved));
+    } else {
+        k_memcpy(ka_out, &kern_ka, sizeof(kern_ka));
+    }
+    return 0;
+}
+
+void vkernel_ckpt_set_sigaction(int sig, const void *ka_in) {
+    if (sig <= 0 || sig > 64 || !ka_in) return;
+    (void)vk_rt_sigaction_impl(sig, ka_in, NULL, 8);
 }
 
 static __attribute__((noinline)) int vk_ops_proc_sig(
@@ -1866,21 +2141,8 @@ static __attribute__((noinline)) int vk_ops_proc_sig(
         } else if (a0 == VROOT_CKPT_SIG || a0 == VROOT_KILL_THREAD_SIG ||
             (g_vstate && g_vstate->debug && a0 == SIGTRAP)) {
             ret = 0;
-        } else if (a1) {
-            struct {
-                void *handler;
-                unsigned long flags;
-                void *restorer;
-                uint64_t mask;
-            } ksa;
-            k_memcpy(&ksa, (const void *)a1, sizeof(ksa));
-            // Never allow guest signal handlers to block SIGSYS, checkpoint, or thread-reap signals!
-            ksa.mask &= ~(1ULL << (SIGSYS - 1));
-            ksa.mask &= ~(1ULL << (VROOT_CKPT_SIG - 1));
-            ksa.mask &= ~(1ULL << (VROOT_KILL_THREAD_SIG - 1));
-            ret = svc4(__NR_rt_sigaction, a0, (long)&ksa, a2, a3);
         } else {
-            ret = svc4(__NR_rt_sigaction, a0, a1, a2, a3);
+            ret = vk_rt_sigaction_impl((int)a0, (const void *)a1, (void *)a2, (size_t)a3);
         }
         break;
     case __NR_rt_sigprocmask: {
@@ -1929,10 +2191,30 @@ static __attribute__((noinline)) int vk_ops_proc_sig(
         if (flags & CLONE_THREAD) {
             // Lab Exp #1: Intercept CLONE_THREAD to allocate a stable Virtual TID, record
             // CLONE_CHILD_CLEARTID for restore, write vtid to *ptid/*ctid, and restore uc_sigmask!
+            // If orig_stack == 0, resolve the guest SP (never inherit real_svc_clone_thread's
+            // g_vk_stack_arena frame!) and forbid targeting protected vroot VMAs.
+            size_t pg = g_page_size ? g_page_size : 4096U;
+            uint64_t child_stack = (orig_stack != 0) ? (uint64_t)orig_stack : uc->uc_mcontext.sp;
+            if (child_stack == 0) {
+                ret = -EINVAL;
+                break;
+            }
+            uintptr_t cs_lo = k_page_down((uintptr_t)child_stack);
+            uintptr_t cs_hi = cs_lo + pg;
+            int is_internal_restore = (g_self_lo && g_self_hi &&
+                                       uc->uc_mcontext.pc >= g_self_lo &&
+                                       uc->uc_mcontext.pc < g_self_hi &&
+                                       ckpt_is_restore_stack_addr((uintptr_t)child_stack));
+            if (cs_hi < cs_lo || (!is_internal_restore && vroot_vma_overlaps_protected(cs_lo, cs_hi))) {
+                ret = -EFAULT;
+                break;
+            }
             int32_t vtid = 0;
+            uint64_t vtid_gen = 0;
             volatile int32_t *slot_htid_ptr = NULL;
+            uint64_t *boot_buf_ptr = NULL;
             uint64_t clear_ctid = (flags & CLONE_CHILD_CLEARTID) ? (uint64_t)a4 : 0ULL;
-            int vslot = vtid_reserve_slot(clear_ctid, &vtid, &slot_htid_ptr);
+            int vslot = vtid_reserve_slot(clear_ctid, &vtid, &vtid_gen, &slot_htid_ptr, &boot_buf_ptr);
             if (vslot < 0) {
                 ret = -EAGAIN;
                 break;
@@ -1953,6 +2235,12 @@ static __attribute__((noinline)) int vk_ops_proc_sig(
                      (1ULL << (SIGSYS - 1))  | (1ULL << (VROOT_CKPT_SIG - 1)) |
                      (1ULL << (VROOT_KILL_THREAD_SIG - 1)));
             ctx.child_sigmask = csm;
+            ctx.boot_buf = boot_buf_ptr;
+            boot_buf_ptr[0] = csm;
+            boot_buf_ptr[1] = uc->uc_mcontext.regs[1];
+            boot_buf_ptr[2] = uc->uc_mcontext.regs[2];
+            boot_buf_ptr[3] = uc->uc_mcontext.regs[3];
+            boot_buf_ptr[4] = uc->uc_mcontext.regs[8];
             uintptr_t bss = vtid_boot_altstack_for_slot(vslot);
             if (bss) {
                 ctx.boot_ss.ss_sp = (void *)bss;
@@ -1966,14 +2254,18 @@ static __attribute__((noinline)) int vk_ops_proc_sig(
             // Strip kernel SETTID flags so kernel does not overwrite our vtid with raw host_tid;
             // keep CLONE_CHILD_CLEARTID intact so kernel still clears *ctid + futex_wake on exit!
             unsigned long kflags = flags & ~(unsigned long)(CLONE_PARENT_SETTID | CLONE_CHILD_SETTID);
-            long hret = real_svc_clone_thread((long)kflags, orig_stack, a2, a3, a4, &ctx);
+            long hret = real_svc_clone_thread((long)kflags, (long)child_stack, a2, a3, a4, &ctx);
             if (hret > 0) {
-                vtid_commit_or_abort_slot(vslot, (int32_t)hret);
+                vtid_commit_or_abort_slot(vslot, vtid, vtid_gen, (int32_t)hret);
                 ret = (long)vtid;
             } else {
-                vtid_commit_or_abort_slot(vslot, 0);
+                vtid_commit_or_abort_slot(vslot, vtid, vtid_gen, 0);
                 ret = hret;
             }
+            break;
+        }
+        if ((flags & CLONE_VM) && !(flags & CLONE_VFORK) && orig_stack == 0) {
+            ret = -EINVAL; // Never let bare CLONE_VM inherit vroot's SIGSYS stack slot!
             break;
         }
         if ((flags & CLONE_VFORK) && !(flags & CLONE_THREAD)) {
@@ -2029,6 +2321,7 @@ static __attribute__((noinline)) int vk_ops_proc_sig(
             g_devfull_lock = 0;
             vmeta_reset_local_lock();
             vseccomp_reset_lock();
+            g_guest_sigact_lock = 0;
             vroot_rewriter_reset_lock();
             vroot_exec_stage_reset_lock();
             __atomic_store_n(&g_vgpu_icd_table, 0ULL, __ATOMIC_RELEASE);
@@ -2241,6 +2534,23 @@ static __attribute__((noinline)) int vk_ops_proc_sig(
     case __NR_seccomp:
         ret = vseccomp_syscall((unsigned int)a0, (unsigned int)a1, (void *)a2);
         break;
+    case __NR_munmap:
+        ret = svc2(__NR_munmap, a0, a1);
+        if (ret == 0 && a0 != 0 && a1 > 0 && g_vstate && g_vstate->anon_exec) {
+            vroot_rw_invalidate_anon_range((uintptr_t)a0, (uintptr_t)a0 + (size_t)k_page_up((uintptr_t)a1));
+        }
+        break;
+    case __NR_mremap:
+        ret = svc5(__NR_mremap, a0, a1, a2, a3, a4);
+        if (!(ret < 0 && ret > -4096) && g_vstate && g_vstate->anon_exec) {
+            if (a0 != 0 && a1 > 0) {
+                vroot_rw_invalidate_anon_range((uintptr_t)a0, (uintptr_t)a0 + (size_t)k_page_up((uintptr_t)a1));
+            }
+            if (ret != 0 && a2 > 0) {
+                vroot_rw_invalidate_anon_range((uintptr_t)ret, (uintptr_t)ret + (size_t)k_page_up((uintptr_t)a2));
+            }
+        }
+        break;
     case __NR_rseq:
     case 436: // __NR_close_range
     case 437: // __NR_openat2
@@ -2352,18 +2662,32 @@ static __attribute__((noinline)) int vk_ops_fs_read_fd(
                         if (!ovl_parent_exists(gpath)) { ret = -ENOENT; break; }
                         ovl_mkdir_parents(up);
                     }
-                } else if (vmeta_has_hl()) {
-                    uint64_t hl_ino = vmeta_hl_lookup_path(gpath);
-                    if (hl_ino != 0) ovl_hl_backing_path(hl_ino, up, sizeof(up));
                 }
-                ret = svc4(__NR_openat, AT_FDCWD, (long)up, a2, a3);
-                if (ret >= 0 && !up_ex) {
+                int clear_wh = !up_ex;
+                if ((up_ex && S_ISFIFO(ust.st_mode)) || !vmeta_is_writable_ready()) {
+                    if (up_ex && vmeta_has_hl()) {
+                        uint64_t hl_ino = vmeta_hl_lookup_path(gpath);
+                        if (hl_ino != 0) ovl_hl_backing_path(hl_ino, up, sizeof(up));
+                    }
+                    ret = svc4(__NR_openat, AT_FDCWD, (long)up, a2, a3);
+                } else {
+                    int cleared_race = 0;
+                    ret = vk_ovl_open_write_locked(gpath, up, sizeof(up), a2, a3, &cleared_race);
+                    if (cleared_race) clear_wh = 1;
+                }
+                if (ret >= 0 && clear_wh) {
                     // H-10: Clear whiteout ONLY after openat(O_CREAT) succeeds!
                     if (a2 & O_CREAT) ovl_clear_whiteout(gpath);
                     ovl_bump_gen();
                 }
             } else {
-                ret = svc4(__NR_openat, AT_FDCWD, (long)p1, a2, a3);
+                struct stat rust;
+                if (vmeta_is_writable_ready() && !(a2 & O_DIRECTORY) &&
+                    (ovl_is_host_vhl_path(p1) || (ovl_lstat_exists(up, &rust) && S_ISREG(rust.st_mode)))) {
+                    ret = vk_ovl_open_read_locked(gpath, p1, up, sizeof(up), a2, a3);
+                } else {
+                    ret = svc4(__NR_openat, AT_FDCWD, (long)p1, a2, a3);
+                }
             }
             if (ret >= 0 && !want_write) {
                 int in_upper = (k_strcmp(p1, up) == 0);
@@ -2838,7 +3162,7 @@ static __attribute__((noinline)) int vk_ops_fs_mutate(
             } else {
                 int is_dir = up_ex ? S_ISDIR(ust.st_mode) : S_ISDIR(lst.st_mode);
                 if (is_dir) { ret = -EISDIR; break; }
-                if (up_ex && vmeta_has_hl()) {
+                if (up_ex && vmeta_is_writable_ready()) {
                     uint64_t sm = vmeta_hl_lock_enter();
                     long r2 = svc_no_eintr3(__NR_unlinkat, AT_FDCWD, (long)up, 0);
                     if (r2 < 0) {
@@ -3124,8 +3448,8 @@ static __attribute__((noinline)) int vk_ops_fs_mutate(
             int src_lo_ex = 0;
             struct stat st1;
             if (vmeta_has_hl() && (src_ovl != dst_ovl)) {
-                if ((src_ovl && vmeta_hl_lookup_path(g1) != 0) ||
-                    (dst_ovl && vmeta_hl_lookup_path(g2) != 0)) {
+                if ((src_ovl && vmeta_hl_has_subtree(g1)) ||
+                    (dst_ovl && vmeta_hl_has_subtree(g2))) {
                     ret = -EXDEV;
                     break;
                 }
@@ -3188,7 +3512,7 @@ static __attribute__((noinline)) int vk_ops_fs_mutate(
                 }
                 k_strlcpy(p2, up2, sizeof(p2));
             }
-            if (vmeta_has_hl()) {
+            if (vmeta_is_writable_ready()) {
                 uint64_t sm = vmeta_hl_lock_enter();
                 if (!is_exchange) {
                     uint64_t hl1 = src_ovl ? vmeta_hl_lookup_path_locked(g1) : 0;
@@ -3273,20 +3597,14 @@ static __attribute__((noinline)) int vk_ops_fs_mutate(
             if (S_ISLNK(cst.st_mode)) { ret = -EOPNOTSUPP; break; }
         }
         if (vk_is_ro_guest(gpath)) { ret = -EROFS; break; }
-        if (g_upper_len > 0 && is_overlay_path(gpath)) {
-            uint64_t hl_ino = vmeta_has_hl() ? vmeta_hl_lookup_path(gpath) : 0;
-            if (hl_ino != 0) {
-                ovl_hl_backing_path(hl_ino, p1, sizeof(p1));
-            } else {
-                int cu = ovl_copy_up(gpath, 0);
-                if (cu < 0) { ret = cu; break; }
-                ovl_join(g_upper, g_upper_len, gpath, p1, sizeof(p1));
-            }
-        }
         long mode = (a2 & 0777) | 0600;
-        ret = svc_no_eintr4(__NR_fchmodat, AT_FDCWD, (long)p1, mode, 0);
-        if (ret == -EPERM) ret = 0;
-        if (ret == 0) vmeta_set_mode(gpath, (uint32_t)(a2 & 07777));
+        if (g_upper_len > 0 && is_overlay_path(gpath)) {
+            ret = vk_ovl_fchmodat_locked(gpath, p1, sizeof(p1), mode, (uint32_t)(a2 & 07777));
+        } else {
+            ret = svc_no_eintr4(__NR_fchmodat, AT_FDCWD, (long)p1, mode, 0);
+            if (ret == -EPERM) ret = 0;
+            if (ret == 0) vmeta_set_mode(gpath, (uint32_t)(a2 & 07777));
+        }
         break;
     }
     case __NR_fchmod: {
@@ -3308,13 +3626,17 @@ static __attribute__((noinline)) int vk_ops_fs_mutate(
         if (rc < 0) { ret = rc; break; }
         if (is_vroot_hl_path(gpath)) { ret = -EACCES; break; }
         if (vk_is_ro_guest(gpath)) { ret = -EROFS; break; }
-        struct stat cst;
-        if (svc_no_eintr4(__NR_newfstatat, AT_FDCWD, (long)p1, (long)&cst, follow ? 0 : AT_SYMLINK_NOFOLLOW) != 0) {
-            ret = -ENOENT;
-            break;
+        if (g_upper_len > 0 && is_overlay_path(gpath)) {
+            ret = vk_ovl_fchownat_locked(gpath, p1, sizeof(p1), follow, (uid_t)a2, (gid_t)a3);
+        } else {
+            struct stat cst;
+            if (svc_no_eintr4(__NR_newfstatat, AT_FDCWD, (long)p1, (long)&cst, follow ? 0 : AT_SYMLINK_NOFOLLOW) != 0) {
+                ret = -ENOENT;
+                break;
+            }
+            vmeta_set_owner(gpath, (uid_t)a2, (gid_t)a3);
+            ret = 0;
         }
-        vmeta_set_owner(gpath, (uid_t)a2, (gid_t)a3);
-        ret = 0;
         break;
     }
     case __NR_fchown: {
@@ -3337,16 +3659,10 @@ static __attribute__((noinline)) int vk_ops_fs_mutate(
             if (is_vroot_hl_path(gpath)) { ret = -EACCES; break; }
             if (vk_is_ro_guest(gpath)) { ret = -EROFS; break; }
             if (g_upper_len > 0 && is_overlay_path(gpath)) {
-                uint64_t hl_ino = vmeta_has_hl() ? vmeta_hl_lookup_path(gpath) : 0;
-                if (hl_ino != 0) {
-                    ovl_hl_backing_path(hl_ino, p1, sizeof(p1));
-                } else {
-                    int cu = ovl_copy_up(gpath, 0);
-                    if (cu < 0) { ret = cu; break; }
-                    ovl_join(g_upper, g_upper_len, gpath, p1, sizeof(p1));
-                }
+                ret = vk_ovl_utimensat_locked(gpath, p1, sizeof(p1), a2, a3);
+            } else {
+                ret = svc_no_eintr4(__NR_utimensat, AT_FDCWD, (long)p1, a2, a3);
             }
-            ret = svc_no_eintr4(__NR_utimensat, AT_FDCWD, (long)p1, a2, a3);
         }
         break;
     }
@@ -3357,16 +3673,10 @@ static __attribute__((noinline)) int vk_ops_fs_mutate(
         if (is_vroot_internal_sidecar(gpath)) { ret = -EACCES; break; }
         if (vk_is_ro_guest(gpath)) { ret = -EROFS; break; }
         if (g_upper_len > 0 && is_overlay_path(gpath)) {
-            uint64_t hl_ino = vmeta_has_hl() ? vmeta_hl_lookup_path(gpath) : 0;
-            if (hl_ino != 0) {
-                ovl_hl_backing_path(hl_ino, p1, sizeof(p1));
-            } else {
-                int cu = ovl_copy_up(gpath, (a1 == 0));
-                if (cu < 0) { ret = cu; break; }
-                ovl_join(g_upper, g_upper_len, gpath, p1, sizeof(p1));
-            }
+            ret = vk_ovl_truncate_locked(gpath, p1, sizeof(p1), a1);
+        } else {
+            ret = svc2(__NR_truncate, (long)p1, a1);
         }
-        ret = svc2(__NR_truncate, (long)p1, a1);
         break;
     }
     default:
@@ -4065,12 +4375,21 @@ long __attribute__((noinline)) vk_do_mmap(long addr, long len, long prot, long f
 #ifndef MAP_FIXED_NOREPLACE
 #define MAP_FIXED_NOREPLACE 0x100000
 #endif
+#ifndef MREMAP_MAYMOVE
+#define MREMAP_MAYMOVE 1
+#endif
+#ifndef MREMAP_FIXED
+#define MREMAP_FIXED 2
+#endif
 #ifndef O_PATH
 #define O_PATH 010000000
 #endif
     if (!g_vstate || !g_vstate->anon_exec || !(prot & PROT_EXEC) ||
         (flags & MAP_ANONYMOUS) || (flags & MAP_TYPE) != MAP_PRIVATE || fd < 0) {
         return svc6(__NR_mmap, addr, len, prot, flags, fd, offset);
+    }
+    if ((prot & ~(long)(PROT_READ | PROT_WRITE | PROT_EXEC)) != 0) {
+        return -EINVAL;
     }
     if (len <= 0 || offset < 0 || ((uint64_t)offset & (uint64_t)(g_page_size - 1)) != 0) {
         return -EINVAL;
@@ -4100,21 +4419,22 @@ long __attribute__((noinline)) vk_do_mmap(long addr, long len, long prot, long f
     if (fl < 0) return -EBADF;
     if ((fl & O_PATH) || (fl & O_ACCMODE) == O_WRONLY) return -EACCES;
 
-    long anon_flags = MAP_PRIVATE | MAP_ANONYMOUS | (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE));
-    long mapped = svc6(__NR_mmap, addr, (long)map_len, PROT_READ | PROT_WRITE, anon_flags, -1, 0);
-    if (mapped < 0 && mapped > -4096) {
-        return mapped;
+    int is_atomic_fixed = ((flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) == MAP_FIXED);
+    long anon_flags = MAP_PRIVATE | MAP_ANONYMOUS | (is_atomic_fixed ? 0 : (flags & MAP_FIXED_NOREPLACE));
+    long stage = svc6(__NR_mmap, is_atomic_fixed ? 0 : addr, (long)map_len, PROT_READ | PROT_WRITE, anon_flags, -1, 0);
+    if (stage < 0 && stage > -4096) {
+        return stage;
     }
     size_t bytes_read = 0;
     if (st.st_size > 0 && (uint64_t)offset < (uint64_t)st.st_size) {
         uint64_t avail = (uint64_t)st.st_size - (uint64_t)offset;
         size_t to_read = (avail < (uint64_t)map_len) ? (size_t)avail : map_len;
         while (bytes_read < to_read) {
-            long r = svc4(__NR_pread64, fd, (long)((uintptr_t)mapped + bytes_read),
+            long r = svc4(__NR_pread64, fd, (long)((uintptr_t)stage + bytes_read),
                           (long)(to_read - bytes_read), (long)((uint64_t)offset + bytes_read));
             if (r < 0) {
                 if (r == -EINTR) continue;
-                if (!(flags & MAP_FIXED)) svc2(__NR_munmap, mapped, (long)map_len);
+                svc2(__NR_munmap, stage, (long)map_len);
                 return r;
             }
             if (r == 0) break;
@@ -4125,19 +4445,40 @@ long __attribute__((noinline)) vk_do_mmap(long addr, long len, long prot, long f
     if (bytes_read > 0) {
         size_t flush_len = (size_t)k_page_up((uintptr_t)bytes_read);
         if (flush_len > map_len) flush_len = map_len;
-        __builtin___clear_cache((char *)mapped, (char *)(mapped + flush_len));
+        __builtin___clear_cache((char *)stage, (char *)(stage + flush_len));
     }
-    long mr = svc3(__NR_mprotect, mapped, (long)map_len, prot);
+    long mr = svc3(__NR_mprotect, stage, (long)map_len, prot);
     if (mr < 0) {
-        if (!(flags & MAP_FIXED)) svc2(__NR_munmap, mapped, (long)map_len);
+        svc2(__NR_munmap, stage, (long)map_len);
         return mr;
     }
-    return mapped;
+    if (is_atomic_fixed) {
+        long moved = svc5(__NR_mremap, stage, (long)map_len, (long)map_len,
+                          MREMAP_MAYMOVE | MREMAP_FIXED, addr);
+        if (moved < 0 && moved > -4096) {
+            svc2(__NR_munmap, stage, (long)map_len);
+            return moved;
+        }
+        if (!(g_vstate && g_vstate->no_rewrite)) {
+            vroot_rw_register_anon_elf((uintptr_t)moved, (uintptr_t)moved + map_len,
+                                       (size_t)offset, 0, 0, (int)fd, (size_t)st.st_size);
+        }
+        return moved;
+    }
+    if (!(g_vstate && g_vstate->no_rewrite)) {
+        vroot_rw_register_anon_elf((uintptr_t)stage, (uintptr_t)stage + map_len,
+                                   (size_t)offset, 0, 0, (int)fd, (size_t)st.st_size);
+    }
+    return stage;
 }
 
 long __attribute__((noinline)) vk_handle_mmap(long a0, long a1, long a2, long a3, long a4, long a5) {
-    if ((a3 & MAP_SHARED) && (a3 & MAP_ANONYMOUS)) {
-        return vk_mmap_shmanon(a0, a1, a2, a3, a4, a5);
+    if ((a3 & MAP_TYPE) == MAP_SHARED && (a3 & MAP_ANONYMOUS)) {
+        long r = vk_mmap_shmanon(a0, a1, a2, a3, a4, a5);
+        if (!(r < 0 && r > -4096) && a1 > 0 && g_vstate && g_vstate->anon_exec) {
+            vroot_rw_invalidate_anon_range((uintptr_t)r, (uintptr_t)r + (size_t)k_page_up((uintptr_t)a1));
+        }
+        return r;
     }
     if (g_vstate && g_vstate->anon_exec) {
         return vk_do_mmap(a0, a1, a2, a3, a4, a5);

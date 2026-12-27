@@ -1340,6 +1340,25 @@ static int connect_conn_backend(int epfd, int slot, uint16_t backend_port) {
     return 0;
 }
 
+static void abort_freeze_and_flush_waiters(int epfd, pid_t child_pid, int backend_port,
+                                           const char *idle_img_tmp, const char *ckpt_done_path,
+                                           uint64_t idle_freeze_ms, uint64_t now,
+                                           enum freeze_state *freeze_st,
+                                           uint64_t *freeze_backoff_until_ms) {
+    if (ckpt_done_path) (void)unlink(ckpt_done_path);
+    if (idle_img_tmp) (void)unlink(idle_img_tmp);
+    resume_paused_conns(epfd);
+    *freeze_st = FREEZE_IDLE;
+    *freeze_backoff_until_ms = now + (idle_freeze_ms > 5000ULL ? idle_freeze_ms : 5000ULL);
+    for (int s = 0; s < MAX_CONNS; s++) {
+        if (g_conns[s].active && g_conns[s].waiting_wake) {
+            g_conns[s].waiting_wake = 0;
+            if (child_pid > 0) (void)connect_conn_backend(epfd, s, (uint16_t)backend_port);
+            else { send_502(g_conns[s].cli_fd, "vwake: freeze failed\n"); conn_close(epfd, s); }
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     const char *host = "127.0.0.1";
     int listen_port = 0;
@@ -1857,6 +1876,11 @@ int main(int argc, char **argv) {
                     fprintf(stderr, "[vwake] backend 127.0.0.1:%u did not accept within %llu ms\n",
                             (unsigned)backend_port, (unsigned long long)ready_ms);
                 }
+                if (was_frozen_wake) {
+                    has_frozen_img = 0;
+                    was_frozen_wake = 0;
+                    if (idle_freeze_ms > 0 && idle_freeze_img) (void)unlink(idle_freeze_img);
+                }
                 waking = 0;
                 for (int s = 0; s < MAX_CONNS; s++) {
                     if (g_conns[s].active && (g_conns[s].waiting_wake || g_conns[s].waiting_reattach)) {
@@ -1972,17 +1996,8 @@ int main(int argc, char **argv) {
                         }
                     }
                 } else {
-                    (void)unlink(idle_img_tmp);
-                    resume_paused_conns(epfd);
-                    freeze_st = FREEZE_IDLE;
-                    freeze_backoff_until_ms = now + (idle_freeze_ms > 5000ULL ? idle_freeze_ms : 5000ULL);
-                    for (int s = 0; s < MAX_CONNS; s++) {
-                        if (g_conns[s].active && g_conns[s].waiting_wake) {
-                            g_conns[s].waiting_wake = 0;
-                            if (child_pid > 0) (void)connect_conn_backend(epfd, s, (uint16_t)backend_port);
-                            else { send_502(g_conns[s].cli_fd, "vwake: freeze failed\n"); conn_close(epfd, s); }
-                        }
-                    }
+                    abort_freeze_and_flush_waiters(epfd, child_pid, backend_port, idle_img_tmp, NULL,
+                                                   idle_freeze_ms, now, &freeze_st, &freeze_backoff_until_ms);
                 }
             } else if (have_done && strncmp(done_line, "RETRY", 5) == 0 && freeze_attempt < 24 && !child_dead) {
                 freeze_attempt++;
@@ -1992,26 +2007,14 @@ int main(int argc, char **argv) {
                     kill(child_pid, VROOT_CKPT_SIG) == 0) {
                     freeze_attempt_deadline_ms = now + 2500ULL;
                 } else {
-                    (void)unlink(idle_img_tmp);
-                    resume_paused_conns(epfd);
-                    freeze_st = FREEZE_IDLE;
-                    freeze_backoff_until_ms = now + (idle_freeze_ms > 5000ULL ? idle_freeze_ms : 5000ULL);
+                    abort_freeze_and_flush_waiters(epfd, child_pid, backend_port, idle_img_tmp, ckpt_done_path,
+                                                   idle_freeze_ms, now, &freeze_st, &freeze_backoff_until_ms);
                 }
             } else if (have_done || child_dead || now >= freeze_attempt_deadline_ms) {
-                (void)unlink(ckpt_done_path);
-                (void)unlink(idle_img_tmp);
-                resume_paused_conns(epfd);
-                freeze_st = FREEZE_IDLE;
-                freeze_backoff_until_ms = now + (idle_freeze_ms > 5000ULL ? idle_freeze_ms : 5000ULL);
                 fprintf(stderr, "[vwake] auto-freeze aborted (status='%s', child_dead=%d)\n",
                         have_done ? done_line : (child_dead ? "DEAD" : "TIMEOUT"), child_dead);
-                for (int s = 0; s < MAX_CONNS; s++) {
-                    if (g_conns[s].active && g_conns[s].waiting_wake) {
-                        g_conns[s].waiting_wake = 0;
-                        if (child_pid > 0) (void)connect_conn_backend(epfd, s, (uint16_t)backend_port);
-                        else { send_502(g_conns[s].cli_fd, "vwake: freeze failed\n"); conn_close(epfd, s); }
-                    }
-                }
+                abort_freeze_and_flush_waiters(epfd, child_pid, backend_port, idle_img_tmp, ckpt_done_path,
+                                               idle_freeze_ms, now, &freeze_st, &freeze_backoff_until_ms);
             }
         }
 
@@ -2071,9 +2074,8 @@ int main(int argc, char **argv) {
                         freeze_started_ms = now;
                         freeze_attempt_deadline_ms = now + 2500ULL;
                     } else {
-                        (void)unlink(idle_img_tmp);
-                        resume_paused_conns(epfd);
-                        freeze_backoff_until_ms = now + (idle_freeze_ms > 5000ULL ? idle_freeze_ms : 5000ULL);
+                        abort_freeze_and_flush_waiters(epfd, child_pid, backend_port, idle_img_tmp, NULL,
+                                                       idle_freeze_ms, now, &freeze_st, &freeze_backoff_until_ms);
                     }
                 }
             }

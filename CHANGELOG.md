@@ -2,6 +2,26 @@
 
 All notable changes to `vroot` / `vrun` are documented in this file.
 
+## [4.3.1] — 2026-12-27 (Post-`v4.3.0` Red-Team Security, ABI & Lifecycle Hardening)
+### Security
+- **`.vroot_hl` & `vmeta v3` Concurrency & Crash-Atomic Snapshots (#1, #13, #14, #22, #23, #24, #26, `src/vmeta.c`, `src/vkernel.c`, `src/overlayfs.c`, `src/checkpoint.c`, `vrun.py`)**:
+  - Closed `vk_linkat_virtual()` promotion TOCTOU (`RENAME_EXCHANGE` data wipe) by re-verifying source path and backing inode under `vmeta_hl_lock`, stripped `O_CREAT` on `.vroot_hl/<16hex>` opens, and guarded `openat`/mutating syscalls + `unlinkat`/`renameat` under consistent `vmeta_hl_lock`.
+  - Upgraded `vmeta_lock()` with 64-bit `(pid, starttime)` owner tokens, self-PID reuse handling, and `nanosleep` backoff; replaced in-place `vmeta_rehash_or_grow_locked()` with crash-atomic ping-pong descriptors (`tbl[2]`, `active_idx`, `sync_pending`), permitted tombstone compaction at `VMETA_MAX_SLOTS`, removed the 512-entry directory rename limit via anonymous `mmap`, blocked overlay->bind directory renames containing `.vroot_hl` children (`-EXDEV`), enabled controlled `.vroot_hl/<16hex>` open FD checkpoint/restore (`O_NOFOLLOW`, `S_ISREG`), and kept `HOLD` + `GPU_HOLD` armed throughout `vrun savepoint`/`checkpoint`/`clone` copies with snapshot lock scrubbing (`_sanitize_vmeta_snapshot_locks`).
+- **Sandbox `openat` Sidecar & `vmeta` Grow Caller Guard (#15, `src/sandbox.c`)**:
+  - Denied guest `openat` attempts on `.vroot_hl` and `.vroot_meta` across both `USER_NOTIF` and `ptrace`, and verified caller IP/LR bounds on `sup_is_vmeta_grow_open()`.
+- **`.vckpt v7` / `MTREE` Parser & `vgpud` Replay Parity (#2, #3, #19, #20, `src/checkpoint.c`, `src/vgpud_ckpt_engine.inc`, `vrun.py`, `tests/fuzz_checkpoint.c`)**:
+  - Rejected duplicate `vpid`, self-parent cycles, and cyclic/excessive `MTREE` process graphs in `ckpt_validate_mtree_table()` / `spawn_tree_children_rec()` (preventing fork-bomb restore payloads), enforced `spairs[].type` allowlists + paired `CKPT_VMA_SHMANON` validation + 64-bit offset overflow checks, bounded `parse_ckpt_v5_layout()` nesting/overlap in `vrun.py`, and enforced full `F-05` DSL schema sort + `VK_WHOLE_SIZE` bounds parity during `vgpud` GPU checkpoint replay.
+- **`rewriter.c`, `mmap` & Runtime ABI Gate 6 (#4, #7, #8, #17, #18, #27, `src/vkernel.c`, `src/rewriter.c`, `src/elf_loader.c`, `src/trampoline.S`, `Makefile`, `scripts/ci_fortress_gate.py`)**:
+  - Enforced `-ffixed-x18` alongside `-ffixed-x28` across runtime compilation and introduced **Fortress Gate 6** guaranteeing zero `x18`/`x28`/NEON register usage in 9 runtime modules and zero `@plt` calls across 330 post-guest functions.
+  - Preserved `MAP_SHARED` integrity via `covered_end` advance in `rw_rewrite_mprotect_exec()`, made `--anon-exec` `MAP_FIXED` atomic via staging + `mremap(MREMAP_FIXED)` with protected-VMA checks, updated `vk_mmap_shmanon()` to probe `MFD_EXEC` (with `-EINVAL` fallback) and validate/align `(a4, a5)`, and tracked `--anon-exec` ELF `SHF_EXECINSTR` spans so `mprotect(..., PROT_EXEC)` on `.so` VMAs never corrupts merged `.rodata`.
+- **`trampoline.S` & `vtid` Bootstrap / Signal Safety (#5, #6, #16, #25, `src/trampoline.S`, `src/vtid.c`, `src/vkernel.c`, `src/checkpoint.c`, `src/elf_loader.c`)**:
+  - Reordered `real_svc_clone_thread` to install per-slot `boot_ss` (`PROT_NONE` guard-page separated) and publish `*done = 1` before unblocking signals via `rt_sigprocmask(SIG_SETMASK)`, replaced `.L_sig_direct` overflow with transient 256 KiB private stacks, added generation tokens (`gen`) to `vtid` slots, resolved/rejected `stack=0` `clone()` safely, and sanitized `uc->uc_stack` through `vroot_sig_trampoline` while keeping Go `runtime.clone` 32 B/128 B red-zone safety intact.
+
+### Fixed & Testing
+- **Cross-Feature `savepoint`/`rewind`/`vwake`/`MTREE` × `--gpu` & `rc=75` Lifecycle (#9–#12, #21, #28, `src/checkpoint.c`, `src/libvulkan_vroot.c`, `src/vwake.c`, `vrun.py`)**:
+  - Ignored late `"GPU_RESUME"` signals without creating `./GPU_RESUME` in guest CWD, forwarded `VW_HOLD` hints and child `-EAGAIN` (`XFER_RETRY` -> `RETRY\n` + `MT_ABORT`) across `MTREE`, synchronized `vma_ready_procs` before sibling reattach/`ATTACH_SESSION`, tracked `g_icd_ckpt_pid` across `fork()` in `libvulkan_vroot.c`, unlinked corrupt `idle_freeze_img` + centralized `abort_freeze_and_flush_waiters()` in `vwake.c`, unified `savepoint`/`rewind` `--gpu` + `vwake` parity, cleaned up dead-PID `vgpud` dirs, and re-staged GPU state on `rc=75` retries.
+- **Coverage (`v4.3.1`)**: Expanded virtualized syscall table `vk: 126 -> 128`, added `tests/test_v431_batch_a_security.py` + `tests/test_v431_batch_b_lifecycle.py` (`make test-security`: `262 -> 273+` tests), and hardened `RETRY` polling against phase lockstep.
+
 ## [4.3.0] — 2026-12-26 (Unified `.vckpt v7`, `vmeta v3` & 7 Lab Integrations)
 ### Added
 - **Unified `.vckpt v7` Checkpoint Format & Multi-Feature Engine (`src/checkpoint.c`, `vrun.py`)**:

@@ -105,15 +105,8 @@ real_svc_clone_thread:
     cbz x9, .L_clone_no_ctid
     str w10, [x9]
 .L_clone_no_ctid:
-    // 3) Restore parent guest's uc->uc_sigmask (unblocking SIGSYS & VROOT_CKPT_SIG!)
-    mov x0, #2                  // SIG_SETMASK
-    add x1, x19, #288           // &ctx->child_sigmask
-    mov x2, #0
-    mov x3, #8
-    mov x8, #135                // __NR_rt_sigprocmask
-    svc #0
-    // 4) Arm per-slot bootstrap sigaltstack so first SIGSYS (e.g. Go runtime.clone gettid!)
-    //    never pushes rt_sigframe onto child's guest red-zone [sp - 32 .. sp - 1]!
+    // 3) Arm per-slot bootstrap sigaltstack WHILE every signal is still blocked (inherited SIGSYS
+    //    handler mask), so the first signal can never land on the guest red-zone [sp - 32 .. sp - 1].
     ldr x9, [x19, #304]         // ctx->boot_ss.ss_sp
     cbz x9, .L_clone_no_altstk
     add x0, x19, #304           // &ctx->boot_ss
@@ -121,27 +114,39 @@ real_svc_clone_thread:
     mov x8, #132                // __NR_sigaltstack
     svc #0
 .L_clone_no_altstk:
-real_svc_end:
-    mov x17, x20                // x17 = ctx->done
+    // 4) Restore guest registers (except x0..x3/x8 carried in the child-owned boot_buf), then
+    //    release the parent BEFORE unmasking: a VROOT_KILL_THREAD_SIG from execve() can no longer
+    //    strand the parent spinning, and no handler can observe x19 = &ctx (parent stack).
+    ldr x17, [x19, #328]        // x17 = ctx->boot_buf (vtid slot memory, never the parent stack)
     ldr x16, [x19, #248]        // x16 = regs32[31] = guest pc
-    ldp x0,  x1,  [x19, #0]
-    ldp x2,  x3,  [x19, #16]
     ldp x4,  x5,  [x19, #32]
     ldp x6,  x7,  [x19, #48]
-    ldp x8,  x9,  [x19, #64]
+    ldr x9,  [x19, #72]
     ldp x10, x11, [x19, #80]
     ldp x12, x13, [x19, #96]
     ldp x14, x15, [x19, #112]
     ldr x18, [x19, #144]
-    ldr x20, [x19, #160]
     ldp x21, x22, [x19, #168]
     ldp x23, x24, [x19, #184]
     ldp x25, x26, [x19, #200]
     ldp x27, x28, [x19, #216]
     ldp x29, x30, [x19, #232]
+    mov x0,  x20                // x0 = ctx->done
+    ldr x20, [x19, #160]
     ldr x19, [x19, #152]        // last read of ctx; restores guest x19 with 0 child stack writes!
-    mov w0,  #1
-    stlr w0, [x17]              // Release parent stack frame
+    mov w1,  #1
+    stlr w1, [x0]               // Release parent stack frame (ctx is dead from here on)
+    // 5) Restore guest sigmask from boot_buf[0] (unblocks SIGSYS & VROOT_CKPT_SIG)
+    mov x0, #2                  // SIG_SETMASK
+    mov x1, x17                 // &boot_buf[0]
+    mov x2, #0
+    mov x3, #8
+    mov x8, #135                // __NR_rt_sigprocmask
+    svc #0
+real_svc_end:
+    ldp x1,  x2,  [x17, #8]     // guest x1, x2
+    ldp x3,  x8,  [x17, #24]    // guest x3, x8
+    mov x17, #0
     mov x0,  #0                 // Child clone() return value
     br  x16
 
@@ -418,6 +423,49 @@ vroot_sigsys_handler:
     cmp  x12, #64
     b.lo .L_sig_try
 .L_sig_direct:
+    // All arena slots busy (>64 threads in vkernel): never run the deep vkernel frames on a 16 KiB
+    // boot_ss / Go gsignal stack. Map a transient 256 KiB private stack instead (VROOT_CKPT_SIG is
+    // masked by SIGSYS sa_mask, so checkpoint never observes it); on mmap failure keep old path.
+    sub  sp, sp, #64
+    stp  x29, x30, [sp, #0]
+    stp  x19, x20, [sp, #16]
+    stp  x0,  x1,  [sp, #32]
+    str  x2,       [sp, #48]
+    mov  x0, #0
+    mov  x1, #0x40000           // 256 KiB
+    mov  x2, #3                 // PROT_READ | PROT_WRITE
+    mov  x3, #0x22              // MAP_PRIVATE | MAP_ANONYMOUS
+    mov  x4, #-1
+    mov  x5, #0
+    mov  x8, #222               // __NR_mmap
+    bl   real_svc_start
+    mov  x9, #-4096
+    cmp  x0, x9
+    b.hi .L_sig_dyn_fail
+    cbz  x0, .L_sig_dyn_fail
+    mov  x19, sp
+    mov  x20, x0
+    add  x17, x0, #0x40000
+    mov  sp, x17
+    mov  x29, #0
+    ldp  x0,  x1,  [x19, #32]
+    ldr  x2,       [x19, #48]
+    bl   vroot_sigsys_handler_c
+    mov  sp, x19
+    mov  x0, x20
+    mov  x1, #0x40000
+    mov  x8, #215               // __NR_munmap
+    bl   real_svc_start
+    ldp  x19, x20, [sp, #16]
+    ldp  x29, x30, [sp, #0]
+    add  sp, sp, #64
+    ret
+.L_sig_dyn_fail:
+    ldp  x0,  x1,  [sp, #32]
+    ldr  x2,       [sp, #48]
+    ldp  x19, x20, [sp, #16]
+    ldp  x29, x30, [sp, #0]
+    add  sp, sp, #64
     b    vroot_sigsys_handler_c
 .L_sig_got:
     stp  x29, x30, [sp, #-32]!

@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parent.parent
 CC = os.environ.get("CC", "clang")
 
 BASE_VK_FLAGS = [
-    "-O2", "-fno-stack-protector", "-ffixed-x28",
+    "-O2", "-fno-stack-protector", "-ffixed-x18", "-ffixed-x28",
     "-mgeneral-regs-only", "-fno-builtin", "-I" + str(ROOT / "src"),
 ]
 
@@ -197,13 +197,86 @@ def gate_5_elf_and_api26() -> None:
     print("[GATE 5 PASS] ELF Hard-Gates (4/4 16K aligned, libvulkan_vroot.so 0 DT_NEEDED & 0 UND, 0 post-API-26 strong Bionic imports)")
 
 
+def gate_6_runtime_abi_isolation() -> None:
+    # 6a. Ensure -ffixed-x18 and -ffixed-x28 are present in Makefile and release/kernel CI workflows
+    for rel in ("Makefile", ".github/workflows/release.yml", ".github/workflows/kernel-pagesize-matrix.yml"):
+        txt = (ROOT / rel).read_text()
+        if "-ffixed-x18" not in txt or "-ffixed-x28" not in txt:
+            fail(f"Gate 6a: missing -ffixed-x18 / -ffixed-x28 in {rel}")
+
+    objdump = shutil.which("llvm-objdump") or shutil.which("objdump")
+    if not objdump:
+        fail("Gate 6: missing llvm-objdump / objdump")
+
+    # 6b. Verify post-guest C modules never touch guest platform reg (x18), Go g reg (x28), or NEON/FP regs
+    runtime_mods = [
+        "src/vkernel.c", "src/overlayfs.c", "src/vproc.c", "src/vmeta.c",
+        "src/vseccomp.c", "src/vtid.c", "src/rewriter.c", "src/checkpoint.c",
+        "src/elf_loader.c",
+    ]
+    x18_x28_re = re.compile(r"(?:^|[\s,\[\{])([xw](?:18|28))(?=$|[\s,\]\}!])")
+    neon_re = re.compile(r"(?:^|[\s,\[\{])([qdsvb](?:[0-9]|[12][0-9]|3[01]))(?=$|[\s,\]\}\.])")
+    runtime_text_syms = set()
+    td = Path(tempfile.mkdtemp(prefix="vroot_gate6_"))
+    try:
+        for rel in runtime_mods:
+            obj_p = td / (Path(rel).stem + ".o")
+            rc = subprocess.run([CC, *BASE_VK_FLAGS, "-c", str(ROOT / rel), "-o", str(obj_p)],
+                                capture_output=True, text=True)
+            if rc.returncode != 0:
+                fail(f"Gate 6b: failed compiling {rel}:\n{rc.stderr}")
+            dis = subprocess.check_output([objdump, "-d", str(obj_p)], text=True)
+            cur_fn = ""
+            for line in dis.splitlines():
+                fm = re.match(r"^[0-9a-f]+\s+<([^>]+)>:\s*$", line)
+                if fm:
+                    cur_fn = fm.group(1)
+                    runtime_text_syms.add(cur_fn)
+                    continue
+                im = re.match(r"^\s*[0-9a-f]+:\s+(?:[0-9a-f]{2,8}\s+)+([a-z][a-z0-9_.]*)(?:\s+(.*))?$", line)
+                if not im:
+                    continue
+                ops = re.sub(r"\b(?:0x)?[0-9a-f]+\s*<[^>]*>", "", im.group(2) or "")
+                mx = x18_x28_re.search(ops)
+                if mx:
+                    fail(f"Gate 6b: forbidden register {mx.group(1)} in {rel} {cur_fn}: {line.strip()}")
+                mn = neon_re.search(ops)
+                if mn:
+                    fail(f"Gate 6b: forbidden NEON/FP register {mn.group(1)} in {rel} {cur_fn}: {line.strip()}")
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+
+    # 6c. Disassemble vroot binary and ensure zero @plt calls in any post-jump_to_guest runtime function
+    pre_guest_init_syms = {
+        "ovl_init_shm", "vmeta_init", "vmeta_init_ro", "vmeta_migrate_legacy_once",
+        "vmeta_upgrade_v2_to_v3_locked", "vroot_rewriter_init", "vroot_init_self_bounds",
+        "init_self_bounds", "install_vroot_seccomp", "vroot_snapshot_host_vmas",
+        "load_elf_file", "debug_segv_handler",
+    }
+    post_guest_syms = runtime_text_syms - pre_guest_init_syms
+    dis_bin = subprocess.check_output([objdump, "-d", str(ROOT / "vroot")], text=True)
+    cur_fn = ""
+    plt_hits = []
+    for line in dis_bin.splitlines():
+        fm = re.match(r"^[0-9a-f]+\s+<([^>]+)>:\s*$", line)
+        if fm:
+            cur_fn = fm.group(1)
+            continue
+        if "@plt>" in line and cur_fn in post_guest_syms:
+            plt_hits.append(f"{cur_fn}: {line.strip()}")
+    if plt_hits:
+        fail("Gate 6c: forbidden post-guest @plt call(s) in vroot:\n" + "\n".join(plt_hits[:10]))
+    print(f"[GATE 6 PASS] Runtime ABI Isolation (-ffixed-x18/-ffixed-x28 verified, 0 x18/x28/NEON in {len(runtime_mods)} runtime modules, 0 @plt across {len(post_guest_syms)} post-guest functions)")
+
+
 def main() -> None:
     gate_1_abi_layout()
     gate_2_stack_frames()
     gate_3_signal_and_lock_hygiene()
     gate_4_syscall_cbpf_coverage()
     gate_5_elf_and_api26()
-    print("ALL 5 VROOT FORTRESS GATES PASSED!")
+    gate_6_runtime_abi_isolation()
+    print("ALL 6 VROOT FORTRESS GATES PASSED!")
 
 
 if __name__ == "__main__":
