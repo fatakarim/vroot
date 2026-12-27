@@ -236,7 +236,7 @@ def gate_6_runtime_abi_isolation() -> None:
                 im = re.match(r"^\s*[0-9a-f]+:\s+(?:[0-9a-f]{2,8}\s+)+([a-z][a-z0-9_.]*)(?:\s+(.*))?$", line)
                 if not im:
                     continue
-                ops = re.sub(r"<[^>]*>", "", im.group(2) or "")
+                ops = re.sub(r"\b(?:0x)?[0-9a-f]+\s*<[^>]*>", "", im.group(2) or "")
                 mx = x18_x28_re.search(ops)
                 if mx:
                     fail(f"Gate 6b: forbidden register {mx.group(1)} in {rel} {cur_fn}: {line.strip()}")
