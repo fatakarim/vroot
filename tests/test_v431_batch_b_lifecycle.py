@@ -657,13 +657,15 @@ class TestV431BatchBLifecycle(unittest.TestCase):
     def test_2_open_vhl_fd_ckpt_restore_and_big_dir_rename_vmeta(self):
         if not self.has_cc:
             self.skipTest("clang/vroot unavailable")
+        vhl_env = dict(os.environ)
+        vhl_env["VROOT_FORCE_VHL"] = "1"
         with tempfile.TemporaryDirectory(prefix="vroot_b2_") as td_s:
             td = Path(td_s)
             rf, up, meta, bind_dir = self._mk_rf(td)
             r_big = subprocess.run(
                 [str(VROOT_BIN), "--upper", str(up), "--meta-dir", str(meta),
                  "--bind", f"{bind_dir}:/mnt_bind", str(rf), "/bin/probe", "big_dir"],
-                capture_output=True, text=True, timeout=30,
+                capture_output=True, text=True, env=vhl_env, timeout=30,
             )
             self.assertEqual(r_big.returncode, 0, f"rc={r_big.returncode} out={r_big.stdout!r} err={r_big.stderr!r}")
             self.assertIn("BIG_DIR_RENAME_OK", r_big.stdout)
@@ -678,7 +680,7 @@ class TestV431BatchBLifecycle(unittest.TestCase):
                 proc = subprocess.Popen(
                     [str(VROOT_BIN), "--upper", str(up2), "--meta-dir", str(meta2),
                      "--ckpt-ctl", str(ctl), str(rf2), "/bin/probe", "vhl_fd"],
-                    stdout=lf, stderr=subprocess.STDOUT,
+                    stdout=lf, stderr=subprocess.STDOUT, env=vhl_env,
                 )
             try:
                 dl = time.monotonic() + 5.0
@@ -705,7 +707,7 @@ class TestV431BatchBLifecycle(unittest.TestCase):
                 r_res = subprocess.run(
                     [str(VROOT_BIN), "--upper", str(up2), "--meta-dir", str(meta2),
                      "--restore", str(img), str(rf2)],
-                    capture_output=True, text=True, timeout=15,
+                    capture_output=True, text=True, env=vhl_env, timeout=15,
                 )
                 if r_res.returncode != 75:
                     break
