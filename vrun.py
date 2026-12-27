@@ -4049,6 +4049,7 @@ def cmd_checkpoint(args):
     gpu_held = False
     try:
         for attempt in range(max_attempts):
+            status_line = ""
             ckpt_done.unlink(missing_ok=True)
             ctl_payload = str(img_file) + "\nHOLD\n"
             if vgpu_ctl is not None:
@@ -4076,7 +4077,7 @@ def cmd_checkpoint(args):
                 gpu_held = (vgpu_ctl is not None)
                 break
             if status_line.startswith("RETRY"):
-                time.sleep(0.005)
+                time.sleep(0.007 + 0.002 * (attempt % 4))
                 continue
             break
 
@@ -5469,6 +5470,7 @@ def cmd_savepoint(args):
     gpu_stats = None
     try:
         for _attempt in range(max_attempts):
+            status_line = ""
             ckpt_done.unlink(missing_ok=True)
             ctl_payload = f"{img_file}\nHOLD\n"
             if vgpu_ctl is not None:
@@ -5497,7 +5499,7 @@ def cmd_savepoint(args):
                 hold_t0 = time.monotonic()
                 break
             if status_line.startswith("RETRY"):
-                time.sleep(0.005)
+                time.sleep(0.007 + 0.002 * (_attempt % 4))
                 continue
             break
 
