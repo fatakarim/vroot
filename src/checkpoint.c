@@ -160,6 +160,24 @@ static uint32_t ckpt_crc32_update(uint32_t crc, const uint8_t *buf, size_t n) {
 #ifndef __NR_recvmsg
 #define __NR_recvmsg 212
 #endif
+#ifndef __NR_futex
+#define __NR_futex 98
+#endif
+#ifndef FUTEX_WAIT
+#define FUTEX_WAIT 0
+#endif
+#ifndef FUTEX_WAKE
+#define FUTEX_WAKE 1
+#endif
+#ifndef FUTEX_PRIVATE_FLAG
+#define FUTEX_PRIVATE_FLAG 128
+#endif
+#ifndef FUTEX_WAIT_PRIVATE
+#define FUTEX_WAIT_PRIVATE (FUTEX_WAIT | FUTEX_PRIVATE_FLAG)
+#endif
+#ifndef FUTEX_WAKE_PRIVATE
+#define FUTEX_WAKE_PRIVATE (FUTEX_WAKE | FUTEX_PRIVATE_FLAG)
+#endif
 #ifndef MSG_CMSG_CLOEXEC
 #define MSG_CMSG_CLOEXEC 0x40000000
 #endif
@@ -562,6 +580,8 @@ static uint8_t __attribute__((aligned(16))) g_restore_stacks[MAX_CKPT_THREADS][R
 static volatile int32_t g_restore_slot_armed[MAX_CKPT_THREADS];
 static volatile int32_t g_restore_pending = 0;
 static volatile int32_t g_restore_ready_cnt = 0;
+static volatile uint32_t g_restore_go = 0;
+static uint64_t g_last_tree_epoch = 0;
 
 // --- Freestanding Hex & Line Parsing Helpers (safe inside signal handler!) ---
 static int parse_hex_u64(const char **pp, uint64_t *out) {
@@ -1837,7 +1857,7 @@ static __attribute__((noinline)) int ckpt_restore_one_tcp_hold(
     }
     uint16_t target_port = g_vwake_reattach_port;
     if (target_port == 0) {
-        k_write_str(2, "vroot-restore: warning: tcp hold skipped (no --vwake-reattach)\n");
+        k_write_str(2, "vroot-restore: rejected tcp hold without --vwake-reattach\n");
         return -1;
     }
 
@@ -2612,13 +2632,70 @@ static __attribute__((noinline)) long sink_write_all(int out_fd, int via_xfer, c
     return r;
 }
 
+static __attribute__((noinline)) int ckpt_sendto_all(int fd, const uint8_t *buf, size_t len) {
+    size_t sent = 0;
+    int retries = 0;
+    while (sent < len) {
+        long w = svc6(__NR_sendto, fd, (long)(buf + sent), (long)(len - sent),
+                      MSG_NOSIGNAL | MSG_DONTWAIT, 0, 0);
+        if (w > 0) {
+            sent += (size_t)w;
+            retries = 0;
+            continue;
+        }
+        if (w == -EINTR) continue;
+        if ((w == -EAGAIN || w == -EWOULDBLOCK) && retries < 200) {
+            retries++;
+            svc1(__NR_sched_yield, 0);
+            ckpt_pause_us(50);
+            continue;
+        }
+        return -1;
+    }
+    return 0;
+}
+
+static __attribute__((noinline)) int tree_register_unique_pipe(uint64_t pipe_ino) {
+    if (!g_vstate || pipe_ino == 0) return 0;
+    uint32_t n = g_vstate->tree.seen_uniq_pipe_cnt;
+    for (uint32_t i = 0; i < n && i < MAX_TREE_SHARED; i++) {
+        if (g_vstate->tree.seen_uniq_pipes[i] == pipe_ino) return 0;
+    }
+    if (n >= MAX_TREE_SHARED) return -1;
+    g_vstate->tree.seen_uniq_pipes[g_vstate->tree.seen_uniq_pipe_cnt++] = pipe_ino;
+    return 0;
+}
+
+static __attribute__((noinline)) int tree_register_unique_spair(uint64_t pair_id) {
+    if (!g_vstate || pair_id == 0) return 0;
+    uint32_t n = g_vstate->tree.seen_uniq_spair_cnt;
+    for (uint32_t i = 0; i < n && i < MAX_TREE_SHARED; i++) {
+        if (g_vstate->tree.seen_uniq_spairs[i] == pair_id) return 0;
+    }
+    if (n >= MAX_TREE_SHARED) return -1;
+    g_vstate->tree.seen_uniq_spairs[g_vstate->tree.seen_uniq_spair_cnt++] = pair_id;
+    return 0;
+}
+
+static __attribute__((noinline)) int tree_register_unique_shma(uint64_t shma_ino) {
+    if (!g_vstate || shma_ino == 0) return 0;
+    uint32_t n = g_vstate->tree.seen_uniq_shma_cnt;
+    for (uint32_t i = 0; i < n && i < MAX_TREE_SHARED; i++) {
+        if (g_vstate->tree.seen_uniq_shma[i] == shma_ino) return 0;
+    }
+    if (n >= MAX_TREE_SHARED) return -1;
+    g_vstate->tree.seen_uniq_shma[g_vstate->tree.seen_uniq_shma_cnt++] = shma_ino;
+    return 0;
+}
+
 static int tree_claim_pipe_owner(uint64_t pipe_ino) {
     if (!g_vstate || pipe_ino == 0) return 1;
     uint32_t n = g_vstate->tree.seen_pipe_cnt;
     for (uint32_t i = 0; i < n && i < MAX_TREE_SHARED; i++) {
         if (g_vstate->tree.seen_pipes[i] == pipe_ino) return 0;
     }
-    if (n < MAX_TREE_SHARED) g_vstate->tree.seen_pipes[g_vstate->tree.seen_pipe_cnt++] = pipe_ino;
+    if (n >= MAX_TREE_SHARED) return -1;
+    g_vstate->tree.seen_pipes[g_vstate->tree.seen_pipe_cnt++] = pipe_ino;
     return 1;
 }
 
@@ -2626,10 +2703,11 @@ static int tree_claim_spair_owner(uint64_t pair_id, uint32_t end_idx) {
     if (!g_vstate || pair_id == 0) return 1;
     uint64_t tag = (pair_id << 1) | (uint64_t)(end_idx & 1U);
     uint32_t n = g_vstate->tree.seen_spair_cnt;
-    for (uint32_t i = 0; i < n && i < MAX_TREE_SHARED; i++) {
+    for (uint32_t i = 0; i < n && i < (MAX_TREE_SHARED * 2U); i++) {
         if (g_vstate->tree.seen_spairs[i] == tag) return 0;
     }
-    if (n < MAX_TREE_SHARED) g_vstate->tree.seen_spairs[g_vstate->tree.seen_spair_cnt++] = tag;
+    if (n >= (MAX_TREE_SHARED * 2U)) return -1;
+    g_vstate->tree.seen_spairs[g_vstate->tree.seen_spair_cnt++] = tag;
     return 1;
 }
 
@@ -2641,7 +2719,8 @@ static int tree_claim_shma_owner(uint64_t shma_ino, uint64_t pgoff) {
     for (uint32_t i = 0; i < n && i < MAX_TREE_SHARED; i++) {
         if (g_vstate->tree.seen_shma[i] == tag) return 0;
     }
-    if (n < MAX_TREE_SHARED) g_vstate->tree.seen_shma[g_vstate->tree.seen_shma_cnt++] = tag;
+    if (n >= MAX_TREE_SHARED) return -1;
+    g_vstate->tree.seen_shma[g_vstate->tree.seen_shma_cnt++] = tag;
     return 1;
 }
 
@@ -2730,6 +2809,7 @@ static __attribute__((noinline)) int dump_proc_v6_to_sink(
     size_t lpos = 0;
     int eof = 0;
     int vma_overflow = 0;
+    const char *vma_err = "ERR_TOO_MANY_VMAS\n";
     while (!eof && !vma_overflow) {
         long r = svc3(__NR_read, mfd, (long)maps_rbuf, (long)sizeof(maps_rbuf));
         if (r <= 0) { eof = 1; r = 0; }
@@ -2750,7 +2830,17 @@ static __attribute__((noinline)) int dump_proc_v6_to_sink(
                 if (is_shared && ino > 0 && mpath && k_strncmp(mpath, "/memfd:vroot-shma", 17) == 0 &&
                     !is_host_or_internal_vma((uintptr_t)lo, (uintptr_t)hi, mpath)) {
                     if (vma_cnt >= MAX_CKPT_VMAS || shma_cnt >= MAX_CKPT_SHMA) { vma_overflow = 1; break; }
+                    if (is_tree_member && tree_register_unique_shma(ino) < 0) {
+                        vma_err = "ERR_TOO_MANY_SHMA\n";
+                        vma_overflow = 1;
+                        break;
+                    }
                     int owner = is_tree_member ? tree_claim_shma_owner(ino, pgoff) : 1;
+                    if (owner < 0) {
+                        vma_err = "ERR_TOO_MANY_SHMA\n";
+                        vma_overflow = 1;
+                        break;
+                    }
                     vmas[vma_cnt].start = lo;
                     vmas[vma_cnt].end = hi;
                     vmas[vma_cnt].prot = pr;
@@ -2773,7 +2863,7 @@ static __attribute__((noinline)) int dump_proc_v6_to_sink(
     }
     svc1(__NR_close, mfd);
     if (vma_overflow || isl_cnt != (uint32_t)n_isl) {
-        if (err_status_out) *err_status_out = "ERR_TOO_MANY_VMAS\n";
+        if (err_status_out) *err_status_out = vma_err;
         return -1;
     }
 
@@ -2987,7 +3077,8 @@ static __attribute__((noinline)) int dump_proc_v6_to_sink(
                                         if (pipes[p].pipe_ino == (uint64_t)fst.st_ino) { pidx = (int)p; break; }
                                     }
                                     if (pidx < 0) {
-                                        if (pipe_cnt >= MAX_CKPT_PIPES) {
+                                        if (pipe_cnt >= MAX_CKPT_PIPES ||
+                                            (is_tree_member && tree_register_unique_pipe((uint64_t)fst.st_ino) < 0)) {
                                             fd_err = "ERR_TOO_MANY_PIPES\n";
                                             break;
                                         }
@@ -3021,7 +3112,8 @@ static __attribute__((noinline)) int dump_proc_v6_to_sink(
                                             if (spairs[s].sock_ino == (uint64_t)fst.st_ino) { spidx = (int)s; break; }
                                         }
                                         if (spidx < 0) {
-                                            if (spair_cnt >= MAX_CKPT_SPAIRS) {
+                                            if (spair_cnt >= MAX_CKPT_SPAIRS ||
+                                                (is_tree_member && tree_register_unique_spair(sp_pid) < 0)) {
                                                 fd_err = "ERR_TOO_MANY_SOCKS\n";
                                                 break;
                                             }
@@ -3072,6 +3164,23 @@ static __attribute__((noinline)) int dump_proc_v6_to_sink(
                                             ent->kind = CKPT_FD_TCP_HOLD;
                                             ent->pipe_idx = hidx;
                                         } else {
+                                            long fl = svc2(__NR_fcntl, gfd, F_GETFL);
+                                            long fdfl = svc2(__NR_fcntl, gfd, F_GETFD);
+                                            const char *sock_alias = ckpt_match_stdio_alias(&fst, fl, std_st, std_ok, std_fl);
+                                            if (sock_alias) {
+                                                struct ckpt_fd_desc *ent = &fds[fd_cnt++];
+                                                k_memset(ent, 0, sizeof(*ent));
+                                                ent->fd = gfd;
+                                                ent->open_flags = (int32_t)(fl >= 0 ? fl : O_RDONLY);
+                                                ent->fd_flags = (int32_t)(fdfl >= 0 ? fdfl : 0);
+                                                ent->is_dir = 0;
+                                                ent->kind = CKPT_FD_FILE;
+                                                ent->pipe_idx = -1;
+                                                ent->offset = 0;
+                                                k_strlcpy(ent->guest_path, sock_alias, sizeof(ent->guest_path));
+                                                pos += d->d_reclen;
+                                                continue;
+                                            }
                                             int sidx = -1;
                                             for (uint32_t s = 0; s < sock_cnt; s++) {
                                                 if (socks[s].sock_ino == (uint64_t)fst.st_ino) { sidx = (int)s; break; }
@@ -3085,11 +3194,12 @@ static __attribute__((noinline)) int dump_proc_v6_to_sink(
                                                     }
                                                     k_memcpy(&socks[sock_cnt], &tmp_sd, sizeof(socks[0]));
                                                     sidx = (int)sock_cnt++;
+                                                } else {
+                                                    fd_err = "ERR_UNSUPPORTED_SOCK\n";
+                                                    break;
                                                 }
                                             }
                                             if (sidx >= 0) {
-                                                long fl = svc2(__NR_fcntl, gfd, F_GETFL);
-                                                long fdfl = svc2(__NR_fcntl, gfd, F_GETFD);
                                                 struct ckpt_fd_desc *ent = &fds[fd_cnt++];
                                                 k_memset(ent, 0, sizeof(*ent));
                                                 ent->fd = gfd;
@@ -3207,17 +3317,31 @@ static __attribute__((noinline)) int dump_proc_v6_to_sink(
             }
             if (avail > 0) {
                 int owner = is_tree_member ? tree_claim_pipe_owner(pipes[p].pipe_ino) : 1;
+                if (owner < 0) {
+                    if (err_status_out) *err_status_out = "ERR_TOO_MANY_PIPES\n";
+                    return -1;
+                }
                 if (owner) pipes[p].data_bytes = (uint32_t)avail;
             }
         }
     }
 
     for (uint32_t s = 0; s < spair_cnt; s++) {
-        if (spairs[s].type == SOCK_STREAM && spair_src_fd[s] >= 0) {
+        if (spair_src_fd[s] >= 0) {
             int avail = 0;
             if (svc3(__NR_ioctl, spair_src_fd[s], FIONREAD, (long)&avail) < 0 || avail < 0) {
-                if (err_status_out) *err_status_out = "ERR_PIPE_IO\n";
+                if (err_status_out) {
+                    *err_status_out = (spairs[s].type != SOCK_STREAM)
+                        ? "ERR_SPAIR_DGRAM_QUEUED\n" : "ERR_PIPE_IO\n";
+                }
                 return -1;
+            }
+            if (spairs[s].type != SOCK_STREAM) {
+                if (avail > 0) {
+                    if (err_status_out) *err_status_out = "ERR_SPAIR_DGRAM_QUEUED\n";
+                    return -1;
+                }
+                continue;
             }
             if (avail > MAX_PIPE_BUF) {
                 if (err_status_out) *err_status_out = "ERR_PIPE_TOO_LARGE\n";
@@ -3225,6 +3349,10 @@ static __attribute__((noinline)) int dump_proc_v6_to_sink(
             }
             if (avail > 0) {
                 int owner = is_tree_member ? tree_claim_spair_owner(spairs[s].pair_id, spairs[s].end_idx) : 1;
+                if (owner < 0) {
+                    if (err_status_out) *err_status_out = "ERR_TOO_MANY_SOCKS\n";
+                    return -1;
+                }
                 if (owner) spairs[s].data_bytes = (uint32_t)avail;
             }
         }
@@ -3353,8 +3481,11 @@ static __attribute__((noinline)) int dump_proc_v6_to_sink(
         if (nb == 0) continue;
         long pk = svc6(__NR_recvfrom, spair_src_fd[s], (long)g_pipe_scratch, (long)nb,
                        MSG_PEEK | MSG_DONTWAIT, 0, 0);
-        if (pk < 0) pk = 0;
-        if ((size_t)pk < nb) k_memset(g_pipe_scratch + pk, 0, nb - (size_t)pk);
+        if (pk != (long)nb) {
+            ok = 0;
+            write_err = "ERR_SPAIR_PEEK\n";
+            break;
+        }
         if (sink_write_all(out_fd, via_xfer, g_pipe_scratch, nb, &bw) < 0) ok = 0;
     }
 
@@ -3492,7 +3623,8 @@ static __attribute__((noinline)) int stamp_file_crc32(int out_fd, uint64_t crc_o
     return 0;
 }
 
-static __attribute__((noinline)) void tree_checkpoint_child(ucontext_t *uc, int32_t my_vpid) {
+static __attribute__((noinline)) void tree_checkpoint_child(ucontext_t *uc, int32_t my_vpid, uint64_t ep) {
+    g_last_tree_epoch = ep;
     if (g_host_vma_overflow || vseccomp_active()) {
         __atomic_store_n(&g_mt_ckpt.phase, MT_IDLE, __ATOMIC_RELEASE);
         __atomic_fetch_add(&g_vstate->tree.failed_procs, 1, __ATOMIC_ACQ_REL);
@@ -3509,6 +3641,7 @@ static __attribute__((noinline)) void tree_checkpoint_child(ucontext_t *uc, int3
     for (;;) {
         int32_t ph = __atomic_load_n(&g_vstate->tree.phase, __ATOMIC_ACQUIRE);
         if (ph == PTREE_RELEASE || ph == PTREE_IDLE) break;
+        if (__atomic_load_n(&g_vstate->tree.ckpt_epoch, __ATOMIC_ACQUIRE) != ep) break;
         if (g_vstate->init_pid > 0 && svc2(__NR_kill, (long)g_vstate->init_pid, 0) == -ESRCH) break;
         if (__atomic_load_n(&g_vstate->tree.active_dump_vpid, __ATOMIC_ACQUIRE) == my_vpid) {
             uint64_t bw = 0;
@@ -3519,13 +3652,20 @@ static __attribute__((noinline)) void tree_checkpoint_child(ucontext_t *uc, int3
             int drc = dump_proc_v6_to_sink(-1, 1, 1, (uint32_t)tcnt, NULL, -1,
                                            hc > 0 ? (const struct vwake_hold_hint *)g_vstate->tree.hold_hints : NULL,
                                            hc, &bw, &ds, &es);
+            int empty_ok = 0;
             for (int w = 0; w < 50000; w++) {
-                if (__atomic_load_n(&g_vstate->tree.xfer_state, __ATOMIC_ACQUIRE) == XFER_EMPTY) break;
+                if (__atomic_load_n(&g_vstate->tree.xfer_state, __ATOMIC_ACQUIRE) == XFER_EMPTY) {
+                    empty_ok = 1;
+                    break;
+                }
                 if (__atomic_load_n(&g_vstate->tree.phase, __ATOMIC_ACQUIRE) != PTREE_FREEZE) break;
+                if (__atomic_load_n(&g_vstate->tree.ckpt_epoch, __ATOMIC_ACQUIRE) != ep) break;
                 svc1(__NR_sched_yield, 0);
                 if ((w & 15) == 15) ckpt_pause_us(50);
             }
+            if (drc == 0 && !empty_ok) drc = -EPIPE;
             g_vstate->tree.xfer_len = 0;
+            if (drc == 0) __atomic_store_n(&g_vstate->tree.xfer_total_bytes, bw, __ATOMIC_RELEASE);
             uint32_t xst = (drc == 0) ? XFER_EOF : ((drc == -EAGAIN) ? XFER_RETRY : XFER_ERR);
             __atomic_store_n(&g_vstate->tree.xfer_state, xst, __ATOMIC_RELEASE);
             if (drc != 0 && drc != -EAGAIN) __atomic_fetch_add(&g_vstate->tree.failed_procs, 1, __ATOMIC_ACQ_REL);
@@ -3698,6 +3838,7 @@ static __attribute__((noinline)) void perform_live_checkpoint_coord(ucontext_t *
     }
 
     // --- Multi-Process Tree Freeze -> Ordered Serialization -> Atomic CRC32 ---
+    (void)__atomic_add_fetch(&g_vstate->tree.ckpt_epoch, 1ULL, __ATOMIC_ACQ_REL);
     g_vstate->tree.expected_procs = (uint32_t)(tree_cnt - 1);
     g_vstate->tree.parked_procs = 0;
     g_vstate->tree.dumped_procs = 0;
@@ -3707,6 +3848,10 @@ static __attribute__((noinline)) void perform_live_checkpoint_coord(ucontext_t *
     g_vstate->tree.seen_pipe_cnt = 0;
     g_vstate->tree.seen_spair_cnt = 0;
     g_vstate->tree.seen_shma_cnt = 0;
+    g_vstate->tree.seen_uniq_pipe_cnt = 0;
+    g_vstate->tree.seen_uniq_spair_cnt = 0;
+    g_vstate->tree.seen_uniq_shma_cnt = 0;
+    g_vstate->tree.xfer_total_bytes = 0;
     g_vstate->tree.hold_hint_cnt = (hold_hint_cnt <= MAX_CKPT_HOLDS) ? hold_hint_cnt : MAX_CKPT_HOLDS;
     if (g_vstate->tree.hold_hint_cnt > 0) {
         k_memcpy(g_vstate->tree.hold_hints, hold_hints,
@@ -3815,6 +3960,7 @@ static __attribute__((noinline)) void perform_live_checkpoint_coord(ucontext_t *
         mt_procs[k].img_off = cur_off;
 
         g_vstate->tree.xfer_len = 0;
+        __atomic_store_n(&g_vstate->tree.xfer_total_bytes, 0, __ATOMIC_RELEASE);
         __atomic_store_n(&g_vstate->tree.xfer_state, XFER_EMPTY, __ATOMIC_RELEASE);
         __atomic_store_n(&g_vstate->tree.active_dump_vpid, tree_procs[k].vpid, __ATOMIC_RELEASE);
 
@@ -3832,6 +3978,12 @@ static __attribute__((noinline)) void perform_live_checkpoint_coord(ucontext_t *
                 cbw += nb;
                 __atomic_store_n(&g_vstate->tree.xfer_state, XFER_EMPTY, __ATOMIC_RELEASE);
             } else if (st == XFER_EOF) {
+                uint64_t exp_bytes = __atomic_load_n(&g_vstate->tree.xfer_total_bytes, __ATOMIC_ACQUIRE);
+                if (cbw == 0 || cbw != exp_bytes) {
+                    ok = 0;
+                    es = "ERR_TRUNCATED_SLICE\n";
+                    break;
+                }
                 done = 1;
             } else if (st == XFER_RETRY) {
                 ok = 0;
@@ -3917,13 +4069,14 @@ void __attribute__((noinline)) ckpt_tree_wait_freeze_at_clone(ucontext_t *uc) {
     svc4(__NR_rt_sigprocmask, SIG_BLOCK, (long)&cmask, (long)&omask, 8);
     while (g_vstate && __atomic_load_n(&g_vstate->tree.freeze_in_progress, __ATOMIC_ACQUIRE)) {
         if (g_vstate->init_pid > 0 && svc2(__NR_kill, (long)g_vstate->init_pid, 0) == -ESRCH) break;
-        if (__atomic_load_n(&g_vstate->tree.phase, __ATOMIC_ACQUIRE) == PTREE_FREEZE) {
+        if (g_vstate->init_pid > 0 && __atomic_load_n(&g_vstate->tree.phase, __ATOMIC_ACQUIRE) == PTREE_FREEZE) {
             pid_t my_vpid = vpid_from_host((pid_t)svc1(__NR_getpid, 0));
-            if (my_vpid > 1) {
+            uint64_t ep = __atomic_load_n(&g_vstate->tree.ckpt_epoch, __ATOMIC_ACQUIRE);
+            if (my_vpid > 1 && ep != 0 && ep != g_last_tree_epoch) {
                 int32_t exp0 = MT_IDLE;
                 if (__atomic_compare_exchange_n(&g_mt_ckpt.phase, &exp0, MT_PREPARE,
                                                 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-                    tree_checkpoint_child(uc, my_vpid);
+                    tree_checkpoint_child(uc, my_vpid, ep);
                 }
             }
         }
@@ -3949,6 +4102,12 @@ void vroot_ckpt_signal_handler(int sig, siginfo_t *info, void *uctx) {
             __atomic_fetch_sub(&g_restore_pending, 1, __ATOMIC_ACQ_REL);
             if (slot > 0) {
                 __atomic_fetch_add(&g_restore_ready_cnt, 1, __ATOMIC_ACQ_REL);
+                while (__atomic_load_n(&g_restore_go, __ATOMIC_ACQUIRE) == 0) {
+                    (void)svc6(__NR_futex, (long)&g_restore_go, FUTEX_WAIT_PRIVATE, 0, 0, 0, 0);
+                }
+                if (__atomic_load_n(&g_restore_go, __ATOMIC_ACQUIRE) != 1) {
+                    svc1(__NR_exit_group, 125);
+                }
             }
             return;
         }
@@ -3960,16 +4119,27 @@ void vroot_ckpt_signal_handler(int sig, siginfo_t *info, void *uctx) {
     int is_self_tkill = (info && info->si_code == SI_TKILL && (int32_t)info->si_pid == my_pid);
 
     if (!is_self_tkill) {
-        if (g_vstate && __atomic_load_n(&g_vstate->tree.phase, __ATOMIC_ACQUIRE) == PTREE_FREEZE) {
-            pid_t my_vpid = vpid_from_host((pid_t)my_pid);
-            if (my_vpid > 1) {
-                int32_t exp0 = MT_IDLE;
-                if (__atomic_compare_exchange_n(&g_mt_ckpt.phase, &exp0, MT_PREPARE,
-                                                0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-                    tree_checkpoint_child(uc, my_vpid);
-                }
-                return;
+        int is_child_proc = 0;
+        pid_t my_vpid = 0;
+        if (g_vstate && g_vstate->init_pid > 0) {
+            my_vpid = vpid_from_host((pid_t)my_pid);
+            if (my_pid != (int32_t)g_vstate->init_pid || my_vpid > 1) {
+                is_child_proc = 1;
             }
+        }
+        if (is_child_proc) {
+            if (my_vpid > 1 &&
+                __atomic_load_n(&g_vstate->tree.phase, __ATOMIC_ACQUIRE) == PTREE_FREEZE) {
+                uint64_t ep = __atomic_load_n(&g_vstate->tree.ckpt_epoch, __ATOMIC_ACQUIRE);
+                if (ep != 0 && ep != g_last_tree_epoch) {
+                    int32_t exp0 = MT_IDLE;
+                    if (__atomic_compare_exchange_n(&g_mt_ckpt.phase, &exp0, MT_PREPARE,
+                                                    0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                        tree_checkpoint_child(uc, my_vpid, ep);
+                    }
+                }
+            }
+            return;
         }
         int32_t expected = MT_IDLE;
         if (__atomic_compare_exchange_n(&g_mt_ckpt.phase, &expected, MT_PREPARE,
@@ -5302,13 +5472,13 @@ static __attribute__((noinline)) int restore_proc_v6_slice(
     if (cursor > slice_end) return 125;
 
     if (is_tree_member && g_vstate) {
-        __atomic_fetch_add(&g_vstate->tree.vma_ready_procs, 1, __ATOMIC_ACQ_REL);
+        __atomic_fetch_add(&g_vstate->tree.vma_mapped_procs, 1, __ATOMIC_ACQ_REL);
         for (int w = 0; w < 200000; w++) {
             if (__atomic_load_n(&g_vstate->tree.restore_failed, __ATOMIC_ACQUIRE)) {
                 int frc = __atomic_load_n(&g_vstate->tree.restore_fail_rc, __ATOMIC_ACQUIRE);
                 return frc ? frc : 125;
             }
-            if (__atomic_load_n(&g_vstate->tree.vma_ready_procs, __ATOMIC_ACQUIRE) >=
+            if (__atomic_load_n(&g_vstate->tree.vma_mapped_procs, __ATOMIC_ACQUIRE) >=
                 __atomic_load_n(&g_vstate->tree.expected_procs, __ATOMIC_ACQUIRE)) {
                 break;
             }
@@ -5319,7 +5489,7 @@ static __attribute__((noinline)) int restore_proc_v6_slice(
             svc1(__NR_sched_yield, 0);
             ckpt_pause_us(50);
         }
-        if (__atomic_load_n(&g_vstate->tree.vma_ready_procs, __ATOMIC_ACQUIRE) <
+        if (__atomic_load_n(&g_vstate->tree.vma_mapped_procs, __ATOMIC_ACQUIRE) <
             __atomic_load_n(&g_vstate->tree.expected_procs, __ATOMIC_ACQUIRE)) {
             return 125;
         }
@@ -5462,8 +5632,10 @@ static __attribute__((noinline)) int restore_proc_v6_slice(
             if (spairs[s].data_bytes > 0) {
                 if (pread_all_svc(fd, g_pipe_scratch, spairs[s].data_bytes, &cursor) != (long)spairs[s].data_bytes) return 125;
                 int wend = (spairs[s].end_idx == 0) ? 1 : 0;
-                (void)svc6(__NR_sendto, rspfd[s][wend], (long)g_pipe_scratch, (long)spairs[s].data_bytes,
-                           MSG_NOSIGNAL | MSG_DONTWAIT, 0, 0);
+                if (ckpt_sendto_all(rspfd[s][wend], g_pipe_scratch, spairs[s].data_bytes) < 0) {
+                    k_write_str(2, "vroot-restore: failed to inject socketpair payload\n");
+                    return 125;
+                }
             }
         } else {
             cursor += (uint64_t)spairs[s].data_bytes;
@@ -5657,13 +5829,13 @@ static __attribute__((noinline)) int restore_proc_v6_slice(
     if (cursor > slice_end) return 125;
 
     if (is_tree_member && g_vstate) {
-        __atomic_fetch_add(&g_vstate->tree.vma_ready_procs, 1, __ATOMIC_ACQ_REL);
+        __atomic_fetch_add(&g_vstate->tree.vma_mapped_procs, 1, __ATOMIC_ACQ_REL);
         for (int w = 0; w < 200000; w++) {
             if (__atomic_load_n(&g_vstate->tree.restore_failed, __ATOMIC_ACQUIRE)) {
                 int frc = __atomic_load_n(&g_vstate->tree.restore_fail_rc, __ATOMIC_ACQUIRE);
                 return frc ? frc : 125;
             }
-            if (__atomic_load_n(&g_vstate->tree.vma_ready_procs, __ATOMIC_ACQUIRE) >=
+            if (__atomic_load_n(&g_vstate->tree.vma_mapped_procs, __ATOMIC_ACQUIRE) >=
                 __atomic_load_n(&g_vstate->tree.expected_procs, __ATOMIC_ACQUIRE)) {
                 break;
             }
@@ -5674,7 +5846,7 @@ static __attribute__((noinline)) int restore_proc_v6_slice(
             svc1(__NR_sched_yield, 0);
             ckpt_pause_us(50);
         }
-        if (__atomic_load_n(&g_vstate->tree.vma_ready_procs, __ATOMIC_ACQUIRE) <
+        if (__atomic_load_n(&g_vstate->tree.vma_mapped_procs, __ATOMIC_ACQUIRE) <
             __atomic_load_n(&g_vstate->tree.expected_procs, __ATOMIC_ACQUIRE)) {
             return 125;
         }
@@ -5742,7 +5914,18 @@ static __attribute__((noinline)) int restore_proc_v6_slice(
     }
     for (uint32_t h = 0; h < v7_ext.hold_count; h++) {
         int hfd = ckpt_restore_one_tcp_hold(&holds[h], hold_rx_mfd, hold_rx_off[h]);
-        if (hfd >= 0) rhold[h] = hfd;
+        if (hfd < 0) {
+            k_write_str(2, "vroot-restore: failed to restore TCP hold socket\n");
+            for (uint32_t prev = 0; prev < h; prev++) {
+                if (rhold[prev] >= 0) { svc1(__NR_close, rhold[prev]); rhold[prev] = -1; }
+            }
+            for (uint32_t s = 0; s < g_restore_hdr.sock_count; s++) {
+                if (rsfd[s] >= 0) { svc1(__NR_close, rsfd[s]); rsfd[s] = -1; }
+            }
+            if (hold_rx_mfd >= 0) svc1(__NR_close, hold_rx_mfd);
+            return 125;
+        }
+        rhold[h] = hfd;
     }
     if (hold_rx_mfd >= 0) {
         svc1(__NR_close, hold_rx_mfd);
@@ -5826,13 +6009,24 @@ static __attribute__((noinline)) int restore_proc_v6_slice(
         }
         if (fds[i].kind == CKPT_FD_TCP_HOLD) {
             int hi = fds[i].pipe_idx;
-            if (hi < 0 || (uint32_t)hi >= v7_ext.hold_count) continue;
+            if (hi < 0 || (uint32_t)hi >= v7_ext.hold_count) {
+                k_write_str(2, "vroot-restore: invalid tcp hold fd index\n");
+                return 125;
+            }
             int src = rhold[hi];
-            if (src < 0) continue;
+            if (src < 0) {
+                k_write_str(2, "vroot-restore: missing staged tcp hold fd\n");
+                return 125;
+            }
             int dflags = (fds[i].fd_flags & FD_CLOEXEC) ? O_CLOEXEC : 0;
-            if (svc3(__NR_dup3, src, fds[i].fd, dflags) < 0) continue;
-            if (fds[i].open_flags & O_NONBLOCK) {
-                svc3(__NR_fcntl, fds[i].fd, F_SETFL, O_NONBLOCK);
+            if (svc3(__NR_dup3, src, fds[i].fd, dflags) < 0) {
+                k_write_str(2, "vroot-restore: tcp hold dup3 failed\n");
+                return 125;
+            }
+            if ((fds[i].open_flags & O_NONBLOCK) &&
+                svc3(__NR_fcntl, fds[i].fd, F_SETFL, O_NONBLOCK) < 0) {
+                k_write_str(2, "vroot-restore: tcp hold fcntl failed\n");
+                return 125;
             }
             continue;
         }
@@ -6193,6 +6387,7 @@ static __attribute__((noinline)) int restore_proc_v6_slice(
     svc4(__NR_rt_sigprocmask, SIG_UNBLOCK, (long)&unblock, 0, 8);
 
     uint32_t n_threads = g_restore_hdr.thread_count;
+    __atomic_store_n(&g_restore_go, 0U, __ATOMIC_RELEASE);
     __atomic_store_n(&g_restore_ready_cnt, 0, __ATOMIC_RELEASE);
     for (uint32_t i = 0; i < n_threads; i++) {
         __atomic_store_n(&g_restore_slot_armed[i], 1, __ATOMIC_RELEASE);
@@ -6202,6 +6397,8 @@ static __attribute__((noinline)) int restore_proc_v6_slice(
     for (uint32_t i = 1; i < n_threads; i++) {
         if (spawn_restore_sibling((int)i) < 0) {
             k_write_str(2, "vroot-restore: failed to clone restored sibling thread\n");
+            __atomic_store_n(&g_restore_go, 2U, __ATOMIC_RELEASE);
+            (void)svc6(__NR_futex, (long)&g_restore_go, FUTEX_WAKE_PRIVATE, 0x7fffffff, 0, 0, 0);
             return 124;
         }
     }
@@ -6216,6 +6413,8 @@ static __attribute__((noinline)) int restore_proc_v6_slice(
     }
     if (!ready_ok) {
         k_write_str(2, "vroot-restore: sibling thread arming timeout\n");
+        __atomic_store_n(&g_restore_go, 2U, __ATOMIC_RELEASE);
+        (void)svc6(__NR_futex, (long)&g_restore_go, FUTEX_WAKE_PRIVATE, 0x7fffffff, 0, 0, 0);
         svc1(__NR_exit_group, 124);
     }
     return 0;
@@ -6382,8 +6581,9 @@ static __attribute__((noinline)) int tree_prescan_shared(
                 if (pread_all_svc(fd, g_pipe_scratch, spairs[s].data_bytes, &cur) != (long)spairs[s].data_bytes) return -1;
                 if (!(g_tree_shared.spairs[found].injected_mask & (1U << e))) {
                     int wend = e ^ 1U;
-                    (void)svc6(__NR_sendto, g_tree_shared.spairs[found].sv[wend], (long)g_pipe_scratch,
-                               (long)spairs[s].data_bytes, MSG_NOSIGNAL | MSG_DONTWAIT, 0, 0);
+                    if (ckpt_sendto_all(g_tree_shared.spairs[found].sv[wend], g_pipe_scratch, spairs[s].data_bytes) < 0) {
+                        return -1;
+                    }
                     g_tree_shared.spairs[found].injected_mask |= (1U << e);
                 }
             }
@@ -6540,7 +6740,9 @@ static __attribute__((noinline, noreturn)) void tree_restore_coord(int fd) {
         vpid_reset_for_restore((pid_t)svc1(__NR_getpid, 0), mt_hdr.next_vpid);
         __atomic_store_n(&g_vstate->tree.expected_procs, mt_hdr.proc_count, __ATOMIC_RELEASE);
         __atomic_store_n(&g_vstate->tree.vma_ready_procs, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_vstate->tree.vma_mapped_procs, 0, __ATOMIC_RELEASE);
         __atomic_store_n(&g_vstate->tree.restored_procs, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_vstate->tree.restore_go, 0, __ATOMIC_RELEASE);
         __atomic_store_n(&g_vstate->tree.restore_failed, 0, __ATOMIC_RELEASE);
         __atomic_store_n(&g_vstate->tree.restore_fail_rc, 0, __ATOMIC_RELEASE);
     }
@@ -6550,7 +6752,11 @@ static __attribute__((noinline, noreturn)) void tree_restore_coord(int fd) {
         if (g_vstate) {
             __atomic_store_n(&g_vstate->tree.restore_fail_rc, 125, __ATOMIC_RELEASE);
             __atomic_store_n(&g_vstate->tree.restore_failed, 1, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_vstate->tree.restore_go, 2U, __ATOMIC_RELEASE);
+            (void)svc6(__NR_futex, (long)&g_vstate->tree.restore_go, FUTEX_WAKE, 0x7fffffff, 0, 0, 0);
         }
+        __atomic_store_n(&g_restore_go, 2U, __ATOMIC_RELEASE);
+        (void)svc6(__NR_futex, (long)&g_restore_go, FUTEX_WAKE_PRIVATE, 0x7fffffff, 0, 0, 0);
         close_tree_shared_fds(&g_tree_shared);
         svc1(__NR_close, fd);
         svc1(__NR_exit_group, 125);
@@ -6563,30 +6769,50 @@ static __attribute__((noinline, noreturn)) void tree_restore_coord(int fd) {
         if (g_vstate) {
             __atomic_store_n(&g_vstate->tree.restore_fail_rc, rc, __ATOMIC_RELEASE);
             __atomic_store_n(&g_vstate->tree.restore_failed, 1, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_vstate->tree.restore_go, 2U, __ATOMIC_RELEASE);
+            (void)svc6(__NR_futex, (long)&g_vstate->tree.restore_go, FUTEX_WAKE, 0x7fffffff, 0, 0, 0);
         }
+        __atomic_store_n(&g_restore_go, 2U, __ATOMIC_RELEASE);
+        (void)svc6(__NR_futex, (long)&g_restore_go, FUTEX_WAKE_PRIVATE, 0x7fffffff, 0, 0, 0);
         close_tree_shared_fds(&g_tree_shared);
         svc1(__NR_exit_group, rc);
     }
 
     if (g_vstate) {
-        __atomic_fetch_add(&g_vstate->tree.restored_procs, 1, __ATOMIC_ACQ_REL);
-        for (int w = 0; w < 200000; w++) {
+        uint32_t done_cnt = __atomic_add_fetch(&g_vstate->tree.restored_procs, 1, __ATOMIC_ACQ_REL);
+        if (done_cnt >= mt_hdr.proc_count &&
+            !__atomic_load_n(&g_vstate->tree.restore_failed, __ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&g_vstate->tree.restore_go, 1U, __ATOMIC_RELEASE);
+            (void)svc6(__NR_futex, (long)&g_vstate->tree.restore_go, FUTEX_WAKE, 0x7fffffff, 0, 0, 0);
+        }
+        struct ckpt_timespec fts = { .tv_sec = 0, .tv_nsec = 50000000L };
+        for (int w = 0; w < 200; w++) {
             if (__atomic_load_n(&g_vstate->tree.restore_failed, __ATOMIC_ACQUIRE)) {
                 int frc = __atomic_load_n(&g_vstate->tree.restore_fail_rc, __ATOMIC_ACQUIRE);
+                __atomic_store_n(&g_restore_go, 2U, __ATOMIC_RELEASE);
+                (void)svc6(__NR_futex, (long)&g_restore_go, FUTEX_WAKE_PRIVATE, 0x7fffffff, 0, 0, 0);
                 svc1(__NR_exit_group, frc ? frc : 125);
             }
-            if (__atomic_load_n(&g_vstate->tree.restored_procs, __ATOMIC_ACQUIRE) >= mt_hdr.proc_count) break;
-            if ((w & 255) == 255 && my_slice != 0 && g_vstate->init_pid > 0 &&
+            if (__atomic_load_n(&g_vstate->tree.restore_go, __ATOMIC_ACQUIRE) == 1U) break;
+            if (my_slice != 0 && g_vstate->init_pid > 0 &&
                 svc2(__NR_kill, (long)g_vstate->init_pid, 0) == -ESRCH) {
+                __atomic_store_n(&g_restore_go, 2U, __ATOMIC_RELEASE);
+                (void)svc6(__NR_futex, (long)&g_restore_go, FUTEX_WAKE_PRIVATE, 0x7fffffff, 0, 0, 0);
                 svc1(__NR_exit_group, 125);
             }
-            svc1(__NR_sched_yield, 0);
-            ckpt_pause_us(50);
+            (void)svc6(__NR_futex, (long)&g_vstate->tree.restore_go, FUTEX_WAIT, 0, (long)&fts, 0, 0);
         }
-        if (__atomic_load_n(&g_vstate->tree.restored_procs, __ATOMIC_ACQUIRE) < mt_hdr.proc_count) {
-            svc1(__NR_exit_group, 125);
+        if (__atomic_load_n(&g_vstate->tree.restore_go, __ATOMIC_ACQUIRE) != 1U ||
+            __atomic_load_n(&g_vstate->tree.restore_failed, __ATOMIC_ACQUIRE)) {
+            int frc = __atomic_load_n(&g_vstate->tree.restore_fail_rc, __ATOMIC_ACQUIRE);
+            __atomic_store_n(&g_restore_go, 2U, __ATOMIC_RELEASE);
+            (void)svc6(__NR_futex, (long)&g_restore_go, FUTEX_WAKE_PRIVATE, 0x7fffffff, 0, 0, 0);
+            svc1(__NR_exit_group, frc ? frc : 125);
         }
     }
+
+    __atomic_store_n(&g_restore_go, 1U, __ATOMIC_RELEASE);
+    (void)svc6(__NR_futex, (long)&g_restore_go, FUTEX_WAKE_PRIVATE, 0x7fffffff, 0, 0, 0);
 
     long pid = svc1(__NR_getpid, 0);
     long tid = svc1(__NR_gettid, 0);
@@ -6654,8 +6880,13 @@ static void __attribute__((noreturn)) restore_on_loader_stack(void) {
     svc1(__NR_close, fd);
     g_restore_fd = -1;
     if (rc != 0) {
+        __atomic_store_n(&g_restore_go, 2U, __ATOMIC_RELEASE);
+        (void)svc6(__NR_futex, (long)&g_restore_go, FUTEX_WAKE_PRIVATE, 0x7fffffff, 0, 0, 0);
         svc1(__NR_exit_group, rc);
     }
+
+    __atomic_store_n(&g_restore_go, 1U, __ATOMIC_RELEASE);
+    (void)svc6(__NR_futex, (long)&g_restore_go, FUTEX_WAKE_PRIVATE, 0x7fffffff, 0, 0, 0);
 
     long pid = svc1(__NR_getpid, 0);
     long tid = svc1(__NR_gettid, 0);
