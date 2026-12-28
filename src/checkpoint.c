@@ -5877,7 +5877,10 @@ static __attribute__((noinline)) int ckpt_open_one_file_fd(
     if (is_hl_blob) ofl |= O_NOFOLLOW;
     int acc = ofl & O_ACCMODE;
     int want_write = (acc == O_WRONLY || acc == O_RDWR || (ofl & O_APPEND) != 0);
-    if (want_write && ckpt_is_ro_guest(gpath)) return -1;
+    if (want_write && ckpt_is_ro_guest(gpath)) {
+        k_write_str(2, "vroot-restore: refusing writable FD reopen on read-only path\n");
+        return -2;
+    }
     if (want_write && g_upper_len > 0 && is_overlay_path(gpath)) {
         static char up_path[MAX_PATH];
         ovl_join(g_upper, g_upper_len, gpath, up_path, sizeof(up_path));
@@ -7085,7 +7088,7 @@ static __attribute__((noinline)) int restore_proc_v6_slice(
         int used_vdevfull = 0;
         int nfd = ckpt_open_one_file_fd(&fds[i], 0, &used_vdevfull);
         if (nfd < 0) {
-            k_write_str(2, "vroot-restore: failed to reopen file FD\n");
+            if (nfd != -2) k_write_str(2, "vroot-restore: failed to reopen file FD\n");
             return 125;
         }
         if (nfd != fds[i].fd) {
