@@ -491,6 +491,26 @@ pre{background:#070a10;border:1px solid var(--border);border-radius:10px;padding
 const $ = id => document.getElementById(id);
 const escHtml = s => String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
 const escJs = s => escHtml(String(s ?? '').replace(/\\/g,'\\\\').replace(/'/g,"\\'").replace(/"/g,'\\"').replace(/</g,'\\x3c').replace(/>/g,'\\x3e').replace(/\r/g,'').replace(/\n/g,' '));
+const el = (tag, attrs, ...children) => {
+  const n = document.createElement(tag);
+  if (attrs) {
+    for (const [k, v] of Object.entries(attrs)) {
+      if (v === undefined || v === null || v === false) continue;
+      if (k === 'class') n.className = String(v);
+      else if (k === 'text') n.textContent = String(v);
+      else if (k === 'style') n.setAttribute('style', String(v));
+      else if (k.startsWith('on') && typeof v === 'function') n.addEventListener(k.slice(2).toLowerCase(), v);
+      else if (k === 'disabled') n.disabled = Boolean(v);
+      else n.setAttribute(k, v === true ? '' : String(v));
+    }
+  }
+  for (const ch of children.flat()) {
+    if (ch === null || ch === undefined || ch === false) continue;
+    n.appendChild(typeof ch === 'string' || typeof ch === 'number' ? document.createTextNode(String(ch)) : ch);
+  }
+  return n;
+};
+const mkBtn = (cls, text, onClick, attrs) => el('button', {class: cls, type: 'button', ...(attrs || {}), onClick}, text);
 function toast(msg){ const t=$('toast'); t.textContent=msg; t.style.display='block'; clearTimeout(t._tm); t._tm=setTimeout(()=>t.style.display='none',3000); }
 async function api(path, body){
   const opts = body ? {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)} : {};
@@ -498,16 +518,26 @@ async function api(path, body){
   return r.json();
 }
 function closeModal(){ $('modalBg').classList.remove('open'); }
-function openModal(title, html){ $('modalTitle').textContent=title; $('modalBody').innerHTML=html; $('modalBg').classList.add('open'); }
+function openModal(title, ...nodes){
+  $('modalTitle').textContent = title;
+  const mb = $('modalBody');
+  mb.replaceChildren();
+  for (const nd of nodes.flat()) {
+    if (nd === null || nd === undefined || nd === false) continue;
+    mb.appendChild(typeof nd === 'string' ? document.createTextNode(nd) : nd);
+  }
+  $('modalBg').classList.add('open');
+}
 
 async function refresh(){
   try{
     const d = await api('/api/state');
     const h = d.host;
-    $('hostPills').innerHTML =
-      `<span class="pill">Device: <b>${escHtml(h.model)}</b> (Android ${escHtml(h.android)})</span>`+
-      `<span class="pill">Kernel: <b>${escHtml(String(h.kernel||'').split('-')[0])}</b></span>`+
-      `<span class="pill">UID: <b>${escHtml(h.uid)} (non-root)</b></span>`;
+    $('hostPills').replaceChildren(
+      el('span', {class:'pill'}, 'Device: ', el('b', null, String(h.model||'')), ` (Android ${String(h.android||'')})`),
+      el('span', {class:'pill'}, 'Kernel: ', el('b', null, String(h.kernel||'').split('-')[0])),
+      el('span', {class:'pill'}, 'UID: ', el('b', null, `${String(h.uid||'')} (non-root)`))
+    );
     const up = d.containers.filter(c=>c.alive || c.status.startsWith('Up'));
     const cram = up.reduce((s,c)=>s+c.rss_mb,0);
     $('stUp').textContent = `${up.length} / ${d.containers.length}`;
@@ -517,112 +547,153 @@ async function refresh(){
     $('stImg').textContent = d.images.length;
 
     if(!d.containers.length){
-      $('containerList').innerHTML = '<div class="sub">Belum ada container. Klik "Stack Up (3-Tier)" atau "+ Run Container"!</div>';
+      $('containerList').replaceChildren(
+        el('div', {class:'sub'}, 'Belum ada container. Klik "Stack Up (3-Tier)" atau "+ Run Container"!')
+      );
     } else {
       const uiHost = window.location.hostname || '127.0.0.1';
-      $('containerList').innerHTML = d.containers.map(c=>{
+      const cNodes = d.containers.map(c=>{
         const isUp = c.alive || c.status.startsWith('Up');
-        const portLinks = c.ports.map(p=>{
+        const portNodes = [];
+        const ports = c.ports || [];
+        ports.forEach((p, idx)=>{
+          if(idx > 0) portNodes.push(', ');
           const pts = String(p).split(':');
           const hp = pts.length === 3 ? pts[1] : pts[0];
           const bip = pts.length === 3 ? (pts[0] === '0.0.0.0' ? uiHost : pts[0]) : '127.0.0.1';
-          return `<a href="http://${escHtml(bip)}:${escHtml(hp)}" target="_blank">${escHtml(p)}</a>`;
-        }).join(', ') || '-';
+          const safeHref = `http://${encodeURIComponent(String(bip))}:${encodeURIComponent(String(hp))}`;
+          portNodes.push(el('a', {href: safeHref, target: '_blank', rel: 'noopener noreferrer'}, String(p)));
+        });
+        if(!portNodes.length) portNodes.push('-');
         const execBtn = isUp
-          ? `<button class="btn sm primary" onclick="openExec('${escJs(c.name)}')">Exec</button>`
-          : `<button class="btn sm primary" disabled title="Container Exited — Start terlebih dahulu">Exec</button>`;
-        return `<div class="citem">
-          <div class="cinfo">
-            <div class="cname"><span class="dot ${isUp?'up':'exited'}"></span>${escHtml(c.name)} <span class="sub">(${escHtml(c.image)})</span></div>
-            <div class="meta">
-              <span>Status: <b>${escHtml(c.status)}</b></span>
-              <span>IP: <b>${escHtml(c.ip)}</b></span>
-              <span>Ports: ${portLinks}</span>
-              ${isUp ? `<span>RAM: <b>${c.rss_mb} MB</b> (${c.procs} proc)</span>` : ''}
-            </div>
-          </div>
-          <div class="actions">
-            ${isUp
-              ? `<button class="btn sm red" onclick="cAction('stop','${escJs(c.name)}')">Stop</button>`
-              : `<button class="btn sm green" onclick="cAction('start','${escJs(c.name)}')">Start</button>`}
-            <button class="btn sm" onclick="viewLogs('${escJs(c.name)}')">Logs</button>
-            ${execBtn}
-            <button class="btn sm" onclick="openSnap('${escJs(c.name)}')">Snap</button>
-            <button class="btn sm" onclick="openClone('${escJs(c.name)}')">Clone</button>
-            <button class="btn sm" onclick="openCommit('${escJs(c.name)}')">Commit</button>
-            <button class="btn sm" onclick="cAction('rm','${escJs(c.name)}')">Rm</button>
-          </div>
-        </div>`;
-      }).join('');
+          ? mkBtn('btn sm primary', 'Exec', () => openExec(c.name))
+          : mkBtn('btn sm primary', 'Exec', null, {disabled: true, title: 'Container Exited — Start terlebih dahulu'});
+        return el('div', {class:'citem'},
+          el('div', {class:'cinfo'},
+            el('div', {class:'cname'},
+              el('span', {class: `dot ${isUp?'up':'exited'}`}),
+              String(c.name||''),
+              ' ',
+              el('span', {class:'sub'}, `(${String(c.image||'')})`)
+            ),
+            el('div', {class:'meta'},
+              el('span', null, 'Status: ', el('b', null, String(c.status||''))),
+              el('span', null, 'IP: ', el('b', null, String(c.ip||''))),
+              el('span', null, 'Ports: ', ...portNodes),
+              isUp ? el('span', null, 'RAM: ', el('b', null, `${c.rss_mb} MB`), ` (${c.procs} proc)`) : null
+            )
+          ),
+          el('div', {class:'actions'},
+            isUp
+              ? mkBtn('btn sm red', 'Stop', () => cAction('stop', c.name))
+              : mkBtn('btn sm green', 'Start', () => cAction('start', c.name)),
+            mkBtn('btn sm', 'Logs', () => viewLogs(c.name)),
+            execBtn,
+            mkBtn('btn sm', 'Snap', () => openSnap(c.name)),
+            mkBtn('btn sm', 'Clone', () => openClone(c.name)),
+            mkBtn('btn sm', 'Commit', () => openCommit(c.name)),
+            mkBtn('btn sm', 'Rm', () => cAction('rm', c.name))
+          )
+        );
+      });
+      $('containerList').replaceChildren(...cNodes);
     }
 
     const sw = d.swarm || {active:false};
     if($('btnInitSwarm')) $('btnInitSwarm').style.display = sw.active ? 'none' : '';
     if($('btnStopSwarm')) $('btnStopSwarm').style.display = sw.active ? '' : 'none';
     if(!sw.active){
-      $('swarmPanel').innerHTML = '<div class="sub">Swarm belum aktif. Klik "Init Swarm" atau jalankan <code>vrun swarm init -d</code> untuk gabungkan beberapa HP Android!</div>';
+      $('swarmPanel').replaceChildren(
+        el('div', {class:'sub'}, 'Swarm belum aktif. Klik "Init Swarm" atau jalankan ', el('code', null, 'vrun swarm init -d'), ' untuk gabungkan beberapa HP Android!')
+      );
     } else {
       const uiHost = window.location.hostname || '127.0.0.1';
-      const nodesHtml = (sw.nodes||[]).map(n=>{
+      const nodesList = (sw.nodes||[]).map(n=>{
         const upc = (n.containers||[]).filter(c=>c.alive).length;
-        return `<div class="citem">
-          <div class="cinfo">
-            <div class="cname"><span class="dot ${n.ready?'up':'exited'}"></span>${escHtml(n.name)} <span class="pill">${escHtml(n.role.toUpperCase())}</span> <span class="sub">(${escHtml(n.model)})</span></div>
-            <div class="meta">
-              <span>Status: <b>${escHtml(n.status)}</b></span>
-              <span>Addr: <b>${escHtml(n.advertise_url)}</b></span>
-              <span>RAM Free: <b>${(n.mem_avail_mb/1024).toFixed(1)} / ${(n.mem_total_mb/1024).toFixed(1)} GB</b></span>
-              <span>Running: <b>${upc}</b></span>
-            </div>
-          </div>
-        </div>`;
-      }).join('');
+        return el('div', {class:'citem'},
+          el('div', {class:'cinfo'},
+            el('div', {class:'cname'},
+              el('span', {class: `dot ${n.ready?'up':'exited'}`}),
+              String(n.name||''), ' ',
+              el('span', {class:'pill'}, String(n.role||'').toUpperCase()), ' ',
+              el('span', {class:'sub'}, `(${String(n.model||'')})`)
+            ),
+            el('div', {class:'meta'},
+              el('span', null, 'Status: ', el('b', null, String(n.status||''))),
+              el('span', null, 'Addr: ', el('b', null, String(n.advertise_url||''))),
+              el('span', null, 'RAM Free: ', el('b', null, `${(n.mem_avail_mb/1024).toFixed(1)} / ${(n.mem_total_mb/1024).toFixed(1)} GB`)),
+              el('span', null, 'Running: ', el('b', null, String(upc)))
+            )
+          )
+        );
+      });
       const ingEntries = Object.entries(sw.ingresses||{});
-      const ingHtml = ingEntries.length
-        ? `<div class="meta" style="margin-top:8px">Ingress LB: ${ingEntries.map(([k,p])=>{
-            const ingHost = (sw.lan_host && sw.lan_host !== '127.0.0.1' && uiHost !== '127.0.0.1') ? sw.lan_host : uiHost;
-            const lanNote = (sw.lan_host && sw.lan_host !== '127.0.0.1' && ingHost === '127.0.0.1') ? ` <span class="sub">(LAN: ${escHtml(sw.lan_host)}:${p})</span>` : '';
-            return `<a href="http://${escHtml(ingHost)}:${p}" target="_blank"><b>${escHtml(k)}</b> (:${p})</a>${lanNote}`;
-          }).join(' · ')}</div>`
-        : '';
-      $('swarmPanel').innerHTML = `<div class="clist">${nodesHtml}</div>${ingHtml}<pre style="margin-top:8px;font-size:.74rem">Join HP lain di Wi-Fi sama:\n${escHtml(sw.join_cmd)}</pre>`;
+      const swParts = [el('div', {class:'clist'}, ...nodesList)];
+      if(ingEntries.length){
+        const ingChildren = ['Ingress LB: '];
+        ingEntries.forEach(([k, p], idx)=>{
+          if(idx > 0) ingChildren.push(' · ');
+          const ingHost = (sw.lan_host && sw.lan_host !== '127.0.0.1' && uiHost !== '127.0.0.1') ? sw.lan_host : uiHost;
+          const safeIngUrl = `http://${encodeURIComponent(String(ingHost))}:${encodeURIComponent(String(p))}`;
+          ingChildren.push(el('a', {href: safeIngUrl, target: '_blank', rel: 'noopener noreferrer'}, el('b', null, String(k)), ` (:${p})`));
+          if(sw.lan_host && sw.lan_host !== '127.0.0.1' && ingHost === '127.0.0.1'){
+            ingChildren.push(' ', el('span', {class:'sub'}, `(LAN: ${sw.lan_host}:${p})`));
+          }
+        });
+        swParts.push(el('div', {class:'meta', style:'margin-top:8px'}, ...ingChildren));
+      }
+      swParts.push(el('pre', {style:'margin-top:8px;font-size:.74rem'}, `Join HP lain di Wi-Fi sama:\n${String(sw.join_cmd||'')}`));
+      $('swarmPanel').replaceChildren(...swParts);
     }
 
     const snaps = d.snapshots || [];
     if(!snaps.length){
-      $('snapshotList').innerHTML = '<div class="sub">Belum ada snapshot. Klik "Snap" pada container mana saja untuk save state instan!</div>';
+      $('snapshotList').replaceChildren(
+        el('div', {class:'sub'}, 'Belum ada snapshot. Klik "Snap" pada container mana saja untuk save state instan!')
+      );
     } else {
-      $('snapshotList').innerHTML = snaps.map(s=>{
+      const sNodes = snaps.map(s=>{
         const dt = s.created_at ? new Date(s.created_at*1000).toLocaleString() : '-';
-        return `<div class="citem">
-          <div class="cinfo">
-            <div class="cname">${escHtml(s.id)} <span class="sub">(${escHtml(s.container)} · ${escHtml(s.image)})</span></div>
-            <div class="meta">
-              <span>Size: <b>${s.size_kb} KB</b></span>
-              <span>Vols: <b>${s.volumes}</b></span>
-              <span>Created: ${escHtml(dt)}</span>
-              ${s.note ? `<span>Note: <b>${escHtml(s.note)}</b></span>` : ''}
-            </div>
-          </div>
-          <div class="actions">
-            <button class="btn sm green" onclick="restoreSnap('${escJs(s.container)}','${escJs(s.id)}')">Restore</button>
-            <button class="btn sm red" onclick="rmSnap('${escJs(s.id)}')">Delete</button>
-          </div>
-        </div>`;
-      }).join('');
+        return el('div', {class:'citem'},
+          el('div', {class:'cinfo'},
+            el('div', {class:'cname'}, String(s.id||''), ' ', el('span', {class:'sub'}, `(${String(s.container||'')} · ${String(s.image||'')})`)),
+            el('div', {class:'meta'},
+              el('span', null, 'Size: ', el('b', null, `${s.size_kb} KB`)),
+              el('span', null, 'Vols: ', el('b', null, String(s.volumes))),
+              el('span', null, `Created: ${dt}`),
+              s.note ? el('span', null, 'Note: ', el('b', null, String(s.note))) : null
+            )
+          ),
+          el('div', {class:'actions'},
+            mkBtn('btn sm green', 'Restore', () => restoreSnap(s.container, s.id)),
+            mkBtn('btn sm red', 'Delete', () => rmSnap(s.id))
+          )
+        );
+      });
+      $('snapshotList').replaceChildren(...sNodes);
     }
 
-    $('imageList').innerHTML = d.images.map(im=>`
-      <div class="citem">
-        <div class="cinfo">
-          <div class="cname">${escHtml(im.ref)} ${im.built_locally?'<span class="pill" style="color:var(--green)">LOCAL BUILD</span>':''}</div>
-          <div class="meta"><span>Cmd: ${escHtml((im.entrypoint.concat(im.cmd)).join(' ') || '-')}</span></div>
-        </div>
-        <div class="actions">
-          <button class="btn sm primary" onclick="openDeploy('${escJs(im.ref)}')">Run</button>
-          <button class="btn sm red" onclick="rmImage('${escJs(im.ref)}')">Rmi</button>
-        </div>
-      </div>`).join('') || '<div class="sub">Belum ada image.</div>';
+    if(d.images.length){
+      const iNodes = d.images.map(im=>
+        el('div', {class:'citem'},
+          el('div', {class:'cinfo'},
+            el('div', {class:'cname'},
+              String(im.ref||''),
+              im.built_locally ? ' ' : null,
+              im.built_locally ? el('span', {class:'pill', style:'color:var(--green)'}, 'LOCAL BUILD') : null
+            ),
+            el('div', {class:'meta'}, el('span', null, `Cmd: ${(im.entrypoint.concat(im.cmd)).join(' ') || '-'}`))
+          ),
+          el('div', {class:'actions'},
+            mkBtn('btn sm primary', 'Run', () => openDeploy(im.ref)),
+            mkBtn('btn sm red', 'Rmi', () => rmImage(im.ref))
+          )
+        )
+      );
+      $('imageList').replaceChildren(...iNodes);
+    } else {
+      $('imageList').replaceChildren(el('div', {class:'sub'}, 'Belum ada image.'));
+    }
   }catch(e){}
 }
 
@@ -640,12 +711,22 @@ async function stackAction(act){
 }
 async function viewLogs(name){
   const r = await api('/api/logs?name=' + encodeURIComponent(name));
-  openModal(`Logs: ${escHtml(name)}`, `<button class="btn sm" onclick="viewLogs('${escJs(name)}')">Refresh</button><pre>${escHtml(r.logs||'(kosong)')}</pre>`);
+  openModal(
+    `Logs: ${String(name||'')}`,
+    mkBtn('btn sm', 'Refresh', () => viewLogs(name)),
+    el('pre', null, r.logs || '(kosong)')
+  );
 }
 function openExec(name){
   const def = name==='db' ? 'psql -U postgres -d vrootdb -c "SELECT version();"' : 'id && uname -a && ls -la /';
-  openModal(`Exec in ${escHtml(name)}`,
-    `<div class="row"><input id="exCmd" value='${escHtml(def)}'><button class="btn primary" onclick="runExec('${escJs(name)}')">Run</button></div><pre id="exOut">Siap menjalankan perintah di dalam ${escHtml(name)}...</pre>`);
+  openModal(
+    `Exec in ${String(name||'')}`,
+    el('div', {class:'row'},
+      el('input', {id:'exCmd', value: def}),
+      mkBtn('btn primary', 'Run', () => runExec(name))
+    ),
+    el('pre', {id:'exOut'}, `Siap menjalankan perintah di dalam ${String(name||'')}...`)
+  );
 }
 async function runExec(name){
   $('exOut').textContent = 'Running...';
@@ -657,16 +738,23 @@ async function pullImage(){
   if(!ref) return;
   toast(`Pulling ${ref}...`);
   const r = await api('/api/pull', {image: ref});
-  openModal(`Pull: ${escHtml(ref)}`, `<pre>${escHtml(r.output||'')}</pre>`);
+  openModal(`Pull: ${ref}`, el('pre', null, r.output || ''));
   refresh();
 }
 function openDeploy(img='nginx:alpine'){
-  openModal('Run Container', `
-    <div class="row"><input id="dImg" value="${escHtml(img)}" placeholder="Image (e.g. nginx:alpine)"><input id="dName" placeholder="Name (optional)"></div>
-    <div class="row"><input id="dPort" placeholder="Port -p (e.g. 8081:80)"><input id="dVol" placeholder="Volume -v (e.g. ~/web:/usr/share/nginx/html)"></div>
-    <div class="row"><input id="dCmd" placeholder="Custom command (optional)"></div>
-    <button class="btn green" onclick="doDeploy()">Launch Container</button>
-    <pre id="dOut" style="display:none"></pre>`);
+  openModal('Run Container',
+    el('div', {class:'row'},
+      el('input', {id:'dImg', value: img, placeholder:'Image (e.g. nginx:alpine)'}),
+      el('input', {id:'dName', placeholder:'Name (optional)'})
+    ),
+    el('div', {class:'row'},
+      el('input', {id:'dPort', placeholder:'Port -p (e.g. 8081:80)'}),
+      el('input', {id:'dVol', placeholder:'Volume -v (e.g. ~/web:/usr/share/nginx/html)'})
+    ),
+    el('div', {class:'row'}, el('input', {id:'dCmd', placeholder:'Custom command (optional)'})),
+    mkBtn('btn green', 'Launch Container', doDeploy),
+    el('pre', {id:'dOut', style:'display:none'})
+  );
 }
 async function doDeploy(){
   $('dOut').style.display='block'; $('dOut').textContent='Launching...';
@@ -675,13 +763,16 @@ async function doDeploy(){
   refresh();
 }
 function openBuild(){
-  openModal('Build Dockerfile', `
-    <div class="row"><input id="bTag" value="my-custom:v1" placeholder="Tag (e.g. myapp:v1)"><input id="bCtx" value="./demo-app" placeholder="Context dir"></div>
-    <textarea id="bDf">FROM alpine:3.21
-RUN apk add --no-cache figlet
-CMD ["figlet", "VROOT BUILD!"]</textarea>
-    <div class="row" style="margin-top:8px"><button class="btn green" onclick="doBuild()">Build Image</button></div>
-    <pre id="bOut" style="display:none"></pre>`);
+  const df = el('textarea', {id:'bDf'}, 'FROM alpine:3.21\nRUN apk add --no-cache figlet\nCMD ["figlet", "VROOT BUILD!"]');
+  openModal('Build Dockerfile',
+    el('div', {class:'row'},
+      el('input', {id:'bTag', value:'my-custom:v1', placeholder:'Tag (e.g. myapp:v1)'}),
+      el('input', {id:'bCtx', value:'./demo-app', placeholder:'Context dir'})
+    ),
+    df,
+    el('div', {class:'row', style:'margin-top:8px'}, mkBtn('btn green', 'Build Image', doBuild)),
+    el('pre', {id:'bOut', style:'display:none'})
+  );
 }
 async function doBuild(){
   $('bOut').style.display='block'; $('bOut').textContent='Building inside vroot...';
@@ -690,10 +781,14 @@ async function doBuild(){
   refresh();
 }
 function openSnap(name){
-  openModal(`Snapshot: ${escHtml(name)}`, `
-    <div class="row"><input id="sName" placeholder="Snapshot name (opsional, auto timestamp)"><input id="sNote" placeholder="Catatan (opsional)"></div>
-    <button class="btn green" onclick="doSnap('${escJs(name)}')">Create Instant Snapshot</button>
-    <pre id="sOut" style="display:none"></pre>`);
+  openModal(`Snapshot: ${String(name||'')}`,
+    el('div', {class:'row'},
+      el('input', {id:'sName', placeholder:'Snapshot name (opsional, auto timestamp)'}),
+      el('input', {id:'sNote', placeholder:'Catatan (opsional)'})
+    ),
+    mkBtn('btn green', 'Create Instant Snapshot', () => doSnap(name)),
+    el('pre', {id:'sOut', style:'display:none'})
+  );
 }
 async function doSnap(name){
   $('sOut').style.display='block'; $('sOut').textContent='Snapshotting...';
@@ -714,10 +809,14 @@ async function rmSnap(snap){
   refresh();
 }
 function openClone(src){
-  openModal(`Clone Container: ${escHtml(src)}`, `
-    <div class="row"><input id="clDst" value="${escHtml(src)}-clone" placeholder="Nama container baru"><input id="clPort" placeholder="Port baru -p (opsional, e.g. 8082:80)"></div>
-    <button class="btn green" onclick="doClone('${escJs(src)}')">Clone &amp; Start Now</button>
-    <pre id="clOut" style="display:none"></pre>`);
+  openModal(`Clone Container: ${String(src||'')}`,
+    el('div', {class:'row'},
+      el('input', {id:'clDst', value:`${String(src||'')}-clone`, placeholder:'Nama container baru'}),
+      el('input', {id:'clPort', placeholder:'Port baru -p (opsional, e.g. 8082:80)'})
+    ),
+    mkBtn('btn green', 'Clone & Start Now', () => doClone(src)),
+    el('pre', {id:'clOut', style:'display:none'})
+  );
 }
 async function doClone(src){
   $('clOut').style.display='block'; $('clOut').textContent='Cloning...';
@@ -727,10 +826,11 @@ async function doClone(src){
   refresh();
 }
 function openCommit(name){
-  openModal(`Commit Container -> Image: ${escHtml(name)}`, `
-    <div class="row"><input id="cmTag" value="${escHtml(name)}-img:v1" placeholder="Image tag baru (e.g. myapp:v2)"></div>
-    <button class="btn green" onclick="doCommit('${escJs(name)}')">Commit to OCI Image</button>
-    <pre id="cmOut" style="display:none"></pre>`);
+  openModal(`Commit Container -> Image: ${String(name||'')}`,
+    el('div', {class:'row'}, el('input', {id:'cmTag', value:`${String(name||'')}-img:v1`, placeholder:'Image tag baru (e.g. myapp:v2)'})),
+    mkBtn('btn green', 'Commit to OCI Image', () => doCommit(name)),
+    el('pre', {id:'cmOut', style:'display:none'})
+  );
 }
 async function doCommit(name){
   $('cmOut').style.display='block'; $('cmOut').textContent='Committing image...';
@@ -758,18 +858,19 @@ async function rmImage(ref){
   refresh();
 }
 function openSwarmDeploy(){
-  openModal('Swarm Replicated Deploy', `
-    <div class="row">
-      <div class="field"><label for="swName">Nama Service</label><input id="swName" value="web" placeholder="Service name"></div>
-      <div class="field"><label for="swImg">Image OCI</label><input id="swImg" value="nginx:alpine" placeholder="Image"></div>
-    </div>
-    <div class="row">
-      <div class="field"><label for="swRep">Replicas</label><input id="swRep" value="2" placeholder="Replicas"></div>
-      <div class="field"><label for="swPort">Port Mapping (-p)</label><input id="swPort" value="8090:80" placeholder="Port -p (e.g. 8090:80)"></div>
-      <div class="field"><label for="swLb">Ingress LB Port (opsional)</label><input id="swLb" value="8088" placeholder="Ingress LB port (optional)"></div>
-    </div>
-    <button class="btn green" onclick="doSwarmDeploy()">Deploy Across Cluster</button>
-    <pre id="swOut" style="display:none"></pre>`);
+  openModal('Swarm Replicated Deploy',
+    el('div', {class:'row'},
+      el('div', {class:'field'}, el('label', {for:'swName'}, 'Nama Service'), el('input', {id:'swName', value:'web', placeholder:'Service name'})),
+      el('div', {class:'field'}, el('label', {for:'swImg'}, 'Image OCI'), el('input', {id:'swImg', value:'nginx:alpine', placeholder:'Image'}))
+    ),
+    el('div', {class:'row'},
+      el('div', {class:'field'}, el('label', {for:'swRep'}, 'Replicas'), el('input', {id:'swRep', value:'2', placeholder:'Replicas'})),
+      el('div', {class:'field'}, el('label', {for:'swPort'}, 'Port Mapping (-p)'), el('input', {id:'swPort', value:'8090:80', placeholder:'Port -p (e.g. 8090:80)'})),
+      el('div', {class:'field'}, el('label', {for:'swLb'}, 'Ingress LB Port (opsional)'), el('input', {id:'swLb', value:'8088', placeholder:'Ingress LB port (optional)'}))
+    ),
+    mkBtn('btn green', 'Deploy Across Cluster', doSwarmDeploy),
+    el('pre', {id:'swOut', style:'display:none'})
+  );
 }
 async function doSwarmDeploy(){
   $('swOut').style.display='block'; $('swOut').textContent='Scheduling across nodes...';

@@ -1443,6 +1443,8 @@ def copy_into_rootfs(src: Path, dst_rootfs: Path, dst_guest: str):
 
 
 def cmd_build(args):
+    if getattr(args, "sandbox_strict", False) and getattr(args, "no_sandbox", False):
+        raise RuntimeError("--sandbox-strict and --no-sandbox cannot be combined")
     ctx = Path(args.context).expanduser().resolve()
     df = Path(args.file).expanduser().resolve() if args.file else (ctx / "Dockerfile")
     if not df.exists():
@@ -1572,8 +1574,15 @@ def cmd_build(args):
                 _safe_write_confined_text(cur_rootfs, ["etc", "resolv.conf"], "nameserver 8.8.8.8\nnameserver 1.1.1.1\n", 0o644)
                 _safe_write_confined_text(cur_rootfs, ["etc", "hosts"], "127.0.0.1 localhost vroot-build\n::1 localhost\n", 0o644)
                 run_cmd = parse_json_or_shell(arg)
+                if getattr(args, "no_sandbox", False):
+                    sbx_flags = []
+                elif getattr(args, "sandbox_strict", False):
+                    sbx_flags = ["--sandbox-strict"]
+                else:
+                    sbx_flags = ["--sandbox"]
                 vcmd = [
                     str(VROOT_BIN),
+                    *sbx_flags,
                     "--hostname", "vroot-build",
                     "--workdir", cur_cfg["WorkingDir"],
                     "--inherit-env",
@@ -6845,6 +6854,9 @@ def main():
     sp_build = sub.add_parser("build", help="Build a container image from a Dockerfile")
     sp_build.add_argument("-t", "--tag", required=True, help="Image tag (e.g. myapp:v1)")
     sp_build.add_argument("-f", "--file", help="Path to Dockerfile")
+    sp_build.add_argument("--sandbox", action="store_true", help="Confine RUN steps with out-of-process --sandbox (default)")
+    sp_build.add_argument("--sandbox-strict", action="store_true", help="Confine RUN steps with strict allowlist --sandbox-strict")
+    sp_build.add_argument("--no-sandbox", action="store_true", help="Disable RUN sandbox confinement (Fast Mode, trusted Dockerfiles only)")
     sp_build.add_argument("context", nargs="?", default=".", help="Build context directory")
 
     sp_ui = sub.add_parser("ui", help="Launch real-time Web Control Panel")

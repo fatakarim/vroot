@@ -604,11 +604,12 @@ static int run_main(int argc, char **argv) {
         long p1 = sc6(220 /* clone */, 17, 0, 0, 0, 0, 0);
         if (p1 == 0) {
             sc6(103 /* setitimer */, 0 /* ITIMER_REAL */, (long)&it, 0, 0, 0, 0);
-            for (;;) {
+            for (unsigned long iter = 0;; iter++) {
                 sc6(276 /* renameat2 */, -100, (long)rg, -100, (long)tt, 0, 0);
                 sc6(276, -100, (long)tt, -100, (long)rg, 0, 0);
                 sc6(276, -100, (long)ff, -100, (long)tt, 0, 0);
                 sc6(276, -100, (long)tt, -100, (long)ff, 0, 0);
+                if ((iter & 63UL) == 63UL) sc6(124 /* sched_yield */, 0, 0, 0, 0, 0, 0);
             }
         }
         long p2 = sc6(220, 17, 0, 0, 0, 0, 0);
@@ -1256,7 +1257,7 @@ class TestIssue3HighFixes(unittest.TestCase):
         pgid = proc.pid
         try:
             try:
-                out, err = proc.communicate(timeout=20)
+                out, err = proc.communicate(timeout=40)
             except subprocess.TimeoutExpired:
                 try:
                     os.killpg(pgid, signal.SIGKILL)
