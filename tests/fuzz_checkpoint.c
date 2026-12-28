@@ -109,9 +109,21 @@ int vtid_lookup_by_host_for_ckpt(int32_t host_tid, int32_t *vtid_out, uint64_t *
 void vtid_restore_begin(int32_t main_vtid, int32_t main_host_tid, uint64_t main_ctid, int32_t max_vtid) {
     (void)main_vtid; (void)main_host_tid; (void)main_ctid; (void)max_vtid;
 }
-void vtid_restore_worker(int32_t vtid, int32_t host_tid, uint64_t ctid) {
-    (void)vtid; (void)host_tid; (void)ctid;
+int vtid_restore_worker(int32_t vtid, int32_t host_tid, uint64_t ctid) {
+    (void)vtid; (void)host_tid; (void)ctid; return 1;
 }
+void vtid_set_slot_altstack(int slot, uint64_t sp, uint64_t size, int32_t flags) {
+    (void)slot; (void)sp; (void)size; (void)flags;
+}
+int vtid_get_guest_altstack_by_host(int32_t host_tid, uint64_t *sp_out, uint64_t *size_out, int32_t *flags_out) {
+    (void)host_tid;
+    if (sp_out) *sp_out = 0;
+    if (size_out) *size_out = 0;
+    if (flags_out) *flags_out = SS_DISABLE;
+    return 0;
+}
+uintptr_t vtid_boot_altstack_for_slot(int slot) { (void)slot; return 0; }
+int vtid_is_boot_altstack(uintptr_t addr) { (void)addr; return 0; }
 pid_t vpid_from_host(pid_t hpid) { return hpid; }
 pid_t vpid_to_host(pid_t vpid) { return vpid; }
 int vpid_snapshot_tree(struct vpid_entry *out, int max_n) { (void)out; (void)max_n; return 0; }
@@ -638,10 +650,16 @@ static size_t build_valid_v7_batch2_shared_image(uint8_t *buf, size_t cap, uint6
     snprintf(hdr.hostname, sizeof(hdr.hostname), "vroot");
 
     v7.vtid_count = 1;
-    v7.flags = CKPT_V7_HAS_FD_OFD | CKPT_V7_HAS_SHFILES;
+    v7.flags = CKPT_V7_HAS_FD_OFD | CKPT_V7_HAS_ALTSTACK | CKPT_V7_HAS_SHFILES;
 
     td.orig_tid = 100; td.is_main = 1; td.pc = 0x10000100ULL; td.sp = 0x10000f00ULL;
     vt.vtid = 1; vt.is_main = 1;
+
+    struct ckpt_altstack_desc alt;
+    memset(&alt, 0, sizeof(alt));
+    alt.ss_sp = 0x30000000ULL;
+    alt.ss_size = 16384;
+    alt.ss_flags = 0;
 
     fds[0].fd = 3; fds[0].kind = CKPT_FD_FILE; fds[0].open_flags = O_RDWR;
     snprintf(fds[0].guest_path, sizeof(fds[0].guest_path), "/tmp/shared.log");
@@ -671,6 +689,7 @@ static size_t build_valid_v7_batch2_shared_image(uint8_t *buf, size_t cap, uint6
     memcpy(buf + off, vmas, sizeof(vmas)); off += sizeof(vmas);
     memcpy(buf + off, &vt, sizeof(vt)); off += sizeof(vt);
     memcpy(buf + off, ofds, sizeof(ofds)); off += sizeof(ofds);
+    memcpy(buf + off, &alt, sizeof(alt)); off += sizeof(alt);
     memcpy(buf + off, &shfc, sizeof(shfc)); off += sizeof(shfc);
     memcpy(buf + off, &sf, sizeof(sf)); off += sizeof(sf);
     off += 4096 + isl_sz;
@@ -1405,11 +1424,52 @@ int main(void) {
             {
                 struct ckpt_v7_ext ex;
                 memcpy(&ex, mut_img + v7_off, sizeof(ex));
-                ex.flags = CKPT_V7_HAS_FD_OFD;
+                ex.flags = CKPT_V7_HAS_FD_OFD | CKPT_V7_HAS_ALTSTACK;
                 memcpy(mut_img + v7_off, &ex, sizeof(ex));
                 fuzz_recompute_crc32(mut_img, b2_len);
                 if (ckpt_validate_image_buf(mut_img, b2_len, 65536, 4096, &err) == 0) {
                     fprintf(stderr, "FAIL: orphan CKPT_VMA_SHARED_FILE without flag accepted\n");
+                    return 1;
+                }
+            }
+            // Corrupt altstack descriptors must fail
+            {
+                size_t alt_off = v7_off + sizeof(struct ckpt_v7_ext) +
+                                 sizeof(struct ckpt_thread_desc) +
+                                 2 * sizeof(struct ckpt_fd_desc) +
+                                 3 * sizeof(struct ckpt_vma_desc) +
+                                 sizeof(struct ckpt_vtid_desc) +
+                                 2 * sizeof(uint64_t);
+                struct ckpt_altstack_desc bad_alt;
+                memcpy(mut_img, valid_img, b2_len);
+                memset(&bad_alt, 0, sizeof(bad_alt));
+                bad_alt.ss_sp = 0x100ULL;
+                bad_alt.ss_size = 16384ULL;
+                bad_alt.ss_flags = 0;
+                memcpy(mut_img + alt_off, &bad_alt, sizeof(bad_alt));
+                fuzz_recompute_crc32(mut_img, b2_len);
+                if (ckpt_validate_image_buf(mut_img, b2_len, 65536, 4096, &err) == 0) {
+                    fprintf(stderr, "FAIL: low ss_sp altstack accepted\n");
+                    return 1;
+                }
+                memcpy(mut_img, valid_img, b2_len);
+                memset(&bad_alt, 0, sizeof(bad_alt));
+                bad_alt.ss_sp = 0x30000000ULL;
+                bad_alt.ss_size = 16384ULL;
+                bad_alt.ss_flags = SS_DISABLE;
+                memcpy(mut_img + alt_off, &bad_alt, sizeof(bad_alt));
+                fuzz_recompute_crc32(mut_img, b2_len);
+                if (ckpt_validate_image_buf(mut_img, b2_len, 65536, 4096, &err) == 0) {
+                    fprintf(stderr, "FAIL: SS_DISABLE altstack with non-zero sp accepted\n");
+                    return 1;
+                }
+                memcpy(mut_img, valid_img, b2_len);
+                memset(&bad_alt, 0, sizeof(bad_alt));
+                bad_alt.ss_flags = SS_DISABLE;
+                memcpy(mut_img + alt_off, &bad_alt, sizeof(bad_alt));
+                fuzz_recompute_crc32(mut_img, b2_len);
+                if (ckpt_validate_image_buf(mut_img, b2_len, 65536, 4096, &err) != 0) {
+                    fprintf(stderr, "FAIL: valid SS_DISABLE altstack rejected: %s\n", err ? err : "unknown");
                     return 1;
                 }
             }

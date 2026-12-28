@@ -37,9 +37,21 @@
 #define CKPT_GPU_TABLE_SZ     8U
 #define CKPT_V7_HAS_GPU_TABLE (1U << 0)
 #define CKPT_V7_HAS_FD_OFD    (1U << 1)
-#define CKPT_V7_HAS_ALTSTACK  (1U << 2) // reserved for Commit 2
+#define CKPT_V7_HAS_ALTSTACK  (1U << 2)
 #define CKPT_V7_HAS_SHFILES   (1U << 3)
-#define CKPT_V7_KNOWN_FLAGS   (CKPT_V7_HAS_GPU_TABLE | CKPT_V7_HAS_FD_OFD | CKPT_V7_HAS_SHFILES)
+#define CKPT_V7_KNOWN_FLAGS   (CKPT_V7_HAS_GPU_TABLE | CKPT_V7_HAS_FD_OFD | CKPT_V7_HAS_ALTSTACK | CKPT_V7_HAS_SHFILES)
+
+#ifndef SS_AUTODISARM
+#define SS_AUTODISARM (1U << 31)
+#endif
+
+struct ckpt_altstack_desc {
+    uint64_t ss_sp;
+    uint64_t ss_size;
+    int32_t  ss_flags;
+    uint32_t _pad;
+};
+_Static_assert(sizeof(struct ckpt_altstack_desc) == 24, "ckpt_altstack_desc must be 24 bytes");
 
 // Standard reflected CRC-32 (poly 0xEDB88320). 'crc' is the RUNNING value:
 // start each stream at 0xFFFFFFFF and finish with crc ^ 0xFFFFFFFF. Used as a
@@ -598,6 +610,9 @@ static struct ckpt_thread_desc g_ckpt_threads[MAX_CKPT_THREADS];
 static struct ckpt_header g_restore_hdr;
 static struct ckpt_thread_desc g_restore_threads[MAX_CKPT_THREADS];
 static struct ckpt_vtid_desc g_restore_vtids[MAX_CKPT_THREADS];
+static struct ckpt_altstack_desc g_ckpt_altstacks[MAX_CKPT_THREADS];
+static struct ckpt_altstack_desc g_restore_altstacks[MAX_CKPT_THREADS];
+static uintptr_t g_restore_boot_ss[MAX_CKPT_THREADS];
 static uint32_t g_restore_vtid_count = 0;
 static uint8_t __attribute__((aligned(16))) g_restore_stacks[MAX_CKPT_THREADS][RESTORE_TSTACK_SZ];
 static volatile int32_t g_restore_slot_armed[MAX_CKPT_THREADS];
@@ -1118,6 +1133,28 @@ static void capture_ucontext_to_desc(ucontext_t *uc, uint64_t clean_pc,
         td->fpcr = fp->fpcr;
         k_memcpy(td->vregs, fp->vregs, sizeof(td->vregs));
     }
+    ptrdiff_t slot = td - g_ckpt_threads;
+    if (slot >= 0 && slot < MAX_CKPT_THREADS) {
+        struct ckpt_altstack_desc *ad = &g_ckpt_altstacks[slot];
+        k_memset(ad, 0, sizeof(*ad));
+        ad->ss_flags = SS_DISABLE;
+        if (!(uc->uc_stack.ss_flags & SS_DISABLE) && uc->uc_stack.ss_sp != NULL &&
+            !vtid_is_boot_altstack((uintptr_t)uc->uc_stack.ss_sp) &&
+            uc->uc_stack.ss_sp != (void *)g_altstack_mem) {
+            ad->ss_sp = (uint64_t)(uintptr_t)uc->uc_stack.ss_sp;
+            ad->ss_size = (uint64_t)uc->uc_stack.ss_size;
+            ad->ss_flags = (int32_t)(uc->uc_stack.ss_flags & ~(int)SS_ONSTACK);
+        } else {
+            uint64_t vsp = 0, vsz = 0;
+            int32_t vfl = SS_DISABLE;
+            if (vtid_get_guest_altstack_by_host((int32_t)td->orig_tid, &vsp, &vsz, &vfl) == 0 &&
+                !(vfl & SS_DISABLE) && vsp != 0) {
+                ad->ss_sp = vsp;
+                ad->ss_size = vsz;
+                ad->ss_flags = vfl & ~(int32_t)SS_ONSTACK;
+            }
+        }
+    }
 }
 
 static void apply_desc_to_ucontext(const struct ckpt_thread_desc *td, ucontext_t *uc) {
@@ -1140,6 +1177,23 @@ static void apply_desc_to_ucontext(const struct ckpt_thread_desc *td, ucontext_t
     k_memcpy(&uc->uc_sigmask, &sm, 8);
     uint64_t tpidr = td->tpidr_el0;
     __asm__ volatile("msr tpidr_el0, %0" :: "r"(tpidr));
+    ptrdiff_t slot = td - g_restore_threads;
+    if (slot >= 0 && slot < MAX_CKPT_THREADS) {
+        const struct ckpt_altstack_desc *ad = &g_restore_altstacks[slot];
+        if (!(ad->ss_flags & SS_DISABLE) && ad->ss_sp != 0) {
+            uc->uc_stack.ss_sp = (void *)(uintptr_t)ad->ss_sp;
+            uc->uc_stack.ss_size = (size_t)ad->ss_size;
+            uc->uc_stack.ss_flags = (int)(ad->ss_flags & ~(int32_t)SS_ONSTACK);
+        } else if (g_restore_boot_ss[slot] != 0) {
+            uc->uc_stack.ss_sp = (void *)g_restore_boot_ss[slot];
+            uc->uc_stack.ss_size = (size_t)VTID_BOOT_ALTSTACK_SLOT_SZ;
+            uc->uc_stack.ss_flags = 0;
+        } else {
+            uc->uc_stack.ss_sp = NULL;
+            uc->uc_stack.ss_size = 0;
+            uc->uc_stack.ss_flags = SS_DISABLE;
+        }
+    }
 }
 
 static int resolve_restore_slot(uintptr_t stack_addr) {
@@ -3715,6 +3769,7 @@ static __attribute__((noinline)) int dump_proc_v6_to_sink(
     v7_ext.shmanon_count = (uint16_t)shma_cnt;
     v7_ext.flags = (gpu_tbl ? CKPT_V7_HAS_GPU_TABLE : 0U) |
                    (fd_cnt > 0U ? CKPT_V7_HAS_FD_OFD : 0U) |
+                   (thread_cnt > 0U ? CKPT_V7_HAS_ALTSTACK : 0U) |
                    (shfile_cnt > 0U ? CKPT_V7_HAS_SHFILES : 0U);
 
     hdr.virt_uid = __atomic_load_n(&g_virt_uid, __ATOMIC_RELAXED);
@@ -3758,6 +3813,9 @@ static __attribute__((noinline)) int dump_proc_v6_to_sink(
     }
     if (ok && fd_cnt > 0U) {
         if (sink_write_all(out_fd, via_xfer, fd_ofd_ids, (size_t)fd_cnt * sizeof(fd_ofd_ids[0]), &bw) < 0) ok = 0;
+    }
+    if (ok && thread_cnt > 0U) {
+        if (sink_write_all(out_fd, via_xfer, g_ckpt_altstacks, (size_t)thread_cnt * sizeof(g_ckpt_altstacks[0]), &bw) < 0) ok = 0;
     }
     if (ok && shfile_cnt > 0U) {
         if (sink_write_all(out_fd, via_xfer, &shfile_cnt, sizeof(shfile_cnt), &bw) < 0) ok = 0;
@@ -4517,12 +4575,23 @@ void vroot_ckpt_signal_handler(int sig, siginfo_t *info, void *uctx) {
 static void __attribute__((noreturn, used)) restore_sibling_entry(int slot) {
     // Lab Exp #1: Register this newly cloned worker's vtid -> new_host_tid and re-arm its
     // kernel CLONE_CHILD_CLEARTID address BEFORE rt_sigreturn so pthread_join() never hangs!
+    int vslot = -1;
     if (slot > 0 && (uint32_t)slot < g_restore_vtid_count) {
         int32_t new_htid = (int32_t)svc1(__NR_gettid, 0);
-        vtid_restore_worker(g_restore_vtids[slot].vtid, new_htid, g_restore_vtids[slot].clear_child_tid);
+        vslot = vtid_restore_worker(g_restore_vtids[slot].vtid, new_htid, g_restore_vtids[slot].clear_child_tid);
         if (g_restore_vtids[slot].clear_child_tid != 0) {
             (void)svc1(__NR_set_tid_address, (long)g_restore_vtids[slot].clear_child_tid);
         }
+    }
+    if (vslot > 0 && slot > 0 && slot < MAX_CKPT_THREADS) {
+        vtid_set_slot_altstack(vslot, g_restore_altstacks[slot].ss_sp,
+                               g_restore_altstacks[slot].ss_size,
+                               g_restore_altstacks[slot].ss_flags);
+        g_restore_boot_ss[slot] = ((g_restore_altstacks[slot].ss_flags & SS_DISABLE) ||
+                                   g_restore_altstacks[slot].ss_sp == 0)
+            ? vtid_boot_altstack_for_slot(vslot) : 0;
+    } else if (slot > 0 && slot < MAX_CKPT_THREADS) {
+        g_restore_boot_ss[slot] = 0;
     }
     uint64_t unblock = (1ULL << (VROOT_CKPT_SIG - 1)) | (1ULL << (SIGSYS - 1));
     svc4(__NR_rt_sigprocmask, SIG_UNBLOCK, (long)&unblock, 0, 8);
@@ -4644,6 +4713,7 @@ static int ckpt_validate_tables(
     const struct ckpt_spair_desc *spairs,
     const struct ckpt_shmanon_desc *shmanons,
     const struct ckpt_tcp_hold_desc *holds,
+    const struct ckpt_altstack_desc *altstacks,
     uint32_t shfile_count,
     const struct ckpt_shfile_desc *shfiles,
     const char **err_out)
@@ -4936,6 +5006,29 @@ static int ckpt_validate_tables(
             }
         }
     }
+    if (v7_ext && (v7_ext->flags & CKPT_V7_HAS_ALTSTACK)) {
+        if (!altstacks) {
+            if (err_out) *err_out = "missing altstack table";
+            return -1;
+        }
+        for (uint32_t i = 0; i < hdr->thread_count; i++) {
+            if (altstacks[i].ss_flags == SS_DISABLE) {
+                if (altstacks[i].ss_sp != 0 || altstacks[i].ss_size != 0) {
+                    if (err_out) *err_out = "invalid disabled altstack descriptor";
+                    return -1;
+                }
+            } else {
+                uint64_t aend = 0;
+                if ((altstacks[i].ss_flags & ~(int32_t)SS_AUTODISARM) != 0 ||
+                    altstacks[i].ss_sp < (uint64_t)page_size ||
+                    altstacks[i].ss_size < 2048ULL ||
+                    __builtin_add_overflow(altstacks[i].ss_sp, altstacks[i].ss_size, &aend)) {
+                    if (err_out) *err_out = "invalid altstack descriptor";
+                    return -1;
+                }
+            }
+        }
+    }
     return 0;
 }
 
@@ -5086,6 +5179,7 @@ static int ckpt_validate_slice_buf(const uint8_t *buf, size_t len, uint64_t expe
     static struct ckpt_spair_desc spairs[MAX_CKPT_SPAIRS];
     static struct ckpt_shmanon_desc shmanons[MAX_CKPT_SHMA];
     static struct ckpt_tcp_hold_desc holds[MAX_CKPT_HOLDS];
+    static struct ckpt_altstack_desc altstacks[MAX_CKPT_THREADS];
     static struct ckpt_shfile_desc shfiles[MAX_CKPT_SHFILES];
 
     size_t psz = (size_t)hdr.pipe_count * sizeof(pipes[0]);
@@ -5162,6 +5256,15 @@ static int ckpt_validate_slice_buf(const uint8_t *buf, size_t len, uint64_t expe
         }
         off += ofdsz;
     }
+    if (hdr.version >= 7U && (v7_ext.flags & CKPT_V7_HAS_ALTSTACK)) {
+        size_t asz = (size_t)hdr.thread_count * sizeof(altstacks[0]);
+        if (len - off < asz) {
+            if (err_out) *err_out = "truncated altstack table";
+            return -1;
+        }
+        if (asz) k_memcpy(altstacks, buf + off, asz);
+        off += asz;
+    }
     uint32_t shfile_count = 0;
     if (hdr.version >= 7U && (v7_ext.flags & CKPT_V7_HAS_SHFILES)) {
         if (len - off < sizeof(uint32_t)) {
@@ -5192,7 +5295,7 @@ static int ckpt_validate_slice_buf(const uint8_t *buf, size_t len, uint64_t expe
 
     if (ckpt_validate_tables(&hdr, &v7_ext, expected_isl_sz, page_size,
                              pipes, socks, epolls, fds, vmas, sigacts, timers, memfds,
-                             spairs, shmanons, holds, shfile_count, shfiles, err_out) != 0) {
+                             spairs, shmanons, holds, altstacks, shfile_count, shfiles, err_out) != 0) {
         return -1;
     }
 
@@ -6011,6 +6114,13 @@ static __attribute__((noinline)) int restore_proc_v6_slice(
     static uint64_t fd_ofd_ids[MAX_CKPT_FDS];
     static struct ckpt_shfile_desc shfiles[MAX_CKPT_SHFILES];
     k_memset(fd_ofd_ids, 0, sizeof(fd_ofd_ids));
+    for (uint32_t i = 0; i < MAX_CKPT_THREADS; i++) {
+        g_restore_altstacks[i].ss_sp = 0;
+        g_restore_altstacks[i].ss_size = 0;
+        g_restore_altstacks[i].ss_flags = SS_DISABLE;
+        g_restore_altstacks[i]._pad = 0;
+        g_restore_boot_ss[i] = 0;
+    }
 
     if (g_restore_hdr.pipe_count > 0) {
         size_t psz = (size_t)g_restore_hdr.pipe_count * sizeof(pipes[0]);
@@ -6085,6 +6195,13 @@ static __attribute__((noinline)) int restore_proc_v6_slice(
             return 125;
         }
     }
+    if (g_restore_hdr.version >= 7U && (v7_ext.flags & CKPT_V7_HAS_ALTSTACK) && g_restore_hdr.thread_count > 0) {
+        size_t asz = (size_t)g_restore_hdr.thread_count * sizeof(g_restore_altstacks[0]);
+        if (pread_all_svc(fd, g_restore_altstacks, asz, &cursor) != (long)asz) {
+            k_write_str(2, "vroot-restore: truncated altstack table\n");
+            return 125;
+        }
+    }
     uint32_t shfile_count = 0;
     if (g_restore_hdr.version >= 7U && (v7_ext.flags & CKPT_V7_HAS_SHFILES)) {
         if (pread_all_svc(fd, &shfile_count, sizeof(shfile_count), &cursor) != (long)sizeof(shfile_count) ||
@@ -6140,6 +6257,12 @@ static __attribute__((noinline)) int restore_proc_v6_slice(
                 k_memcpy(&g_restore_vtids[0], &g_restore_vtids[t], sizeof(tmp_vt));
                 k_memcpy(&g_restore_vtids[t], &tmp_vt, sizeof(tmp_vt));
             }
+            {
+                static struct ckpt_altstack_desc tmp_as;
+                k_memcpy(&tmp_as, &g_restore_altstacks[0], sizeof(tmp_as));
+                k_memcpy(&g_restore_altstacks[0], &g_restore_altstacks[t], sizeof(tmp_as));
+                k_memcpy(&g_restore_altstacks[t], &tmp_as, sizeof(tmp_as));
+            }
             break;
         }
     }
@@ -6152,7 +6275,7 @@ static __attribute__((noinline)) int restore_proc_v6_slice(
         const char *val_err = "invalid checkpoint image";
         if (ckpt_validate_tables(&g_restore_hdr, &v7_ext, (uint64_t)vroot_rw_island_size(), g_page_size,
                                  pipes, socks, epolls, fds, vmas, sigacts, timers, memfds,
-                                 spairs, shmanons, holds, shfile_count, shfiles, &val_err) != 0) {
+                                 spairs, shmanons, holds, g_restore_altstacks, shfile_count, shfiles, &val_err) != 0) {
             k_write_str(2, "vroot-restore: ");
             k_write_str(2, val_err);
             k_write_str(2, "\n");
@@ -7129,7 +7252,13 @@ static __attribute__((noinline)) int restore_proc_v6_slice(
         if (g_restore_vtids[0].clear_child_tid != 0) {
             (void)svc1(__NR_set_tid_address, (long)g_restore_vtids[0].clear_child_tid);
         }
+        vtid_set_slot_altstack(0, g_restore_altstacks[0].ss_sp,
+                               g_restore_altstacks[0].ss_size,
+                               g_restore_altstacks[0].ss_flags);
     }
+    g_restore_boot_ss[0] = ((g_restore_altstacks[0].ss_flags & SS_DISABLE) ||
+                            g_restore_altstacks[0].ss_sp == 0)
+        ? vtid_boot_altstack_for_slot(0) : 0;
     uint64_t unblock = (1ULL << (VROOT_CKPT_SIG - 1)) | (1ULL << (SIGSYS - 1));
     svc4(__NR_rt_sigprocmask, SIG_UNBLOCK, (long)&unblock, 0, 8);
 
@@ -7371,6 +7500,9 @@ static __attribute__((noinline)) int tree_prescan_shared(
             size_t ofdsz = (size_t)hdr.fd_count * sizeof(fd_ofd_ids[0]);
             if (cur > send || (uint64_t)ofdsz > send - cur) return -1;
             if (pread_all_svc(fd, fd_ofd_ids, ofdsz, &cur) != (long)ofdsz) return -1;
+        }
+        if (hdr.version >= 7U && (v7_ext.flags & CKPT_V7_HAS_ALTSTACK) && hdr.thread_count > 0) {
+            if (ckpt_advance_off(&cur, (uint64_t)hdr.thread_count * sizeof(struct ckpt_altstack_desc), send) != 0) return -1;
         }
         if (hdr.version >= 7U && (v7_ext.flags & CKPT_V7_HAS_SHFILES)) {
             uint32_t shfc = 0;

@@ -2437,6 +2437,29 @@ static __attribute__((noinline)) int vk_ops_proc_sig(
             vtid_reset_on_fork_or_exec();
             ckpt_wait_uc_reset_all();
             vproc_record_cmdline(NULL, 0);
+            if (orig_stack == 0) {
+                stack_t cur_ss;
+                k_memset(&cur_ss, 0, sizeof(cur_ss));
+                if (svc2(__NR_sigaltstack, 0, (long)&cur_ss) == 0 &&
+                    !(cur_ss.ss_flags & SS_DISABLE) && cur_ss.ss_sp != NULL &&
+                    !vtid_is_boot_altstack((uintptr_t)cur_ss.ss_sp) &&
+                    cur_ss.ss_sp != (void *)g_altstack_mem) {
+                    vtid_set_slot_altstack(0, (uint64_t)(uintptr_t)cur_ss.ss_sp,
+                                           (uint64_t)cur_ss.ss_size,
+                                           (int32_t)(cur_ss.ss_flags & ~SS_ONSTACK));
+                } else {
+                    uintptr_t bss0 = vtid_boot_altstack_for_slot(0);
+                    if (bss0) {
+                        stack_t bss = { .ss_sp = (void *)bss0, .ss_flags = 0, .ss_size = VTID_BOOT_ALTSTACK_SLOT_SZ };
+                        svc2(__NR_sigaltstack, (long)&bss, 0);
+                        if (uc) {
+                            uc->uc_stack.ss_sp = bss.ss_sp;
+                            uc->uc_stack.ss_flags = 0;
+                            uc->uc_stack.ss_size = bss.ss_size;
+                        }
+                    }
+                }
+            }
             // H-08: Record child PID in vshm attach_pids[] across fork() ONLY if process actually has attached SHM!
             if (g_vstate) {
                 int has_att = 0;
@@ -2594,16 +2617,33 @@ static __attribute__((noinline)) int vk_ops_proc_sig(
                     oss->ss_size = 0;
                 }
             }
-            if (a0 != 0 && uc != NULL) {
+            if (a0 != 0) {
                 const stack_t *nss = (const stack_t *)(uintptr_t)a0;
                 if (nss->ss_flags & SS_DISABLE) {
-                    uc->uc_stack.ss_sp = NULL;
-                    uc->uc_stack.ss_flags = SS_DISABLE;
-                    uc->uc_stack.ss_size = 0;
+                    vtid_set_guest_altstack(0ULL, 0ULL, SS_DISABLE);
+                    int vslot = vtid_current_slot();
+                    uintptr_t bss = (vslot >= 0) ? vtid_boot_altstack_for_slot(vslot) : 0;
+                    if (bss) {
+                        stack_t bs = { .ss_sp = (void *)bss, .ss_flags = 0, .ss_size = VTID_BOOT_ALTSTACK_SLOT_SZ };
+                        if (svc2(__NR_sigaltstack, (long)&bs, 0) == 0 && uc != NULL) {
+                            uc->uc_stack.ss_sp = bs.ss_sp;
+                            uc->uc_stack.ss_flags = 0;
+                            uc->uc_stack.ss_size = bs.ss_size;
+                        }
+                    } else if (uc != NULL) {
+                        uc->uc_stack.ss_sp = NULL;
+                        uc->uc_stack.ss_flags = SS_DISABLE;
+                        uc->uc_stack.ss_size = 0;
+                    }
                 } else {
-                    uc->uc_stack.ss_sp = nss->ss_sp;
-                    uc->uc_stack.ss_flags = nss->ss_flags;
-                    uc->uc_stack.ss_size = nss->ss_size;
+                    vtid_set_guest_altstack((uint64_t)(uintptr_t)nss->ss_sp,
+                                            (uint64_t)nss->ss_size,
+                                            (int32_t)(nss->ss_flags & ~SS_ONSTACK));
+                    if (uc != NULL) {
+                        uc->uc_stack.ss_sp = nss->ss_sp;
+                        uc->uc_stack.ss_flags = nss->ss_flags;
+                        uc->uc_stack.ss_size = nss->ss_size;
+                    }
                 }
             }
         }

@@ -776,6 +776,13 @@ void __attribute__((noreturn)) in_process_execve_trampoline(void) {
     vproc_dir_reset();
     vroot_ckpt_reset_on_exec();
     vtid_reset_on_fork_or_exec();
+    {
+        uintptr_t bss0 = vtid_boot_altstack_for_slot(0);
+        if (bss0) {
+            stack_t ss = { .ss_sp = (void *)bss0, .ss_flags = 0, .ss_size = VTID_BOOT_ALTSTACK_SLOT_SZ };
+            svc2(__NR_sigaltstack, (long)&ss, 0);
+        }
+    }
     __atomic_store_n(&g_ovl_dir_active, 0, __ATOMIC_RELEASE);
     for (int i = 0; i < MAX_OVL_DIRS; i++) {
         __atomic_store_n(&g_ovl_dirs[i].seen_ext_hi, 0, __ATOMIC_RELEASE);

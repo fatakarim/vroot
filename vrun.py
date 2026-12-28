@@ -4341,8 +4341,11 @@ def parse_ckpt_v5_layout(img_bytes: bytes, _depth: int = 0):
             off += CKPT_V7_HOLD_SZ
         if ext_flags & CKPT_V7_HAS_GPU_TABLE:
             off += 8
+        CKPT_V7_ALTSTACK_SZ = 24
         if ext_flags & CKPT_V7_HAS_FD_OFD:
             off += fd_c * 8
+        if ext_flags & CKPT_V7_HAS_ALTSTACK:
+            off += thr_c * CKPT_V7_ALTSTACK_SZ
         if ext_flags & CKPT_V7_HAS_SHFILES:
             shf_c = struct.unpack_from("<I", img_bytes, off)[0]
             off += 4 + shf_c * CKPT_V7_SHFILE_SZ

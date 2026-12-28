@@ -846,7 +846,11 @@ void vtid_commit_or_abort_slot(int slot, int32_t expected_vtid, uint64_t expecte
 void vtid_set_clear_child_tid(uint64_t ctid_addr);
 int vtid_lookup_by_host_for_ckpt(int32_t host_tid, int32_t *vtid_out, uint64_t *ctid_out);
 void vtid_restore_begin(int32_t main_vtid, int32_t main_host_tid, uint64_t main_ctid, int32_t max_vtid);
-void vtid_restore_worker(int32_t vtid, int32_t host_tid, uint64_t ctid);
+int vtid_restore_worker(int32_t vtid, int32_t host_tid, uint64_t ctid);
+int vtid_current_slot(void);
+void vtid_set_slot_altstack(int slot, uint64_t sp, uint64_t size, int32_t flags);
+void vtid_set_guest_altstack(uint64_t sp, uint64_t size, int32_t flags);
+int vtid_get_guest_altstack_by_host(int32_t host_tid, uint64_t *sp_out, uint64_t *size_out, int32_t *flags_out);
 int vtid_snapshot_live_vtids(int32_t *out_vtids, int max_out);
 uintptr_t vtid_boot_altstack_for_slot(int slot);
 int vtid_is_boot_altstack(uintptr_t addr);
