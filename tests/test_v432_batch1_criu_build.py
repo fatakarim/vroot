@@ -558,11 +558,16 @@ class V432Batch1CriuBuildTests(unittest.TestCase):
                     s.close()
 
         # Restoring without --vwake-reattach MUST fail closed (never silently skip/continue!)
-        r = subprocess.run(
-            [str(VROOT_BIN), "--upper", str(up), "--meta-dir", str(meta),
-             "--bind", f"{tb}:/tmp", "--pid1", "--restore", str(img), str(rf)],
-            capture_output=True, text=True, timeout=15,
-        )
+        r = None
+        for _ in range(10):
+            r = subprocess.run(
+                [str(VROOT_BIN), "--upper", str(up), "--meta-dir", str(meta),
+                 "--bind", f"{tb}:/tmp", "--pid1", "--restore", str(img), str(rf)],
+                capture_output=True, text=True, timeout=15,
+            )
+            if r.returncode != 75:
+                break
+        self.assertIsNotNone(r)
         self.assertEqual(r.returncode, 125, f"expected rc=125 fail-closed, got rc={r.returncode} stderr={r.stderr!r}")
         self.assertIn("failed to restore TCP hold socket", r.stderr)
 
