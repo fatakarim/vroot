@@ -3665,7 +3665,13 @@ static __attribute__((noinline)) void tree_checkpoint_child(ucontext_t *uc, int3
             }
             if (drc == 0 && !empty_ok) drc = -EPIPE;
             g_vstate->tree.xfer_len = 0;
-            if (drc == 0) __atomic_store_n(&g_vstate->tree.xfer_total_bytes, bw, __ATOMIC_RELEASE);
+            if (drc == 0) {
+                __atomic_store_n(&g_vstate->tree.xfer_total_bytes, bw, __ATOMIC_RELEASE);
+            } else {
+                const char *src_es = (es && es[0]) ? es : "ERR_WRITE\n";
+                k_strlcpy((char *)g_vstate->tree.xfer_err_status, src_es,
+                          sizeof(g_vstate->tree.xfer_err_status));
+            }
             uint32_t xst = (drc == 0) ? XFER_EOF : ((drc == -EAGAIN) ? XFER_RETRY : XFER_ERR);
             __atomic_store_n(&g_vstate->tree.xfer_state, xst, __ATOMIC_RELEASE);
             if (drc != 0 && drc != -EAGAIN) __atomic_fetch_add(&g_vstate->tree.failed_procs, 1, __ATOMIC_ACQ_REL);
@@ -3960,6 +3966,7 @@ static __attribute__((noinline)) void perform_live_checkpoint_coord(ucontext_t *
         mt_procs[k].img_off = cur_off;
 
         g_vstate->tree.xfer_len = 0;
+        g_vstate->tree.xfer_err_status[0] = '\0';
         __atomic_store_n(&g_vstate->tree.xfer_total_bytes, 0, __ATOMIC_RELEASE);
         __atomic_store_n(&g_vstate->tree.xfer_state, XFER_EMPTY, __ATOMIC_RELEASE);
         __atomic_store_n(&g_vstate->tree.active_dump_vpid, tree_procs[k].vpid, __ATOMIC_RELEASE);
@@ -3990,6 +3997,7 @@ static __attribute__((noinline)) void perform_live_checkpoint_coord(ucontext_t *
                 es = "RETRY\n";
                 break;
             } else if (st == XFER_ERR) {
+                if (g_vstate->tree.xfer_err_status[0]) es = (const char *)g_vstate->tree.xfer_err_status;
                 ok = 0;
                 break;
             } else {

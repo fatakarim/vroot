@@ -495,6 +495,7 @@ struct ckpt_tree_ctl {
     struct vwake_hold_hint hold_hints[MAX_CKPT_HOLDS];
     volatile uint32_t xfer_len;
     volatile uint32_t xfer_state;
+    char              xfer_err_status[32];
     uint8_t           xfer_buf[TREE_XFER_BUF_SZ];
 };
 #define MAX_GUEST_MAPS 64
