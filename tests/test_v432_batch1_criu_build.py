@@ -586,11 +586,17 @@ class V432Batch1CriuBuildTests(unittest.TestCase):
             (tb / "arm_sentinel").write_text("1")
             self.assertTrue(_wait_file(tb / "parent_resumed_marker"), "parent marker never appeared pre-ckpt")
             self.assertTrue(_wait_file(tb / "worker_resumed_marker"), "worker marker never appeared pre-ckpt")
-            done.unlink(missing_ok=True)
-            ctl.write_text(f"{img}\n")
-            os.kill(proc.pid, 63)
-            self.assertTrue(_wait_file(done, timeout=5.0), "MTREE checkpoint timed out")
-            st = done.read_text().strip()
+            st = "TIMEOUT"
+            for attempt in range(25):
+                done.unlink(missing_ok=True)
+                ctl.write_text(f"{img}\n")
+                os.kill(proc.pid, 63)
+                self.assertTrue(_wait_file(done, timeout=5.0), "MTREE checkpoint timed out")
+                st = done.read_text().strip()
+                if st == "RETRY":
+                    time.sleep(0.01 + 0.002 * (attempt % 4))
+                    continue
+                break
             self.assertTrue(st.startswith("OK procs=2"), st)
         finally:
             if proc.poll() is None:
