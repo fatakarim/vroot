@@ -14,6 +14,8 @@ import argparse
 import base64
 import getpass
 import hashlib
+import hmac
+import io
 import ipaddress
 import json
 import os
@@ -3962,6 +3964,106 @@ SAVEPOINTS_DIR = STORE_DIR / "savepoints"
 VROOT_CKPT_SIG = 63
 
 
+def _ckpt_hmac_key_path() -> Path:
+    return STORE_DIR / ".ckpt_hmac.key"
+
+
+def _read_exact_hmac_key(kpath: Path) -> bytes:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(kpath), flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise RuntimeError(f"checkpoint HMAC key is not a regular file: {kpath}")
+        raw = os.read(fd, 64)
+    finally:
+        os.close(fd)
+    if len(raw) != 32:
+        raise RuntimeError(f"invalid checkpoint HMAC key length at {kpath} ({len(raw)} bytes)")
+    return raw
+
+
+def _get_or_create_ckpt_hmac_key(create: bool = True) -> bytes | None:
+    kpath = _ckpt_hmac_key_path()
+    try:
+        return _read_exact_hmac_key(kpath)
+    except FileNotFoundError:
+        if not create:
+            return None
+    except OSError as e:
+        raise RuntimeError(f"cannot read checkpoint HMAC key {kpath}: {e}") from e
+
+    kpath.parent.mkdir(parents=True, exist_ok=True)
+    secret = os.urandom(32)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(kpath), flags, 0o600)
+    except FileExistsError:
+        return _read_exact_hmac_key(kpath)
+    try:
+        off = 0
+        while off < len(secret):
+            off += os.write(fd, secret[off:])
+    finally:
+        os.close(fd)
+    try:
+        os.chmod(kpath, 0o600)
+    except OSError:
+        pass
+    return secret
+
+
+def _compute_file_hmac(path: Path, key: bytes) -> str:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(path), flags)
+    with os.fdopen(fd, "rb") as f:
+        st = os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise RuntimeError(f"refusing to HMAC non-regular file: {path}")
+        h = hmac.new(key, digestmod=hashlib.sha256)
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _compute_bytes_hmac(data: bytes, key: bytes) -> str:
+    return hmac.new(key, data, hashlib.sha256).hexdigest()
+
+
+def _hmac_required(flag: bool = False) -> bool:
+    return bool(flag) or os.environ.get("VROOT_REQUIRE_CKPT_HMAC", "").strip().lower() in (
+        "1", "true", "yes", "on",
+    )
+
+
+def _verify_ckpt_hmac(path: Path, expected_hmac: str, require_hmac: bool, label: str) -> None:
+    if expected_hmac:
+        if not isinstance(expected_hmac, str) or len(expected_hmac) != 64:
+            raise RuntimeError(f"{label}: invalid HMAC-SHA256 digest in metadata")
+        key = _get_or_create_ckpt_hmac_key(create=False)
+        if key is None:
+            raise RuntimeError(
+                f"{label}: HMAC signature present but local key {_ckpt_hmac_key_path()} is missing"
+            )
+        actual = _compute_file_hmac(path, key)
+        if not hmac.compare_digest(actual.lower(), expected_hmac.lower()):
+            raise RuntimeError(
+                f"{label}: HMAC-SHA256 mismatch (tampered or forged checkpoint image)"
+            )
+    elif _hmac_required(require_hmac):
+        raise RuntimeError(
+            f"{label}: unsigned legacy checkpoint rejected (--require-hmac / VROOT_REQUIRE_CKPT_HMAC=1)"
+        )
+    else:
+        print(
+            f"[vrun] WARNING: {label} has no HMAC-SHA256 signature (legacy unsigned checkpoint)",
+            file=sys.stderr,
+        )
+
+
 def _vwake_ctl_send(sock_path, cmd: str, timeout: float = 2.0) -> str:
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.settimeout(timeout)
@@ -4145,6 +4247,8 @@ def cmd_checkpoint(args):
         delta_info = create_delta_ckpt(pdir, img_file, delta_path)
         img_file.unlink(missing_ok=True)
 
+    ckpt_key = _get_or_create_ckpt_hmac_key(create=True)
+    auth_target = delta_path if delta_info else img_file
     meta = {
         "id": ckpt_id,
         "container": cname,
@@ -4157,7 +4261,10 @@ def cmd_checkpoint(args):
         "gpu": gpu_stats,
         "total_bytes": dir_size_bytes(stage_dir),
         "status": status_line,
+        "hmac_sha256": _compute_file_hmac(auth_target, ckpt_key),
     }
+    if gpu_img_file.exists():
+        meta["gpu_hmac_sha256"] = _compute_file_hmac(gpu_img_file, ckpt_key)
     (stage_dir / "ckpt.json").write_text(json.dumps(meta, indent=2))
     # Atomic swap into final ckdir (keep previous checkpoint intact if any earlier step failed!)
     old_bak = None
@@ -4367,7 +4474,7 @@ def _decompress_delta_bounded(raw_bytes: bytes) -> bytes:
     return out + tail
 
 
-def _load_ckpt_page_map_inner(ckdir: Path, page_size: int, visited: set) -> dict:
+def _load_ckpt_page_map_inner(ckdir: Path, page_size: int, visited: set, require_hmac: bool = False) -> dict:
     ck_real = ckdir.resolve()
     if str(ck_real) in visited:
         raise ValueError(f"Cycle detected in delta checkpoint chain at '{ckdir.name}'")
@@ -4378,6 +4485,7 @@ def _load_ckpt_page_map_inner(ckdir: Path, page_size: int, visited: set) -> dict
     img_path = ckdir / "ckpt.img"
     delta_path = ckdir / "ckpt.delta"
     if img_path.exists():
+        _verify_ckpt_hmac(img_path, meta.get("hmac_sha256", ""), require_hmac, f"checkpoint '{ckdir.name}'")
         raw = img_path.read_bytes()
         _pfx, vmas, off = parse_ckpt_v5_layout(raw)
         pmap = {}
@@ -4394,11 +4502,14 @@ def _load_ckpt_page_map_inner(ckdir: Path, page_size: int, visited: set) -> dict
             cur = end
         return pmap
     if delta_path.exists():
+        _verify_ckpt_hmac(delta_path, meta.get("hmac_sha256", ""), require_hmac, f"delta checkpoint '{ckdir.name}'")
         parent_id = meta.get("parent", "")
         if not parent_id:
             raise ValueError(f"Delta checkpoint '{ckdir.name}' missing parent reference")
         validate_safe_name(parent_id, "parent checkpoint")
-        pmap = _load_ckpt_page_map_inner(CHECKPOINTS_DIR / parent_id, page_size, visited)
+        pmap = _load_ckpt_page_map_inner(
+            CHECKPOINTS_DIR / parent_id, page_size, visited, require_hmac=require_hmac
+        )
         blob = _decompress_delta_bounded(delta_path.read_bytes())
         dmagic, dver, dpg, pfx_len, dirty_c, _tot_p, _full_sz = struct.unpack_from("<8s5IQ", blob, 0)
         if dmagic != DELTA_MAGIC or dver != 1:
@@ -4415,14 +4526,14 @@ def _load_ckpt_page_map_inner(ckdir: Path, page_size: int, visited: set) -> dict
     raise FileNotFoundError(f"Neither ckpt.img nor ckpt.delta found in {ckdir}")
 
 
-def load_ckpt_page_map(ckdir: Path, page_size: int) -> dict:
-    return _load_ckpt_page_map_inner(ckdir, page_size, set())
+def load_ckpt_page_map(ckdir: Path, page_size: int, require_hmac: bool = False) -> dict:
+    return _load_ckpt_page_map_inner(ckdir, page_size, set(), require_hmac=require_hmac)
 
 
-def create_delta_ckpt(parent_dir: Path, child_img_path: Path, out_delta_path: Path) -> dict:
+def create_delta_ckpt(parent_dir: Path, child_img_path: Path, out_delta_path: Path, require_hmac: bool = False) -> dict:
     """Compute a page-level (g_page_size) incremental delta against parent checkpoint with zero runtime overhead."""
     page_size = os.sysconf("SC_PAGE_SIZE")
-    parent_pages = load_ckpt_page_map(parent_dir, page_size)
+    parent_pages = load_ckpt_page_map(parent_dir, page_size, require_hmac=require_hmac)
     raw = child_img_path.read_bytes()
     if len(raw) >= 8 and struct.unpack_from("<Q", raw, 0)[0] == CKPT_MTREE_MAGIC:
         raise ValueError("incremental --parent delta checkpoints are not supported on multi-process trees")
@@ -4464,10 +4575,11 @@ def create_delta_ckpt(parent_dir: Path, child_img_path: Path, out_delta_path: Pa
     }
 
 
-def materialize_delta_ckpt(ckdir: Path, out_img_path: Path):
+def materialize_delta_ckpt(ckdir: Path, out_img_path: Path, require_hmac: bool = False):
     """Reconstruct a bit-exact Mini-CRIU v5 ckpt.img from a delta chain (verified by vroot's native CRC-32!)."""
     meta = json.loads((ckdir / "ckpt.json").read_text())
     delta_path = ckdir / "ckpt.delta"
+    _verify_ckpt_hmac(delta_path, meta.get("hmac_sha256", ""), require_hmac, f"delta checkpoint '{ckdir.name}'")
     blob = _decompress_delta_bounded(delta_path.read_bytes())
     dmagic, dver, page_size, pfx_len, dirty_c, _tot_p, _full_sz = struct.unpack_from("<8s5IQ", blob, 0)
     if dmagic != DELTA_MAGIC or dver != 1:
@@ -4477,7 +4589,7 @@ def materialize_delta_ckpt(ckdir: Path, out_img_path: Path):
     if not parent_id:
         raise ValueError(f"Delta checkpoint '{ckdir.name}' missing parent reference")
     validate_safe_name(parent_id, "parent checkpoint")
-    pmap = load_ckpt_page_map(CHECKPOINTS_DIR / parent_id, page_size)
+    pmap = load_ckpt_page_map(CHECKPOINTS_DIR / parent_id, page_size, require_hmac=require_hmac)
     pos = 36 + pfx_len
     for _ in range(dirty_c):
         vaddr, plen = struct.unpack_from("<QI", blob, pos)
@@ -4528,6 +4640,19 @@ def pack_checkpoint_bundle(ckdir: Path, out_bundle: Path) -> str:
                     tf.add(tmp_mat, arcname="ckpt.img")
                     continue
                 src = ckdir / rel
+                if rel == "ckpt.json" and src.exists():
+                    ckm = json.loads(src.read_text(encoding="utf-8"))
+                    if isinstance(ckm, dict):
+                        ckm.pop("hmac_sha256", None)
+                        ckm.pop("gpu_hmac_sha256", None)
+                    raw_meta = json.dumps(ckm, indent=2).encode("utf-8")
+                    ti = tarfile.TarInfo(name="ckpt.json")
+                    st_m = src.stat()
+                    ti.size = len(raw_meta)
+                    ti.mode = stat.S_IMODE(st_m.st_mode)
+                    ti.mtime = int(st_m.st_mtime)
+                    tf.addfile(ti, io.BytesIO(raw_meta))
+                    continue
                 if src.exists():
                     tf.add(src, arcname=rel, recursive=True)
     finally:
@@ -4769,6 +4894,23 @@ def unpack_checkpoint_bundle(bundle_path: Path, ckpt_id: str, expected_sha256: s
         st["volumes"] = []
         _strip_imported_runtime_state(st)
         sf.write_text(json.dumps(st, indent=2))
+
+    cmf = ckdir / "ckpt.json"
+    if cmf.exists() and not cmf.is_symlink():
+        ckm = json.loads(cmf.read_text(encoding="utf-8"))
+        if not isinstance(ckm, dict):
+            raise RuntimeError("invalid ckpt.json in checkpoint bundle")
+        ckm.pop("hmac_sha256", None)
+        ckm.pop("gpu_hmac_sha256", None)
+        if expected_sha256:
+            rekey = _get_or_create_ckpt_hmac_key(create=True)
+            if (ckdir / "ckpt.img").exists():
+                ckm["hmac_sha256"] = _compute_file_hmac(ckdir / "ckpt.img", rekey)
+            elif (ckdir / "ckpt.delta").exists():
+                ckm["hmac_sha256"] = _compute_file_hmac(ckdir / "ckpt.delta", rekey)
+            if (ckdir / "ckpt_gpu.img").exists():
+                ckm["gpu_hmac_sha256"] = _compute_file_hmac(ckdir / "ckpt_gpu.img", rekey)
+        cmf.write_text(json.dumps(ckm, indent=2))
     return ckdir
 
 
@@ -4840,6 +4982,18 @@ def cmd_restore(args):
         sys.exit(1)
 
     meta = json.loads(mf.read_text())
+    req_hmac = bool(getattr(args, "require_hmac", False))
+    primary_img = img_file if img_file.exists() else delta_file
+    try:
+        _verify_ckpt_hmac(primary_img, meta.get("hmac_sha256", ""), req_hmac, f"checkpoint '{ckpt_id}'")
+        gpu_chk = ckdir / "ckpt_gpu.img"
+        if gpu_chk.exists() or meta.get("gpu_hmac_sha256"):
+            if not gpu_chk.exists():
+                raise RuntimeError(f"checkpoint '{ckpt_id}' missing ckpt_gpu.img")
+            _verify_ckpt_hmac(gpu_chk, meta.get("gpu_hmac_sha256", ""), req_hmac, f"checkpoint '{ckpt_id}' GPU state")
+    except Exception as e:
+        print(f"vrun restore: integrity verification failed: {e}", file=sys.stderr)
+        sys.exit(1)
     orig_st = json.loads((ckdir / "state.json").read_text())
     cname = validate_safe_name(args.name or f"{meta['container']}-r{int(time.time()) % 10000}", "container name")
     cdir = CONTAINERS_DIR / cname
@@ -4856,7 +5010,7 @@ def cmd_restore(args):
     if not img_file.exists() and delta_file.exists():
         mat_img = cdir / ".delta_restore.img"
         try:
-            materialize_delta_ckpt(ckdir, mat_img)
+            materialize_delta_ckpt(ckdir, mat_img, require_hmac=req_hmac)
         except Exception as e:
             mat_img.unlink(missing_ok=True)
             print(f"vrun restore: failed to materialize delta checkpoint '{ckpt_id}': {e}", file=sys.stderr)
@@ -5331,7 +5485,7 @@ def _verify_tree_manifest(root: Path, expected: list, label: str) -> None:
             )
 
 
-def _validate_savepoint_bundle(sp_dir: Path, expected_container: str = "") -> tuple:
+def _validate_savepoint_bundle(sp_dir: Path, expected_container: str = "", require_hmac: bool = False) -> tuple:
     """Strictly validate savepoint manifest, SHA-256 digests, VA_BITS, and tree integrity before mutating state."""
     if not is_valid_savepoint_name(sp_dir.name):
         raise RuntimeError(f"invalid savepoint name {sp_dir.name!r}")
@@ -5351,6 +5505,22 @@ def _validate_savepoint_bundle(sp_dir: Path, expected_container: str = "") -> tu
         raise RuntimeError("savepoint manifest missing payload object")
     if manifest.get("payload_sha256") != _canonical_json_sha256(payload):
         raise RuntimeError("savepoint manifest checksum mismatch (payload_sha256)")
+    phmac = manifest.get("payload_hmac_sha256", "")
+    if phmac:
+        if not isinstance(phmac, str) or len(phmac) != 64:
+            raise RuntimeError("savepoint manifest invalid payload_hmac_sha256")
+        key = _get_or_create_ckpt_hmac_key(create=False)
+        if key is None:
+            raise RuntimeError(
+                f"savepoint '{sp_dir.name}': payload HMAC present but local key {_ckpt_hmac_key_path()} is missing"
+            )
+        canon_bytes = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        if not hmac.compare_digest(_compute_bytes_hmac(canon_bytes, key), phmac.lower()):
+            raise RuntimeError("savepoint manifest HMAC mismatch (payload_hmac_sha256)")
+    elif _hmac_required(require_hmac):
+        raise RuntimeError(
+            f"savepoint '{sp_dir.name}': unsigned legacy savepoint rejected (--require-hmac / VROOT_REQUIRE_CKPT_HMAC=1)"
+        )
 
     sp_id = payload.get("id", "")
     if not is_valid_savepoint_name(sp_id) or sp_id != sp_dir.name:
@@ -5369,6 +5539,7 @@ def _validate_savepoint_bundle(sp_dir: Path, expected_container: str = "") -> tu
         raise RuntimeError("process.vckpt size mismatch")
     if _sha256_file(vckpt) != vinfo.get("sha256"):
         raise RuntimeError("process.vckpt SHA-256 mismatch")
+    _verify_ckpt_hmac(vckpt, vinfo.get("hmac_sha256", ""), require_hmac, f"savepoint '{sp_dir.name}' process.vckpt")
     try:
         parse_ckpt_v5_layout(vckpt.read_bytes())
     except Exception as e:
@@ -5384,6 +5555,7 @@ def _validate_savepoint_bundle(sp_dir: Path, expected_container: str = "") -> tu
             raise RuntimeError("ckpt_gpu.img size mismatch")
         if _sha256_file(gpu_img) != ginfo.get("sha256"):
             raise RuntimeError("ckpt_gpu.img SHA-256 mismatch")
+        _verify_ckpt_hmac(gpu_img, ginfo.get("hmac_sha256", ""), require_hmac, f"savepoint '{sp_dir.name}' ckpt_gpu.img")
     elif gpu_img.exists() or gpu_img.is_symlink():
         raise RuntimeError("unexpected unsealed ckpt_gpu.img in savepoint")
 
@@ -5590,6 +5762,7 @@ def cmd_savepoint(args):
             time.sleep(0.03)
         _vwake_resume_once()
 
+    sp_key = _get_or_create_ckpt_hmac_key(create=True)
     payload = {
         "id": sp_name,
         "container": cname,
@@ -5601,6 +5774,7 @@ def cmd_savepoint(args):
         "process_vckpt": {
             "size": int(img_file.stat().st_size),
             "sha256": _sha256_file(img_file),
+            "hmac_sha256": _compute_file_hmac(img_file, sp_key),
         },
         "state_json": {
             "size": int((stage_dir / "state.json").stat().st_size),
@@ -5616,12 +5790,15 @@ def cmd_savepoint(args):
         payload["ckpt_gpu"] = {
             "size": int(gpu_img_file.stat().st_size),
             "sha256": _sha256_file(gpu_img_file),
+            "hmac_sha256": _compute_file_hmac(gpu_img_file, sp_key),
         }
         payload["gpu"] = gpu_stats
+    canon_bytes = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     manifest = {
         "version": 1,
         "payload": payload,
-        "payload_sha256": _canonical_json_sha256(payload),
+        "payload_sha256": hashlib.sha256(canon_bytes).hexdigest(),
+        "payload_hmac_sha256": _compute_bytes_hmac(canon_bytes, sp_key),
     }
     _write_json_atomic(stage_dir / "manifest.json", manifest)
 
@@ -5776,7 +5953,11 @@ def cmd_rewind(args):
     t0 = time.monotonic()
     try:
         sp_dir = _resolve_savepoint_dir(sp_name)
-        payload, orig_st = _validate_savepoint_bundle(sp_dir, expected_container=expected_cname)
+        payload, orig_st = _validate_savepoint_bundle(
+            sp_dir,
+            expected_container=expected_cname,
+            require_hmac=bool(getattr(args, "require_hmac", False)),
+        )
     except Exception as e:
         print(f"vrun rewind: validation failed (active container untouched): {e}", file=sys.stderr)
         sys.exit(1)
@@ -6481,18 +6662,44 @@ def cmd_wake(args):
         )
         sys.exit(2)
 
+    req_hmac = bool(getattr(args, "require_hmac", False))
+    try:
+        wake_meta = json.loads(mf.read_text())
+    except Exception as e:
+        print(f"vrun wake: corrupt ckpt.json for '{ckpt_id}': {e}", file=sys.stderr)
+        sys.exit(1)
+
     # Fast native C vwake path (default when --save-on-idle and GPU are off): materialize once, then
     # execv() into vwake (< 1 MB RSS) so Python exits completely and every cold wake forks vroot in milliseconds!
     if not save_on_idle and not has_gpu_ckpt and VWAKE_BIN.exists():
+        img_file = ckdir / "ckpt.img"
+        delta_file = ckdir / "ckpt.delta"
+        primary_wake_img = img_file if img_file.exists() else delta_file
+        if not primary_wake_img.exists():
+            print(f"vrun wake: checkpoint '{ckpt_id}' image missing", file=sys.stderr)
+            sys.exit(1)
+        try:
+            _verify_ckpt_hmac(
+                primary_wake_img,
+                wake_meta.get("hmac_sha256", ""),
+                req_hmac,
+                f"checkpoint '{ckpt_id}'",
+            )
+        except Exception as e:
+            print(f"vrun wake: integrity verification failed: {e}", file=sys.stderr)
+            sys.exit(1)
         if (CONTAINERS_DIR / cname / "state.json").exists():
             cmd_rm(argparse.Namespace(name=cname, force=True))
         cdir = CONTAINERS_DIR / cname
         cdir.mkdir(parents=True, exist_ok=True)
-        img_file = ckdir / "ckpt.img"
-        delta_file = ckdir / "ckpt.delta"
         if not img_file.exists() and delta_file.exists():
             mat_img = cdir / ".delta_wake.img"
-            materialize_delta_ckpt(ckdir, mat_img)
+            try:
+                materialize_delta_ckpt(ckdir, mat_img, require_hmac=req_hmac)
+            except Exception as e:
+                mat_img.unlink(missing_ok=True)
+                print(f"vrun wake: delta integrity verification failed: {e}", file=sys.stderr)
+                sys.exit(1)
             img_file = mat_img
         check_ckpt_va_compat(img_file)
         upper_dir = cdir / "upper"
@@ -6659,6 +6866,7 @@ def cmd_wake(args):
                 no_rewrite=bool(args.no_rewrite),
                 debug=bool(args.debug),
                 ready_port=backend_port,
+                require_hmac=req_hmac,
             )
             cmd_restore(rns)
 
@@ -6966,6 +7174,7 @@ def main():
     sp_rest.add_argument("--no-net", action="store_true", help="Resurrect air-gapped (--no-net)")
     sp_rest.add_argument("--gpu", action="store_true", help="Resurrect with Adreno --gpu enabled")
     sp_rest.add_argument("--no-rewrite", action="store_true", help="Disable binary rewriting on restored container")
+    sp_rest.add_argument("--require-hmac", action="store_true", help="Reject unsigned legacy checkpoints (or set VROOT_REQUIRE_CKPT_HMAC=1)")
     sp_rest.add_argument("--debug", action="store_true")
 
     sp_ckpts = sub.add_parser("checkpoints", help="List or delete saved live checkpoints")
@@ -7004,6 +7213,7 @@ def main():
     sp_rew.add_argument("--gpu", action="store_true")
     sp_rew.add_argument("--no-rewrite", action="store_true")
     sp_rew.add_argument("--anon-exec", action="store_true")
+    sp_rew.add_argument("--require-hmac", action="store_true", help="Reject unsigned legacy savepoints (or set VROOT_REQUIRE_CKPT_HMAC=1)")
     sp_rew.add_argument("--debug", action="store_true")
 
     sp_warm = sub.add_parser("warm", help="Boot an image once until warm and freeze a reusable instant-clone snapshot")
@@ -7057,6 +7267,7 @@ def main():
     sp_wake.add_argument("--gpu", action="store_true", help="Enable --gpu passthrough when waking (--image mode)")
     sp_wake.add_argument("--save-on-idle", action="store_true", help="Live-checkpoint mutated RAM state back into checkpoint before sleeping (uses Python loop)")
     sp_wake.add_argument("--no-rewrite", action="store_true")
+    sp_wake.add_argument("--require-hmac", action="store_true", help="Reject unsigned legacy checkpoints (or set VROOT_REQUIRE_CKPT_HMAC=1)")
     sp_wake.add_argument("--debug", action="store_true")
     sp_wake.add_argument("cmd", nargs="*", help="Optional command override after '--' (for --image mode)")
 
