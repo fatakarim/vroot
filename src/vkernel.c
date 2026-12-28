@@ -2300,11 +2300,11 @@ static __attribute__((noinline)) int vk_ops_proc_sig(
             // g_vk_stack_arena frame!) and forbid targeting protected vroot VMAs.
             size_t pg = g_page_size ? g_page_size : 4096U;
             uint64_t child_stack = (orig_stack != 0) ? (uint64_t)orig_stack : uc->uc_mcontext.sp;
-            if (child_stack == 0) {
+            if (child_stack < (uint64_t)pg) {
                 ret = -EINVAL;
                 break;
             }
-            uintptr_t cs_lo = k_page_down((uintptr_t)child_stack);
+            uintptr_t cs_lo = k_page_down((uintptr_t)(child_stack - 1ULL));
             uintptr_t cs_hi = cs_lo + pg;
             int is_internal_restore = (g_self_lo && g_self_hi &&
                                        uc->uc_mcontext.pc >= g_self_lo &&

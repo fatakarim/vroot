@@ -5777,7 +5777,7 @@ static __attribute__((noinline)) int check_vmas_no_overlap(
             (en & ((uint64_t)g_page_size - 1ULL)) != 0 ||
             (db != 0 && db != (en - st)) ||
             (pr & ~(uint32_t)(PROT_READ | PROT_WRITE | PROT_EXEC)) != 0 ||
-            vmas[i].is_island > CKPT_VMA_VGPU_MEM) {
+            vmas[i].is_island > CKPT_VMA_SHARED_FILE) {
             k_write_str(2, "vroot-restore: invalid/corrupt vma descriptor\n");
             return 125;
         }
