@@ -506,6 +506,18 @@ int vseccomp_check(uint64_t nr, long a0, long a1, long a2, long a3, long a4, lon
             // C-13: Explicitly UNBLOCK SIGSYS (and vroot internal signals) via SIG_SETMASK
             // because when invoked from vroot_sigsys_handler (--no-rewrite), kernel has SIGSYS
             // masked and any vroot-trapped syscall inside the guest SIGSYS handler would self-kill!
+            // When uc != NULL (--no-rewrite SIGSYS frame resides on boot_ss/altstack while sp
+            // is pivoted onto g_vk_stack_arena), temporarily shield kernel sigaltstack (SS_DISABLE)
+            // so a nested SIGSYS delivers on the arena stack rather than smashing the outer frame!
+            stack_t saved_ss;
+            k_memset(&saved_ss, 0, sizeof(saved_ss));
+            int disabled_ss = 0;
+            if (uc != NULL) {
+                stack_t dis_ss = { .ss_sp = NULL, .ss_flags = SS_DISABLE, .ss_size = 0 };
+                if (svc2(__NR_sigaltstack, (long)&dis_ss, (long)&saved_ss) == 0) {
+                    disabled_ss = 1;
+                }
+            }
             guest_mask &= ~((1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)) |
                             (1ULL << (SIGSYS - 1)) | (1ULL << (VROOT_CKPT_SIG - 1)) |
                             (1ULL << (VROOT_KILL_THREAD_SIG - 1)));
@@ -519,6 +531,15 @@ int vseccomp_check(uint64_t nr, long a0, long a1, long a2, long a3, long a4, lon
             }
             if (masked_ok) {
                 (void)svc4(__NR_rt_sigprocmask, SIG_SETMASK, (long)&old_sigmask, 0, 8);
+            }
+            if (disabled_ss && !(saved_ss.ss_flags & SS_DISABLE)) {
+                stack_t cur_ss;
+                k_memset(&cur_ss, 0, sizeof(cur_ss));
+                if (svc2(__NR_sigaltstack, 0, (long)&cur_ss) == 0 &&
+                    (cur_ss.ss_flags & SS_DISABLE)) {
+                    saved_ss.ss_flags &= ~(int)SS_ONSTACK;
+                    (void)svc2(__NR_sigaltstack, (long)&saved_ss, 0);
+                }
             }
             *out_ret = (long)ucp->uc_mcontext.regs[0];
             return 1;

@@ -727,13 +727,19 @@ class TestV432Batch2SharedAltstack(unittest.TestCase):
                     self.fail(f"guest exited early rc={proc.returncode} out={out!r} err={err!r}")
                 time.sleep(0.01)
             self.assertTrue((up / "tmp" / "ready").exists(), "guest never reached ready")
-            done.unlink(missing_ok=True)
-            ctl.write_text(f"{img}\nHOLD\n", encoding="utf-8")
-            os.kill(proc.pid, 63)
-            dl = time.monotonic() + 5.0
-            while time.monotonic() < dl and not done.exists():
-                time.sleep(0.01)
-            status = done.read_text(encoding="utf-8").strip() if done.exists() else "TIMEOUT"
+            status = "TIMEOUT"
+            for attempt in range(25):
+                done.unlink(missing_ok=True)
+                ctl.write_text(f"{img}\nHOLD\n", encoding="utf-8")
+                os.kill(proc.pid, 63)
+                dl = time.monotonic() + 5.0
+                while time.monotonic() < dl and not done.exists():
+                    time.sleep(0.01)
+                status = done.read_text(encoding="utf-8").strip() if done.exists() else "TIMEOUT"
+                if status.startswith("RETRY"):
+                    time.sleep(0.01 + 0.002 * (attempt % 4))
+                    continue
+                break
         finally:
             try:
                 proc.kill()
