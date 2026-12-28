@@ -515,6 +515,7 @@ int main(int argc, char **argv) {
         if (inet_pton(AF_INET, vnet_ip_str, &ina) == 1) g_vstate->vnet_ip = ina.s_addr;
     }
     g_vstate->next_spair_id = 1;
+    g_vstate->tree.next_ofd_id = 1ULL;
     if (enable_pid1) {
         g_vstate->init_pid = getpid();
         g_vstate->next_vpid = 2;

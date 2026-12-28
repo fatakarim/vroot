@@ -29,12 +29,17 @@
 #define CKPT_VMA_ISLAND       1U
 #define CKPT_VMA_SHMANON      2U // Wave 2b (Exp #4)
 #define CKPT_VMA_VGPU_MEM     3U // Reserved Wave 4 (Exp #2)
+#define CKPT_VMA_SHARED_FILE  4U // v4.3.2 Batch 2: backed regular MAP_SHARED
 #define MAX_CKPT_SPAIRS       64
 #define MAX_CKPT_SHMA         64
+#define MAX_CKPT_SHFILES      32
 #define CKPT_TCP_HOLD_DESC_SZ 104U
 #define CKPT_GPU_TABLE_SZ     8U
 #define CKPT_V7_HAS_GPU_TABLE (1U << 0)
-#define CKPT_V7_KNOWN_FLAGS   (CKPT_V7_HAS_GPU_TABLE)
+#define CKPT_V7_HAS_FD_OFD    (1U << 1)
+#define CKPT_V7_HAS_ALTSTACK  (1U << 2) // reserved for Commit 2
+#define CKPT_V7_HAS_SHFILES   (1U << 3)
+#define CKPT_V7_KNOWN_FLAGS   (CKPT_V7_HAS_GPU_TABLE | CKPT_V7_HAS_FD_OFD | CKPT_V7_HAS_SHFILES)
 
 // Standard reflected CRC-32 (poly 0xEDB88320). 'crc' is the RUNNING value:
 // start each stream at 0xFFFFFFFF and finish with crc ^ 0xFFFFFFFF. Used as a
@@ -82,7 +87,6 @@ static uint32_t ckpt_crc32_update(uint32_t crc, const uint8_t *buf, size_t n) {
 #define MAX_HOST_VMAS        1024
 #define MAX_CKPT_VMAS        2048
 #define MAX_CKPT_FDS         512
-#define CKPT_STAGE_FD_BASE   512
 #define MAX_CKPT_PIPES       32
 #define MAX_CKPT_SOCKS       32
 #define MAX_CKPT_EPOLLS      16
@@ -197,10 +201,29 @@ static uint32_t ckpt_crc32_update(uint32_t crc, const uint8_t *buf, size_t n) {
 #ifndef O_TMPFILE
 #define O_TMPFILE (__O_TMPFILE | O_DIRECTORY)
 #endif
+#ifndef O_PATH
+#define O_PATH 010000000
+#endif
+#ifndef MAP_FIXED_NOREPLACE
+#define MAP_FIXED_NOREPLACE 0x100000
+#endif
+#ifndef MAP_SHARED
+#define MAP_SHARED 0x01
+#endif
+
 #ifndef O_NOCTTY
 #define O_NOCTTY 0400
 #endif
 
+struct ckpt_shfile_desc {
+    uint64_t vma_start;
+    uint64_t vma_len;
+    uint64_t pgoff;
+    uint32_t prot;
+    uint32_t _pad;
+    char     guest_path[CKPT_MAX_PATH];
+};
+_Static_assert(sizeof(struct ckpt_shfile_desc) == 1056, "ckpt_shfile_desc must be 1056 bytes");
 #ifndef FIONREAD
 #define FIONREAD 0x541B
 #endif
@@ -2575,13 +2598,32 @@ struct tree_shma_slot {
     int32_t  _pad;
 };
 
+struct tree_sock_slot {
+    uint64_t sock_ino;
+    int32_t  fd;
+    int32_t  _pad;
+};
+
+struct tree_ofd_slot {
+    uint64_t ofd_id;
+    uint32_t kind;
+    int32_t  fd;
+    uint8_t  injected;
+    uint8_t  _pad[3];
+    uint32_t epoll_idx;
+};
+
 struct tree_shared_fds {
     uint32_t pipe_cnt;
     uint32_t spair_cnt;
     uint32_t shma_cnt;
+    uint32_t sock_cnt;
+    uint32_t ofd_cnt;
     struct tree_pipe_slot  pipes[MAX_TREE_PIPES];
     struct tree_spair_slot spairs[MAX_TREE_SPAIRS];
     struct tree_shma_slot  shma[MAX_TREE_SHMA];
+    struct tree_sock_slot  socks[MAX_TREE_SOCKS];
+    struct tree_ofd_slot   ofds[MAX_TREE_OFDS];
 };
 
 static struct tree_shared_fds g_tree_shared;
@@ -2688,6 +2730,85 @@ static __attribute__((noinline)) int tree_register_unique_shma(uint64_t shma_ino
     return 0;
 }
 
+static __attribute__((noinline)) int tree_register_unique_sock(uint64_t sock_ino) {
+    if (!g_vstate || sock_ino == 0) return 0;
+    uint32_t n = g_vstate->tree.seen_uniq_sock_cnt;
+    for (uint32_t i = 0; i < n && i < MAX_TREE_SOCKS; i++) {
+        if (g_vstate->tree.seen_uniq_socks[i] == sock_ino) return 0;
+    }
+    if (n >= MAX_TREE_SOCKS) return -1;
+    g_vstate->tree.seen_uniq_socks[g_vstate->tree.seen_uniq_sock_cnt++] = sock_ino;
+    return 0;
+}
+
+static __attribute__((noinline)) int tree_register_ofd(uint64_t ofd_id, uint8_t proc_seq) {
+    if (!g_vstate || ofd_id == 0) return 0;
+    uint32_t n = g_vstate->tree.seen_ofd_track_cnt;
+    for (uint32_t i = 0; i < n && i < MAX_TREE_OFD_TRACK; i++) {
+        if (g_vstate->tree.seen_ofd_ids[i] == ofd_id) {
+            uint8_t prev = g_vstate->tree.seen_ofd_procs[i];
+            if ((prev & 0x7FU) != (proc_seq & 0x7FU) && !(prev & 0x80U)) {
+                if (g_vstate->tree.seen_shared_ofd_cnt >= MAX_TREE_OFDS) return -1;
+                g_vstate->tree.seen_shared_ofd_cnt++;
+                g_vstate->tree.seen_ofd_procs[i] = (uint8_t)(prev | 0x80U);
+            }
+            return 0;
+        }
+    }
+    if (n < MAX_TREE_OFD_TRACK) {
+        g_vstate->tree.seen_ofd_ids[n] = ofd_id;
+        g_vstate->tree.seen_ofd_procs[n] = (uint8_t)(proc_seq & 0x7FU);
+        g_vstate->tree.seen_ofd_track_cnt = n + 1U;
+    }
+    return 0;
+}
+
+// Probe whether two FDs within the frozen process refer to the same kernel Open File Description
+// WITHOUT __NR_kcmp (which Android seccomp kills with SIGSYS): toggle O_NONBLOCK via F_SETFL.
+// Returns 1 = shared, 0 = distinct, -1 = ambiguous/error. Always restores original flags on fd_a.
+static __attribute__((noinline)) int ckpt_fds_share_ofd(int fd_a, int fd_b) {
+    if (fd_a == fd_b) return 1;
+    long fl_a = svc2(__NR_fcntl, fd_a, F_GETFL);
+    long fl_b = svc2(__NR_fcntl, fd_b, F_GETFL);
+    if (fl_a < 0 || fl_b < 0) return -1;
+    if ((fl_a & O_PATH) || (fl_b & O_PATH)) return 0;
+    const long fl_mask = O_ACCMODE | O_NONBLOCK | O_APPEND;
+    if ((fl_a & fl_mask) != (fl_b & fl_mask)) return 0;
+    long toggled = fl_a ^ O_NONBLOCK;
+    if (svc3(__NR_fcntl, fd_a, F_SETFL, toggled) < 0) return -1;
+    long na = svc2(__NR_fcntl, fd_a, F_GETFL);
+    long nb = svc2(__NR_fcntl, fd_b, F_GETFL);
+    (void)svc3(__NR_fcntl, fd_a, F_SETFL, fl_a);
+    if (na < 0 || nb < 0 || ((na ^ fl_a) & O_NONBLOCK) == 0) return -1;
+    return ((nb ^ fl_b) & O_NONBLOCK) ? 1 : 0;
+}
+
+static __attribute__((noinline)) int ckpt_find_dup_ofd_slot(
+    const struct ckpt_fd_desc *fds, const uint64_t *fd_dev, const uint64_t *fd_ino,
+    const uint8_t *fd_alias, uint32_t fd_cnt, uint32_t kind, uint64_t dev, uint64_t ino,
+    int gfd, int *ambiguous_out)
+{
+    *ambiguous_out = 0;
+    for (uint32_t j = 0; j < fd_cnt; j++) {
+        if (fds[j].kind != kind || fd_alias[j]) continue;
+        if ((kind == CKPT_FD_FILE || kind == CKPT_FD_MEMFD) &&
+            (fd_dev[j] != dev || fd_ino[j] != ino)) continue;
+        int sh = ckpt_fds_share_ofd(fds[j].fd, gfd);
+        if (sh == 1) return (int)j;
+        if (sh < 0) {
+            uint64_t o1 = vofd_get(fds[j].fd);
+            uint64_t o2 = vofd_get(gfd);
+            if (o1 != 0ULL && o2 != 0ULL) {
+                if (o1 == o2) return (int)j;
+                continue;
+            }
+            *ambiguous_out = 1;
+            return -1;
+        }
+    }
+    return -1;
+}
+
 static int tree_claim_pipe_owner(uint64_t pipe_ino) {
     if (!g_vstate || pipe_ino == 0) return 1;
     uint32_t n = g_vstate->tree.seen_pipe_cnt;
@@ -2792,11 +2913,15 @@ static __attribute__((noinline)) int dump_proc_v6_to_sink(
 
     static struct ckpt_vma_desc vmas[MAX_CKPT_VMAS];
     static struct ckpt_shmanon_desc shmanons[MAX_CKPT_SHMA];
+    static struct ckpt_shfile_desc shfiles[MAX_CKPT_SHFILES];
+    static uint8_t vma_shared_unsup[MAX_CKPT_VMAS];
     static char maps_rbuf[4096];
     static char maps_line[1024];
     uint32_t vma_cnt = 0;
     uint32_t isl_cnt = 0;
     uint32_t shma_cnt = 0;
+    uint32_t shfile_cnt = 0;
+    k_memset(vma_shared_unsup, 0, sizeof(vma_shared_unsup));
 
     int mfd = (int)svc_maps_open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
     if (mfd < 0) {
@@ -2827,31 +2952,79 @@ static __attribute__((noinline)) int dump_proc_v6_to_sink(
             int is_shared = 0;
             const char *mpath = NULL;
             if (parse_maps_line_ext(maps_line, &lo, &hi, &pr, &is_shared, &pgoff, &ino, &mpath) && hi > lo) {
-                if (is_shared && ino > 0 && mpath && k_strncmp(mpath, "/memfd:vroot-shma", 17) == 0 &&
-                    !is_host_or_internal_vma((uintptr_t)lo, (uintptr_t)hi, mpath)) {
-                    if (vma_cnt >= MAX_CKPT_VMAS || shma_cnt >= MAX_CKPT_SHMA) { vma_overflow = 1; break; }
-                    if (is_tree_member && tree_register_unique_shma(ino) < 0) {
-                        vma_err = "ERR_TOO_MANY_SHMA\n";
-                        vma_overflow = 1;
-                        break;
+                if (is_shared && !is_host_or_internal_vma((uintptr_t)lo, (uintptr_t)hi, mpath)) {
+                    if (ino > 0 && mpath && k_strncmp(mpath, "/memfd:vroot-shma", 17) == 0) {
+                        if (vma_cnt >= MAX_CKPT_VMAS || shma_cnt >= MAX_CKPT_SHMA) { vma_overflow = 1; break; }
+                        if (is_tree_member && tree_register_unique_shma(ino) < 0) {
+                            vma_err = "ERR_TOO_MANY_SHMA\n";
+                            vma_overflow = 1;
+                            break;
+                        }
+                        int owner = is_tree_member ? tree_claim_shma_owner(ino, pgoff) : 1;
+                        if (owner < 0) {
+                            vma_err = "ERR_TOO_MANY_SHMA\n";
+                            vma_overflow = 1;
+                            break;
+                        }
+                        vmas[vma_cnt].start = lo;
+                        vmas[vma_cnt].end = hi;
+                        vmas[vma_cnt].prot = pr;
+                        vmas[vma_cnt].is_island = CKPT_VMA_SHMANON;
+                        vmas[vma_cnt].data_bytes = (owner && (pr & PROT_READ)) ? (hi - lo) : 0;
+                        vma_cnt++;
+                        shmanons[shma_cnt].shma_ino = ino;
+                        shmanons[shma_cnt].pgoff = pgoff;
+                        shmanons[shma_cnt].vma_start = lo;
+                        shmanons[shma_cnt].vma_len = hi - lo;
+                        shma_cnt++;
+                    } else {
+                        static char sh_gpath[MAX_PATH];
+                        struct stat sh_st;
+                        uint64_t sh_hl_ino = 0;
+                        if (mpath && mpath[0] == '/' &&
+                            k_strncmp(mpath, "/memfd:", 7) != 0 &&
+                            !ckpt_ends_with(mpath, " (deleted)") &&
+                            host_to_guest(mpath, sh_gpath, sizeof(sh_gpath)) &&
+                            (vmeta_parse_hl_gpath(sh_gpath, &sh_hl_ino) == 1 || !is_vroot_internal_sidecar(sh_gpath)) &&
+                            k_strncmp(sh_gpath, "/proc/", 6) != 0 &&
+                            k_strncmp(sh_gpath, "/sys/", 5) != 0 &&
+                            svc4(__NR_newfstatat, AT_FDCWD, (long)mpath, (long)&sh_st, AT_SYMLINK_NOFOLLOW) == 0 &&
+                            S_ISREG(sh_st.st_mode)) {
+                            if ((pr & PROT_WRITE) && ckpt_is_ro_guest(sh_gpath)) {
+                                vma_err = "ERR_UNSUPPORTED_MAP_SHARED\n";
+                                vma_overflow = 1;
+                                break;
+                            }
+                            if (vma_cnt >= MAX_CKPT_VMAS || shfile_cnt >= MAX_CKPT_SHFILES) {
+                                vma_err = "ERR_TOO_MANY_VMAS\n";
+                                vma_overflow = 1;
+                                break;
+                            }
+                            vmas[vma_cnt].start = lo;
+                            vmas[vma_cnt].end = hi;
+                            vmas[vma_cnt].prot = pr;
+                            vmas[vma_cnt].is_island = CKPT_VMA_SHARED_FILE;
+                            vmas[vma_cnt].data_bytes = 0;
+                            vma_cnt++;
+                            k_memset(&shfiles[shfile_cnt], 0, sizeof(shfiles[0]));
+                            shfiles[shfile_cnt].vma_start = lo;
+                            shfiles[shfile_cnt].vma_len = hi - lo;
+                            shfiles[shfile_cnt].pgoff = pgoff;
+                            shfiles[shfile_cnt].prot = pr;
+                            k_strlcpy(shfiles[shfile_cnt].guest_path, sh_gpath,
+                                      sizeof(shfiles[shfile_cnt].guest_path));
+                            shfile_cnt++;
+                        } else {
+                            uint32_t vma_before = vma_cnt;
+                            if (emit_vma_with_islands(lo, hi, pr, mpath, vmas, &vma_cnt, &isl_cnt, n_isl, isz) < 0) {
+                                vma_overflow = 1;
+                                break;
+                            }
+                            for (uint32_t k = vma_before; k < vma_cnt; k++) {
+                                vma_shared_unsup[k] = 1;
+                            }
+                        }
                     }
-                    int owner = is_tree_member ? tree_claim_shma_owner(ino, pgoff) : 1;
-                    if (owner < 0) {
-                        vma_err = "ERR_TOO_MANY_SHMA\n";
-                        vma_overflow = 1;
-                        break;
-                    }
-                    vmas[vma_cnt].start = lo;
-                    vmas[vma_cnt].end = hi;
-                    vmas[vma_cnt].prot = pr;
-                    vmas[vma_cnt].is_island = CKPT_VMA_SHMANON;
-                    vmas[vma_cnt].data_bytes = (owner && (pr & PROT_READ)) ? (hi - lo) : 0;
-                    vma_cnt++;
-                    shmanons[shma_cnt].shma_ino = ino;
-                    shmanons[shma_cnt].pgoff = pgoff;
-                    shmanons[shma_cnt].vma_start = lo;
-                    shmanons[shma_cnt].vma_len = hi - lo;
-                    shma_cnt++;
                 } else {
                     if (emit_vma_with_islands(lo, hi, pr, mpath, vmas, &vma_cnt, &isl_cnt, n_isl, isz) < 0) {
                         vma_overflow = 1;
@@ -2893,9 +3066,28 @@ static __attribute__((noinline)) int dump_proc_v6_to_sink(
             }
         }
     }
+    for (uint32_t k = 0; k < vma_cnt; k++) {
+        if (vma_shared_unsup[k] && vmas[k].is_island != CKPT_VMA_VGPU_MEM) {
+            if (err_status_out) *err_status_out = "ERR_UNSUPPORTED_MAP_SHARED\n";
+            return -1;
+        }
+    }
 
     // Enumerate open guest FDs (>= 3, < CKPT_STAGE_FD_BASE)
     static struct ckpt_fd_desc fds[MAX_CKPT_FDS];
+    static uint64_t fd_ofd_ids[MAX_CKPT_FDS];
+    static uint64_t fd_dev[MAX_CKPT_FDS];
+    static uint64_t fd_ino[MAX_CKPT_FDS];
+    static uint8_t fd_is_stdio_alias[MAX_CKPT_FDS];
+    uint8_t my_proc_seq = (is_tree_member && g_vstate)
+        ? (uint8_t)(g_vstate->tree.active_dump_vpid
+            ? (__atomic_load_n(&g_vstate->tree.dumped_procs, __ATOMIC_RELAXED) + 2U)
+            : 1U)
+        : 1U;
+    k_memset(fd_ofd_ids, 0, sizeof(fd_ofd_ids));
+    k_memset(fd_dev, 0, sizeof(fd_dev));
+    k_memset(fd_ino, 0, sizeof(fd_ino));
+    k_memset(fd_is_stdio_alias, 0, sizeof(fd_is_stdio_alias));
     static struct ckpt_pipe_desc pipes[MAX_CKPT_PIPES];
     static struct ckpt_sock_desc socks[MAX_CKPT_SOCKS];
     static struct ckpt_epoll_desc epolls[MAX_CKPT_EPOLLS];
@@ -2986,6 +3178,15 @@ static __attribute__((noinline)) int dump_proc_v6_to_sink(
                                 if (is_memfd_like) {
                                     long fl = svc2(__NR_fcntl, gfd, F_GETFL);
                                     long fdfl = svc2(__NR_fcntl, gfd, F_GETFD);
+                                    int amb = 0;
+                                    int dup_j = ckpt_find_dup_ofd_slot(fds, fd_dev, fd_ino, fd_is_stdio_alias,
+                                                                       fd_cnt, CKPT_FD_MEMFD,
+                                                                       (uint64_t)fst.st_dev, (uint64_t)fst.st_ino,
+                                                                       gfd, &amb);
+                                    if (amb) {
+                                        fd_err = "ERR_SHARED_OFD_AMBIGUOUS\n";
+                                        break;
+                                    }
                                     int midx = -1;
                                     for (uint32_t m = 0; m < memfd_cnt; m++) {
                                         if (memfds[m].dev == (uint64_t)fst.st_dev &&
@@ -3017,9 +3218,25 @@ static __attribute__((noinline)) int dump_proc_v6_to_sink(
                                             memfd_src_fd[midx] = gfd;
                                         }
                                     }
+                                    uint64_t oid = 0ULL;
+                                    if (dup_j >= 0) {
+                                        oid = fd_ofd_ids[dup_j] ? fd_ofd_ids[dup_j] : vofd_alloc_id();
+                                        fd_ofd_ids[dup_j] = oid;
+                                    } else {
+                                        oid = vofd_get(gfd);
+                                    }
+                                    if (is_tree_member && oid > 0ULL && tree_register_ofd(oid, my_proc_seq) < 0) {
+                                        fd_err = "ERR_TOO_MANY_OFDS\n";
+                                        break;
+                                    }
                                     long off = svc3(__NR_lseek, gfd, 0, SEEK_CUR);
                                     if (off < 0) off = 0;
-                                    struct ckpt_fd_desc *ent = &fds[fd_cnt++];
+                                    uint32_t fidx = fd_cnt++;
+                                    fd_ofd_ids[fidx] = oid;
+                                    fd_dev[fidx] = (uint64_t)fst.st_dev;
+                                    fd_ino[fidx] = (uint64_t)fst.st_ino;
+                                    fd_is_stdio_alias[fidx] = 0;
+                                    struct ckpt_fd_desc *ent = &fds[fidx];
                                     k_memset(ent, 0, sizeof(*ent));
                                     ent->fd = gfd;
                                     ent->open_flags = (int32_t)(fl >= 0 ? fl : O_RDWR);
@@ -3032,7 +3249,11 @@ static __attribute__((noinline)) int dump_proc_v6_to_sink(
                                     long fdfl = svc2(__NR_fcntl, gfd, F_GETFD);
                                     long off = S_ISREG(fst.st_mode) ? svc3(__NR_lseek, gfd, 0, SEEK_CUR) : 0;
                                     if (off < 0) off = 0;
-                                    struct ckpt_fd_desc *ent = &fds[fd_cnt++];
+                                    uint32_t fidx = fd_cnt++;
+                                    fd_dev[fidx] = (uint64_t)fst.st_dev;
+                                    fd_ino[fidx] = (uint64_t)fst.st_ino;
+                                    fd_is_stdio_alias[fidx] = 0;
+                                    struct ckpt_fd_desc *ent = &fds[fidx];
                                     k_memset(ent, 0, sizeof(*ent));
                                     ent->fd = gfd;
                                     ent->open_flags = (int32_t)(fl >= 0 ? fl : O_RDONLY);
@@ -3041,6 +3262,7 @@ static __attribute__((noinline)) int dump_proc_v6_to_sink(
                                     ent->kind = CKPT_FD_FILE;
                                     ent->pipe_idx = -1;
                                     ent->offset = off;
+                                    int is_alias = 0;
                                     if (S_ISCHR(fst.st_mode) && vkernel_is_devfull_fd(gfd)) {
                                         k_strlcpy(ent->guest_path, "/dev/full", sizeof(ent->guest_path));
                                     } else {
@@ -3050,8 +3272,44 @@ static __attribute__((noinline)) int dump_proc_v6_to_sink(
                                             if (alias) {
                                                 k_strlcpy(ent->guest_path, alias, sizeof(ent->guest_path));
                                                 ent->offset = 0;
+                                                is_alias = 1;
                                             }
                                         }
+                                    }
+                                    if (is_alias) {
+                                        fd_is_stdio_alias[fidx] = 1;
+                                        fd_ofd_ids[fidx] = 0ULL;
+                                    } else {
+                                        int amb = 0;
+                                        int dup_j = -1;
+                                        if (!S_ISCHR(fst.st_mode)) {
+                                            dup_j = ckpt_find_dup_ofd_slot(fds, fd_dev, fd_ino, fd_is_stdio_alias,
+                                                                           fidx, CKPT_FD_FILE,
+                                                                           (uint64_t)fst.st_dev, (uint64_t)fst.st_ino,
+                                                                           gfd, &amb);
+                                        }
+                                        int want_wr = (fl >= 0 && ((fl & O_ACCMODE) == O_WRONLY || (fl & O_ACCMODE) == O_RDWR));
+                                        if (amb && S_ISREG(fst.st_mode) && want_wr && !(fl & O_APPEND) && !(fl & O_PATH)) {
+                                            fd_err = "ERR_SHARED_OFD_AMBIGUOUS\n";
+                                            break;
+                                        }
+                                        uint64_t oid = 0ULL;
+                                        if (dup_j >= 0) {
+                                            oid = fd_ofd_ids[dup_j] ? fd_ofd_ids[dup_j] : vofd_alloc_id();
+                                            fd_ofd_ids[dup_j] = oid;
+                                        } else {
+                                            oid = vofd_get(gfd);
+                                        }
+                                        if (is_tree_member && S_ISREG(fst.st_mode) && want_wr &&
+                                            !(fl & O_APPEND) && !(fl & O_PATH) && oid == 0ULL) {
+                                            fd_err = "ERR_SHARED_OFD_AMBIGUOUS\n";
+                                            break;
+                                        }
+                                        if (is_tree_member && oid > 0ULL && tree_register_ofd(oid, my_proc_seq) < 0) {
+                                            fd_err = "ERR_TOO_MANY_OFDS\n";
+                                            break;
+                                        }
+                                        fd_ofd_ids[fidx] = oid;
                                     }
                                 } else if (S_ISFIFO(fst.st_mode) && k_strncmp(htarget, "pipe:[", 6) == 0) {
                                     long fl = svc2(__NR_fcntl, gfd, F_GETFL);
@@ -3188,7 +3446,8 @@ static __attribute__((noinline)) int dump_proc_v6_to_sink(
                                             if (sidx < 0) {
                                                 static struct ckpt_sock_desc tmp_sd;
                                                 if (capture_socket_desc(gfd, (uint64_t)fst.st_ino, &tmp_sd) == 0) {
-                                                    if (sock_cnt >= MAX_CKPT_SOCKS) {
+                                                    if (sock_cnt >= MAX_CKPT_SOCKS ||
+                                                        (is_tree_member && tree_register_unique_sock((uint64_t)fst.st_ino) < 0)) {
                                                         fd_err = "ERR_TOO_MANY_SOCKS\n";
                                                         break;
                                                     }
@@ -3211,28 +3470,51 @@ static __attribute__((noinline)) int dump_proc_v6_to_sink(
                                         }
                                     }
                                 } else if (k_strncmp(htarget, "anon_inode:[eventpoll]", 22) == 0) {
-                                    if (epoll_cnt >= MAX_CKPT_EPOLLS) {
-                                        fd_err = "ERR_TOO_MANY_EPOLLS\n";
+                                    int amb = 0;
+                                    int dup_j = ckpt_find_dup_ofd_slot(fds, fd_dev, fd_ino, fd_is_stdio_alias,
+                                                                       fd_cnt, CKPT_FD_EPOLL, 0, 0, gfd, &amb);
+                                    if (amb) {
+                                        fd_err = "ERR_SHARED_OFD_AMBIGUOUS\n";
                                         break;
                                     }
-                                    int ep_rc = parse_epoll_fdinfo(d->d_name, &epolls[epoll_cnt]);
-                                    if (ep_rc == -ENOSPC) {
-                                        fd_err = "ERR_TOO_MANY_EPOLL_ITEMS\n";
-                                        break;
+                                    int32_t ep_idx = -1;
+                                    uint64_t oid = 0ULL;
+                                    if (dup_j >= 0) {
+                                        ep_idx = fds[dup_j].pipe_idx;
+                                        oid = fd_ofd_ids[dup_j] ? fd_ofd_ids[dup_j] : vofd_alloc_id();
+                                        fd_ofd_ids[dup_j] = oid;
+                                    } else {
+                                        if (epoll_cnt >= MAX_CKPT_EPOLLS) {
+                                            fd_err = "ERR_TOO_MANY_EPOLLS\n";
+                                            break;
+                                        }
+                                        int ep_rc = parse_epoll_fdinfo(d->d_name, &epolls[epoll_cnt]);
+                                        if (ep_rc == -ENOSPC) {
+                                            fd_err = "ERR_TOO_MANY_EPOLL_ITEMS\n";
+                                            break;
+                                        }
+                                        if (ep_rc < 0) {
+                                            fd_err = "ERR_EPOLL_PARSE\n";
+                                            break;
+                                        }
+                                        ep_idx = (int32_t)epoll_cnt++;
+                                        oid = vofd_get(gfd);
                                     }
-                                    if (ep_rc < 0) {
-                                        fd_err = "ERR_EPOLL_PARSE\n";
+                                    if (is_tree_member && oid > 0ULL && tree_register_ofd(oid, my_proc_seq) < 0) {
+                                        fd_err = "ERR_TOO_MANY_OFDS\n";
                                         break;
                                     }
                                     long fl = svc2(__NR_fcntl, gfd, F_GETFL);
                                     long fdfl = svc2(__NR_fcntl, gfd, F_GETFD);
-                                    struct ckpt_fd_desc *ent = &fds[fd_cnt++];
+                                    uint32_t fidx = fd_cnt++;
+                                    fd_ofd_ids[fidx] = oid;
+                                    struct ckpt_fd_desc *ent = &fds[fidx];
                                     k_memset(ent, 0, sizeof(*ent));
                                     ent->fd = gfd;
                                     ent->open_flags = (int32_t)(fl >= 0 ? fl : 0);
                                     ent->fd_flags = (int32_t)(fdfl >= 0 ? fdfl : 0);
                                     ent->kind = CKPT_FD_EPOLL;
-                                    ent->pipe_idx = (int32_t)epoll_cnt++;
+                                    ent->pipe_idx = ep_idx;
                                 } else if (k_strncmp(htarget, "anon_inode:[eventfd]", 20) == 0) {
                                     uint64_t ecnt = 0;
                                     int esem = 0;
@@ -3240,9 +3522,29 @@ static __attribute__((noinline)) int dump_proc_v6_to_sink(
                                         fd_err = "ERR_EVENTFD_PARSE\n";
                                         break;
                                     }
+                                    int amb = 0;
+                                    int dup_j = ckpt_find_dup_ofd_slot(fds, fd_dev, fd_ino, fd_is_stdio_alias,
+                                                                       fd_cnt, CKPT_FD_EVENTFD, 0, 0, gfd, &amb);
+                                    if (amb) {
+                                        fd_err = "ERR_SHARED_OFD_AMBIGUOUS\n";
+                                        break;
+                                    }
+                                    uint64_t oid = 0ULL;
+                                    if (dup_j >= 0) {
+                                        oid = fd_ofd_ids[dup_j] ? fd_ofd_ids[dup_j] : vofd_alloc_id();
+                                        fd_ofd_ids[dup_j] = oid;
+                                    } else {
+                                        oid = vofd_get(gfd);
+                                    }
+                                    if (is_tree_member && oid > 0ULL && tree_register_ofd(oid, my_proc_seq) < 0) {
+                                        fd_err = "ERR_TOO_MANY_OFDS\n";
+                                        break;
+                                    }
                                     long fl = svc2(__NR_fcntl, gfd, F_GETFL);
                                     long fdfl = svc2(__NR_fcntl, gfd, F_GETFD);
-                                    struct ckpt_fd_desc *ent = &fds[fd_cnt++];
+                                    uint32_t fidx = fd_cnt++;
+                                    fd_ofd_ids[fidx] = oid;
+                                    struct ckpt_fd_desc *ent = &fds[fidx];
                                     k_memset(ent, 0, sizeof(*ent));
                                     ent->fd = gfd;
                                     ent->open_flags = (int32_t)(fl >= 0 ? fl : 0);
@@ -3252,23 +3554,46 @@ static __attribute__((noinline)) int dump_proc_v6_to_sink(
                                     ent->pipe_idx = -1;
                                     ent->offset = (int64_t)ecnt;
                                 } else if (k_strncmp(htarget, "anon_inode:[timerfd]", 20) == 0) {
-                                    if (timerfd_cnt >= MAX_CKPT_TIMERS) {
-                                        fd_err = "ERR_TOO_MANY_TIMERS\n";
+                                    int amb = 0;
+                                    int dup_j = ckpt_find_dup_ofd_slot(fds, fd_dev, fd_ino, fd_is_stdio_alias,
+                                                                       fd_cnt, CKPT_FD_TIMERFD, 0, 0, gfd, &amb);
+                                    if (amb) {
+                                        fd_err = "ERR_SHARED_OFD_AMBIGUOUS\n";
                                         break;
                                     }
-                                    if (parse_timerfd_fdinfo(d->d_name, &timers[timerfd_cnt]) < 0) {
-                                        fd_err = "ERR_TIMERFD_PARSE\n";
+                                    int32_t tm_idx = -1;
+                                    uint64_t oid = 0ULL;
+                                    if (dup_j >= 0) {
+                                        tm_idx = fds[dup_j].pipe_idx;
+                                        oid = fd_ofd_ids[dup_j] ? fd_ofd_ids[dup_j] : vofd_alloc_id();
+                                        fd_ofd_ids[dup_j] = oid;
+                                    } else {
+                                        if (timerfd_cnt >= MAX_CKPT_TIMERS) {
+                                            fd_err = "ERR_TOO_MANY_TIMERS\n";
+                                            break;
+                                        }
+                                        if (parse_timerfd_fdinfo(d->d_name, &timers[timerfd_cnt]) < 0) {
+                                            fd_err = "ERR_TIMERFD_PARSE\n";
+                                            break;
+                                        }
+                                        tm_idx = (int32_t)timerfd_cnt++;
+                                        oid = vofd_get(gfd);
+                                    }
+                                    if (is_tree_member && oid > 0ULL && tree_register_ofd(oid, my_proc_seq) < 0) {
+                                        fd_err = "ERR_TOO_MANY_OFDS\n";
                                         break;
                                     }
                                     long fl = svc2(__NR_fcntl, gfd, F_GETFL);
                                     long fdfl = svc2(__NR_fcntl, gfd, F_GETFD);
-                                    struct ckpt_fd_desc *ent = &fds[fd_cnt++];
+                                    uint32_t fidx = fd_cnt++;
+                                    fd_ofd_ids[fidx] = oid;
+                                    struct ckpt_fd_desc *ent = &fds[fidx];
                                     k_memset(ent, 0, sizeof(*ent));
                                     ent->fd = gfd;
                                     ent->open_flags = (int32_t)(fl >= 0 ? fl : 0);
                                     ent->fd_flags = (int32_t)(fdfl >= 0 ? fdfl : 0);
                                     ent->kind = CKPT_FD_TIMERFD;
-                                    ent->pipe_idx = (int32_t)timerfd_cnt++;
+                                    ent->pipe_idx = tm_idx;
                                 }
                             }
                         }
@@ -3388,7 +3713,9 @@ static __attribute__((noinline)) int dump_proc_v6_to_sink(
     v7_ext.hold_count = hold_cnt;
     v7_ext.spair_count = (uint16_t)spair_cnt;
     v7_ext.shmanon_count = (uint16_t)shma_cnt;
-    v7_ext.flags = gpu_tbl ? CKPT_V7_HAS_GPU_TABLE : 0U;
+    v7_ext.flags = (gpu_tbl ? CKPT_V7_HAS_GPU_TABLE : 0U) |
+                   (fd_cnt > 0U ? CKPT_V7_HAS_FD_OFD : 0U) |
+                   (shfile_cnt > 0U ? CKPT_V7_HAS_SHFILES : 0U);
 
     hdr.virt_uid = __atomic_load_n(&g_virt_uid, __ATOMIC_RELAXED);
     hdr.virt_euid = __atomic_load_n(&g_virt_euid, __ATOMIC_RELAXED);
@@ -3428,6 +3755,13 @@ static __attribute__((noinline)) int dump_proc_v6_to_sink(
     if (ok && gpu_tbl) {
         uint64_t gtbl_u64 = (uint64_t)(uintptr_t)gpu_tbl;
         if (sink_write_all(out_fd, via_xfer, &gtbl_u64, sizeof(gtbl_u64), &bw) < 0) ok = 0;
+    }
+    if (ok && fd_cnt > 0U) {
+        if (sink_write_all(out_fd, via_xfer, fd_ofd_ids, (size_t)fd_cnt * sizeof(fd_ofd_ids[0]), &bw) < 0) ok = 0;
+    }
+    if (ok && shfile_cnt > 0U) {
+        if (sink_write_all(out_fd, via_xfer, &shfile_cnt, sizeof(shfile_cnt), &bw) < 0) ok = 0;
+        if (ok && sink_write_all(out_fd, via_xfer, shfiles, (size_t)shfile_cnt * sizeof(shfiles[0]), &bw) < 0) ok = 0;
     }
 
     for (uint32_t p = 0; ok && p < pipe_cnt; p++) {
@@ -3857,6 +4191,9 @@ static __attribute__((noinline)) void perform_live_checkpoint_coord(ucontext_t *
     g_vstate->tree.seen_uniq_pipe_cnt = 0;
     g_vstate->tree.seen_uniq_spair_cnt = 0;
     g_vstate->tree.seen_uniq_shma_cnt = 0;
+    g_vstate->tree.seen_uniq_sock_cnt = 0;
+    g_vstate->tree.seen_ofd_track_cnt = 0;
+    g_vstate->tree.seen_shared_ofd_cnt = 0;
     g_vstate->tree.xfer_total_bytes = 0;
     g_vstate->tree.hold_hint_cnt = (hold_hint_cnt <= MAX_CKPT_HOLDS) ? hold_hint_cnt : MAX_CKPT_HOLDS;
     if (g_vstate->tree.hold_hint_cnt > 0) {
@@ -4307,6 +4644,8 @@ static int ckpt_validate_tables(
     const struct ckpt_spair_desc *spairs,
     const struct ckpt_shmanon_desc *shmanons,
     const struct ckpt_tcp_hold_desc *holds,
+    uint32_t shfile_count,
+    const struct ckpt_shfile_desc *shfiles,
     const char **err_out)
 {
     if (ckpt_validate_header(hdr) != 0) {
@@ -4333,11 +4672,37 @@ static int ckpt_validate_tables(
             (en & ((uint64_t)page_size - 1ULL)) != 0 ||
             (db != 0 && db != (en - st)) ||
             (pr & ~(uint32_t)(PROT_READ | PROT_WRITE | PROT_EXEC)) != 0 ||
-            vmas[i].is_island > CKPT_VMA_VGPU_MEM ||
+            vmas[i].is_island > CKPT_VMA_SHARED_FILE ||
             (vmas[i].is_island == CKPT_VMA_VGPU_MEM &&
-             (db != 0 || !v7_ext || (v7_ext->flags & CKPT_V7_HAS_GPU_TABLE) == 0))) {
+             (db != 0 || !v7_ext || (v7_ext->flags & CKPT_V7_HAS_GPU_TABLE) == 0)) ||
+            (vmas[i].is_island == CKPT_VMA_SHARED_FILE &&
+             (db != 0 || !v7_ext || (v7_ext->flags & CKPT_V7_HAS_SHFILES) == 0))) {
             if (err_out) *err_out = "invalid/corrupt vma descriptor";
             return -1;
+        }
+        if (vmas[i].is_island == CKPT_VMA_SHARED_FILE) {
+            int has_sf = 0;
+            if (shfiles) {
+                for (uint32_t s = 0; s < shfile_count; s++) {
+                    if (shfiles[s].vma_start == st && shfiles[s].vma_len == (en - st)) {
+                        uint64_t pend = 0;
+                        int sf_nul = 0;
+                        for (size_t k = 0; k < sizeof(shfiles[s].guest_path); k++) {
+                            if (shfiles[s].guest_path[k] == '\0') { sf_nul = 1; break; }
+                        }
+                        if ((shfiles[s].pgoff & ((uint64_t)page_size - 1ULL)) == 0 &&
+                            !__builtin_add_overflow(shfiles[s].pgoff, shfiles[s].vma_len, &pend) &&
+                            sf_nul && shfiles[s].guest_path[0] == '/') {
+                            has_sf = 1;
+                        }
+                        break;
+                    }
+                }
+            }
+            if (!has_sf) {
+                if (err_out) *err_out = "invalid/orphan shfile vma descriptor";
+                return -1;
+            }
         }
         if (vmas[i].is_island == CKPT_VMA_ISLAND) {
             if ((en - st) != expected_isl_sz || db != (en - st) ||
@@ -4721,6 +5086,7 @@ static int ckpt_validate_slice_buf(const uint8_t *buf, size_t len, uint64_t expe
     static struct ckpt_spair_desc spairs[MAX_CKPT_SPAIRS];
     static struct ckpt_shmanon_desc shmanons[MAX_CKPT_SHMA];
     static struct ckpt_tcp_hold_desc holds[MAX_CKPT_HOLDS];
+    static struct ckpt_shfile_desc shfiles[MAX_CKPT_SHFILES];
 
     size_t psz = (size_t)hdr.pipe_count * sizeof(pipes[0]);
     if (len - off < psz) { if (err_out) *err_out = "truncated pipe table"; return -1; }
@@ -4788,6 +5154,34 @@ static int ckpt_validate_slice_buf(const uint8_t *buf, size_t len, uint64_t expe
         }
         off += sizeof(uint64_t);
     }
+    if (hdr.version >= 7U && (v7_ext.flags & CKPT_V7_HAS_FD_OFD)) {
+        size_t ofdsz = (size_t)hdr.fd_count * sizeof(uint64_t);
+        if (len - off < ofdsz) {
+            if (err_out) *err_out = "truncated fd_ofd_ids table";
+            return -1;
+        }
+        off += ofdsz;
+    }
+    uint32_t shfile_count = 0;
+    if (hdr.version >= 7U && (v7_ext.flags & CKPT_V7_HAS_SHFILES)) {
+        if (len - off < sizeof(uint32_t)) {
+            if (err_out) *err_out = "truncated shfile count";
+            return -1;
+        }
+        k_memcpy(&shfile_count, buf + off, sizeof(shfile_count));
+        off += sizeof(shfile_count);
+        if (shfile_count == 0 || shfile_count > MAX_CKPT_SHFILES) {
+            if (err_out) *err_out = "invalid shfile count";
+            return -1;
+        }
+        size_t shfsz = (size_t)shfile_count * sizeof(shfiles[0]);
+        if (len - off < shfsz) {
+            if (err_out) *err_out = "truncated shfile table";
+            return -1;
+        }
+        k_memcpy(shfiles, buf + off, shfsz);
+        off += shfsz;
+    }
 
     for (uint32_t s = 0; s < v7_ext.spair_count; s++) {
         if (spairs[s].data_bytes > MAX_PIPE_BUF) {
@@ -4798,7 +5192,7 @@ static int ckpt_validate_slice_buf(const uint8_t *buf, size_t len, uint64_t expe
 
     if (ckpt_validate_tables(&hdr, &v7_ext, expected_isl_sz, page_size,
                              pipes, socks, epolls, fds, vmas, sigacts, timers, memfds,
-                             spairs, shmanons, holds, err_out) != 0) {
+                             spairs, shmanons, holds, shfile_count, shfiles, err_out) != 0) {
         return -1;
     }
 
@@ -5351,6 +5745,210 @@ static void close_tree_shared_fds(const struct tree_shared_fds *tsh) {
     for (uint32_t m = 0; m < tsh->shma_cnt; m++) {
         if (tsh->shma[m].mfd >= 0) svc1(__NR_close, tsh->shma[m].mfd);
     }
+    for (uint32_t k = 0; k < tsh->sock_cnt; k++) {
+        if (tsh->socks[k].fd >= 0) svc1(__NR_close, tsh->socks[k].fd);
+    }
+    for (uint32_t o = 0; o < tsh->ofd_cnt; o++) {
+        if (tsh->ofds[o].fd >= 0) svc1(__NR_close, tsh->ofds[o].fd);
+    }
+}
+
+static __attribute__((noinline)) int ckpt_open_one_file_fd(
+    const struct ckpt_fd_desc *f, int stage_hi, int *used_vdevfull_out)
+{
+    if (used_vdevfull_out) *used_vdevfull_out = 0;
+    static char hpath[MAX_PATH], gpath[MAX_PATH];
+    uint64_t hl_ino = 0;
+    int is_hl_blob = (!f->is_dir && g_upper_len > 0 &&
+                      vmeta_parse_hl_gpath(f->guest_path, &hl_ino) == 1);
+    if (is_hl_blob) {
+        ovl_hl_backing_path(hl_ino, hpath, sizeof(hpath));
+        k_strlcpy(gpath, f->guest_path, sizeof(gpath));
+    } else if (resolve_path(AT_FDCWD, f->guest_path, hpath, sizeof(hpath), gpath, sizeof(gpath), 1) != 0 ||
+               is_vroot_internal_sidecar(gpath) ||
+               (k_strcmp(gpath, "/dev/kgsl-3d0") == 0 && !(g_vstate && g_vstate->gpu))) {
+        return -1;
+    }
+    int ofl = f->open_flags & ~(O_CREAT | O_EXCL | O_TRUNC | O_CLOEXEC | O_NOCTTY | O_TMPFILE);
+    if (f->is_dir) ofl |= O_DIRECTORY;
+    if (is_hl_blob) ofl |= O_NOFOLLOW;
+    int acc = ofl & O_ACCMODE;
+    int want_write = (acc == O_WRONLY || acc == O_RDWR || (ofl & O_APPEND) != 0);
+    if (want_write && ckpt_is_ro_guest(gpath)) return -1;
+    if (want_write && g_upper_len > 0 && is_overlay_path(gpath)) {
+        static char up_path[MAX_PATH];
+        ovl_join(g_upper, g_upper_len, gpath, up_path, sizeof(up_path));
+        if (!ovl_lstat_exists(up_path, NULL)) {
+            if (ovl_copy_up(gpath, 0) < 0) return -1;
+        }
+        k_strlcpy(hpath, up_path, sizeof(hpath));
+    }
+    int used_vf = 0;
+    int nfd = (int)svc4(__NR_openat, AT_FDCWD, (long)hpath, ofl, 0);
+    if (nfd < 0 && k_strcmp(gpath, "/dev/full") == 0 &&
+        (nfd == -EACCES || nfd == -EPERM || nfd == -ENOENT)) {
+        nfd = (int)vkernel_open_virtual_devfull(ofl);
+        if (nfd >= 0) used_vf = 1;
+    }
+    if (nfd < 0) return -1;
+    if (is_hl_blob) {
+        static struct stat hlst;
+        if (svc2(__NR_fstat, nfd, (long)&hlst) != 0 || !S_ISREG(hlst.st_mode)) {
+            svc1(__NR_close, nfd);
+            return -1;
+        }
+    }
+    if (!f->is_dir && f->offset > 0) {
+        if (svc3(__NR_lseek, nfd, (long)f->offset, SEEK_SET) < 0) {
+            if (used_vf) vkernel_clear_devfull_fd(nfd);
+            svc1(__NR_close, nfd);
+            return -1;
+        }
+    }
+    if (stage_hi && nfd < CKPT_STAGE_FD_BASE) {
+        int hi = (int)svc3(__NR_fcntl, nfd, F_DUPFD_CLOEXEC, CKPT_STAGE_FD_BASE);
+        if (used_vf) {
+            vkernel_clear_devfull_fd(nfd);
+            if (hi >= 0) vkernel_mark_devfull_fd(hi);
+        }
+        svc1(__NR_close, nfd);
+        if (hi < 0) return -1;
+        nfd = hi;
+    } else if (used_vdevfull_out) {
+        *used_vdevfull_out = used_vf;
+    }
+    return nfd;
+}
+
+static __attribute__((noinline)) int ckpt_create_one_eventfd(const struct ckpt_fd_desc *f, int stage_hi) {
+    int efl = EFD_CLOEXEC;
+    if (f->open_flags & O_NONBLOCK) efl |= EFD_NONBLOCK;
+    if (f->is_dir) efl |= EFD_SEMAPHORE;
+    uint64_t eval = (uint64_t)f->offset;
+    if (eval == 0xFFFFFFFFFFFFFFFFULL) return -1;
+    int efd = (eval > 0xFFFFFFFFULL)
+                  ? (int)svc2(__NR_eventfd2, 0, efl)
+                  : (int)svc2(__NR_eventfd2, (long)(uint32_t)eval, efl);
+    if (efd < 0) return -1;
+    if (eval > 0xFFFFFFFFULL) {
+        long wr;
+        do {
+            wr = svc3(__NR_write, efd, (long)&eval, 8);
+        } while (wr == -EINTR);
+        if (wr != 8) { svc1(__NR_close, efd); return -1; }
+    }
+    if (stage_hi && efd < CKPT_STAGE_FD_BASE) {
+        int hi = (int)svc3(__NR_fcntl, efd, F_DUPFD_CLOEXEC, CKPT_STAGE_FD_BASE);
+        svc1(__NR_close, efd);
+        if (hi < 0) return -1;
+        efd = hi;
+    }
+    return efd;
+}
+
+static __attribute__((noinline)) int ckpt_create_one_timerfd(
+    const struct ckpt_fd_desc *f, const struct ckpt_timerfd_desc *tm, int stage_hi)
+{
+    int tfl = TFD_CLOEXEC;
+    if (f->open_flags & O_NONBLOCK) tfl |= TFD_NONBLOCK;
+    int tfd = (int)svc2(__NR_timerfd_create, tm->clockid, tfl);
+    if (tfd < 0) return -1;
+    struct ckpt_itimerspec its;
+    k_memset(&its, 0, sizeof(its));
+    int64_t vs = tm->val_sec, vn = tm->val_nsec;
+    int64_t is = tm->int_sec, in_ns = tm->int_nsec;
+    if (vs < 0) vs = 0;
+    if (vn < 0 || vn >= 1000000000LL) vn = 0;
+    if (is < 0) is = 0;
+    if (in_ns < 0 || in_ns >= 1000000000LL) in_ns = 0;
+    if (tm->pending_ticks > 0 && vs == 0 && vn == 0) vn = 1;
+    if (vs > 0 || vn > 0) {
+        its.it_value.tv_sec = (long)vs;
+        its.it_value.tv_nsec = (long)vn;
+        its.it_interval.tv_sec = (long)is;
+        its.it_interval.tv_nsec = (long)in_ns;
+        if (svc4(__NR_timerfd_settime, tfd, 0, (long)&its, 0) < 0) {
+            svc1(__NR_close, tfd);
+            return -1;
+        }
+    }
+    if (stage_hi && tfd < CKPT_STAGE_FD_BASE) {
+        int hi = (int)svc3(__NR_fcntl, tfd, F_DUPFD_CLOEXEC, CKPT_STAGE_FD_BASE);
+        svc1(__NR_close, tfd);
+        if (hi < 0) return -1;
+        tfd = hi;
+    }
+    return tfd;
+}
+
+static __attribute__((noinline)) int ckpt_restore_one_shfile(
+    const struct ckpt_vma_desc *vma, const struct ckpt_shfile_desc *sf)
+{
+    static char hpath[MAX_PATH], gpath[MAX_PATH];
+    uint64_t hl_ino = 0;
+    int is_hl_blob = (g_upper_len > 0 && vmeta_parse_hl_gpath(sf->guest_path, &hl_ino) == 1);
+    if (is_hl_blob) {
+        ovl_hl_backing_path(hl_ino, hpath, sizeof(hpath));
+        k_strlcpy(gpath, sf->guest_path, sizeof(gpath));
+    } else if (resolve_path(AT_FDCWD, sf->guest_path, hpath, sizeof(hpath), gpath, sizeof(gpath), 1) != 0 ||
+               is_vroot_internal_sidecar(gpath) ||
+               k_strncmp(gpath, "/proc/", 6) == 0 ||
+               k_strncmp(gpath, "/sys/", 5) == 0) {
+        return 125;
+    }
+    int want_write = (vma->prot & PROT_WRITE) != 0;
+    if (want_write && ckpt_is_ro_guest(gpath)) return 125;
+    if (want_write && !is_hl_blob && g_upper_len > 0 && is_overlay_path(gpath)) {
+        static char up_path[MAX_PATH];
+        ovl_join(g_upper, g_upper_len, gpath, up_path, sizeof(up_path));
+        if (!ovl_lstat_exists(up_path, NULL)) {
+            if (ovl_copy_up(gpath, 0) < 0) return 125;
+        }
+        k_strlcpy(hpath, up_path, sizeof(hpath));
+    }
+    int ofl = (want_write ? O_RDWR : O_RDONLY) | O_CLOEXEC | (is_hl_blob ? O_NOFOLLOW : 0);
+    int sfd = (int)svc4(__NR_openat, AT_FDCWD, (long)hpath, ofl, 0);
+    if (sfd < 0) return 125;
+    static struct stat st;
+    if (svc2(__NR_fstat, sfd, (long)&st) != 0 || !S_ISREG(st.st_mode)) {
+        svc1(__NR_close, sfd);
+        return 125;
+    }
+    uintptr_t lo = (uintptr_t)vma->start;
+    size_t len = (size_t)(vma->end - vma->start);
+    long m = svc6(__NR_mmap, (long)lo, (long)len, (long)vma->prot,
+                  MAP_SHARED | MAP_FIXED_NOREPLACE, sfd, (long)sf->pgoff);
+    if (m == -EEXIST) { svc1(__NR_close, sfd); return 75; }
+    if (m == -EINVAL || m == -EOPNOTSUPP) {
+        m = svc6(__NR_mmap, (long)lo, (long)len, (long)vma->prot,
+                 MAP_SHARED | MAP_FIXED, sfd, (long)sf->pgoff);
+    }
+    svc1(__NR_close, sfd);
+    if ((m < 0 && m > -4096) || (uintptr_t)m != lo) return 125;
+    return 0;
+}
+
+static __attribute__((noinline)) void ckpt_track_dir_fd(int gfd, int is_dir, const char *guest_path) {
+    if (!is_dir || !guest_path || !guest_path[0]) return;
+    static char hpath[MAX_PATH], gpath[MAX_PATH];
+    if (resolve_path(AT_FDCWD, guest_path, hpath, sizeof(hpath), gpath, sizeof(gpath), 1) != 0) return;
+    if (g_vstate && g_vstate->init_pid > 0 &&
+        (k_strcmp(gpath, "/proc") == 0 || k_strcmp(gpath, "/proc/") == 0)) {
+        vproc_dir_track(gfd);
+    } else if (g_upper_len > 0 && is_overlay_path(gpath)) {
+        static char up_dir[MAX_PATH];
+        ovl_join(g_upper, g_upper_len, gpath, up_dir, sizeof(up_dir));
+        int in_upper = (k_strcmp(hpath, up_dir) == 0);
+        int has_bind = ovl_has_child_bind(gpath);
+        int open_lower = 0;
+        if (in_upper) {
+            struct stat ust;
+            if (ovl_lstat_exists(up_dir, &ust) && S_ISDIR(ust.st_mode)) open_lower = 1;
+        }
+        if (open_lower || has_bind) ovl_dir_track(gfd, gpath, open_lower);
+    } else if (ovl_has_child_bind(gpath)) {
+        ovl_dir_track(gfd, gpath, 0);
+    }
 }
 
 static __attribute__((noinline)) int restore_proc_v6_slice(
@@ -5410,6 +6008,9 @@ static __attribute__((noinline)) int restore_proc_v6_slice(
     static struct ckpt_spair_desc spairs[MAX_CKPT_SPAIRS];
     static struct ckpt_shmanon_desc shmanons[MAX_CKPT_SHMA];
     static struct ckpt_tcp_hold_desc holds[MAX_CKPT_HOLDS];
+    static uint64_t fd_ofd_ids[MAX_CKPT_FDS];
+    static struct ckpt_shfile_desc shfiles[MAX_CKPT_SHFILES];
+    k_memset(fd_ofd_ids, 0, sizeof(fd_ofd_ids));
 
     if (g_restore_hdr.pipe_count > 0) {
         size_t psz = (size_t)g_restore_hdr.pipe_count * sizeof(pipes[0]);
@@ -5477,6 +6078,29 @@ static __attribute__((noinline)) int restore_proc_v6_slice(
             return 125;
         }
     }
+    if (g_restore_hdr.version >= 7U && (v7_ext.flags & CKPT_V7_HAS_FD_OFD) && g_restore_hdr.fd_count > 0) {
+        size_t ofdsz = (size_t)g_restore_hdr.fd_count * sizeof(fd_ofd_ids[0]);
+        if (pread_all_svc(fd, fd_ofd_ids, ofdsz, &cursor) != (long)ofdsz) {
+            k_write_str(2, "vroot-restore: truncated fd_ofd_ids table\n");
+            return 125;
+        }
+    }
+    uint32_t shfile_count = 0;
+    if (g_restore_hdr.version >= 7U && (v7_ext.flags & CKPT_V7_HAS_SHFILES)) {
+        if (pread_all_svc(fd, &shfile_count, sizeof(shfile_count), &cursor) != (long)sizeof(shfile_count) ||
+            shfile_count == 0 || shfile_count > MAX_CKPT_SHFILES) {
+            k_write_str(2, "vroot-restore: invalid shfile count\n");
+            return 125;
+        }
+        size_t shfsz = (size_t)shfile_count * sizeof(shfiles[0]);
+        if (pread_all_svc(fd, shfiles, shfsz, &cursor) != (long)shfsz) {
+            k_write_str(2, "vroot-restore: truncated shfile table\n");
+            return 125;
+        }
+        for (uint32_t s = 0; s < shfile_count; s++) {
+            shfiles[s].guest_path[sizeof(shfiles[s].guest_path) - 1] = '\0';
+        }
+    }
     if (cursor > slice_end) return 125;
 
     if (is_tree_member && g_vstate) {
@@ -5528,7 +6152,7 @@ static __attribute__((noinline)) int restore_proc_v6_slice(
         const char *val_err = "invalid checkpoint image";
         if (ckpt_validate_tables(&g_restore_hdr, &v7_ext, (uint64_t)vroot_rw_island_size(), g_page_size,
                                  pipes, socks, epolls, fds, vmas, sigacts, timers, memfds,
-                                 spairs, shmanons, holds, &val_err) != 0) {
+                                 spairs, shmanons, holds, shfile_count, shfiles, &val_err) != 0) {
             k_write_str(2, "vroot-restore: ");
             k_write_str(2, val_err);
             k_write_str(2, "\n");
@@ -5578,7 +6202,7 @@ static __attribute__((noinline)) int restore_proc_v6_slice(
         }
     }
 
-    // 1c. Unlinked/memfd payloads
+    // 1c. Unlinked/memfd payloads (skip creating local memfd if already staged in tsh->ofds[])
     static int rmfd[MAX_CKPT_MEMFDS];
     for (uint32_t m = 0; m < MAX_CKPT_MEMFDS; m++) rmfd[m] = -1;
     uint64_t rmfd_total = 0;
@@ -5586,6 +6210,23 @@ static __attribute__((noinline)) int restore_proc_v6_slice(
         uint32_t mbytes = memfds[m].data_bytes;
         if (mbytes > MAX_CKPT_MEMFD_BYTES || rmfd_total + mbytes > MAX_CKPT_MEMFD_TOTAL) return 125;
         rmfd_total += mbytes;
+        int in_tsh = 0;
+        if (tsh) {
+            for (uint32_t f = 0; f < g_restore_hdr.fd_count && !in_tsh; f++) {
+                if (fds[f].kind == CKPT_FD_MEMFD && fds[f].pipe_idx == (int32_t)m && fd_ofd_ids[f] > 0) {
+                    for (uint32_t o = 0; o < tsh->ofd_cnt; o++) {
+                        if (tsh->ofds[o].kind == CKPT_FD_MEMFD && tsh->ofds[o].ofd_id == fd_ofd_ids[f]) {
+                            in_tsh = 1;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (in_tsh) {
+            cursor += (uint64_t)mbytes;
+            continue;
+        }
         int mfd_new = ckpt_create_memfd_backing();
         if (mfd_new < 0) {
             k_write_str(2, "vroot-restore: memfd_create failed\n");
@@ -5728,6 +6369,20 @@ static __attribute__((noinline)) int restore_proc_v6_slice(
         uintptr_t lo = (uintptr_t)vmas[i].start;
         size_t len = (size_t)(vmas[i].end - vmas[i].start);
         uint32_t prot = vmas[i].prot;
+
+        if (vmas[i].is_island == CKPT_VMA_SHARED_FILE) {
+            int sfi = -1;
+            for (uint32_t s = 0; s < shfile_count; s++) {
+                if (shfiles[s].vma_start == vmas[i].start && shfiles[s].vma_len == (uint64_t)len) {
+                    sfi = (int)s;
+                    break;
+                }
+            }
+            if (sfi < 0) return 125;
+            int shrc = ckpt_restore_one_shfile(&vmas[i], &shfiles[sfi]);
+            if (shrc != 0) return shrc;
+            continue;
+        }
 
         if (vmas[i].is_island == CKPT_VMA_SHMANON) {
             int sidx = -1;
@@ -5909,6 +6564,25 @@ static __attribute__((noinline)) int restore_proc_v6_slice(
     for (uint32_t s = 0; s < MAX_CKPT_SOCKS; s++) rsfd[s] = -1;
     for (uint32_t h = 0; h < MAX_CKPT_HOLDS; h++) rhold[h] = -1;
     for (uint32_t s = 0; s < g_restore_hdr.sock_count; s++) {
+        if (tsh) {
+            int rfd = -1;
+            for (uint32_t k = 0; k < tsh->sock_cnt; k++) {
+                if (tsh->socks[k].sock_ino == socks[s].sock_ino) {
+                    rfd = tsh->socks[k].fd;
+                    break;
+                }
+            }
+            if (rfd == -2) {
+                rsfd[s] = -2;
+            } else if (rfd < 0) {
+                k_write_str(2, "vroot-restore: missing tree shared socket\n");
+                if (hold_rx_mfd >= 0) svc1(__NR_close, hold_rx_mfd);
+                return 125;
+            } else {
+                rsfd[s] = rfd;
+            }
+            continue;
+        }
         int rfd = ckpt_restore_one_sock(&socks[s]);
         if (rfd == -2) {
             rsfd[s] = -2; // Intentionally skipped under --no-net
@@ -5940,6 +6614,13 @@ static __attribute__((noinline)) int restore_proc_v6_slice(
         hold_rx_mfd = -1;
     }
 
+    static uint64_t local_ofd_id[MAX_CKPT_FDS];
+    static int local_ofd_fd[MAX_CKPT_FDS];
+    static uint8_t ep_from_tsh[MAX_CKPT_FDS];
+    uint32_t local_ofd_cnt = 0;
+    uint64_t max_restored_ofd = 0;
+    k_memset(ep_from_tsh, 0, sizeof(ep_from_tsh));
+
     for (uint32_t i = 0; i < g_restore_hdr.fd_count; i++) {
         // H4.1: Never allow checkpoint FD replay to overwrite stdio (0..2), staging FDs (>= CKPT_STAGE_FD_BASE), or duplicate FDs!
         if (fds[i].fd < 3 || fds[i].fd >= CKPT_STAGE_FD_BASE || restored_fds[fds[i].fd]) {
@@ -5947,7 +6628,29 @@ static __attribute__((noinline)) int restore_proc_v6_slice(
             return 125;
         }
         restored_fds[fds[i].fd] = 1;
-        if (fds[i].kind == CKPT_FD_EPOLL) continue; // Pass 2 after all target FDs exist!
+        uint64_t cur_oid = fd_ofd_ids[i];
+        if (cur_oid > max_restored_ofd) max_restored_ofd = cur_oid;
+        if (fds[i].kind == CKPT_FD_EPOLL) {
+            if (tsh && cur_oid > 0) {
+                int tsh_ep = -1;
+                for (uint32_t o = 0; o < tsh->ofd_cnt; o++) {
+                    if (tsh->ofds[o].ofd_id == cur_oid && tsh->ofds[o].kind == CKPT_FD_EPOLL) {
+                        tsh_ep = tsh->ofds[o].fd;
+                        break;
+                    }
+                }
+                if (tsh_ep >= 0) {
+                    int dflags = (fds[i].fd_flags & FD_CLOEXEC) ? O_CLOEXEC : 0;
+                    if (svc3(__NR_dup3, tsh_ep, fds[i].fd, dflags) < 0) {
+                        k_write_str(2, "vroot-restore: shared epoll dup3 failed\n");
+                        return 125;
+                    }
+                    ep_from_tsh[i] = 1;
+                    vofd_set(fds[i].fd, cur_oid);
+                }
+            }
+            continue; // Pass 2 adds items (and creates epoll if not shared from tsh)!
+        }
         if (fds[i].kind == CKPT_FD_PIPE_RD || fds[i].kind == CKPT_FD_PIPE_WR) {
             int pi = fds[i].pipe_idx;
             if (pi < 0 || (uint32_t)pi >= g_restore_hdr.pipe_count) {
@@ -5979,6 +6682,7 @@ static __attribute__((noinline)) int restore_proc_v6_slice(
                 k_write_str(2, "vroot-restore: pipe fcntl failed\n");
                 return 125;
             }
+            if (cur_oid > 0) vofd_set(fds[i].fd, cur_oid);
             continue;
         }
         if (fds[i].kind == CKPT_FD_SOCKPAIR) {
@@ -6066,43 +6770,49 @@ static __attribute__((noinline)) int restore_proc_v6_slice(
             continue;
         }
         if (fds[i].kind == CKPT_FD_EVENTFD) {
-            int efl = EFD_CLOEXEC;
-            if (fds[i].open_flags & O_NONBLOCK) efl |= EFD_NONBLOCK;
-            if (fds[i].is_dir) efl |= EFD_SEMAPHORE;
-            uint64_t eval = (uint64_t)fds[i].offset;
-            if (eval == 0xFFFFFFFFFFFFFFFFULL) {
-                k_write_str(2, "vroot-restore: invalid eventfd counter\n");
-                return 125;
-            }
-            int efd = (eval > 0xFFFFFFFFULL)
-                          ? (int)svc2(__NR_eventfd2, 0, efl)
-                          : (int)svc2(__NR_eventfd2, (long)(uint32_t)eval, efl);
-            if (efd < 0) {
-                k_write_str(2, "vroot-restore: eventfd2 failed\n");
-                return 125;
-            }
-            if (eval > 0xFFFFFFFFULL) {
-                long wr;
-                do {
-                    wr = svc3(__NR_write, efd, (long)&eval, 8);
-                } while (wr == -EINTR);
-                if (wr != 8) {
-                    k_write_str(2, "vroot-restore: eventfd64 write failed\n");
-                    svc1(__NR_close, efd);
-                    return 125;
+            int src = -1;
+            if (tsh && cur_oid > 0) {
+                for (uint32_t o = 0; o < tsh->ofd_cnt; o++) {
+                    if (tsh->ofds[o].ofd_id == cur_oid && tsh->ofds[o].kind == CKPT_FD_EVENTFD) {
+                        src = tsh->ofds[o].fd;
+                        break;
+                    }
                 }
             }
-            if (efd != fds[i].fd) {
+            if (src < 0 && cur_oid > 0) {
+                for (uint32_t l = 0; l < local_ofd_cnt; l++) {
+                    if (local_ofd_id[l] == cur_oid) { src = local_ofd_fd[l]; break; }
+                }
+            }
+            if (src >= 0) {
                 int dflags = (fds[i].fd_flags & FD_CLOEXEC) ? O_CLOEXEC : 0;
-                long dr = svc3(__NR_dup3, efd, fds[i].fd, dflags);
-                svc1(__NR_close, efd);
-                if (dr < 0) {
-                    k_write_str(2, "vroot-restore: eventfd dup3 failed\n");
+                if (svc3(__NR_dup3, src, fds[i].fd, dflags) < 0) {
+                    k_write_str(2, "vroot-restore: shared eventfd dup3 failed\n");
                     return 125;
                 }
-            } else if (!(fds[i].fd_flags & FD_CLOEXEC)) {
-                svc3(__NR_fcntl, fds[i].fd, F_SETFD, 0);
+            } else {
+                int efd = ckpt_create_one_eventfd(&fds[i], 0);
+                if (efd < 0) {
+                    k_write_str(2, "vroot-restore: eventfd2 failed\n");
+                    return 125;
+                }
+                if (efd != fds[i].fd) {
+                    int dflags = (fds[i].fd_flags & FD_CLOEXEC) ? O_CLOEXEC : 0;
+                    long dr = svc3(__NR_dup3, efd, fds[i].fd, dflags);
+                    svc1(__NR_close, efd);
+                    if (dr < 0) {
+                        k_write_str(2, "vroot-restore: eventfd dup3 failed\n");
+                        return 125;
+                    }
+                } else if (!(fds[i].fd_flags & FD_CLOEXEC)) {
+                    svc3(__NR_fcntl, fds[i].fd, F_SETFD, 0);
+                }
+                if (cur_oid > 0 && local_ofd_cnt < MAX_CKPT_FDS) {
+                    local_ofd_id[local_ofd_cnt] = cur_oid;
+                    local_ofd_fd[local_ofd_cnt++] = fds[i].fd;
+                }
             }
+            if (cur_oid > 0) vofd_set(fds[i].fd, cur_oid);
             continue;
         }
         if (fds[i].kind == CKPT_FD_TIMERFD) {
@@ -6111,44 +6821,49 @@ static __attribute__((noinline)) int restore_proc_v6_slice(
                 k_write_str(2, "vroot-restore: invalid timerfd index\n");
                 return 125;
             }
-            int tfl = TFD_CLOEXEC;
-            if (fds[i].open_flags & O_NONBLOCK) tfl |= TFD_NONBLOCK;
-            int tfd = (int)svc2(__NR_timerfd_create, timers[ti].clockid, tfl);
-            if (tfd < 0) {
-                k_write_str(2, "vroot-restore: timerfd_create failed\n");
-                return 125;
-            }
-            struct ckpt_itimerspec its;
-            k_memset(&its, 0, sizeof(its));
-            int64_t vs = timers[ti].val_sec, vn = timers[ti].val_nsec;
-            int64_t is = timers[ti].int_sec, in_ns = timers[ti].int_nsec;
-            if (vs < 0) vs = 0;
-            if (vn < 0 || vn >= 1000000000LL) vn = 0;
-            if (is < 0) is = 0;
-            if (in_ns < 0 || in_ns >= 1000000000LL) in_ns = 0;
-            if (timers[ti].pending_ticks > 0 && vs == 0 && vn == 0) vn = 1;
-            if (vs > 0 || vn > 0) {
-                its.it_value.tv_sec = (long)vs;
-                its.it_value.tv_nsec = (long)vn;
-                its.it_interval.tv_sec = (long)is;
-                its.it_interval.tv_nsec = (long)in_ns;
-                if (svc4(__NR_timerfd_settime, tfd, 0, (long)&its, 0) < 0) {
-                    k_write_str(2, "vroot-restore: timerfd_settime failed\n");
-                    svc1(__NR_close, tfd);
-                    return 125;
+            int src = -1;
+            if (tsh && cur_oid > 0) {
+                for (uint32_t o = 0; o < tsh->ofd_cnt; o++) {
+                    if (tsh->ofds[o].ofd_id == cur_oid && tsh->ofds[o].kind == CKPT_FD_TIMERFD) {
+                        src = tsh->ofds[o].fd;
+                        break;
+                    }
                 }
             }
-            if (tfd != fds[i].fd) {
+            if (src < 0 && cur_oid > 0) {
+                for (uint32_t l = 0; l < local_ofd_cnt; l++) {
+                    if (local_ofd_id[l] == cur_oid) { src = local_ofd_fd[l]; break; }
+                }
+            }
+            if (src >= 0) {
                 int dflags = (fds[i].fd_flags & FD_CLOEXEC) ? O_CLOEXEC : 0;
-                long dr = svc3(__NR_dup3, tfd, fds[i].fd, dflags);
-                svc1(__NR_close, tfd);
-                if (dr < 0) {
-                    k_write_str(2, "vroot-restore: timerfd dup3 failed\n");
+                if (svc3(__NR_dup3, src, fds[i].fd, dflags) < 0) {
+                    k_write_str(2, "vroot-restore: shared timerfd dup3 failed\n");
                     return 125;
                 }
-            } else if (!(fds[i].fd_flags & FD_CLOEXEC)) {
-                svc3(__NR_fcntl, fds[i].fd, F_SETFD, 0);
+            } else {
+                int tfd = ckpt_create_one_timerfd(&fds[i], &timers[ti], 0);
+                if (tfd < 0) {
+                    k_write_str(2, "vroot-restore: timerfd failed\n");
+                    return 125;
+                }
+                if (tfd != fds[i].fd) {
+                    int dflags = (fds[i].fd_flags & FD_CLOEXEC) ? O_CLOEXEC : 0;
+                    long dr = svc3(__NR_dup3, tfd, fds[i].fd, dflags);
+                    svc1(__NR_close, tfd);
+                    if (dr < 0) {
+                        k_write_str(2, "vroot-restore: timerfd dup3 failed\n");
+                        return 125;
+                    }
+                } else if (!(fds[i].fd_flags & FD_CLOEXEC)) {
+                    svc3(__NR_fcntl, fds[i].fd, F_SETFD, 0);
+                }
+                if (cur_oid > 0 && local_ofd_cnt < MAX_CKPT_FDS) {
+                    local_ofd_id[local_ofd_cnt] = cur_oid;
+                    local_ofd_fd[local_ofd_cnt++] = fds[i].fd;
+                }
             }
+            if (cur_oid > 0) vofd_set(fds[i].fd, cur_oid);
             continue;
         }
         if (fds[i].kind == CKPT_FD_MEMFD) {
@@ -6157,7 +6872,27 @@ static __attribute__((noinline)) int restore_proc_v6_slice(
                 k_write_str(2, "vroot-restore: invalid memfd index\n");
                 return 125;
             }
-            int src = rmfd[mi];
+            int src = -1;
+            int from_shared_ofd = 0;
+            if (tsh && cur_oid > 0) {
+                for (uint32_t o = 0; o < tsh->ofd_cnt; o++) {
+                    if (tsh->ofds[o].ofd_id == cur_oid && tsh->ofds[o].kind == CKPT_FD_MEMFD) {
+                        src = tsh->ofds[o].fd;
+                        from_shared_ofd = 1;
+                        break;
+                    }
+                }
+            }
+            if (src < 0 && cur_oid > 0) {
+                for (uint32_t l = 0; l < local_ofd_cnt; l++) {
+                    if (local_ofd_id[l] == cur_oid) {
+                        src = local_ofd_fd[l];
+                        from_shared_ofd = 1;
+                        break;
+                    }
+                }
+            }
+            if (src < 0) src = rmfd[mi];
             if (src < 0) {
                 k_write_str(2, "vroot-restore: missing staged memfd\n");
                 return 125;
@@ -6167,13 +6902,20 @@ static __attribute__((noinline)) int restore_proc_v6_slice(
                 k_write_str(2, "vroot-restore: memfd dup3 failed\n");
                 return 125;
             }
-            int stfl = fds[i].open_flags & (O_NONBLOCK | O_APPEND);
-            if (stfl) svc3(__NR_fcntl, fds[i].fd, F_SETFL, stfl);
-            if (fds[i].offset > 0 &&
-                svc3(__NR_lseek, fds[i].fd, (long)fds[i].offset, SEEK_SET) < 0) {
-                k_write_str(2, "vroot-restore: memfd lseek failed\n");
-                return 125;
+            if (!from_shared_ofd) {
+                int stfl = fds[i].open_flags & (O_NONBLOCK | O_APPEND);
+                if (stfl) svc3(__NR_fcntl, fds[i].fd, F_SETFL, stfl);
+                if (fds[i].offset > 0 &&
+                    svc3(__NR_lseek, fds[i].fd, (long)fds[i].offset, SEEK_SET) < 0) {
+                    k_write_str(2, "vroot-restore: memfd lseek failed\n");
+                    return 125;
+                }
+                if (cur_oid > 0 && local_ofd_cnt < MAX_CKPT_FDS) {
+                    local_ofd_id[local_ofd_cnt] = cur_oid;
+                    local_ofd_fd[local_ofd_cnt++] = fds[i].fd;
+                }
             }
+            if (cur_oid > 0) vofd_set(fds[i].fd, cur_oid);
             continue;
         }
         {
@@ -6190,57 +6932,38 @@ static __attribute__((noinline)) int restore_proc_v6_slice(
                 continue;
             }
         }
-        static char hpath[MAX_PATH], gpath[MAX_PATH];
-        uint64_t hl_ino = 0;
-        int is_hl_blob = (!fds[i].is_dir && g_upper_len > 0 &&
-                          vmeta_parse_hl_gpath(fds[i].guest_path, &hl_ino) == 1);
-        if (is_hl_blob) {
-            ovl_hl_backing_path(hl_ino, hpath, sizeof(hpath));
-            k_strlcpy(gpath, fds[i].guest_path, sizeof(gpath));
-        } else if (resolve_path(AT_FDCWD, fds[i].guest_path, hpath, sizeof(hpath), gpath, sizeof(gpath), 1) != 0 ||
-                   is_vroot_internal_sidecar(gpath) ||
-                   (k_strcmp(gpath, "/dev/kgsl-3d0") == 0 && !(g_vstate && g_vstate->gpu))) {
-            k_write_str(2, "vroot-restore: rejected or unresolvable file FD path\n");
-            return 125;
-        }
-        int ofl = fds[i].open_flags & ~(O_CREAT | O_EXCL | O_TRUNC | O_CLOEXEC | O_NOCTTY | O_TMPFILE);
-        if (fds[i].is_dir) ofl |= O_DIRECTORY;
-        if (is_hl_blob) ofl |= O_NOFOLLOW;
-        int acc = ofl & O_ACCMODE;
-        int want_write = (acc == O_WRONLY || acc == O_RDWR || (ofl & O_APPEND) != 0);
-        if (want_write && ckpt_is_ro_guest(gpath)) {
-            k_write_str(2, "vroot-restore: rejected writable FD on read-only mount\n");
-            return 125;
-        }
-        if (want_write && g_upper_len > 0 && is_overlay_path(gpath)) {
-            static char up_path[MAX_PATH];
-            ovl_join(g_upper, g_upper_len, gpath, up_path, sizeof(up_path));
-            if (!ovl_lstat_exists(up_path, NULL)) {
-                if (ovl_copy_up(gpath, 0) < 0) {
-                    k_write_str(2, "vroot-restore: overlayfs copy-up failed\n");
-                    return 125;
+        {
+            int shared_src = -1;
+            if (tsh && cur_oid > 0) {
+                for (uint32_t o = 0; o < tsh->ofd_cnt; o++) {
+                    if (tsh->ofds[o].ofd_id == cur_oid && tsh->ofds[o].kind == CKPT_FD_FILE) {
+                        shared_src = tsh->ofds[o].fd;
+                        break;
+                    }
                 }
             }
-            k_strlcpy(hpath, up_path, sizeof(hpath));
+            if (shared_src < 0 && cur_oid > 0) {
+                for (uint32_t l = 0; l < local_ofd_cnt; l++) {
+                    if (local_ofd_id[l] == cur_oid) { shared_src = local_ofd_fd[l]; break; }
+                }
+            }
+            if (shared_src >= 0) {
+                int dflags = (fds[i].fd_flags & FD_CLOEXEC) ? O_CLOEXEC : 0;
+                if (svc3(__NR_dup3, shared_src, fds[i].fd, dflags) < 0) {
+                    k_write_str(2, "vroot-restore: shared file dup3 failed\n");
+                    return 125;
+                }
+                if (vkernel_is_devfull_fd(shared_src)) vkernel_mark_devfull_fd(fds[i].fd);
+                ckpt_track_dir_fd(fds[i].fd, fds[i].is_dir, fds[i].guest_path);
+                if (cur_oid > 0) vofd_set(fds[i].fd, cur_oid);
+                continue;
+            }
         }
         int used_vdevfull = 0;
-        int nfd = (int)svc4(__NR_openat, AT_FDCWD, (long)hpath, ofl, 0);
-        if (nfd < 0 && k_strcmp(gpath, "/dev/full") == 0 &&
-            (nfd == -EACCES || nfd == -EPERM || nfd == -ENOENT)) {
-            nfd = (int)vkernel_open_virtual_devfull(ofl);
-            if (nfd >= 0) used_vdevfull = 1;
-        }
+        int nfd = ckpt_open_one_file_fd(&fds[i], 0, &used_vdevfull);
         if (nfd < 0) {
             k_write_str(2, "vroot-restore: failed to reopen file FD\n");
             return 125;
-        }
-        if (is_hl_blob) {
-            static struct stat hlst;
-            if (svc2(__NR_fstat, nfd, (long)&hlst) != 0 || !S_ISREG(hlst.st_mode)) {
-                svc1(__NR_close, nfd);
-                k_write_str(2, "vroot-restore: rejected non-regular .vroot_hl FD\n");
-                return 125;
-            }
         }
         if (nfd != fds[i].fd) {
             int dflags = (fds[i].fd_flags & FD_CLOEXEC) ? O_CLOEXEC : 0;
@@ -6257,32 +6980,21 @@ static __attribute__((noinline)) int restore_proc_v6_slice(
         } else if (fds[i].fd_flags & FD_CLOEXEC) {
             svc3(__NR_fcntl, fds[i].fd, F_SETFD, FD_CLOEXEC);
         }
-        if (fds[i].is_dir) {
-            if (g_vstate && g_vstate->init_pid > 0 &&
-                (k_strcmp(gpath, "/proc") == 0 || k_strcmp(gpath, "/proc/") == 0)) {
-                vproc_dir_track(fds[i].fd);
-            } else if (g_upper_len > 0 && is_overlay_path(gpath)) {
-                static char up_dir[MAX_PATH];
-                ovl_join(g_upper, g_upper_len, gpath, up_dir, sizeof(up_dir));
-                int in_upper = (k_strcmp(hpath, up_dir) == 0);
-                int has_bind = ovl_has_child_bind(gpath);
-                int open_lower = 0;
-                if (in_upper) {
-                    struct stat ust;
-                    if (ovl_lstat_exists(up_dir, &ust) && S_ISDIR(ust.st_mode)) open_lower = 1;
-                }
-                if (open_lower || has_bind) {
-                    ovl_dir_track(fds[i].fd, gpath, open_lower);
-                }
-            } else if (ovl_has_child_bind(gpath)) {
-                ovl_dir_track(fds[i].fd, gpath, 0);
-            }
-        } else if (fds[i].offset > 0) {
-            if (svc3(__NR_lseek, fds[i].fd, (long)fds[i].offset, SEEK_SET) < 0) {
-                k_write_str(2, "vroot-restore: file lseek failed\n");
-                return 125;
+        ckpt_track_dir_fd(fds[i].fd, fds[i].is_dir, fds[i].guest_path);
+        if (cur_oid > 0) {
+            vofd_set(fds[i].fd, cur_oid);
+            if (local_ofd_cnt < MAX_CKPT_FDS) {
+                local_ofd_id[local_ofd_cnt] = cur_oid;
+                local_ofd_fd[local_ofd_cnt++] = fds[i].fd;
             }
         }
+    }
+    if (g_vstate && max_restored_ofd > 0) {
+        uint64_t cur_next = __atomic_load_n(&g_vstate->tree.next_ofd_id, __ATOMIC_RELAXED);
+        while (cur_next <= max_restored_ofd &&
+               !__atomic_compare_exchange_n(&g_vstate->tree.next_ofd_id, &cur_next,
+                                            max_restored_ofd + 1ULL, 0,
+                                            __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {}
     }
 
     for (uint32_t p = 0; p < g_restore_hdr.pipe_count; p++) {
@@ -6292,8 +7004,10 @@ static __attribute__((noinline)) int restore_proc_v6_slice(
     for (uint32_t m = 0; m < v7_ext.memfd_count; m++) {
         if (rmfd[m] >= 0) svc1(__NR_close, rmfd[m]);
     }
-    for (uint32_t s = 0; s < g_restore_hdr.sock_count; s++) {
-        if (rsfd[s] >= 0) svc1(__NR_close, rsfd[s]);
+    if (!tsh) {
+        for (uint32_t s = 0; s < g_restore_hdr.sock_count; s++) {
+            if (rsfd[s] >= 0) svc1(__NR_close, rsfd[s]);
+        }
     }
     for (uint32_t h = 0; h < v7_ext.hold_count; h++) {
         if (rhold[h] >= 0) svc1(__NR_close, rhold[h]);
@@ -6326,6 +7040,9 @@ static __attribute__((noinline)) int restore_proc_v6_slice(
     }
     close_tree_shared_fds(tsh);
 
+    static int ep_by_idx[MAX_CKPT_EPOLLS];
+    for (uint32_t e = 0; e < MAX_CKPT_EPOLLS; e++) ep_by_idx[e] = -1;
+
     for (uint32_t i = 0; i < g_restore_hdr.fd_count; i++) {
         if (fds[i].kind != CKPT_FD_EPOLL) continue;
         int ei = fds[i].pipe_idx;
@@ -6333,22 +7050,39 @@ static __attribute__((noinline)) int restore_proc_v6_slice(
             k_write_str(2, "vroot-restore: invalid epoll fd index\n");
             return 125;
         }
-        int ep = (int)svc1(__NR_epoll_create1, EPOLL_CLOEXEC);
-        if (ep < 0) {
-            k_write_str(2, "vroot-restore: epoll_create1 failed\n");
-            return 125;
-        }
-        if (ep != fds[i].fd) {
+        int dup_local = 0;
+        if (ep_from_tsh[i]) {
+            if (ep_by_idx[ei] < 0) ep_by_idx[ei] = fds[i].fd;
+            else dup_local = 1;
+        } else if (ep_by_idx[ei] >= 0) {
             int dflags = (fds[i].fd_flags & FD_CLOEXEC) ? O_CLOEXEC : 0;
-            long dr = svc3(__NR_dup3, ep, fds[i].fd, dflags);
-            svc1(__NR_close, ep);
-            if (dr < 0) {
-                k_write_str(2, "vroot-restore: epoll dup3 failed\n");
+            if (svc3(__NR_dup3, ep_by_idx[ei], fds[i].fd, dflags) < 0) {
+                k_write_str(2, "vroot-restore: dup epoll dup3 failed\n");
                 return 125;
             }
-        } else if (!(fds[i].fd_flags & FD_CLOEXEC)) {
-            svc3(__NR_fcntl, fds[i].fd, F_SETFD, 0);
+            if (fd_ofd_ids[i] > 0) vofd_set(fds[i].fd, fd_ofd_ids[i]);
+            continue;
+        } else {
+            int ep = (int)svc1(__NR_epoll_create1, EPOLL_CLOEXEC);
+            if (ep < 0) {
+                k_write_str(2, "vroot-restore: epoll_create1 failed\n");
+                return 125;
+            }
+            if (ep != fds[i].fd) {
+                int dflags = (fds[i].fd_flags & FD_CLOEXEC) ? O_CLOEXEC : 0;
+                long dr = svc3(__NR_dup3, ep, fds[i].fd, dflags);
+                svc1(__NR_close, ep);
+                if (dr < 0) {
+                    k_write_str(2, "vroot-restore: epoll dup3 failed\n");
+                    return 125;
+                }
+            } else if (!(fds[i].fd_flags & FD_CLOEXEC)) {
+                svc3(__NR_fcntl, fds[i].fd, F_SETFD, 0);
+            }
+            ep_by_idx[ei] = fds[i].fd;
+            if (fd_ofd_ids[i] > 0) vofd_set(fds[i].fd, fd_ofd_ids[i]);
         }
+        if (dup_local) continue;
         uint32_t nitems = epolls[ei].item_count;
         if (nitems > MAX_EPOLL_ITEMS) {
             k_write_str(2, "vroot-restore: epoll item count exceeds MAX_EPOLL_ITEMS\n");
@@ -6357,11 +7091,16 @@ static __attribute__((noinline)) int restore_proc_v6_slice(
         for (uint32_t k = 0; k < nitems; k++) {
             int32_t tfd = epolls[ei].items[k].tfd;
             if (tfd >= 0 && tfd < CKPT_STAGE_FD_BASE && skipped_nonet_fds[tfd]) continue;
+            if (ep_from_tsh[i] && tfd > 2 &&
+                (tfd >= CKPT_STAGE_FD_BASE || !restored_fds[tfd])) {
+                continue;
+            }
             struct epoll_event ev;
             k_memset(&ev, 0, sizeof(ev));
             ev.events = epolls[ei].items[k].events;
             ev.data.u64 = epolls[ei].items[k].data;
-            if (svc4(__NR_epoll_ctl, fds[i].fd, EPOLL_CTL_ADD, tfd, (long)&ev) < 0) {
+            long ec = svc4(__NR_epoll_ctl, fds[i].fd, EPOLL_CTL_ADD, tfd, (long)&ev);
+            if (ec < 0 && !(ep_from_tsh[i] && ec == -EEXIST)) {
                 k_write_str(2, "vroot-restore: epoll_ctl EPOLL_CTL_ADD failed\n");
                 return 125;
             }
@@ -6435,21 +7174,122 @@ static inline int ckpt_advance_off(uint64_t *cur, uint64_t delta, uint64_t limit
     return 0;
 }
 
+struct tree_ofd_tally {
+    uint64_t id;
+    uint32_t kind;
+    uint32_t cnt;
+    int32_t  last_p;
+};
+
+static struct tree_ofd_tally g_prescan_tally[MAX_TREE_OFD_TRACK];
+static uint32_t g_prescan_tally_cnt = 0;
+
+static int tree_prescan_ofd_is_shared(uint64_t id) {
+    if (id == 0) return 0;
+    for (uint32_t i = 0; i < g_prescan_tally_cnt; i++) {
+        if (g_prescan_tally[i].id == id) return (g_prescan_tally[i].cnt >= 2U) ? 1 : 0;
+    }
+    return 0;
+}
+
+static __attribute__((noinline)) int tree_prescan_pass_a(
+    int fd, const struct ckpt_mtree_proc_entry *procs, uint32_t proc_count)
+{
+    g_prescan_tally_cnt = 0;
+    static struct ckpt_header hdr;
+    static struct ckpt_v7_ext v7_ext;
+    static struct ckpt_fd_desc fds[MAX_CKPT_FDS];
+    static uint64_t fd_ofd_ids[MAX_CKPT_FDS];
+
+    for (uint32_t p = 0; p < proc_count; p++) {
+        uint64_t cur = procs[p].img_off;
+        uint64_t send = 0;
+        if (__builtin_add_overflow(cur, procs[p].img_size, &send)) return -1;
+        if (pread_all_svc(fd, &hdr, sizeof(hdr), &cur) != (long)sizeof(hdr)) return -1;
+        if (ckpt_validate_header(&hdr) != 0 || hdr.version < 6U) return -1;
+        k_memset(&v7_ext, 0, sizeof(v7_ext));
+        if (hdr.version == 6U) {
+            static struct ckpt_v6_ext v6_legacy;
+            if (pread_all_svc(fd, &v6_legacy, sizeof(v6_legacy), &cur) != (long)sizeof(v6_legacy)) return -1;
+        } else {
+            if (pread_all_svc(fd, &v7_ext, sizeof(v7_ext), &cur) != (long)sizeof(v7_ext)) return -1;
+        }
+        if (ckpt_validate_v7_ext(&hdr, &v7_ext) != 0) return -1;
+        if (hdr.version < 7U || !(v7_ext.flags & CKPT_V7_HAS_FD_OFD) || hdr.fd_count == 0) continue;
+        if (ckpt_advance_off(&cur, (uint64_t)hdr.thread_count * sizeof(struct ckpt_thread_desc), send) != 0) return -1;
+        if (ckpt_advance_off(&cur, (uint64_t)hdr.pipe_count * sizeof(struct ckpt_pipe_desc), send) != 0) return -1;
+        if (ckpt_advance_off(&cur, (uint64_t)hdr.sock_count * sizeof(struct ckpt_sock_desc), send) != 0) return -1;
+        if (ckpt_advance_off(&cur, (uint64_t)hdr.epoll_count * sizeof(struct ckpt_epoll_desc), send) != 0) return -1;
+        {
+            size_t fsz = (size_t)hdr.fd_count * sizeof(fds[0]);
+            if (cur > send || (uint64_t)fsz > send - cur) return -1;
+            if (pread_all_svc(fd, fds, fsz, &cur) != (long)fsz) return -1;
+        }
+        if (ckpt_advance_off(&cur, (uint64_t)hdr.vma_count * sizeof(struct ckpt_vma_desc), send) != 0) return -1;
+        if (ckpt_advance_off(&cur, (uint64_t)v7_ext.sigact_count * sizeof(struct ckpt_sigaction_desc), send) != 0) return -1;
+        if (ckpt_advance_off(&cur, (uint64_t)v7_ext.timerfd_count * sizeof(struct ckpt_timerfd_desc), send) != 0) return -1;
+        if (ckpt_advance_off(&cur, (uint64_t)v7_ext.memfd_count * sizeof(struct ckpt_memfd_desc), send) != 0) return -1;
+        if (ckpt_advance_off(&cur, (uint64_t)v7_ext.vtid_count * sizeof(struct ckpt_vtid_desc), send) != 0) return -1;
+        if (ckpt_advance_off(&cur, (uint64_t)v7_ext.spair_count * sizeof(struct ckpt_spair_desc), send) != 0) return -1;
+        if (ckpt_advance_off(&cur, (uint64_t)v7_ext.shmanon_count * sizeof(struct ckpt_shmanon_desc), send) != 0) return -1;
+        if (ckpt_advance_off(&cur, (uint64_t)v7_ext.hold_count * sizeof(struct ckpt_tcp_hold_desc), send) != 0) return -1;
+        if (v7_ext.flags & CKPT_V7_HAS_GPU_TABLE) {
+            if (ckpt_advance_off(&cur, sizeof(uint64_t), send) != 0) return -1;
+        }
+        {
+            size_t ofdsz = (size_t)hdr.fd_count * sizeof(fd_ofd_ids[0]);
+            if (cur > send || (uint64_t)ofdsz > send - cur) return -1;
+            if (pread_all_svc(fd, fd_ofd_ids, ofdsz, &cur) != (long)ofdsz) return -1;
+        }
+        for (uint32_t i = 0; i < hdr.fd_count; i++) {
+            uint64_t oid = fd_ofd_ids[i];
+            if (oid == 0) continue;
+            int idx = -1;
+            for (uint32_t t = 0; t < g_prescan_tally_cnt; t++) {
+                if (g_prescan_tally[t].id == oid) { idx = (int)t; break; }
+            }
+            if (idx < 0) {
+                if (g_prescan_tally_cnt >= MAX_TREE_OFD_TRACK) continue;
+                idx = (int)g_prescan_tally_cnt++;
+                g_prescan_tally[idx].id = oid;
+                g_prescan_tally[idx].kind = fds[i].kind;
+                g_prescan_tally[idx].cnt = 1;
+                g_prescan_tally[idx].last_p = (int32_t)p;
+            } else {
+                if (g_prescan_tally[idx].kind != fds[i].kind) return -1;
+                if (g_prescan_tally[idx].last_p != (int32_t)p) {
+                    g_prescan_tally[idx].cnt++;
+                    g_prescan_tally[idx].last_p = (int32_t)p;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
 static __attribute__((noinline)) int tree_prescan_shared(
     int fd, const struct ckpt_mtree_proc_entry *procs, uint32_t proc_count) {
     k_memset(&g_tree_shared, 0, sizeof(g_tree_shared));
     for (uint32_t i = 0; i < MAX_TREE_PIPES; i++) { g_tree_shared.pipes[i].rfd = -1; g_tree_shared.pipes[i].wfd = -1; }
     for (uint32_t i = 0; i < MAX_TREE_SPAIRS; i++) { g_tree_shared.spairs[i].sv[0] = -1; g_tree_shared.spairs[i].sv[1] = -1; }
     for (uint32_t i = 0; i < MAX_TREE_SHMA; i++) { g_tree_shared.shma[i].mfd = -1; }
+    for (uint32_t i = 0; i < MAX_TREE_SOCKS; i++) { g_tree_shared.socks[i].fd = -1; }
+    for (uint32_t i = 0; i < MAX_TREE_OFDS; i++) { g_tree_shared.ofds[i].fd = -1; }
+
+    if (tree_prescan_pass_a(fd, procs, proc_count) != 0) return -1;
 
     static struct ckpt_header hdr;
     static struct ckpt_v7_ext v7_ext;
     static struct ckpt_pipe_desc pipes[MAX_CKPT_PIPES];
+    static struct ckpt_sock_desc socks[MAX_CKPT_SOCKS];
+    static struct ckpt_fd_desc fds[MAX_CKPT_FDS];
     static struct ckpt_vma_desc vmas[MAX_CKPT_VMAS];
+    static struct ckpt_timerfd_desc timers[MAX_CKPT_TIMERS];
     static struct ckpt_memfd_desc memfds[MAX_CKPT_MEMFDS];
     static struct ckpt_spair_desc spairs[MAX_CKPT_SPAIRS];
     static struct ckpt_shmanon_desc shmanons[MAX_CKPT_SHMA];
     static struct ckpt_tcp_hold_desc holds[MAX_CKPT_HOLDS];
+    static uint64_t fd_ofd_ids[MAX_CKPT_FDS];
 
     uint64_t pmask = (uint64_t)g_page_size - 1ULL;
     for (uint32_t p = 0; p < proc_count; p++) {
@@ -6477,16 +7317,29 @@ static __attribute__((noinline)) int tree_prescan_shared(
             if (cur > send || (uint64_t)psz > send - cur) return -1;
             if (pread_all_svc(fd, pipes, psz, &cur) != (long)psz) return -1;
         }
-        if (ckpt_advance_off(&cur, (uint64_t)hdr.sock_count * sizeof(struct ckpt_sock_desc), send) != 0) return -1;
+        if (hdr.sock_count > 0) {
+            size_t ssz = (size_t)hdr.sock_count * sizeof(socks[0]);
+            if (cur > send || (uint64_t)ssz > send - cur) return -1;
+            if (pread_all_svc(fd, socks, ssz, &cur) != (long)ssz) return -1;
+        }
         if (ckpt_advance_off(&cur, (uint64_t)hdr.epoll_count * sizeof(struct ckpt_epoll_desc), send) != 0) return -1;
-        if (ckpt_advance_off(&cur, (uint64_t)hdr.fd_count * sizeof(struct ckpt_fd_desc), send) != 0) return -1;
+        if (hdr.fd_count > 0) {
+            size_t fsz = (size_t)hdr.fd_count * sizeof(fds[0]);
+            if (cur > send || (uint64_t)fsz > send - cur) return -1;
+            if (pread_all_svc(fd, fds, fsz, &cur) != (long)fsz) return -1;
+            for (uint32_t i = 0; i < hdr.fd_count; i++) fds[i].guest_path[sizeof(fds[i].guest_path) - 1] = '\0';
+        }
         if (hdr.vma_count > 0) {
             size_t vsz = (size_t)hdr.vma_count * sizeof(vmas[0]);
             if (cur > send || (uint64_t)vsz > send - cur) return -1;
             if (pread_all_svc(fd, vmas, vsz, &cur) != (long)vsz) return -1;
         }
         if (ckpt_advance_off(&cur, (uint64_t)v7_ext.sigact_count * sizeof(struct ckpt_sigaction_desc), send) != 0) return -1;
-        if (ckpt_advance_off(&cur, (uint64_t)v7_ext.timerfd_count * sizeof(struct ckpt_timerfd_desc), send) != 0) return -1;
+        if (v7_ext.timerfd_count > 0) {
+            size_t tmsz = (size_t)v7_ext.timerfd_count * sizeof(timers[0]);
+            if (cur > send || (uint64_t)tmsz > send - cur) return -1;
+            if (pread_all_svc(fd, timers, tmsz, &cur) != (long)tmsz) return -1;
+        }
         if (v7_ext.memfd_count > 0) {
             size_t msz = (size_t)v7_ext.memfd_count * sizeof(memfds[0]);
             if (cur > send || (uint64_t)msz > send - cur) return -1;
@@ -6513,7 +7366,84 @@ static __attribute__((noinline)) int tree_prescan_shared(
             if (cur > send || (uint64_t)sizeof(tmp_gtbl) > send - cur) return -1;
             if (pread_all_svc(fd, &tmp_gtbl, sizeof(tmp_gtbl), &cur) != (long)sizeof(tmp_gtbl)) return -1;
         }
+        k_memset(fd_ofd_ids, 0, sizeof(fd_ofd_ids));
+        if (hdr.version >= 7U && (v7_ext.flags & CKPT_V7_HAS_FD_OFD) && hdr.fd_count > 0) {
+            size_t ofdsz = (size_t)hdr.fd_count * sizeof(fd_ofd_ids[0]);
+            if (cur > send || (uint64_t)ofdsz > send - cur) return -1;
+            if (pread_all_svc(fd, fd_ofd_ids, ofdsz, &cur) != (long)ofdsz) return -1;
+        }
+        if (hdr.version >= 7U && (v7_ext.flags & CKPT_V7_HAS_SHFILES)) {
+            uint32_t shfc = 0;
+            if (cur > send || (uint64_t)sizeof(shfc) > send - cur) return -1;
+            if (pread_all_svc(fd, &shfc, sizeof(shfc), &cur) != (long)sizeof(shfc)) return -1;
+            if (shfc == 0 || shfc > MAX_CKPT_SHFILES) return -1;
+            if (ckpt_advance_off(&cur, (uint64_t)shfc * sizeof(struct ckpt_shfile_desc), send) != 0) return -1;
+        }
         if (cur > send) return -1;
+
+        for (uint32_t s = 0; s < hdr.sock_count; s++) {
+            int sfound = -1;
+            for (uint32_t t = 0; t < g_tree_shared.sock_cnt; t++) {
+                if (g_tree_shared.socks[t].sock_ino == socks[s].sock_ino) { sfound = (int)t; break; }
+            }
+            if (sfound < 0) {
+                if (g_tree_shared.sock_cnt >= MAX_TREE_SOCKS) return -1;
+                int rfd = ckpt_restore_one_sock(&socks[s]);
+                if (rfd == -1 || rfd < -2) return -1;
+                if (rfd >= 0 && rfd < CKPT_STAGE_FD_BASE) {
+                    int hi = (int)svc3(__NR_fcntl, rfd, F_DUPFD_CLOEXEC, CKPT_STAGE_FD_BASE);
+                    svc1(__NR_close, rfd);
+                    if (hi < 0) return -1;
+                    rfd = hi;
+                }
+                sfound = (int)g_tree_shared.sock_cnt++;
+                g_tree_shared.socks[sfound].sock_ino = socks[s].sock_ino;
+                g_tree_shared.socks[sfound].fd = rfd;
+            }
+        }
+
+        for (uint32_t i = 0; i < hdr.fd_count; i++) {
+            uint64_t oid = fd_ofd_ids[i];
+            if (oid == 0 || !tree_prescan_ofd_is_shared(oid)) continue;
+            if (fds[i].kind != CKPT_FD_FILE && fds[i].kind != CKPT_FD_EVENTFD &&
+                fds[i].kind != CKPT_FD_TIMERFD && fds[i].kind != CKPT_FD_EPOLL) {
+                continue;
+            }
+            if (fds[i].kind == CKPT_FD_FILE &&
+                (k_strcmp(fds[i].guest_path, "/dev/stdin") == 0 ||
+                 k_strcmp(fds[i].guest_path, "/dev/stdout") == 0 ||
+                 k_strcmp(fds[i].guest_path, "/dev/stderr") == 0)) {
+                continue;
+            }
+            int found = -1;
+            for (uint32_t t = 0; t < g_tree_shared.ofd_cnt; t++) {
+                if (g_tree_shared.ofds[t].ofd_id == oid) { found = (int)t; break; }
+            }
+            if (found >= 0) continue;
+            if (g_tree_shared.ofd_cnt >= MAX_TREE_OFDS) return -1;
+            int nfd = -1;
+            if (fds[i].kind == CKPT_FD_FILE) {
+                nfd = ckpt_open_one_file_fd(&fds[i], 1, NULL);
+            } else if (fds[i].kind == CKPT_FD_EVENTFD) {
+                nfd = ckpt_create_one_eventfd(&fds[i], 1);
+            } else if (fds[i].kind == CKPT_FD_TIMERFD) {
+                int ti = fds[i].pipe_idx;
+                if (ti < 0 || (uint32_t)ti >= v7_ext.timerfd_count) return -1;
+                nfd = ckpt_create_one_timerfd(&fds[i], &timers[ti], 1);
+            } else if (fds[i].kind == CKPT_FD_EPOLL) {
+                int ep = (int)svc1(__NR_epoll_create1, EPOLL_CLOEXEC);
+                if (ep >= 0) {
+                    nfd = (int)svc3(__NR_fcntl, ep, F_DUPFD_CLOEXEC, CKPT_STAGE_FD_BASE);
+                    svc1(__NR_close, ep);
+                }
+            }
+            if (nfd < 0) return -1;
+            found = (int)g_tree_shared.ofd_cnt++;
+            g_tree_shared.ofds[found].ofd_id = oid;
+            g_tree_shared.ofds[found].kind = fds[i].kind;
+            g_tree_shared.ofds[found].fd = nfd;
+            g_tree_shared.ofds[found].injected = 1;
+        }
 
         for (uint32_t q = 0; q < hdr.pipe_count; q++) {
             if (pipes[q].data_bytes > MAX_PIPE_BUF) return -1;
@@ -6548,7 +7478,51 @@ static __attribute__((noinline)) int tree_prescan_shared(
 
         for (uint32_t m = 0; m < v7_ext.memfd_count; m++) {
             if (memfds[m].data_bytes > MAX_CKPT_MEMFD_BYTES) return -1;
-            if (ckpt_advance_off(&cur, (uint64_t)memfds[m].data_bytes, send) != 0) return -1;
+            int sh_idx = -1;
+            uint64_t sh_oid = 0;
+            int32_t sh_fl = 0;
+            int64_t sh_off = 0;
+            for (uint32_t i = 0; i < hdr.fd_count; i++) {
+                if (fds[i].kind == CKPT_FD_MEMFD && fds[i].pipe_idx == (int32_t)m &&
+                    fd_ofd_ids[i] > 0 && tree_prescan_ofd_is_shared(fd_ofd_ids[i])) {
+                    sh_oid = fd_ofd_ids[i];
+                    sh_fl = fds[i].open_flags;
+                    sh_off = fds[i].offset;
+                    for (uint32_t t = 0; t < g_tree_shared.ofd_cnt; t++) {
+                        if (g_tree_shared.ofds[t].ofd_id == sh_oid) { sh_idx = (int)t; break; }
+                    }
+                    if (sh_idx < 0) {
+                        if (g_tree_shared.ofd_cnt >= MAX_TREE_OFDS) return -1;
+                        int mf = ckpt_create_memfd_backing();
+                        if (mf < 0) return -1;
+                        int hi = (int)svc3(__NR_fcntl, mf, F_DUPFD_CLOEXEC, CKPT_STAGE_FD_BASE);
+                        svc1(__NR_close, mf);
+                        if (hi < 0) return -1;
+                        sh_idx = (int)g_tree_shared.ofd_cnt++;
+                        g_tree_shared.ofds[sh_idx].ofd_id = sh_oid;
+                        g_tree_shared.ofds[sh_idx].kind = CKPT_FD_MEMFD;
+                        g_tree_shared.ofds[sh_idx].fd = hi;
+                        g_tree_shared.ofds[sh_idx].injected = 0;
+                    }
+                    break;
+                }
+            }
+            if (sh_idx >= 0 && !g_tree_shared.ofds[sh_idx].injected) {
+                uint32_t rem = memfds[m].data_bytes;
+                while (rem > 0) {
+                    size_t chunk = (rem > sizeof(g_pipe_scratch)) ? sizeof(g_pipe_scratch) : (size_t)rem;
+                    if (cur > send || (uint64_t)chunk > send - cur) return -1;
+                    if (pread_all_svc(fd, g_pipe_scratch, chunk, &cur) != (long)chunk) return -1;
+                    if (write_all_svc(g_tree_shared.ofds[sh_idx].fd, g_pipe_scratch, chunk) < 0) return -1;
+                    rem -= (uint32_t)chunk;
+                }
+                int stfl = sh_fl & (O_NONBLOCK | O_APPEND);
+                if (stfl) svc3(__NR_fcntl, g_tree_shared.ofds[sh_idx].fd, F_SETFL, stfl);
+                if (sh_off >= 0) svc3(__NR_lseek, g_tree_shared.ofds[sh_idx].fd, (long)sh_off, SEEK_SET);
+                g_tree_shared.ofds[sh_idx].injected = 1;
+            } else {
+                if (ckpt_advance_off(&cur, (uint64_t)memfds[m].data_bytes, send) != 0) return -1;
+            }
         }
 
         for (uint16_t s = 0; s < v7_ext.spair_count; s++) {

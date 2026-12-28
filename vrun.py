@@ -4219,6 +4219,10 @@ CKPT_V6_EXT_SZ = struct.calcsize(CKPT_V6_EXT_FMT)  # 16
 CKPT_V7_EXT_FMT = "<IIIIIHHII"
 CKPT_V7_EXT_SZ = struct.calcsize(CKPT_V7_EXT_FMT)  # 32
 CKPT_V7_HAS_GPU_TABLE = 1 << 0
+CKPT_V7_HAS_FD_OFD = 1 << 1
+CKPT_V7_HAS_ALTSTACK = 1 << 2
+CKPT_V7_HAS_SHFILES = 1 << 3
+CKPT_V7_SHFILE_SZ = 1056
 CKPT_V6_SIGACT_SZ = 40
 CKPT_V6_TIMERFD_SZ = 40
 CKPT_V6_MEMFD_FMT = "<QQQII"
@@ -4337,6 +4341,11 @@ def parse_ckpt_v5_layout(img_bytes: bytes, _depth: int = 0):
             off += CKPT_V7_HOLD_SZ
         if ext_flags & CKPT_V7_HAS_GPU_TABLE:
             off += 8
+        if ext_flags & CKPT_V7_HAS_FD_OFD:
+            off += fd_c * 8
+        if ext_flags & CKPT_V7_HAS_SHFILES:
+            shf_c = struct.unpack_from("<I", img_bytes, off)[0]
+            off += 4 + shf_c * CKPT_V7_SHFILE_SZ
     off += pipe_payload_total + memfd_payload_total + spair_payload_total + hold_rx_total
     return img_bytes[:off], vmas, off
 

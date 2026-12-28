@@ -765,6 +765,7 @@ void __attribute__((noreturn)) in_process_execve_trampoline(void) {
     vroot_rewriter_reset_on_exec();
     unmap_all_guest_maps();
     close_cloexec_fds();
+    vofd_on_exec();
     // Reset OverlayFS directory merge tracking table, vproc, path cache & ALL process-local locks after execve
     g_ovl_lock = 0;
     g_shm_att_lock = 0;

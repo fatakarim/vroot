@@ -210,6 +210,111 @@ static __attribute__((noinline)) pid_t vpid_to_host_locked(pid_t vpid) {
     return 0;
 }
 
+static uint64_t g_fd_ofd_id[CKPT_STAGE_FD_BASE];
+static volatile int g_ofd_lock = 0;
+static volatile uint64_t g_ofd_local_seq = 1ULL;
+
+uint64_t vofd_alloc_id(void) {
+    if (g_vstate) {
+        return __atomic_add_fetch(&g_vstate->tree.next_ofd_id, 1ULL, __ATOMIC_RELAXED);
+    }
+    return __atomic_add_fetch(&g_ofd_local_seq, 1ULL, __ATOMIC_RELAXED);
+}
+
+uint64_t vofd_get(int fd) {
+    if (fd < 0 || fd >= CKPT_STAGE_FD_BASE) return 0ULL;
+    uint64_t sm;
+    k_lock_shield(&g_ofd_lock, &sm);
+    uint64_t id = g_fd_ofd_id[fd];
+    k_unlock_shield(&g_ofd_lock, sm);
+    return id;
+}
+
+void vofd_set(int fd, uint64_t id) {
+    if (fd < 0 || fd >= CKPT_STAGE_FD_BASE) return;
+    uint64_t sm;
+    k_lock_shield(&g_ofd_lock, &sm);
+    g_fd_ofd_id[fd] = id;
+    k_unlock_shield(&g_ofd_lock, sm);
+}
+
+void vofd_assign_new(int fd) {
+    if (fd < 0 || fd >= CKPT_STAGE_FD_BASE) return;
+    uint64_t id = vofd_alloc_id();
+    uint64_t sm;
+    k_lock_shield(&g_ofd_lock, &sm);
+    g_fd_ofd_id[fd] = id;
+    k_unlock_shield(&g_ofd_lock, sm);
+}
+
+void vofd_dup(int oldfd, int newfd) {
+    if (oldfd < 0 || oldfd >= CKPT_STAGE_FD_BASE ||
+        newfd < 0 || newfd >= CKPT_STAGE_FD_BASE) return;
+    uint64_t sm;
+    k_lock_shield(&g_ofd_lock, &sm);
+    uint64_t id = g_fd_ofd_id[oldfd];
+    if (id == 0ULL) {
+        id = vofd_alloc_id();
+        g_fd_ofd_id[oldfd] = id;
+    }
+    g_fd_ofd_id[newfd] = id;
+    k_unlock_shield(&g_ofd_lock, sm);
+}
+
+void vofd_clear(int fd) {
+    if (fd < 0 || fd >= CKPT_STAGE_FD_BASE) return;
+    uint64_t sm;
+    k_lock_shield(&g_ofd_lock, &sm);
+    g_fd_ofd_id[fd] = 0ULL;
+    k_unlock_shield(&g_ofd_lock, sm);
+}
+
+static __attribute__((noinline)) void vofd_stamp_open_fds_for_fork(void) {
+    int dfd = (int)svc4(__NR_openat, AT_FDCWD, (long)"/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+    if (dfd < 0) return;
+    char dbuf[1024];
+    int vmeta_fd = vmeta_internal_fd();
+    for (;;) {
+        long n = svc3(__NR_getdents64, dfd, (long)dbuf, (long)sizeof(dbuf));
+        if (n <= 0) break;
+        long pos = 0;
+        while (pos < n) {
+            struct v_dirent64 *d = (struct v_dirent64 *)(dbuf + pos);
+            if (d->d_name[0] >= '0' && d->d_name[0] <= '9') {
+                int fd = (int)k_atou(d->d_name);
+                if (fd >= 3 && fd < CKPT_STAGE_FD_BASE && fd != dfd && fd != vmeta_fd) {
+                    int ovl_int = 0;
+                    for (int k = 0; k < MAX_OVL_DIRS; k++) {
+                        if (__atomic_load_n(&g_ovl_dirs[k].in_use, __ATOMIC_ACQUIRE) &&
+                            __atomic_load_n(&g_ovl_dirs[k].lower_fd, __ATOMIC_RELAXED) == fd) {
+                            ovl_int = 1;
+                            break;
+                        }
+                    }
+                    if (!ovl_int) {
+                        uint64_t sm;
+                        k_lock_shield(&g_ofd_lock, &sm);
+                        if (g_fd_ofd_id[fd] == 0ULL) g_fd_ofd_id[fd] = vofd_alloc_id();
+                        k_unlock_shield(&g_ofd_lock, sm);
+                    }
+                }
+            }
+            pos += d->d_reclen;
+        }
+    }
+    svc1(__NR_close, dfd);
+}
+
+void vofd_on_exec(void) {
+    g_ofd_lock = 0;
+    for (int fd = 0; fd < 3; fd++) g_fd_ofd_id[fd] = 0ULL;
+    for (int fd = 3; fd < CKPT_STAGE_FD_BASE; fd++) {
+        if (g_fd_ofd_id[fd] != 0ULL && svc2(__NR_fcntl, fd, F_GETFD) < 0) {
+            g_fd_ofd_id[fd] = 0ULL;
+        }
+    }
+}
+
 pid_t vpid_from_host(pid_t hpid) {
     if (!g_vstate || g_vstate->init_pid <= 0 || hpid <= 0) return hpid;
     if (hpid == g_vstate->init_pid) return 1;
@@ -2283,6 +2388,9 @@ static __attribute__((noinline)) int vk_ops_proc_sig(
         }
         int vpid_slot = -1;
         pid_t res_vpid = 0;
+        if (!(flags & (CLONE_THREAD | CLONE_VM))) {
+            vofd_stamp_open_fds_for_fork();
+        }
         if (g_vstate && g_vstate->init_pid > 0) {
             vpid_slot = vpid_reserve_child((pid_t)svc1(__NR_getpid, 0), &res_vpid);
             if (vpid_slot < 0) {
@@ -2319,6 +2427,7 @@ static __attribute__((noinline)) int vk_ops_proc_sig(
             ovl_atfork_reset_child();
             g_shm_att_lock = 0;
             g_devfull_lock = 0;
+            g_ofd_lock = 0;
             vmeta_reset_local_lock();
             vseccomp_reset_lock();
             g_guest_sigact_lock = 0;
@@ -2631,7 +2740,10 @@ static __attribute__((noinline)) int vk_ops_fs_read_fd(
             int src_fd = p1[14] - '0';
             int cmd = (a2 & O_CLOEXEC) ? F_DUPFD_CLOEXEC : F_DUPFD;
             ret = svc3(__NR_fcntl, src_fd, cmd, 0);
-            break;
+            if (ret >= 0 && ret < CKPT_STAGE_FD_BASE) vofd_dup(src_fd, (int)ret);
+            if (g_vstate && g_vstate->trace) vk_trace_emit_host(nr, p1, ret);
+            *ret_out = ret;
+            return 1;
         }
         if (((a2 & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND)) != 0) && vk_is_ro_guest(gpath)) {
             ret = -EROFS;
@@ -2744,6 +2856,7 @@ static __attribute__((noinline)) int vk_ops_fs_read_fd(
                 ovl_dir_track((int)ret, gpath, 0);
             }
         }
+        if (ret >= 0 && ret < CKPT_STAGE_FD_BASE) vofd_assign_new((int)ret);
         break;
     }
     case __NR_getdents64: {
@@ -2791,6 +2904,7 @@ static __attribute__((noinline)) int vk_ops_fs_read_fd(
             }
         }
         ret = svc1(__NR_close, a0);
+        if (ret == 0) vofd_clear((int)a0);
         break;
     case __NR_write:
     case __NR_writev:
@@ -2806,6 +2920,7 @@ static __attribute__((noinline)) int vk_ops_fs_read_fd(
     case __NR_dup:
         ret = svc1(__NR_dup, a0);
         if (ret >= 0) {
+            vofd_dup((int)a0, (int)ret);
             if (__atomic_load_n(&g_devfull_active, __ATOMIC_ACQUIRE) > 0 && devfull_fd_is_set((int)a0)) {
                 devfull_fd_set((int)ret);
             }
@@ -2818,6 +2933,7 @@ static __attribute__((noinline)) int vk_ops_fs_read_fd(
     case __NR_dup3:
         ret = svc3(__NR_dup3, a0, a1, a2);
         if (ret >= 0) {
+            vofd_dup((int)a0, (int)ret);
             if (__atomic_load_n(&g_devfull_active, __ATOMIC_ACQUIRE) > 0) {
                 if (devfull_fd_is_set((int)a0)) devfull_fd_set((int)ret);
                 else devfull_fd_clear((int)ret);
@@ -2831,6 +2947,7 @@ static __attribute__((noinline)) int vk_ops_fs_read_fd(
     case __NR_fcntl:
         ret = svc3(__NR_fcntl, a0, a1, a2);
         if (ret >= 0 && (a1 == F_DUPFD || a1 == F_DUPFD_CLOEXEC)) {
+            vofd_dup((int)a0, (int)ret);
             if (__atomic_load_n(&g_devfull_active, __ATOMIC_ACQUIRE) > 0 && devfull_fd_is_set((int)a0)) {
                 devfull_fd_set((int)ret);
             }

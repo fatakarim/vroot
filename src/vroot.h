@@ -443,7 +443,13 @@ enum {
     PTREE_RELEASE = 3,
 };
 
-#define MAX_CKPT_HOLDS 32
+#ifndef CKPT_STAGE_FD_BASE
+#define CKPT_STAGE_FD_BASE   512
+#endif
+#define MAX_CKPT_HOLDS       32
+#define MAX_TREE_SOCKS       32
+#define MAX_TREE_OFDS        64
+#define MAX_TREE_OFD_TRACK   512
 
 struct vwake_hold_hint {
     uint16_t local_port;
@@ -479,12 +485,16 @@ struct ckpt_tree_ctl {
     volatile uint32_t restore_go;
     volatile uint64_t ckpt_epoch;
     volatile uint64_t xfer_total_bytes;
+    volatile uint64_t next_ofd_id;
     uint32_t          seen_pipe_cnt;
     uint32_t          seen_spair_cnt;
     uint32_t          seen_shma_cnt;
     uint32_t          seen_uniq_pipe_cnt;
     uint32_t          seen_uniq_spair_cnt;
     uint32_t          seen_uniq_shma_cnt;
+    uint32_t          seen_uniq_sock_cnt;
+    uint32_t          seen_ofd_track_cnt;
+    uint32_t          seen_shared_ofd_cnt;
     uint32_t          hold_hint_cnt;
     uint64_t          seen_pipes[MAX_TREE_SHARED];
     uint64_t          seen_spairs[MAX_TREE_SHARED * 2];
@@ -492,6 +502,9 @@ struct ckpt_tree_ctl {
     uint64_t          seen_uniq_pipes[MAX_TREE_SHARED];
     uint64_t          seen_uniq_spairs[MAX_TREE_SHARED];
     uint64_t          seen_uniq_shma[MAX_TREE_SHARED];
+    uint64_t          seen_uniq_socks[MAX_TREE_SOCKS];
+    uint64_t          seen_ofd_ids[MAX_TREE_OFD_TRACK];
+    uint8_t           seen_ofd_procs[MAX_TREE_OFD_TRACK];
     struct vwake_hold_hint hold_hints[MAX_CKPT_HOLDS];
     volatile uint32_t xfer_len;
     volatile uint32_t xfer_state;
@@ -888,6 +901,13 @@ int vpid_register_restored(pid_t hpid, pid_t vpid, pid_t parent_vpid, pid_t pgid
 void vspair_record(uint64_t ino0, uint64_t ino1, int type, int proto);
 void vspair_record_with_id(uint64_t pair_id, uint64_t ino0, uint64_t ino1, int type, int proto);
 int vspair_lookup_ino(uint64_t ino, uint64_t *pair_id_out, uint32_t *end_out, int *type_out, int *proto_out);
+uint64_t vofd_alloc_id(void);
+uint64_t vofd_get(int fd);
+void vofd_set(int fd, uint64_t id);
+void vofd_assign_new(int fd);
+void vofd_dup(int oldfd, int newfd);
+void vofd_clear(int fd);
+void vofd_on_exec(void);
 long vk_handle_mmap(long a0, long a1, long a2, long a3, long a4, long a5);
 long vk_mmap_shmanon(long a0, long a1, long a2, long a3, long a4, long a5);
 
