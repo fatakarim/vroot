@@ -902,12 +902,187 @@ static int recv_fd_scm(int sock) {
     return fd;
 }
 
+_Static_assert(sizeof(off_t) == 8, "64-bit off_t required for /proc/pid/mem");
+
 static int check_notif_valid(int nfd, uint64_t id) {
     if (nfd < 0) return 0; // PTRACE backend: tracee is stopped in PTRACE_EVENT_SECCOMP
     return (ioctl(nfd, SECCOMP_IOCTL_NOTIF_ID_VALID, &id) == 0) ? 0 : -ENOENT;
 }
 
-static int pt_peek_mem(pid_t tid, uint64_t addr, void *out, size_t sz) {
+#define PT_MEM_CACHE_SZ 64
+#define PT_MEM_MAX_RW   (1ULL << 20)
+#define PT_MEM_MAX_ADDR (1ULL << 56)
+
+enum pt_mem_mode {
+    PT_MEM_AUTO     = 0,
+    PT_MEM_PROCMEM  = 1,
+    PT_MEM_PEEKPOKE = 2,
+};
+
+struct pt_mem_cache_ent {
+    pid_t tgid;
+    int fd;
+    int writable;
+    int failed;
+    uint64_t lru;
+};
+
+struct pt_task_table;
+static struct pt_task_table *g_pt_active_tbl = NULL;
+static pid_t pt_mem_resolve_tgid(struct pt_task_table *tbl, pid_t tid);
+
+static struct pt_mem_cache_ent g_pt_mem_cache[PT_MEM_CACHE_SZ];
+static uint64_t g_pt_mem_lru_seq = 0;
+static int g_pt_vm_readv_blocked = 0;
+static enum pt_mem_mode g_pt_mem_mode = PT_MEM_AUTO;
+
+static void pt_mem_cache_close_slot(struct pt_mem_cache_ent *ent) {
+    if (ent->fd >= 0) {
+        close(ent->fd);
+    }
+    ent->tgid = 0;
+    ent->fd = -1;
+    ent->writable = 0;
+    ent->failed = 0;
+    ent->lru = 0;
+}
+
+static void pt_mem_cache_close_all(void) {
+    for (int i = 0; i < PT_MEM_CACHE_SZ; i++) {
+        if (g_pt_mem_cache[i].fd >= 0 || g_pt_mem_cache[i].tgid != 0) {
+            pt_mem_cache_close_slot(&g_pt_mem_cache[i]);
+        } else {
+            g_pt_mem_cache[i].fd = -1;
+        }
+    }
+    g_pt_mem_lru_seq = 0;
+    g_pt_vm_readv_blocked = 0;
+}
+
+static void pt_mem_cache_evict(pid_t key) {
+    if (key <= 0) return;
+    for (int i = 0; i < PT_MEM_CACHE_SZ; i++) {
+        if (g_pt_mem_cache[i].tgid == key) {
+            pt_mem_cache_close_slot(&g_pt_mem_cache[i]);
+        }
+    }
+}
+
+static int pt_addr_ok_for_procmem(uint64_t addr, size_t sz) {
+    // Reject NULL, ARM64 TBI tagged pointers (>= 1<<56), oversized lengths, and wraparound.
+    if (addr == 0 || addr >= PT_MEM_MAX_ADDR) return 0;
+    if (sz > PT_MEM_MAX_RW) return 0;
+    if (addr + sz < addr || addr + sz >= PT_MEM_MAX_ADDR) return 0;
+    return 1;
+}
+
+static struct pt_mem_cache_ent *pt_mem_get_entry(pid_t tid) {
+    if (tid <= 0) return NULL;
+    pid_t key = pt_mem_resolve_tgid(g_pt_active_tbl, tid);
+    if (key <= 0) key = tid;
+
+    int free_idx = -1;
+    int lru_idx = 0;
+    for (int i = 0; i < PT_MEM_CACHE_SZ; i++) {
+        if (g_pt_mem_cache[i].tgid == key) {
+            if (g_pt_mem_cache[i].failed || g_pt_mem_cache[i].fd < 0) {
+                return NULL;
+            }
+            g_pt_mem_cache[i].lru = ++g_pt_mem_lru_seq;
+            return &g_pt_mem_cache[i];
+        }
+        if (free_idx < 0 && g_pt_mem_cache[i].tgid == 0) {
+            free_idx = i;
+        }
+        if (g_pt_mem_cache[i].lru < g_pt_mem_cache[lru_idx].lru) {
+            lru_idx = i;
+        }
+    }
+
+    int slot = (free_idx >= 0) ? free_idx : lru_idx;
+    if (g_pt_mem_cache[slot].tgid != 0) {
+        pt_mem_cache_close_slot(&g_pt_mem_cache[slot]);
+    }
+
+    char mpath[64];
+    snprintf(mpath, sizeof(mpath), "/proc/%d/mem", (int)key);
+    int writable = 1;
+    int fd;
+    do {
+        fd = openat(AT_FDCWD, mpath, O_RDWR | O_CLOEXEC);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0 && (errno == EACCES || errno == EPERM)) {
+        writable = 0;
+        do {
+            fd = openat(AT_FDCWD, mpath, O_RDONLY | O_CLOEXEC);
+        } while (fd < 0 && errno == EINTR);
+    }
+    if (fd < 0) {
+        int e = errno;
+        if (e == EACCES || e == EPERM) {
+            // Sticky denial: do not spin calling openat() on subsequent syscalls for this tgid.
+            g_pt_mem_cache[slot].tgid = key;
+            g_pt_mem_cache[slot].fd = -1;
+            g_pt_mem_cache[slot].writable = 0;
+            g_pt_mem_cache[slot].failed = 1;
+            g_pt_mem_cache[slot].lru = ++g_pt_mem_lru_seq;
+        }
+        return NULL;
+    }
+
+    g_pt_mem_cache[slot].tgid = key;
+    g_pt_mem_cache[slot].fd = fd;
+    g_pt_mem_cache[slot].writable = writable;
+    g_pt_mem_cache[slot].failed = 0;
+    g_pt_mem_cache[slot].lru = ++g_pt_mem_lru_seq;
+    return &g_pt_mem_cache[slot];
+}
+
+static ssize_t pt_procmem_read(pid_t tid, uint64_t addr, void *out, size_t sz) {
+    if (!pt_addr_ok_for_procmem(addr, sz) || sz == 0) return -1;
+    struct pt_mem_cache_ent *ent = pt_mem_get_entry(tid);
+    if (!ent) return -1;
+    ssize_t n;
+    do {
+        n = pread(ent->fd, out, sz, (off_t)addr);
+    } while (n < 0 && errno == EINTR);
+    if (n <= 0) {
+        int e = errno;
+        if (n == 0 || e == ESRCH || e == EBADF) {
+            pt_mem_cache_close_slot(ent);
+        }
+        return -1;
+    }
+    return n;
+}
+
+static int pt_procmem_write(pid_t tid, uint64_t addr, const void *buf, size_t sz) {
+    if (!pt_addr_ok_for_procmem(addr, sz)) return -1;
+    if (sz == 0) return 0;
+    struct pt_mem_cache_ent *ent = pt_mem_get_entry(tid);
+    if (!ent || !ent->writable) return -1;
+    const uint8_t *src = (const uint8_t *)buf;
+    size_t done = 0;
+    while (done < sz) {
+        ssize_t n = pwrite(ent->fd, src + done, sz - done, (off_t)(addr + done));
+        if (n < 0) {
+            int e = errno;
+            if (e == EINTR) continue;
+            if (e == ESRCH || e == EBADF) {
+                pt_mem_cache_close_slot(ent);
+            }
+            return -1;
+        }
+        if (n == 0) {
+            pt_mem_cache_close_slot(ent);
+            return -1;
+        }
+        done += (size_t)n;
+    }
+    return 0;
+}
+
+static int pt_peek_mem_word(pid_t tid, uint64_t addr, void *out, size_t sz) {
     uint8_t *dst = (uint8_t *)out;
     size_t done = 0;
     while (done < sz) {
@@ -925,7 +1100,7 @@ static int pt_peek_mem(pid_t tid, uint64_t addr, void *out, size_t sz) {
     return 0;
 }
 
-static int pt_poke_mem(pid_t tid, uint64_t addr, const void *buf, size_t sz) {
+static int pt_poke_mem_word(pid_t tid, uint64_t addr, const void *buf, size_t sz) {
     const uint8_t *src = (const uint8_t *)buf;
     size_t done = 0;
     while (done < sz) {
@@ -949,16 +1124,41 @@ static int pt_poke_mem(pid_t tid, uint64_t addr, const void *buf, size_t sz) {
     return 0;
 }
 
+static int pt_peek_mem(pid_t tid, uint64_t addr, void *out, size_t sz) {
+    if (sz == 0) return 0;
+    if (!addr) return -EFAULT;
+    if (g_pt_mem_mode != PT_MEM_PEEKPOKE) {
+        if (pt_procmem_read(tid, addr, out, sz) == (ssize_t)sz) return 0;
+    }
+    return pt_peek_mem_word(tid, addr, out, sz);
+}
+
+static int pt_poke_mem(pid_t tid, uint64_t addr, const void *buf, size_t sz) {
+    if (sz == 0) return 0;
+    if (!addr) return -EFAULT;
+    if (g_pt_mem_mode != PT_MEM_PEEKPOKE) {
+        if (pt_procmem_write(tid, addr, buf, sz) == 0) return 0;
+    }
+    return pt_poke_mem_word(tid, addr, buf, sz);
+}
+
 static int read_guest_mem(int nfd, uint64_t id, pid_t pid, uint64_t addr, void *out, size_t sz) {
     if (sz == 0) return check_notif_valid(nfd, id);
     if (!addr) return -EFAULT;
+    if (nfd < 0) {
+        if (g_pt_mem_mode == PT_MEM_AUTO && !g_pt_vm_readv_blocked) {
+            struct iovec loc = { out, sz };
+            struct iovec rem = { (void *)(uintptr_t)addr, sz };
+            ssize_t n = process_vm_readv(pid, &loc, 1, &rem, 1, 0);
+            if (n == (ssize_t)sz) return 0;
+            if (n < 0 && (errno == ENOSYS || errno == EPERM)) g_pt_vm_readv_blocked = 1;
+        }
+        return pt_peek_mem(pid, addr, out, sz);
+    }
     struct iovec loc = { out, sz };
     struct iovec rem = { (void *)(uintptr_t)addr, sz };
     ssize_t n = process_vm_readv(pid, &loc, 1, &rem, 1, 0);
-    if (n != (ssize_t)sz) {
-        if (nfd < 0 && pt_peek_mem(pid, addr, out, sz) == 0) return 0;
-        return -EFAULT;
-    }
+    if (n != (ssize_t)sz) return -EFAULT;
     return check_notif_valid(nfd, id);
 }
 
@@ -966,13 +1166,19 @@ static int write_guest_mem(int nfd, uint64_t id, pid_t pid, uint64_t addr, const
     if (sz == 0) return check_notif_valid(nfd, id);
     if (!addr) return -EFAULT;
     if (check_notif_valid(nfd, id) != 0) return -ENOENT;
+    if (nfd < 0) {
+        if (g_pt_mem_mode == PT_MEM_AUTO) {
+            struct iovec loc = { (void *)buf, sz };
+            struct iovec rem = { (void *)(uintptr_t)addr, sz };
+            ssize_t n = process_vm_writev(pid, &loc, 1, &rem, 1, 0);
+            if (n == (ssize_t)sz) return 0;
+        }
+        return pt_poke_mem(pid, addr, buf, sz);
+    }
     struct iovec loc = { (void *)buf, sz };
     struct iovec rem = { (void *)(uintptr_t)addr, sz };
     ssize_t n = process_vm_writev(pid, &loc, 1, &rem, 1, 0);
-    if (n != (ssize_t)sz) {
-        if (nfd < 0 && pt_poke_mem(pid, addr, buf, sz) == 0) return 0;
-        return -EFAULT;
-    }
+    if (n != (ssize_t)sz) return -EFAULT;
     return check_notif_valid(nfd, id);
 }
 
@@ -986,12 +1192,23 @@ static int read_guest_str(int nfd, uint64_t id, pid_t pid, uint64_t addr, char *
         size_t want = maxsz - 1 - done;
         if (want > page_rem) want = page_rem;
         if (want > 256) want = 256;
-        struct iovec loc = { out + done, want };
-        struct iovec rem = { (void *)(uintptr_t)(addr + done), want };
-        ssize_t n = process_vm_readv(pid, &loc, 1, &rem, 1, 0);
+        ssize_t n = -1;
+        if (nfd >= 0 || (g_pt_mem_mode == PT_MEM_AUTO && !g_pt_vm_readv_blocked)) {
+            struct iovec loc = { out + done, want };
+            struct iovec rem = { (void *)(uintptr_t)(addr + done), want };
+            n = process_vm_readv(pid, &loc, 1, &rem, 1, 0);
+            if (n <= 0 && nfd < 0 && (errno == ENOSYS || errno == EPERM)) {
+                g_pt_vm_readv_blocked = 1;
+            }
+        }
         if (n <= 0 && nfd < 0) {
-            size_t step = want < sizeof(long) ? want : sizeof(long);
-            if (pt_peek_mem(pid, addr + done, out + done, step) == 0) n = (ssize_t)step;
+            if (g_pt_mem_mode != PT_MEM_PEEKPOKE) {
+                n = pt_procmem_read(pid, addr + done, out + done, want);
+            }
+            if (n <= 0) {
+                size_t step = want < sizeof(long) ? want : sizeof(long);
+                if (pt_peek_mem_word(pid, addr + done, out + done, step) == 0) n = (ssize_t)step;
+            }
         }
         if (n <= 0) {
             out[done] = '\0';
@@ -4475,6 +4692,12 @@ static struct pt_task_entry *pt_task_find(struct pt_task_table *tbl, pid_t tid) 
     return NULL;
 }
 
+static pid_t pt_mem_resolve_tgid(struct pt_task_table *tbl, pid_t tid) {
+    if (!tbl || tid <= 0) return tid;
+    struct pt_task_entry *e = pt_task_find(tbl, tid);
+    return (e && e->tgid > 0) ? e->tgid : tid;
+}
+
 static struct pt_task_entry *pt_task_add(struct pt_task_table *tbl, pid_t tid, pid_t tgid) {
     struct pt_task_entry *e = pt_task_find(tbl, tid);
     if (e) {
@@ -4720,11 +4943,23 @@ static void pt_task_remove(struct sandbox_policy *pol, struct pt_task_table *tbl
         e->holds_barrier = 0;
         freed_any = 1;
     }
+    pid_t old_tgid = e->tgid;
     e->in_use = 0;
     e->tid = 0;
     e->tgid = 0;
     e->state = PT_STATE_RUNNING;
     if (tbl->live_count > 0) tbl->live_count--;
+    if (old_tgid > 0) {
+        int still_live = 0;
+        for (int i = 0; i < PT_MAX_TASKS; i++) {
+            if (tbl->entries[i].in_use && tbl->entries[i].tgid == old_tgid) {
+                still_live = 1;
+                break;
+            }
+        }
+        if (!still_live) pt_mem_cache_evict(old_tgid);
+    }
+    if (tid > 0 && tid != old_tgid) pt_mem_cache_evict(tid);
     if (freed_any) pt_drain_waiters(pol, tbl);
 }
 
@@ -5276,6 +5511,12 @@ static void pt_handle_seccomp_stop(struct sandbox_policy *pol, struct pt_task_ta
 static int ptrace_supervisor_loop(struct sandbox_policy *pol, int *reaped_status) {
     struct pt_task_table tbl;
     memset(&tbl, 0, sizeof(tbl));
+    pt_mem_cache_close_all();
+    g_pt_active_tbl = &tbl;
+    const char *mm_env = getenv("VROOT_PT_MEM_MODE");
+    if (mm_env && strcmp(mm_env, "procmem") == 0) g_pt_mem_mode = PT_MEM_PROCMEM;
+    else if (mm_env && strcmp(mm_env, "peekpoke") == 0) g_pt_mem_mode = PT_MEM_PEEKPOKE;
+    else g_pt_mem_mode = PT_MEM_AUTO;
     pt_task_add(&tbl, pol->root_child_pid, pol->root_child_pid);
 
     int use_ckpt_wait = (pol->ckpt_ctl_path[0] != '\0');
@@ -5348,12 +5589,18 @@ static int ptrace_supervisor_loop(struct sandbox_policy *pol, int *reaped_status
             unsigned long child_tid = 0;
             if (ptrace(PTRACE_GETEVENTMSG, tid, 0, &child_tid) == 0 && child_tid > 0) {
                 pid_t child_tgid = (ev == PTRACE_EVENT_CLONE && e) ? e->tgid : (pid_t)child_tid;
+                if (ev == PTRACE_EVENT_FORK || ev == PTRACE_EVENT_VFORK ||
+                    child_tgid != (pid_t)child_tid) {
+                    pt_mem_cache_evict((pid_t)child_tid);
+                }
                 pt_task_add(&tbl, (pid_t)child_tid, child_tgid);
             }
             (void)ptrace(PTRACE_CONT, tid, 0, 0);
         } else if (ev == PTRACE_EVENT_EXEC) {
             // Guest execve/execveat is strictly in-process via elf_loader.c (raw execve is EPERM in BPF).
             // If an unexpected host execve ever occurs, the scratch VMA is gone -> fail closed!
+            pt_mem_cache_evict(tid);
+            if (e && e->tgid > 0) pt_mem_cache_evict(e->tgid);
             supervisor_log_block(pol, tid, "execve(unexpected)", "pt_scratch_invalidated");
             (void)kill(tid, SIGKILL);
             (void)ptrace(PTRACE_CONT, tid, 0, 0);
@@ -5374,6 +5621,8 @@ static int ptrace_supervisor_loop(struct sandbox_policy *pol, int *reaped_status
             }
         }
     }
+    pt_mem_cache_close_all();
+    g_pt_active_tbl = NULL;
     if (use_ckpt_wait) {
         sigprocmask(SIG_SETMASK, &ckpt_orig, NULL);
     }
