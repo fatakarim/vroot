@@ -1726,7 +1726,7 @@ static __attribute__((noinline)) long vk_ovl_open_read_locked(
             vmeta_hl_lock_exit(sm);
             return -ENOENT;
         }
-    } else if (ovl_lstat_exists(up, NULL)) {
+    } else if (k_strcmp(p1, up) != 0 && ovl_lstat_exists(up, NULL)) {
         target = up;
     }
     long ret = svc4(__NR_openat, AT_FDCWD, (long)target, open_flags, mode);
@@ -2901,12 +2901,17 @@ static __attribute__((noinline)) long vk_finish_open_resolved(
                 ovl_bump_gen();
             }
         } else {
-            struct stat rust;
+            int is_vhl = ovl_is_host_vhl_path(p1);
+            int in_up = (k_strcmp(p1, up) == 0);
             if (vmeta_is_writable_ready() && !(a2 & O_DIRECTORY) &&
-                (ovl_is_host_vhl_path(p1) || (ovl_lstat_exists(up, &rust) && S_ISREG(rust.st_mode)))) {
+                (is_vhl || (in_up && vmeta_has_hl()))) {
                 ret = vk_ovl_open_read_locked(gpath, p1, up, sizeof(up), a2, a3);
             } else {
                 ret = svc4(__NR_openat, AT_FDCWD, (long)p1, a2, a3);
+                if (ret == -ENOENT && in_up && !(a2 & O_DIRECTORY) &&
+                    vmeta_is_writable_ready() && vmeta_has_hl()) {
+                    ret = vk_ovl_open_read_locked(gpath, p1, up, sizeof(up), a2, a3);
+                }
             }
         }
         if (ret >= 0 && !want_write) {
