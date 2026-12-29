@@ -3069,13 +3069,23 @@ static __attribute__((noinline)) int dump_proc_v6_to_sink(
                                       sizeof(shfiles[shfile_cnt].guest_path));
                             shfile_cnt++;
                         } else {
+                            int allow_idle_aio = 0;
+                            if (mpath && k_strcmp(mpath, "/[aio] (deleted)") == 0 &&
+                                (pr & PROT_READ) && (hi - lo) >= 32ULL) {
+                                const uint32_t *rh = (const uint32_t *)(uintptr_t)lo;
+                                if (rh[4] == 0xa10a10a1U && rh[2] == rh[3]) {
+                                    allow_idle_aio = 1;
+                                }
+                            }
                             uint32_t vma_before = vma_cnt;
                             if (emit_vma_with_islands(lo, hi, pr, mpath, vmas, &vma_cnt, &isl_cnt, n_isl, isz) < 0) {
                                 vma_overflow = 1;
                                 break;
                             }
-                            for (uint32_t k = vma_before; k < vma_cnt; k++) {
-                                vma_shared_unsup[k] = 1;
+                            if (!allow_idle_aio) {
+                                for (uint32_t k = vma_before; k < vma_cnt; k++) {
+                                    vma_shared_unsup[k] = 1;
+                                }
                             }
                         }
                     }
