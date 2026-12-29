@@ -169,10 +169,15 @@ int probe_main(long argc, char **argv) {
     if (streq(mode, "c08_h02_syscalls")) {
         uint64_t oh[3] = {0, 0, 0};
         long r_oa2 = sc6(437 /* openat2 */, -100, (long)"/base.txt", (long)oh, sizeof(oh), 0, 0);
+        if (r_oa2 >= 0) sc6(57 /* close */, r_oa2, 0, 0, 0, 0, 0);
+        uint64_t oh_ben[3] = {0, 0, 0x08 /* RESOLVE_BENEATH */};
+        long r_oa2_abs = sc6(437 /* openat2 */, -100, (long)"/base.txt", (long)oh_ben, sizeof(oh_ben), 0, 0);
+        if (r_oa2_abs >= 0) sc6(57 /* close */, r_oa2_abs, 0, 0, 0, 0, 0);
         long r_tk = sc6(130 /* tkill */, 1, 0, 0, 0, 0, 0);
         uint64_t rl[2] = {0, 0};
         long r_pl = sc6(261 /* prlimit64 */, 1, 7 /* RLIMIT_NOFILE */, 0, (long)rl, 0, 0);
         put_str("oa2="); put_i64(r_oa2);
+        put_str(" oa2_abs="); put_i64(r_oa2_abs);
         put_str(" tk="); put_i64(r_tk);
         put_str(" pl="); put_i64(r_pl);
         put_str("\n");
@@ -514,7 +519,8 @@ class TestIssue5Hardening(unittest.TestCase):
         r = self._run_probe("c08_h02_syscalls", ["--sandbox-strict"])
         self.assertEqual(r.returncode, 0, r.stderr)
         kv = _parse_kv(r.stdout)
-        self.assertIn(int(kv["oa2"]), (-38, -1), r.stdout)
+        self.assertGreaterEqual(int(kv["oa2"]), 0, r.stdout)
+        self.assertEqual(int(kv["oa2_abs"]), -18, r.stdout)
         self.assertEqual(int(kv["tk"]), -1, r.stdout)
         self.assertIn(int(kv["pl"]), (-1, -3, -13), r.stdout)
 

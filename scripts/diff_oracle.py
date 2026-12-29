@@ -60,6 +60,16 @@ typedef unsigned long long u64;
 #define F_GETFD 1
 #define FD_CLOEXEC 1
 
+#define RESOLVE_NO_XDEV       0x01ULL
+#define RESOLVE_NO_MAGICLINKS 0x02ULL
+#define RESOLVE_NO_SYMLINKS   0x04ULL
+#define RESOLVE_BENEATH       0x08ULL
+#define RESOLVE_IN_ROOT       0x10ULL
+#define RESOLVE_CACHED        0x20ULL
+
+#define CLOSE_RANGE_UNSHARE   2U
+#define CLOSE_RANGE_CLOEXEC   4U
+
 #define R_OK 4
 #define W_OK 2
 #define F_OK 0
@@ -129,7 +139,15 @@ typedef unsigned long long u64;
 #define __NR_renameat2 276
 #define __NR_copy_file_range 285
 #define __NR_statx 291
+#define __NR_close_range 436
+#define __NR_openat2 437
 #define __NR_fchmodat2 452
+
+struct k_open_how {
+    u64 flags;
+    u64 mode;
+    u64 resolve;
+};
 
 struct k_timespec {
     s64 tv_sec;
@@ -718,6 +736,88 @@ static void run_posix_suite(void) {
     emit_num("sigaltstack_disable_query", (ss1 == 0 && ss2 == 0) ? 0 : -1, q_ss.ss_flags & SS_DISABLE);
 }
 
+static void run_posix_oa2_cr(int do_oa2) {
+    struct k_open_how oh;
+    s64 dfd = sc4(__NR_openat, AT_FDCWD, (s64)".", O_RDONLY | O_DIRECTORY, 0);
+    if (do_oa2 && dfd >= 0) {
+        k_memzero(&oh, sizeof(oh));
+        s64 r_ok = sc4(__NR_openat2, dfd, (s64)"excl.txt", (s64)&oh, 24);
+        if (r_ok >= 0) sc1(__NR_close, r_ok);
+        emit("openat2_ok_read", r_ok >= 0 ? 0 : r_ok, "-");
+
+        emit("openat2_size_lt24_einval", sc4(__NR_openat2, dfd, (s64)"excl.txt", (s64)&oh, 16), "-");
+        emit("openat2_size_gt_page_e2big", sc4(__NR_openat2, dfd, (s64)"excl.txt", (s64)&oh, 65537), "-");
+
+        u8 ext[32];
+        k_memzero(ext, sizeof(ext));
+        ext[24] = 1;
+        emit("openat2_ext_nonzero_e2big", sc4(__NR_openat2, dfd, (s64)"excl.txt", (s64)ext, 32), "-");
+        ext[24] = 0;
+        s64 r_ext0 = sc4(__NR_openat2, dfd, (s64)"excl.txt", (s64)ext, 32);
+        if (r_ext0 >= 0) sc1(__NR_close, r_ext0);
+        emit("openat2_ext_zero_ok", r_ext0 >= 0 ? 0 : r_ext0, "-");
+
+        k_memzero(&oh, sizeof(oh));
+        oh.mode = 0644;
+        emit("openat2_mode_no_creat_einval", sc4(__NR_openat2, dfd, (s64)"excl.txt", (s64)&oh, 24), "-");
+
+        k_memzero(&oh, sizeof(oh));
+        oh.flags = (1ULL << 30);
+        emit("openat2_bad_flags_einval", sc4(__NR_openat2, dfd, (s64)"excl.txt", (s64)&oh, 24), "-");
+
+        k_memzero(&oh, sizeof(oh));
+        oh.resolve = 0x40ULL;
+        emit("openat2_bad_resolve_einval", sc4(__NR_openat2, dfd, (s64)"excl.txt", (s64)&oh, 24), "-");
+
+        k_memzero(&oh, sizeof(oh));
+        oh.resolve = RESOLVE_BENEATH | RESOLVE_IN_ROOT;
+        emit("openat2_beneath_inroot_einval", sc4(__NR_openat2, dfd, (s64)"excl.txt", (s64)&oh, 24), "-");
+
+        k_memzero(&oh, sizeof(oh));
+        oh.resolve = RESOLVE_BENEATH;
+        emit("openat2_beneath_abs_exdev", sc4(__NR_openat2, dfd, (s64)"/etc", (s64)&oh, 24), "-");
+        emit("openat2_beneath_dotdot_exdev", sc4(__NR_openat2, dfd, (s64)"../nope", (s64)&oh, 24), "-");
+
+        k_memzero(&oh, sizeof(oh));
+        oh.resolve = RESOLVE_IN_ROOT;
+        s64 r_ir = sc4(__NR_openat2, dfd, (s64)"/../excl.txt", (s64)&oh, 24);
+        if (r_ir >= 0) sc1(__NR_close, r_ir);
+        emit("openat2_in_root_clamped", r_ir >= 0 ? 0 : r_ir, "-");
+
+        k_memzero(&oh, sizeof(oh));
+        oh.resolve = RESOLVE_NO_SYMLINKS;
+        emit("openat2_no_symlinks_eloop", sc4(__NR_openat2, dfd, (s64)"sym_excl", (s64)&oh, 24), "-");
+    } else {
+        emit("openat2_ok_read", -38, "-");
+        emit("openat2_size_lt24_einval", -38, "-");
+        emit("openat2_size_gt_page_e2big", -38, "-");
+        emit("openat2_ext_nonzero_e2big", -38, "-");
+        emit("openat2_ext_zero_ok", -38, "-");
+        emit("openat2_mode_no_creat_einval", -38, "-");
+        emit("openat2_bad_flags_einval", -38, "-");
+        emit("openat2_bad_resolve_einval", -38, "-");
+        emit("openat2_beneath_inroot_einval", -38, "-");
+        emit("openat2_beneath_abs_exdev", -38, "-");
+        emit("openat2_beneath_dotdot_exdev", -38, "-");
+        emit("openat2_in_root_clamped", -38, "-");
+        emit("openat2_no_symlinks_eloop", -38, "-");
+    }
+    if (dfd >= 0) sc1(__NR_close, dfd);
+
+    emit("close_range_first_gt_last_einval", sc3(__NR_close_range, 40, 35, 0), "-");
+    emit("close_range_bad_flags_einval", sc3(__NR_close_range, 40, 45, 0x100), "-");
+
+    s64 keep_fd = sc4(__NR_openat, AT_FDCWD, (s64)"excl.txt", O_RDONLY, 0);
+    s64 d_hi = (keep_fd >= 0) ? sc3(__NR_dup3, keep_fd, 42, 0) : -1;
+    s64 cr_clo = sc3(__NR_close_range, 42, 42, CLOSE_RANGE_CLOEXEC);
+    s64 post_clo = (cr_clo == 0 && d_hi >= 0) ? sc2(__NR_fcntl, d_hi, F_GETFD) : -1;
+    emit_num("close_range_cloexec_flag", cr_clo, (cr_clo == 0) ? (post_clo & FD_CLOEXEC) : cr_clo);
+    s64 cr_cls = sc3(__NR_close_range, 42, 0xFFFFFFFFU, 0);
+    s64 post_cls = (cr_cls == 0 && d_hi >= 0) ? sc2(__NR_fcntl, d_hi, F_GETFD) : -1;
+    emit_num("close_range_max_closes_fds", cr_cls, post_cls);
+    if (keep_fd >= 0) sc1(__NR_close, keep_fd);
+}
+
 static void run_overlay_suite(void) {
     char buf[128];
     struct k_stat st;
@@ -789,8 +889,19 @@ __attribute__((used)) static void c_main(s64 *sp) {
     const char **argv = (const char **)(sp + 1);
     if (argc >= 3 && k_strcmp(argv[1], "posix") == 0) {
         if (sc1(__NR_chdir, (s64)argv[2]) == 0) {
+            int do_oa2 = (argc >= 4 && k_strcmp(argv[3], "no_oa2") == 0) ? 0 : 1;
             run_posix_suite();
+            run_posix_oa2_cr(do_oa2);
         }
+    } else if (argc >= 2 && k_strcmp(argv[1], "probe_openat2") == 0) {
+        struct k_open_how oh;
+        k_memzero(&oh, sizeof(oh));
+        s64 fd = sc4(__NR_openat2, AT_FDCWD, (s64)"/dev/null", (s64)&oh, 24);
+        if (fd >= 0) {
+            sc1(__NR_close, fd);
+            sc1(__NR_exit_group, 0);
+        }
+        sc1(__NR_exit_group, 1);
     } else if (argc >= 2 && k_strcmp(argv[1], "overlay") == 0) {
         run_overlay_suite();
     }
@@ -980,18 +1091,28 @@ def compare_mode_results(
     overrides = mode_overrides or {}
 
     for probe_name, base_obs in sorted(base.items()):
-        # fchmodat2(452) did not exist before Linux 6.6; when host returns -ENOSYS (-38),
-        # vroot virtualizes it uniformly across all vroot modes.
-        native_enosys_virt = probe_name.startswith("fchmodat2_") and base_obs.rc == -38
+        # Syscalls missing on older host kernels (e.g. fchmodat2 before 6.6, openat2/close_range before 5.6/5.9,
+        # or openat2 blocked by Android Zygote seccomp): when host returns -ENOSYS (-38),
+        # vroot virtualizes them uniformly across all vroot modes.
+        native_enosys_virt = (
+            probe_name.startswith("fchmodat2_")
+            or probe_name.startswith("openat2_")
+            or probe_name.startswith("close_range_")
+        ) and base_obs.rc == -38
         ref_obs = base_obs
         if native_enosys_virt and vroot_modes:
             first_v = results_by_mode[vroot_modes[0]].get(probe_name)
             if first_v is not None:
                 ref_obs = first_v
+                sc_label = (
+                    "__NR_openat2"
+                    if probe_name.startswith("openat2_")
+                    else ("__NR_close_range" if probe_name.startswith("close_range_") else "__NR_fchmodat2")
+                )
                 expected_diffs.append({
                     "probe": probe_name,
                     "mode": "native",
-                    "reason": f"host kernel lacks __NR_fchmodat2 (-38 ENOSYS); vroot modes virtualize rc={first_v.rc}",
+                    "reason": f"host kernel lacks {sc_label} (-38 ENOSYS); vroot modes virtualize rc={first_v.rc}",
                 })
 
         for mode in vroot_modes:
@@ -1057,10 +1178,15 @@ def run_oracle(
         shutil.copy2(elf, rf_posix / "bin" / "oracle")
 
         posix_results: dict[str, dict[str, ProbeObs]] = {}
-        # 1. Native baseline
+        # 1. Native baseline (probe openat2 safely first so Android Zygote SIGSYS won't abort native oracle)
         w_nat = td / "work_native"
         w_nat.mkdir()
-        r_nat = subprocess.run([str(elf), "posix", str(w_nat)], capture_output=True, text=True, timeout=20)
+        try:
+            nat_oa2_ok = subprocess.run([str(elf), "probe_openat2"], capture_output=True, timeout=5).returncode == 0
+        except Exception:
+            nat_oa2_ok = False
+        nat_cmd = [str(elf), "posix", str(w_nat)] + ([] if nat_oa2_ok else ["no_oa2"])
+        r_nat = subprocess.run(nat_cmd, capture_output=True, text=True, timeout=20)
         if r_nat.returncode != 0:
             raise RuntimeError(f"Native posix oracle failed: {r_nat.stderr}")
         posix_results["native"] = _parse_probe_lines(r_nat.stdout)

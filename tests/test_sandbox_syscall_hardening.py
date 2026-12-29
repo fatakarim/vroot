@@ -213,12 +213,13 @@ int probe_main(int argc, char **argv) {
         sc6(__NR_close, sp_fds[1], 0, 0, 0, 0, 0);
     }
 
-    // 2. move_pages / migrate_pages hard-denied; openat2 returns -ENOSYS (never -EPERM)
+    // 2. move_pages / migrate_pages hard-denied; openat2 opens "/" cleanly (never -EPERM)
     long r_movep = sc6(__NR_move_pages, 0, 0, 0, 0, 0, 0);
     long r_migp = sc6(__NR_migrate_pages, 0, 0, 0, 0, 0, 0);
     struct k_open_how oh;
     k_bzero(&oh, sizeof(oh));
     long r_oa2 = sc6(__NR_openat2, -100, (long)"/", (long)&oh, sizeof(oh), 0, 0);
+    if (r_oa2 >= 0) sc6(__NR_close, r_oa2, 0, 0, 0, 0, 0);
 
     // 3. get_robust_list self-only (arg0 == 0 allowed; arg0 != 0 -> -EPERM)
     long self_pid = sc6(__NR_getpid, 0, 0, 0, 0, 0, 0);
@@ -436,8 +437,8 @@ class TestSandboxSyscallHardening(unittest.TestCase):
             self.assertIn(kv["migp"], (-1, -38), kv)
         else:
             self.assertEqual(kv["migp"], -1, kv)
-        # openat2 MUST return -ENOSYS (-38), NEVER -EPERM (-1), so libc/Go/Rust fall back to openat()
-        self.assertEqual(kv["oa2"], -38, kv)
+        # openat2 is emulated/mediated safely (returns valid FD >= 0 on "/", NEVER -EPERM)
+        self.assertGreaterEqual(kv["oa2"], 0, kv)
         # Supervisor-mediated target-PID checks (sched_setattr & ioprio_set) only
         # apply under --sandbox / --sandbox-strict, not pure-cBPF --hardened Fast Mode.
         if check_supervisor:

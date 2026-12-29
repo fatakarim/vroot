@@ -150,7 +150,7 @@ void vroot_rewriter_init(void) {
         __NR_setresuid, __NR_setresgid, __NR_setfsuid, __NR_setfsgid,
         __NR_getgroups, __NR_capget,
         __NR_uname, __NR_sethostname,
-        __NR_openat, __NR_faccessat, __NR_faccessat2,
+        __NR_openat, __NR_openat2, __NR_faccessat, __NR_faccessat2,
         __NR_newfstatat, __NR_fstat, __NR_statx, __NR_readlinkat,
         __NR_mkdirat, __NR_unlinkat, __NR_symlinkat, __NR_linkat, __NR_mknodat,
         __NR_renameat, __NR_renameat2, __NR_fchmodat, __NR_fchmodat2, __NR_fchmod,

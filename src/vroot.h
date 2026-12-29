@@ -105,6 +105,25 @@ static inline long svc6(long nr, long a0, long a1, long a2, long a3, long a4, lo
 #define __NR_openat2 437
 #endif
 
+// Linux UAPI <linux/openat2.h> & <linux/close_range.h> constants (aarch64 ABI)
+struct vroot_open_how {
+    uint64_t flags;
+    uint64_t mode;
+    uint64_t resolve;
+};
+#define VROOT_OPEN_HOW_VER0_SIZE     24UL
+#define VROOT_RESOLVE_NO_XDEV        0x01ULL
+#define VROOT_RESOLVE_NO_MAGICLINKS  0x02ULL
+#define VROOT_RESOLVE_NO_SYMLINKS    0x04ULL
+#define VROOT_RESOLVE_BENEATH        0x08ULL
+#define VROOT_RESOLVE_IN_ROOT        0x10ULL
+#define VROOT_RESOLVE_CACHED         0x20ULL
+#define VROOT_RESOLVE_ALL            0x3FULL
+#define VROOT_CLOSE_RANGE_UNSHARE    2U
+#define VROOT_CLOSE_RANGE_CLOEXEC    4U
+// Known valid Linux O_* file status/creation flags on AArch64
+#define VROOT_VALID_OPEN_FLAGS_AARCH64 0x007FFFC3ULL
+
 static inline long k_chdir_path(const char *host_path) {
     // Open O_RDONLY|O_DIRECTORY via openat (enforced by ADDFD in --sandbox; Linux 5.15 ADDFD
     // rejects O_PATH via fget() -> EBADF) then fchdir(), closing __NR_chdir CONTINUE TOCTOU!
@@ -812,8 +831,12 @@ int ovl_copy_up_tree(const char *guest, int depth);
 void ovl_atfork_reset_child(void);
 void guest_to_host(const char *guest, char *host, size_t hsz);
 int get_dirfd_guest_path(int dirfd, char *guest_dir, size_t gsz);
+int ovl_is_internal_lower_fd(int fd);
 int resolve_path(int dirfd, const char *in_path, char *host_out, size_t host_sz,
                  char *guest_out, size_t guest_sz, int follow_last);
+int resolve_path_openat2(int dirfd, const char *in_path, uint64_t resolve_flags,
+                         char *host_out, size_t host_sz,
+                         char *guest_out, size_t guest_sz, int follow_last);
 void remap_unix_path(const char *guest_path, char *out, size_t outsz);
 
 // --- src/vproc.c ---
