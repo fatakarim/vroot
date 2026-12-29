@@ -2,6 +2,25 @@
 
 All notable changes to `vroot` / `vrun` are documented in this file.
 
+## [4.3.2] — 2026-12-29 (Mini-CRIU v7 Anti-Corruption, Shared OFD/Altstack & Build/Control-Plane Hardening)
+### Security & Reliability
+- **Mini-CRIU v7 & `MTREE` Anti-Silent-Corruption (`src/checkpoint.c`, Batch 1)**:
+  - Prohibited child processes (`my_vpid > 1`) from taking over `perform_live_checkpoint_coord()` and added a monotonic per-attempt `ckpt_epoch` so stale checkpoint signals from earlier attempts are ignored cleanly.
+  - Replaced silent `continue` skips on `CKPT_FD_TCP_HOLD` restore failures or missing `--vwake-reattach` with fail-closed aborts (`ERR_RESTORE_HOLD`), preventing FD slot reuse collisions.
+  - Separated the second-phase `vma_mapped_procs` barrier from `vma_ready_procs` and held worker threads + `MTREE` processes on futex resume gates (`restore_go` / `g_restore_go`) so any partial restore failure aborts deterministically before `rt_sigreturn`.
+  - Sent `XFER_ERR` on `MTREE` stream wait timeouts (instead of synthetic `XFER_EOF`), propagated `xfer_err_status[32]` across coordinator/children, and verified exact `xfer_total_bytes` counts.
+  - Tightened `socketpair`/pipe/shmanon dump integrity: rejected unsaved `SOCK_DGRAM`/`SOCK_SEQPACKET` queued payloads and short `MSG_PEEK` reads, validated `sendto()` return lengths on restore, enforced tree-level 64-object caps (`MAX_TREE_SHARED`), and failed closed on unsupported socket types/states.
+- **Shared Open File Descriptions, Inherited Listeners, `MAP_SHARED` & `sigaltstack` Without `__NR_kcmp` (`src/checkpoint.c`, `src/vkernel.c`, `src/vtid.c`, `src/vseccomp.c`, `src/vroot.h`, Batch 2)**:
+  - Added 64-bit `vofd_*` tracking across FD lifecycle syscalls and `fork()`/`CLONE_FILES` plus the frozen `O_NONBLOCK` probe (`ckpt_fds_share_ofd`, skipping `O_PATH` and unconditionally restoring original flags) for intra-process and `MTREE` deduplication of shared regular OFDs, `eventfd`, `timerfd`, and `epoll` instances (failing closed on ambiguous non-reconstructible states).
+  - Centralized inherited `AF_INET`/`AF_INET6`/`AF_UNIX` listening socket creation/bind/listen into the `MTREE` coordinator (`dup3()`ed to forked children) to prevent prefork `EADDRINUSE` / `AF_UNIX` unlink races.
+  - Restored `CKPT_VMA_SHARED_FILE` file-backed `MAP_SHARED` VMAs and rejected unsupported `MAP_SHARED` mappings fail-closed (`ERR_UNSUPPORTED_MAP_SHARED`), with a strict idle `/[aio] (deleted)` kernel AIO probe-ring exemption (`magic == 0xa10a10a1 && head == tail`).
+  - Persisted per-thread virtual `sigaltstack` (`CKPT_V7_HAS_ALTSTACK`) via `vtid` virtual state + main-thread `boot_ss[0]` arming, fixed `CLONE_THREAD` stack-top overlap checks, and shielded `sigaltstack` across nested `SIGSYS` (`src/vseccomp.c`) and blocking `wait4`/`waitid` (`vk_wait_shield_enter`/`exit`).
+- **Control-Plane, Build & CI Hardening (`vrun.py`, `vswarm.py`, `vrun_ui.py`, `src/vgpud.c`, `scripts/ci_fortress_gate.py`, `CONTRIBUTING.md`)**:
+  - Updated `vrun build` to default `RUN` instructions to `--sandbox` (adding `--sandbox` / `--sandbox-strict` / `--no-sandbox` CLI options).
+  - Added per-store **HMAC-SHA256 `.vckpt` image authentication** (`pack/unpack_checkpoint_bundle` strip & re-seal + `--require-hmac` policy).
+  - Upgraded Fortress Gate 4 with a proper C tokenizer (`_strip_c_lexer()`) + seccomp semantic verification, bound `vswarm.py` to `127.0.0.1` by default, eliminated `.innerHTML` in `vrun_ui.py` (DOM APIs), added exponential backoff on `vgpud.c:5180` `accept()` errors, and synced `CONTRIBUTING.md`.
+- **Coverage (`v4.3.2`)**: `vk=128`, `sec_tests=287` (`tests/test_v432_batch1_criu_build.py` + `tests/test_v432_batch2_shared_altstack.py`), Fortress Gates `6/6` (`0 @plt` across `360` post-guest functions, `checkpoint.c` stack `5232 B`).
+
 ## [4.3.1] — 2026-12-27 (Post-`v4.3.0` Red-Team Security, ABI & Lifecycle Hardening)
 ### Security
 - **`.vroot_hl` & `vmeta v3` Concurrency & Crash-Atomic Snapshots (#1, #13, #14, #22, #23, #24, #26, `src/vmeta.c`, `src/vkernel.c`, `src/overlayfs.c`, `src/checkpoint.c`, `vrun.py`)**:
