@@ -1351,7 +1351,10 @@ static void inject_open_fd(int nfd, uint64_t id, int sfd, int flags,
 
     if (__atomic_load_n(&g_has_addfd_send, __ATOMIC_RELAXED)) {
         af.flags = SECCOMP_ADDFD_FLAG_SEND;
-        int added = ioctl(nfd, SECCOMP_IOCTL_NOTIF_ADDFD, &af);
+        int added;
+        do {
+            added = ioctl(nfd, SECCOMP_IOCTL_NOTIF_ADDFD, &af);
+        } while (added < 0 && errno == EINTR);
         if (added >= 0) {
             close(sfd);
             *already_sent = 1;
@@ -1368,7 +1371,10 @@ static void inject_open_fd(int nfd, uint64_t id, int sfd, int flags,
     }
 
     af.flags = 0;
-    int added = ioctl(nfd, SECCOMP_IOCTL_NOTIF_ADDFD, &af);
+    int added;
+    do {
+        added = ioctl(nfd, SECCOMP_IOCTL_NOTIF_ADDFD, &af);
+    } while (added < 0 && errno == EINTR);
     int e = errno;
     close(sfd);
     if (added >= 0) {
@@ -2395,6 +2401,7 @@ static pthread_mutex_t g_open_slots_mtx = PTHREAD_MUTEX_INITIALIZER;
 struct open_worker_slot {
     int in_use;
     uint64_t id;
+    pid_t rpid;
     pthread_t th;
 };
 static struct open_worker_slot g_open_slots[MAX_OPEN_WORKERS];
@@ -2412,11 +2419,92 @@ struct open_task {
 
 static void sup_sigusr2_noop(int sig) { (void)sig; }
 
+#define SUP_SIGBIT(s) (1ULL << (unsigned)((s) - 1))
+
+static int sup_parse_proc_hex_u64(const char *p, uint64_t *out) {
+    while (*p == ' ' || *p == '\t') p++;
+    uint64_t v = 0;
+    int digits = 0;
+    for (; *p && *p != '\n'; p++) {
+        char c = *p;
+        uint64_t d;
+        if (c >= '0' && c <= '9') d = (uint64_t)(c - '0');
+        else if (c >= 'a' && c <= 'f') d = (uint64_t)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') d = (uint64_t)(c - 'A' + 10);
+        else return 0;
+        v = (v << 4) | d;
+        digits++;
+    }
+    if (digits == 0) return 0;
+    *out = v;
+    return 1;
+}
+
+// Inspect /proc/<tid>/status to detect pending unblocked deliverable signals while the task
+// waits in SECCOMP_RET_USER_NOTIF (TASK_KILLABLE), ignoring signals blocked/ignored or
+// default-ignored without a handler (SIGCHLD, SIGURG, SIGWINCH, SIGCONT). Fails closed (0)
+// if /proc/<tid>/status cannot be read so spurious -EINTR is never triggered.
+static int sup_task_has_deliverable_signal(pid_t tid) {
+    if (tid <= 0) return 0;
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%d/status", (int)tid);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+
+    char buf[4096];
+    size_t total = 0;
+    while (total + 1 < sizeof(buf)) {
+        ssize_t n = read(fd, buf + total, sizeof(buf) - 1 - total);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return 0;
+        }
+        if (n == 0) break;
+        total += (size_t)n;
+    }
+    close(fd);
+    if (total == 0) return 0;
+    buf[total] = '\0';
+
+    uint64_t sig_pnd = 0, shd_pnd = 0, sig_blk = 0, sig_ign = 0, sig_cgt = 0;
+    unsigned int found = 0;
+    const char *line = buf;
+    while (*line) {
+        const char *nl = strchr(line, '\n');
+        size_t llen = nl ? (size_t)(nl - line) : strlen(line);
+        if (llen >= 7 && strncmp(line, "SigPnd:", 7) == 0) {
+            if (sup_parse_proc_hex_u64(line + 7, &sig_pnd)) found |= 1U;
+        } else if (llen >= 7 && strncmp(line, "ShdPnd:", 7) == 0) {
+            if (sup_parse_proc_hex_u64(line + 7, &shd_pnd)) found |= 2U;
+        } else if (llen >= 7 && strncmp(line, "SigBlk:", 7) == 0) {
+            if (sup_parse_proc_hex_u64(line + 7, &sig_blk)) found |= 4U;
+        } else if (llen >= 7 && strncmp(line, "SigIgn:", 7) == 0) {
+            if (sup_parse_proc_hex_u64(line + 7, &sig_ign)) found |= 8U;
+        } else if (llen >= 7 && strncmp(line, "SigCgt:", 7) == 0) {
+            if (sup_parse_proc_hex_u64(line + 7, &sig_cgt)) found |= 16U;
+        }
+        if (found == 0x1FU) break;
+        if (!nl) break;
+        line = nl + 1;
+    }
+    if (found != 0x1FU) return 0;
+
+    uint64_t default_ign_mask =
+        SUP_SIGBIT(SIGCHLD) | SUP_SIGBIT(SIGURG) |
+        SUP_SIGBIT(SIGWINCH) | SUP_SIGBIT(SIGCONT);
+    uint64_t deliverable =
+        (sig_pnd | shd_pnd) & ~sig_blk & ~sig_ign & ~(default_ign_mask & ~sig_cgt);
+    return deliverable != 0ULL;
+}
+
 static void sup_cancel_stale_open_workers(int nfd) {
     if (__atomic_load_n(&g_open_workers, __ATOMIC_ACQUIRE) <= 0) return;
     pthread_mutex_lock(&g_open_slots_mtx);
     for (int i = 0; i < MAX_OPEN_WORKERS; i++) {
-        if (g_open_slots[i].in_use && check_notif_valid(nfd, g_open_slots[i].id) != 0) {
+        if (!g_open_slots[i].in_use) continue;
+        if (check_notif_valid(nfd, g_open_slots[i].id) != 0 ||
+            (g_open_slots[i].rpid > 0 && sup_task_has_deliverable_signal(g_open_slots[i].rpid))) {
             (void)pthread_kill(g_open_slots[i].th, SIGUSR2);
         }
     }
@@ -2428,11 +2516,19 @@ static void *open_worker_thread(void *arg) {
     int sfd = openat(ot->pdir, ot->leaf, ot->oflags, ot->mode);
     int saved_err = (sfd < 0) ? errno : 0;
 
+    // Mask SIGUSR2 immediately after blocking openat() completes so ADDFD/NOTIF_SEND
+    // cannot be disrupted by late worker-wake signals.
+    sigset_t u2_set;
+    sigemptyset(&u2_set);
+    sigaddset(&u2_set, SIGUSR2);
+    (void)pthread_sigmask(SIG_BLOCK, &u2_set, NULL);
+
     // Release active slot under mutex BEFORE exiting so sup_cancel_stale_open_workers()
     // can never signal an exited pthread_t!
     pthread_mutex_lock(&g_open_slots_mtx);
     if (ot->slot >= 0 && ot->slot < MAX_OPEN_WORKERS) {
         g_open_slots[ot->slot].in_use = 0;
+        g_open_slots[ot->slot].rpid = 0;
     }
     pthread_mutex_unlock(&g_open_slots_mtx);
 
@@ -2447,14 +2543,17 @@ static void *open_worker_thread(void *arg) {
         if (check_notif_valid(ot->nfd, ot->id) == 0) {
             inject_open_fd(ot->nfd, ot->id, sfd, ot->orig_flags, &resp, &already_sent);
             if (!already_sent) {
-                (void)ioctl(ot->nfd, SECCOMP_IOCTL_NOTIF_SEND, &resp);
+                while (ioctl(ot->nfd, SECCOMP_IOCTL_NOTIF_SEND, &resp) < 0 && errno == EINTR) {}
             }
         } else {
             close(sfd);
         }
     } else if (check_notif_valid(ot->nfd, ot->id) == 0) {
+        // Note: USER_NOTIF cannot return kernel-internal -ERESTARTSYS from userspace even if the
+        // guest installed SA_RESTART; returning -EINTR intentionally releases TASK_KILLABLE so
+        // pending signals (SIGALRM/SIGTERM/SIGINT) are delivered cleanly per POSIX.
         resp.error = -saved_err;
-        (void)ioctl(ot->nfd, SECCOMP_IOCTL_NOTIF_SEND, &resp);
+        while (ioctl(ot->nfd, SECCOMP_IOCTL_NOTIF_SEND, &resp) < 0 && errno == EINTR) {}
     }
 
     free(ot);
@@ -2463,7 +2562,7 @@ static void *open_worker_thread(void *arg) {
 }
 
 static int sup_spawn_blocking_open(const struct sandbox_policy *pol, int nfd, uint64_t id,
-                                   const char *canon, int flags, mode_t mode) {
+                                   pid_t rpid, const char *canon, int flags, mode_t mode) {
     int pdir = AT_FDCWD, pdir_owned = 0;
     char leaf[MAX_PATH];
     int rsc = safe_resolve_confined(pol, canon, &pdir, &pdir_owned, leaf, sizeof(leaf));
@@ -2514,10 +2613,12 @@ static int sup_spawn_blocking_open(const struct sandbox_policy *pol, int nfd, ui
     ot->slot = slot;
     g_open_slots[slot].in_use = 1;
     g_open_slots[slot].id = id;
+    g_open_slots[slot].rpid = rpid;
     __atomic_add_fetch(&g_open_workers, 1, __ATOMIC_ACQ_REL);
     int prc = pthread_create(&g_open_slots[slot].th, &attr, open_worker_thread, ot);
     if (prc != 0) {
         g_open_slots[slot].in_use = 0;
+        g_open_slots[slot].rpid = 0;
         __atomic_sub_fetch(&g_open_workers, 1, __ATOMIC_RELEASE);
     }
     pthread_mutex_unlock(&g_open_slots_mtx);
@@ -2540,7 +2641,7 @@ static int sup_dispatch_blocking_open(const struct sandbox_policy *pol, int nfd,
     if (flags & O_CREAT) {
         mode = (mode & 07777) & ~lookup_guest_umask(nfd, id, rpid);
     }
-    return sup_spawn_blocking_open(pol, nfd, id, canon, flags, mode);
+    return sup_spawn_blocking_open(pol, nfd, id, rpid, canon, flags, mode);
 }
 
 // Shared policy core dispatcher for Category A (supervisor-emulated FS/metadata),
