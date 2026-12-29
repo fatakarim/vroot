@@ -86,6 +86,44 @@ static void build_saxpy_spv(uint32_t *spv, size_t *n_out, int mode) {
     *n_out = spvn;
 }
 
+static void build_extinst_modf_spv(uint32_t *spv, size_t *n_out) {
+    /* GLSL.std.450 Modf(A[i], out I[i]) with NO OpStore on binding 1 */
+    size_t spvn = 0;
+#define SO(o,c) spv[spvn++] = (((uint32_t)(c) << 16) | (o))
+#define SU(v)   spv[spvn++] = (v)
+    SU(0x07230203U); SU(0x00010000U); SU(0); SU(64); SU(0);
+    SO(17,2); SU(1);
+    SO(11,6); SU(1); SU(0x4c534c47U); SU(0x6474732eU); SU(0x3035342eU); SU(0x00000000U);
+    SO(14,3); SU(0); SU(1);
+    SO(15,6); SU(5); SU(4); SU(0x6e69616dU); SU(0); SU(14);
+    SO(16,6); SU(4); SU(17); SU(64); SU(1); SU(1);
+    SO(71,4); SU(14); SU(11); SU(28); SO(71,4); SU(15); SU(6); SU(4);
+    SO(71,3); SU(16); SU(3); SO(72,5); SU(16); SU(0); SU(35); SU(0);
+    for (uint32_t k = 0; k < 2; k++) { SO(71,4); SU(18+k); SU(34); SU(0); SO(71,4); SU(18+k); SU(33); SU(k); }
+    SO(71,3); SU(21); SU(2); SO(72,5); SU(21); SU(0); SU(35); SU(0);
+    SO(19,2); SU(2); SO(33,3); SU(3); SU(2); SO(20,2); SU(5);
+    SO(21,4); SU(6); SU(32); SU(0); SO(22,3); SU(7); SU(32); SO(23,4); SU(8); SU(6); SU(3);
+    SO(32,4); SU(9); SU(1); SU(8); SO(32,4); SU(10); SU(1); SU(6);
+    SO(43,4); SU(6); SU(11); SU(0); SO(59,4); SU(9); SU(14); SU(1);
+    SO(29,3); SU(15); SU(7); SO(30,3); SU(16); SU(15); SO(32,4); SU(17); SU(2); SU(16);
+    SO(59,4); SU(17); SU(18); SU(2); SO(59,4); SU(17); SU(19); SU(2);
+    SO(30,3); SU(21); SU(6); SO(32,4); SU(22); SU(9); SU(21); SO(59,4); SU(22); SU(23); SU(9);
+    SO(32,4); SU(24); SU(9); SU(6); SO(32,4); SU(26); SU(2); SU(7);
+    SO(54,5); SU(2); SU(4); SU(0); SU(3); SO(248,2); SU(30);
+    SO(65,5); SU(10); SU(31); SU(14); SU(11); SO(61,4); SU(6); SU(32); SU(31);
+    SO(65,5); SU(24); SU(33); SU(23); SU(11); SO(61,4); SU(6); SU(34); SU(33);
+    SO(176,5); SU(5); SU(35); SU(32); SU(34);
+    SO(247,3); SU(37); SU(0); SO(250,4); SU(35); SU(36); SU(37);
+    SO(248,2); SU(36);
+    SO(65,6); SU(26); SU(40); SU(18); SU(11); SU(32); SO(61,4); SU(7); SU(41); SU(40);
+    SO(65,6); SU(26); SU(42); SU(19); SU(11); SU(32);
+    SO(12,7); SU(7); SU(43); SU(1); SU(35); SU(41); SU(42);
+    SO(249,2); SU(37); SO(248,2); SU(37); SO(253,1); SO(56,1);
+#undef SO
+#undef SU
+    *n_out = spvn;
+}
+
 struct vk_ctx {
     void *lib;
     void *inst;
@@ -866,10 +904,99 @@ static int run_ckpt_lazy_dirty_verify(const char *sock_path, const char *ctl_soc
     return 0;
 }
 
+static int run_extinst_modf(const char *icd_path) {
+    struct vk_ctx c;
+    if (vk_ctx_init(&c, icd_path) != 0) return 10;
+    const uint32_t N = 4096;
+    const uint64_t bytes = (uint64_t)N * sizeof(float);
+    uint64_t bufs[2] = {0}, mems[2] = {0};
+    uint32_t midx = 0xFFFFFFFFU;
+    for (int i = 0; i < 2; i++) {
+        struct { uint32_t sType; void *pNext; uint32_t f; uint64_t sz; uint32_t u; uint32_t sm; uint32_t qfc; void *qfi; } bci = { 12, 0, 0, bytes, 0x20, 0, 0, 0 };
+        if (c.cb(c.dev, &bci, NULL, &bufs[i]) != 0) return 11;
+        struct { uint64_t sz; uint64_t al; uint32_t bits; uint32_t pad; } mr = {0};
+        c.gbmr(c.dev, bufs[i], &mr);
+        if (midx == 0xFFFFFFFFU) midx = find_mem(&c, mr.bits, 0x6U, 0U);
+        if (midx == 0xFFFFFFFFU) midx = find_mem(&c, mr.bits, 0x2U, 0U);
+        if (midx == 0xFFFFFFFFU) return 12;
+        struct { uint32_t sType; void *pNext; uint64_t sz; uint32_t idx; uint32_t pad; } mai = { 5, 0, mr.sz, midx, 0 };
+        if (c.am(c.dev, &mai, NULL, &mems[i]) != 0) return 13;
+        if (c.bbm(c.dev, bufs[i], mems[i], 0) != 0) return 14;
+        void *p = NULL;
+        if (c.mm(c.dev, mems[i], 0, bytes, 0, &p) != 0 || !p) return 15;
+        float *fp = (float *)p;
+        for (uint32_t k = 0; k < N; k++) {
+            fp[k] = (i == 0) ? ((float)(k % 16) + 0.75f) : 77.0f;
+        }
+        c.um(c.dev, mems[i]);
+    }
+
+    uint32_t spv[256]; size_t spvn = 0; build_extinst_modf_spv(spv, &spvn);
+    struct { uint32_t sType; void *pNext; uint32_t f; size_t cs; const uint32_t *code; } smci = { 16, 0, 0, spvn * 4, spv };
+    uint64_t smod = 0, dsl = 0, play = 0, pipe = 0, dpool = 0, dset = 0, cpool = 0, fence = 0;
+    if (c.csm(c.dev, &smci, NULL, &smod) != 0) return 16;
+    struct { uint32_t b, t, c, sf; void *is; } bds[2] = { {0,7,1,0x20,0}, {1,7,1,0x20,0} };
+    struct { uint32_t sType; void *pNext; uint32_t f; uint32_t bc; void *pb; } dslci = { 32, 0, 0, 2, bds };
+    if (c.cdsl(c.dev, &dslci, NULL, &dsl) != 0) return 17;
+    struct { uint32_t sf, off, sz; } pcr = { 0x20, 0, 4 };
+    struct { uint32_t sType; void *pNext; uint32_t f; uint32_t slc; uint64_t *psl; uint32_t pcrc; void *ppcr; } plci = { 30, 0, 0, 1, &dsl, 1, &pcr };
+    if (c.cpl(c.dev, &plci, NULL, &play) != 0) return 18;
+    struct { uint32_t sType; void *pNext; uint32_t f; struct { uint32_t sType; void *pNext; uint32_t f; uint32_t st; uint64_t mod; const char *nm; void *sp; } stage; uint64_t lay; uint64_t base; int32_t bidx; } cpci = { 29, 0, 0, { 18, 0, 0, 0x20, smod, "main", 0 }, play, 0, -1 };
+    if (c.ccp(c.dev, 0, 1, &cpci, NULL, &pipe) != 0) return 19;
+    struct { uint32_t t, c; } dps = { 7, 2 };
+    struct { uint32_t sType; void *pNext; uint32_t f; uint32_t ms; uint32_t psc; void *pps; } dpci = { 33, 0, 0, 1, 1, &dps };
+    if (c.cdp(c.dev, &dpci, NULL, &dpool) != 0) return 20;
+    struct { uint32_t sType; void *pNext; uint64_t pool; uint32_t cnt; uint64_t *psl; } dsai = { 34, 0, dpool, 1, &dsl };
+    if (c.ads(c.dev, &dsai, &dset) != 0) return 21;
+    struct { uint64_t b, o, r; } wbi[2];
+    struct { uint32_t sType; void *pNext; uint64_t ds; uint32_t b, ae, dc, dt; void *ii, *bi, *tb; } wds[2];
+    for (uint32_t i = 0; i < 2; i++) {
+        wbi[i].b = bufs[i]; wbi[i].o = 0; wbi[i].r = bytes;
+        wds[i].sType = 35; wds[i].pNext = 0; wds[i].ds = dset; wds[i].b = i; wds[i].ae = 0;
+        wds[i].dc = 1; wds[i].dt = 7; wds[i].ii = 0; wds[i].bi = &wbi[i]; wds[i].tb = 0;
+    }
+    c.uds(c.dev, 2, wds, 0, NULL);
+    struct { uint32_t sType; void *pNext; uint32_t f; uint32_t qfi; } cp_ci = { 39, 0, 2, 0 };
+    if (c.ccpool(c.dev, &cp_ci, NULL, &cpool) != 0) return 22;
+    struct { uint32_t sType; void *pNext; uint64_t pool; uint32_t lvl; uint32_t cnt; } cb_ai = { 40, 0, cpool, 0, 1 };
+    void *cmdb = NULL; if (c.acb(c.dev, &cb_ai, &cmdb) != 0) return 23;
+    struct { uint32_t sType; void *pNext; uint32_t f; } f_ci = { 8, 0, 0 };
+    if (c.cf(c.dev, &f_ci, NULL, &fence) != 0) return 24;
+    struct { uint32_t sType; void *pNext; uint32_t f; void *inh; } cb_bi = { 42, 0, 1, 0 };
+    struct { uint32_t sType; void *pNext; uint32_t wsc; void *ws, *wd; uint32_t cbc; void **cbs; uint32_t ssc; void *ss; } subi = { 4, 0, 0, 0, 0, 1, &cmdb, 0, 0 };
+
+    uint32_t limit = N / 2U;
+    c.bcb(cmdb, &cb_bi); c.cbp(cmdb, 1, pipe); c.cbds(cmdb, 1, play, 0, 1, &dset, 0, NULL);
+    c.cpc(cmdb, play, 0x20, 0, sizeof(limit), &limit); c.cdisp(cmdb, (N + 63) / 64, 1, 1); c.ecb(cmdb);
+    if (c.qs(c.q, 1, &subi, fence) != 0) return 25;
+    if (c.wf(c.dev, 1, &fence, 1, 10000000000ULL) != 0) return 26;
+
+    void *ip = NULL;
+    if (c.mm(c.dev, mems[1], 0, bytes, 0, &ip) != 0 || !ip) return 27;
+    const float *iout = (const float *)ip;
+    for (uint32_t k = 0; k < N; k++) {
+        float exp = (k < limit) ? (float)(k % 16) : 77.0f;
+        if (fabsf(iout[k] - exp) > 1e-4f) {
+            fprintf(stderr, "EXTINST_MODF_FAIL k=%u got=%f exp=%f\n", k, iout[k], exp);
+            c.um(c.dev, mems[1]);
+            return 28;
+        }
+    }
+    c.um(c.dev, mems[1]);
+
+    c.df(c.dev, fence, NULL); c.dcpool(c.dev, cpool, NULL); c.ddp(c.dev, dpool, NULL);
+    c.dp(c.dev, pipe, NULL); c.dpl(c.dev, play, NULL); c.ddsl(c.dev, dsl, NULL); c.dsm(c.dev, smod, NULL);
+    for (int i = 0; i < 2; i++) { c.db(c.dev, bufs[i], NULL); c.fm(c.dev, mems[i], NULL); }
+    vk_ctx_fini(&c);
+    printf("EXTINST_MODF_OK\n");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc < 3) return 99;
     if (strcmp(argv[1], "persistent") == 0) return run_persistent_coherent(argv[2]);
     if (strcmp(argv[1], "unmapped") == 0) return run_unmapped_and_noncoherent(argv[2], argc >= 4 && strcmp(argv[3], "nc") == 0);
+    if (strcmp(argv[1], "extinst") == 0) return run_extinst_modf(argv[2]);
     if (strcmp(argv[1], "pool") == 0) return run_pool_and_isolation(argv[2]);
     if (strcmp(argv[1], "ckpt_setup") == 0 && argc >= 6) {
         return run_ckpt_lazy_dirty_setup(argv[2], argv[3], argv[4], argv[5]);
@@ -1089,6 +1216,19 @@ class VgpudPath3OptTests(unittest.TestCase):
                 vg2.stdout.close()
             if vg2.stderr:
                 vg2.stderr.close()
+
+    def test_spv_extinst_pointer_marks_rw_and_syncs(self):
+        for staged in (True, False):
+            out = self._run_vgpud_case(
+                f"extinst_{'p3' if staged else 'def'}",
+                ["extinst", str(ICD_SO)],
+                force_staged=staged,
+            )
+            self.assertIn("EXTINST_MODF_OK", out["stdout"])
+            rep = out["rep"]
+            self.assertGreaterEqual(rep["stages"]["sync_ops"], 1)
+            if staged:
+                self.assertGreaterEqual(rep["stages"]["sync_bytes"], 4096 * 4)
 
 
 if __name__ == "__main__":

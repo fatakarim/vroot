@@ -2409,8 +2409,8 @@ static void vgpu_spv_analyze_access(const uint32_t *words, size_t nwords, struct
             uint32_t op = w0 & 0xFFFFU;
             uint32_t wc = w0 >> 16;
             if (wc == 0 || pc + wc > nwords) { out->count = 0; free(info); return; }
-            if ((op >= 5U && op <= 17U) || (op >= 19U && op <= 52U) ||
-                op == 59U || (op >= 71U && op <= 75U)) {
+            if ((op >= 5U && op <= 11U) || (op >= 14U && op <= 17U) ||
+                (op >= 19U && op <= 52U) || op == 59U || (op >= 71U && op <= 75U)) {
                 pc += wc;
                 continue;
             }
