@@ -507,7 +507,12 @@ static void run_posix_suite(void) {
             k_memzero(&st, sizeof(st));
             sc4(__NR_newfstatat, AT_FDCWD, (s64)"mode.txt", (s64)&st, 0);
             vals[1] = (vals[0] == 0) ? (s64)(st.st_mode & 0777) : vals[0];
-            vals[2] = sc4(__NR_fchmodat2, AT_FDCWD, (s64)"", 0644, AT_EMPTY_PATH);
+            sc3(__NR_mkdirat, AT_FDCWD, (s64)"fc2_cwd", 0700);
+            if (sc1(__NR_chdir, (s64)"fc2_cwd") == 0) {
+                vals[2] = sc4(__NR_fchmodat2, AT_FDCWD, (s64)"", 0755, AT_EMPTY_PATH);
+            } else {
+                vals[2] = -2;
+            }
             sc3(__NR_write, fc2_p[1], (s64)vals, sizeof(vals));
             sc1(__NR_close, fc2_p[1]);
             sc1(__NR_exit_group, 0);
@@ -1072,7 +1077,16 @@ def run_oracle(
                 mode, rf_posix, up, meta, [f"{work}:/work"], ["/bin/oracle", "posix", "/work"]
             )
 
-        drifts, expected_diffs = compare_mode_results(posix_results, baseline_mode="native")
+        posix_overrides: dict[tuple[str, str], tuple[ProbeObs, str]] = {}
+        if posix_results["native"].get("fchmodat2_empty_path_atfdcwd") == ProbeObs(0, "-"):
+            for mode in target_modes:
+                posix_overrides[("fchmodat2_empty_path_atfdcwd", mode)] = (
+                    ProbeObs(-9, "-"),
+                    "F-02 hardening: vroot rejects fchmodat2(AT_FDCWD, '', ..., AT_EMPTY_PATH) with -EBADF (-9)",
+                )
+        drifts, expected_diffs = compare_mode_results(
+            posix_results, baseline_mode="native", mode_overrides=posix_overrides
+        )
 
         # 3. Optional OverlayFS CoW suite
         ovl_results: dict[str, dict[str, ProbeObs]] = {}

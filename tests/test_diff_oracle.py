@@ -40,6 +40,7 @@ class DifferentialOracleTests(unittest.TestCase):
                 "p_allow": ProbeObs(0, "orig"),
                 "p_ovr_ok": ProbeObs(0, "fast_val"),
                 "p_ovr_bad": ProbeObs(0, "fast_val"),
+                "fchmodat2_empty_path_atfdcwd": ProbeObs(0, "-"),
             },
             "fast": {
                 "p_ok": ProbeObs(0, "abc"),
@@ -48,6 +49,7 @@ class DifferentialOracleTests(unittest.TestCase):
                 "p_allow": ProbeObs(-38, "n/a"),
                 "p_ovr_ok": ProbeObs(-13, "sandbox_val"),
                 "p_ovr_bad": ProbeObs(-1, "wrong_sandbox_val"),
+                "fchmodat2_empty_path_atfdcwd": ProbeObs(-9, "-"),
             },
         }
         drifts, expected_diffs = diff_oracle.compare_mode_results(
@@ -57,12 +59,29 @@ class DifferentialOracleTests(unittest.TestCase):
             mode_overrides={
                 ("p_ovr_ok", "fast"): (ProbeObs(-13, "sandbox_val"), "expected sandbox policy"),
                 ("p_ovr_bad", "fast"): (ProbeObs(-13, "sandbox_val"), "expected sandbox policy"),
+                ("fchmodat2_empty_path_atfdcwd", "fast"): (
+                    ProbeObs(-9, "-"),
+                    "F-02 hardening: vroot rejects fchmodat2(AT_FDCWD, '', ..., AT_EMPTY_PATH) with -EBADF (-9)",
+                ),
             },
         )
         drift_probes = {d.probe for d in drifts}
         self.assertEqual(drift_probes, {"p_rc", "p_aux", "p_ovr_bad"})
         diff_probes = {e["probe"] for e in expected_diffs}
-        self.assertEqual(diff_probes, {"p_allow", "p_ovr_ok"})
+        self.assertEqual(diff_probes, {"p_allow", "p_ovr_ok", "fchmodat2_empty_path_atfdcwd"})
+
+        bad_fc2 = {
+            "native": {"fchmodat2_empty_path_atfdcwd": ProbeObs(0, "-")},
+            "fast": {"fchmodat2_empty_path_atfdcwd": ProbeObs(0, "-")},
+        }
+        bad_drifts, _ = diff_oracle.compare_mode_results(
+            bad_fc2,
+            baseline_mode="native",
+            mode_overrides={
+                ("fchmodat2_empty_path_atfdcwd", "fast"): (ProbeObs(-9, "-"), "F-02 hardening"),
+            },
+        )
+        self.assertEqual({d.probe for d in bad_drifts}, {"fchmodat2_empty_path_atfdcwd"})
 
     def test_mypy_catches_optional_str_in_cmd_list(self):
         if importlib.util.find_spec("mypy") is None:
