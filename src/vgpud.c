@@ -5182,6 +5182,8 @@ int main(int argc, char **argv) {
             if (ctl_cfd >= 0) {
                 vgpu_ctl_handle_client(ctl_cfd);
                 close(ctl_cfd);
+            } else if (errno == EMFILE || errno == ENFILE || errno == ENOBUFS || errno == ENOMEM) {
+                usleep(5000);
             }
         }
         if (!(pfds[0].revents & POLLIN)) continue;

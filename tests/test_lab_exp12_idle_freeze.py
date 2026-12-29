@@ -756,6 +756,7 @@ class TestLabExp12IdleFreeze(unittest.TestCase):
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             )
             cli = None
+            cli2 = None
             try:
                 deadline = time.monotonic() + 5.0
                 while time.monotonic() < deadline:
@@ -767,6 +768,9 @@ class TestLabExp12IdleFreeze(unittest.TestCase):
                 self.assertIsNotNone(cli)
                 cli.sendall(b"PING\n")
                 self.assertTrue(cli.recv_line().startswith("PONG 1 "))
+                cli.close()
+                cli = None
+                time.sleep(0.05)
 
                 # Send STAY_FROZEN directive: after OK is written, guest must remain halted until SIGKILL
                 ckpt_done.unlink(missing_ok=True)
@@ -783,13 +787,16 @@ class TestLabExp12IdleFreeze(unittest.TestCase):
                 self.assertTrue(status.startswith("OK "), f"unexpected status={status!r}")
                 self.assertTrue(img_path.exists() and img_path.stat().st_size > 0)
 
-                cli.sendall(b"PING\n")
+                cli2 = _LineConn("127.0.0.1", port, timeout=2.0)
+                cli2.sendall(b"PING\n")
                 with self.assertRaises((socket.timeout, TimeoutError)):
-                    cli.recv_line(timeout=0.35)
+                    cli2.recv_line(timeout=0.35)
                 self.assertIsNone(p.poll(), "guest should remain halted in STAY_FROZEN loop")
             finally:
                 if cli is not None:
                     cli.close()
+                if cli2 is not None:
+                    cli2.close()
                 if p.poll() is None:
                     p.kill()
                     p.wait(timeout=3)

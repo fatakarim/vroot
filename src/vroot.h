@@ -405,7 +405,7 @@ static inline void k_hex64(uint64_t v, char *buf) {
 #endif
 
 // --- Virtual Kernel Constants & State ---
-#define VROOT_VERSION "4.3.1"
+#define VROOT_VERSION "4.3.2"
 #define MAX_PATH 4096
 #define CKPT_MAX_PATH 1024
 #define MAX_VPROC_CMDS 64
@@ -443,7 +443,13 @@ enum {
     PTREE_RELEASE = 3,
 };
 
-#define MAX_CKPT_HOLDS 32
+#ifndef CKPT_STAGE_FD_BASE
+#define CKPT_STAGE_FD_BASE   512
+#endif
+#define MAX_CKPT_HOLDS       32
+#define MAX_TREE_SOCKS       32
+#define MAX_TREE_OFDS        64
+#define MAX_TREE_OFD_TRACK   512
 
 struct vwake_hold_hint {
     uint16_t local_port;
@@ -475,16 +481,34 @@ struct ckpt_tree_ctl {
     volatile int32_t  restore_failed;
     volatile int32_t  restore_fail_rc;
     volatile uint32_t vma_ready_procs;
+    volatile uint32_t vma_mapped_procs;
+    volatile uint32_t restore_go;
+    volatile uint64_t ckpt_epoch;
+    volatile uint64_t xfer_total_bytes;
+    volatile uint64_t next_ofd_id;
     uint32_t          seen_pipe_cnt;
     uint32_t          seen_spair_cnt;
     uint32_t          seen_shma_cnt;
+    uint32_t          seen_uniq_pipe_cnt;
+    uint32_t          seen_uniq_spair_cnt;
+    uint32_t          seen_uniq_shma_cnt;
+    uint32_t          seen_uniq_sock_cnt;
+    uint32_t          seen_ofd_track_cnt;
+    uint32_t          seen_shared_ofd_cnt;
     uint32_t          hold_hint_cnt;
     uint64_t          seen_pipes[MAX_TREE_SHARED];
-    uint64_t          seen_spairs[MAX_TREE_SHARED];
+    uint64_t          seen_spairs[MAX_TREE_SHARED * 2];
     uint64_t          seen_shma[MAX_TREE_SHARED];
+    uint64_t          seen_uniq_pipes[MAX_TREE_SHARED];
+    uint64_t          seen_uniq_spairs[MAX_TREE_SHARED];
+    uint64_t          seen_uniq_shma[MAX_TREE_SHARED];
+    uint64_t          seen_uniq_socks[MAX_TREE_SOCKS];
+    uint64_t          seen_ofd_ids[MAX_TREE_OFD_TRACK];
+    uint8_t           seen_ofd_procs[MAX_TREE_OFD_TRACK];
     struct vwake_hold_hint hold_hints[MAX_CKPT_HOLDS];
     volatile uint32_t xfer_len;
     volatile uint32_t xfer_state;
+    char              xfer_err_status[32];
     uint8_t           xfer_buf[TREE_XFER_BUF_SZ];
 };
 #define MAX_GUEST_MAPS 64
@@ -822,7 +846,11 @@ void vtid_commit_or_abort_slot(int slot, int32_t expected_vtid, uint64_t expecte
 void vtid_set_clear_child_tid(uint64_t ctid_addr);
 int vtid_lookup_by_host_for_ckpt(int32_t host_tid, int32_t *vtid_out, uint64_t *ctid_out);
 void vtid_restore_begin(int32_t main_vtid, int32_t main_host_tid, uint64_t main_ctid, int32_t max_vtid);
-void vtid_restore_worker(int32_t vtid, int32_t host_tid, uint64_t ctid);
+int vtid_restore_worker(int32_t vtid, int32_t host_tid, uint64_t ctid);
+int vtid_current_slot(void);
+void vtid_set_slot_altstack(int slot, uint64_t sp, uint64_t size, int32_t flags);
+void vtid_set_guest_altstack(uint64_t sp, uint64_t size, int32_t flags);
+int vtid_get_guest_altstack_by_host(int32_t host_tid, uint64_t *sp_out, uint64_t *size_out, int32_t *flags_out);
 int vtid_snapshot_live_vtids(int32_t *out_vtids, int max_out);
 uintptr_t vtid_boot_altstack_for_slot(int slot);
 int vtid_is_boot_altstack(uintptr_t addr);
@@ -877,6 +905,13 @@ int vpid_register_restored(pid_t hpid, pid_t vpid, pid_t parent_vpid, pid_t pgid
 void vspair_record(uint64_t ino0, uint64_t ino1, int type, int proto);
 void vspair_record_with_id(uint64_t pair_id, uint64_t ino0, uint64_t ino1, int type, int proto);
 int vspair_lookup_ino(uint64_t ino, uint64_t *pair_id_out, uint32_t *end_out, int *type_out, int *proto_out);
+uint64_t vofd_alloc_id(void);
+uint64_t vofd_get(int fd);
+void vofd_set(int fd, uint64_t id);
+void vofd_assign_new(int fd);
+void vofd_dup(int oldfd, int newfd);
+void vofd_clear(int fd);
+void vofd_on_exec(void);
 long vk_handle_mmap(long a0, long a1, long a2, long a3, long a4, long a5);
 long vk_mmap_shmanon(long a0, long a1, long a2, long a3, long a4, long a5);
 

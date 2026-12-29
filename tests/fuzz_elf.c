@@ -77,6 +77,8 @@ void ovl_pcache_reset(void) {}
 void vproc_dir_reset(void) {}
 void vroot_ckpt_reset_on_exec(void) {}
 void vseccomp_reset_sigsys_on_exec(void) {}
+void vofd_on_exec(void) {}
+uintptr_t vtid_boot_altstack_for_slot(int slot) { (void)slot; return 0; }
 int resolve_path(int dirfd, const char *path, char *host_out, size_t hsz,
                  char *guest_out, size_t gsz, int follow_last) {
     (void)dirfd; (void)path; (void)host_out; (void)hsz; (void)guest_out; (void)gsz; (void)follow_last;

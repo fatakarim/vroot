@@ -113,10 +113,48 @@ def gate_2_stack_frames() -> None:
     print(f"[GATE 2 PASS] Stack-Frame Budgets OK ({summary})")
 
 
+def _strip_c_lexer(src: str, *, strip_strings: bool = False, strip_preproc: bool = False) -> str:
+    out: list[str] = []
+    i = 0
+    n = len(src)
+    while i < n:
+        ch = src[i]
+        nxt = src[i + 1] if i + 1 < n else ""
+        if ch == "/" and nxt == "*":
+            i += 2
+            while i < n and not (src[i] == "*" and i + 1 < n and src[i + 1] == "/"):
+                if src[i] == "\n":
+                    out.append("\n")
+                i += 1
+            i += 2
+        elif ch == "/" and nxt == "/":
+            i += 2
+            while i < n and src[i] != "\n":
+                i += 1
+        elif ch == '"' or ch == "'":
+            quote = ch
+            j = i + 1
+            while j < n:
+                if src[j] == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if src[j] == quote:
+                    j += 1
+                    break
+                j += 1
+            out.append('""' if (strip_strings and quote == '"') else src[i:j])
+            i = j
+        else:
+            out.append(ch)
+            i += 1
+    res = "".join(out)
+    if strip_preproc:
+        res = re.sub(r"(?m)^[ \t]*#\s*(?:ifndef|define|undef|ifdef|endif|else|elif|if)\b[^\n]*(?:\\\n[^\n]*)*", "", res)
+    return res
+
+
 def _strip_c_comments(src: str) -> str:
-    src = re.sub(r"/\*.*?\*/", "", src, flags=re.S)
-    src = re.sub(r"//[^\n]*", "", src)
-    return src
+    return _strip_c_lexer(src, strip_strings=False, strip_preproc=False)
 
 
 def gate_3_signal_and_lock_hygiene() -> None:
@@ -144,23 +182,74 @@ def gate_3_signal_and_lock_hygiene() -> None:
     print("[GATE 3 PASS] Async-Signal & Lock Hygiene (0 heap/stdio in checkpoint.c, resilient g_vstate locks, lock-free vmeta VMA check)")
 
 
+def _strip_c_comments_and_strings(src: str) -> str:
+    return _strip_c_lexer(src, strip_strings=True, strip_preproc=True)
+
+
+def _extract_c_fn_body(src: str, fn_name: str) -> str:
+    m = re.search(rf"\b{re.escape(fn_name)}\s*\([^;{{}}]*\)\s*\{{", src)
+    if not m:
+        return ""
+    i = m.end() - 1
+    depth = 0
+    n = len(src)
+    while i < n:
+        ch = src[i]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return src[m.start():i + 1]
+        i += 1
+    return ""
+
+
 def gate_4_syscall_cbpf_coverage() -> None:
-    sbx = (ROOT / "src/sandbox.c").read_text()
-    vk = (ROOT / "src/vkernel.c").read_text()
-    for name, txt in (("src/sandbox.c", sbx), ("src/vkernel.c", vk)):
-        if "AUDIT_ARCH_AARCH64" not in txt:
-            fail(f"Gate 4: missing AUDIT_ARCH_AARCH64 guard in {name}")
-    if "PTRACE_O_EXITKILL" not in sbx:
-        fail("Gate 4: missing PTRACE_O_EXITKILL in src/sandbox.c")
-    required_syscalls = [
-        "__NR_io_uring_setup", "__NR_openat2", "__NR_bpf", "__NR_ptrace",
-        "__NR_userfaultfd", "__NR_pidfd_open", "__NR_tkill", "__NR_mount",
-        "__NR_statmount", "__NR_listmount", "__NR_rseq", "__NR_close_range",
+    sbx_raw = (ROOT / "src/sandbox.c").read_text()
+    vk_raw = (ROOT / "src/vkernel.c").read_text()
+    sbx = _strip_c_comments_and_strings(sbx_raw)
+    vk = _strip_c_comments_and_strings(vk_raw)
+
+    seccomp_fns = (
+        ("src/sandbox.c", "build_sandbox_bpf_filter", _extract_c_fn_body(sbx, "build_sandbox_bpf_filter")),
+        ("src/sandbox.c", "install_hardened_fast_filter", _extract_c_fn_body(sbx, "install_hardened_fast_filter")),
+        ("src/vkernel.c", "install_vroot_seccomp", _extract_c_fn_body(vk, "install_vroot_seccomp")),
+    )
+    for fname, fn_name, body in seccomp_fns:
+        if not body:
+            fail(f"Gate 4: could not locate {fn_name}() in {fname}")
+        if not re.search(r"BPF_STMT\s*\(\s*BPF_LD\s*\|\s*BPF_W\s*\|\s*BPF_ABS\s*,\s*offsetof\s*\(\s*struct\s+seccomp_data\s*,\s*arch\s*\)", body):
+            fail(f"Gate 4: missing seccomp_data.arch load in {fname}:{fn_name}()")
+        if not re.search(r"BPF_JUMP\s*\(\s*BPF_JMP\s*\|\s*BPF_JEQ\s*\|\s*BPF_K\s*,\s*AUDIT_ARCH_AARCH64\b", body):
+            fail(f"Gate 4: missing BPF_JUMP AUDIT_ARCH_AARCH64 guard in {fname}:{fn_name}()")
+        if not re.search(r"BPF_STMT\s*\(\s*BPF_RET\s*\|\s*BPF_K\s*,\s*SECCOMP_RET_KILL(?:_PROCESS)?\b", body):
+            fail(f"Gate 4: missing SECCOMP_RET_KILL fail-closed branch in {fname}:{fn_name}()")
+
+    if not re.search(r"(?:popts\s*=[^;]*\bPTRACE_O_EXITKILL\b|ptrace\s*\(\s*PTRACE_SEIZE\b[^;]*\bPTRACE_O_EXITKILL\b)", sbx):
+        fail("Gate 4: missing live PTRACE_O_EXITKILL option on PTRACE_SEIZE in src/sandbox.c")
+
+    deny_arr_m = re.search(r"g_sandbox_deny_syscalls\s*\[\s*\]\s*=\s*\{(.*?)\};", sbx, flags=re.S)
+    deny_arr = deny_arr_m.group(1) if deny_arr_m else ""
+    bpf_filter_body = seccomp_fns[0][2]
+    hardened_body = seccomp_fns[1][2]
+    policy_surface = "\n".join((deny_arr, bpf_filter_body, hardened_body, sbx))
+
+    array_syscalls = [
+        "__NR_io_uring_setup", "__NR_bpf", "__NR_ptrace", "__NR_userfaultfd",
+        "__NR_tkill", "__NR_mount", "__NR_statmount", "__NR_listmount",
+        "__NR_rseq", "__NR_close_range",
     ]
-    missing = [s for s in required_syscalls if s not in sbx]
+    filter_surface = "\n".join((deny_arr, bpf_filter_body, hardened_body))
+    missing = [s for s in array_syscalls if not re.search(rf"\b{re.escape(s)}\b", filter_surface)]
+    if not re.search(r"BPF_JUMP\s*\([^;]*\b__NR_openat2\b", bpf_filter_body) or \
+       not re.search(r"BPF_JUMP\s*\([^;]*\b__NR_openat2\b", hardened_body):
+        missing.append("__NR_openat2")
+    if not re.search(r"\bsyscall\s*\(\s*__NR_pidfd_open\b", policy_surface):
+        missing.append("__NR_pidfd_open")
     if missing:
-        fail(f"Gate 4: critical syscall(s) missing from src/sandbox.c: {missing}")
-    print(f"[GATE 4 PASS] Syscall & cBPF Coverage (AUDIT_ARCH_AARCH64, PTRACE_O_EXITKILL, {len(required_syscalls)}/{len(required_syscalls)} critical syscalls)")
+        fail(f"Gate 4: critical syscall(s) missing from active policy/seccomp in src/sandbox.c: {missing}")
+    print("[GATE 4 PASS] Syscall & cBPF Coverage (comment-stripped semantic AUDIT_ARCH_AARCH64, PTRACE_O_EXITKILL, 12/12 critical syscalls)")
 
 
 def gate_5_elf_and_api26() -> None:

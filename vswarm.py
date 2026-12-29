@@ -1220,7 +1220,7 @@ def main():
 
     sp_init = sub.add_parser("init", help="Initialize Swarm Manager on this phone")
     sp_init.add_argument("--name", default="phone-1", help="Manager node name (default: phone-1)")
-    sp_init.add_argument("--host", default="0.0.0.0", help="Bind address (default: 0.0.0.0 for LAN access; pass 127.0.0.1 for local-only)")
+    sp_init.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1 for local-only; pass 0.0.0.0 for LAN access)")
     sp_init.add_argument("--port", type=int, default=2377, help="Manager port (default: 2377)")
     sp_init.add_argument("--advertise-ip", help="Override advertised LAN IP")
     sp_init.add_argument("--token", help="Custom cluster join token")
@@ -1230,7 +1230,7 @@ def main():
     sp_join.add_argument("manager", help="Manager address (IP:PORT)")
     sp_join.add_argument("--token", required=True, help="Cluster join token")
     sp_join.add_argument("--name", default="", help="Worker node name (e.g. phone-2)")
-    sp_join.add_argument("--host", default="0.0.0.0", help="Bind address (default: 0.0.0.0 for LAN access; pass 127.0.0.1 for local-only)")
+    sp_join.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1 for local-only; pass 0.0.0.0 for LAN access)")
     sp_join.add_argument("--port", type=int, default=2378, help="Worker agent port (default: 2378)")
     sp_join.add_argument("--advertise-ip", help="Override advertised LAN IP")
     sp_join.add_argument("-d", "--detach", action="store_true", help="Run worker in background")

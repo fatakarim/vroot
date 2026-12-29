@@ -612,7 +612,8 @@ class TestV430Wave2Integration(unittest.TestCase):
                 self.assertEqual(shdr[2], 2)       # thread_count == 2 (main + worker)
                 sv7 = struct.unpack_from(CKPT_V7_EXT_FMT, sl, vrun.CKPT_V5_HDR_SZ)
                 self.assertEqual(sv7[3], 2)        # vtid_count == 2
-                self.assertEqual(sv7[7], 0)        # flags == 0
+                self.assertNotEqual(sv7[7] & vrun.CKPT_V7_HAS_ALTSTACK, 0)
+                self.assertEqual(sv7[7] & ~(vrun.CKPT_V7_HAS_FD_OFD | vrun.CKPT_V7_HAS_ALTSTACK), 0)
                 self.assertEqual(sv7[8], 0)        # _reserved == 0
 
             # Restore and verify post-restore vpid==main_tid and worker vtid stability

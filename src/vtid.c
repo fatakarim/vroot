@@ -22,6 +22,10 @@ struct vtid_entry {
     int32_t  is_main;
     uint64_t clear_child_tid;
     uint64_t gen;   // monotonic slot generation: guards commit/abort and recycled host_tid lookups
+    uint64_t alt_sp;
+    uint64_t alt_size;
+    int32_t  alt_flags;
+    int32_t  _alt_pad;
 };
 
 static struct vtid_entry g_vtid_table[MAX_VTIDS];
@@ -43,6 +47,9 @@ static void vtid_clear_slot_locked(int i) {
     __atomic_store_n(&g_vtid_table[i].host_tid, 0, __ATOMIC_RELEASE);
     g_vtid_table[i].clear_child_tid = 0;
     g_vtid_table[i].gen = 0;
+    g_vtid_table[i].alt_sp = 0;
+    g_vtid_table[i].alt_size = 0;
+    g_vtid_table[i].alt_flags = SS_DISABLE;
 }
 
 // Newest (highest generation) live slot for host_tid; older slots holding the same recycled
@@ -88,6 +95,9 @@ static void vtid_ensure_main_locked(void) {
     g_vtid_table[0].is_main = 1;
     g_vtid_table[0].clear_child_tid = 0;
     g_vtid_table[0].gen = 1;
+    g_vtid_table[0].alt_sp = 0;
+    g_vtid_table[0].alt_size = 0;
+    g_vtid_table[0].alt_flags = SS_DISABLE;
     g_vtid_gen_seq = 2;
     g_vtid_main_vtid = main_vt;
     g_vtid_main_host_tid = my_pid;
@@ -303,6 +313,9 @@ int vtid_reserve_slot(uint64_t clear_child_tid, int32_t *vtid_out, uint64_t *gen
     g_vtid_table[free_slot].is_main = 0;
     g_vtid_table[free_slot].clear_child_tid = clear_child_tid;
     g_vtid_table[free_slot].gen = g_vtid_gen_seq++;
+    g_vtid_table[free_slot].alt_sp = 0;
+    g_vtid_table[free_slot].alt_size = 0;
+    g_vtid_table[free_slot].alt_flags = SS_DISABLE;
     if (vtid_out) *vtid_out = cand;
     if (gen_out) *gen_out = g_vtid_table[free_slot].gen;
     if (host_tid_ptr_out) *host_tid_ptr_out = &g_vtid_table[free_slot].host_tid;
@@ -386,6 +399,9 @@ void vtid_restore_begin(int32_t main_vtid, int32_t main_host_tid, uint64_t main_
     g_vtid_table[0].is_main = 1;
     g_vtid_table[0].clear_child_tid = main_ctid;
     g_vtid_table[0].gen = 1;
+    g_vtid_table[0].alt_sp = 0;
+    g_vtid_table[0].alt_size = 0;
+    g_vtid_table[0].alt_flags = SS_DISABLE;
     g_vtid_gen_seq = 2;
     g_vtid_main_vtid = main_vtid;
     g_vtid_main_host_tid = main_host_tid;
@@ -393,7 +409,7 @@ void vtid_restore_begin(int32_t main_vtid, int32_t main_host_tid, uint64_t main_
     g_vtid_initialized = 1;
 }
 
-void vtid_restore_worker(int32_t vtid, int32_t host_tid, uint64_t ctid) {
+int vtid_restore_worker(int32_t vtid, int32_t host_tid, uint64_t ctid) {
     uint64_t sm;
     k_lock_shield(&g_vtid_lock, &sm);
     // If spawn_restore_sibling()'s clone() was intercepted by vroot seccomp and pre-allocated
@@ -411,11 +427,73 @@ void vtid_restore_worker(int32_t vtid, int32_t host_tid, uint64_t ctid) {
         g_vtid_table[target].is_main = 0;
         g_vtid_table[target].clear_child_tid = ctid;
         g_vtid_table[target].gen = g_vtid_gen_seq++;
+        g_vtid_table[target].alt_sp = 0;
+        g_vtid_table[target].alt_size = 0;
+        g_vtid_table[target].alt_flags = SS_DISABLE;
         if (g_vtid_table[target].vtid >= g_vtid_next && g_vtid_table[target].vtid < 0x3effffff) {
             g_vtid_next = g_vtid_table[target].vtid + 1;
         }
     }
     k_unlock_shield(&g_vtid_lock, sm);
+    return target;
+}
+
+int vtid_current_slot(void) {
+    int32_t htid = (int32_t)svc1(__NR_gettid, 0);
+    uint64_t sm;
+    k_lock_shield(&g_vtid_lock, &sm);
+    vtid_ensure_main_locked();
+    int slot = (htid == g_vtid_main_host_tid) ? 0 : vtid_find_host_locked(htid, 1);
+    k_unlock_shield(&g_vtid_lock, sm);
+    return slot;
+}
+
+void vtid_set_slot_altstack(int slot, uint64_t sp, uint64_t size, int32_t flags) {
+    if (slot < 0 || slot >= MAX_VTIDS) return;
+    uint64_t sm;
+    k_lock_shield(&g_vtid_lock, &sm);
+    vtid_ensure_main_locked();
+    if (g_vtid_table[slot].in_use) {
+        g_vtid_table[slot].alt_sp = sp;
+        g_vtid_table[slot].alt_size = size;
+        g_vtid_table[slot].alt_flags = flags;
+    }
+    k_unlock_shield(&g_vtid_lock, sm);
+}
+
+void vtid_set_guest_altstack(uint64_t sp, uint64_t size, int32_t flags) {
+    int32_t htid = (int32_t)svc1(__NR_gettid, 0);
+    uint64_t sm;
+    k_lock_shield(&g_vtid_lock, &sm);
+    vtid_ensure_main_locked();
+    int slot = (htid == g_vtid_main_host_tid) ? 0 : vtid_find_host_locked(htid, 1);
+    if (slot >= 0 && slot < MAX_VTIDS && g_vtid_table[slot].in_use) {
+        g_vtid_table[slot].alt_sp = sp;
+        g_vtid_table[slot].alt_size = size;
+        g_vtid_table[slot].alt_flags = flags;
+    }
+    k_unlock_shield(&g_vtid_lock, sm);
+}
+
+int vtid_get_guest_altstack_by_host(int32_t host_tid, uint64_t *sp_out, uint64_t *size_out, int32_t *flags_out) {
+    if (sp_out) *sp_out = 0;
+    if (size_out) *size_out = 0;
+    if (flags_out) *flags_out = SS_DISABLE;
+    if (!g_vtid_initialized) return 0;
+    int slot = -1;
+    if (g_vtid_table[0].in_use &&
+        __atomic_load_n(&g_vtid_table[0].host_tid, __ATOMIC_ACQUIRE) == host_tid) {
+        slot = 0;
+    } else {
+        slot = vtid_find_host_locked(host_tid, 0);
+    }
+    if (slot >= 0 && slot < MAX_VTIDS && g_vtid_table[slot].in_use) {
+        if (sp_out) *sp_out = g_vtid_table[slot].alt_sp;
+        if (size_out) *size_out = g_vtid_table[slot].alt_size;
+        if (flags_out) *flags_out = g_vtid_table[slot].alt_flags;
+        return 1;
+    }
+    return 0;
 }
 
 int vtid_snapshot_live_vtids(int32_t *out_vtids, int max_out) {

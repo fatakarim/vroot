@@ -30,12 +30,13 @@ import vswarm  # noqa: E402
 
 
 class SwarmIngressAndBindTests(unittest.TestCase):
-    def test_swarm_init_and_join_default_bind_all_interfaces(self):
+    def test_swarm_init_and_join_default_bind_loopback(self):
         r_init = subprocess.run(
             [sys.executable, str(REPO_ROOT / "vswarm.py"), "init", "--help"],
             capture_output=True, text=True, timeout=10,
         )
         self.assertEqual(r_init.returncode, 0, r_init.stderr)
+        self.assertIn("default: 127.0.0.1", r_init.stdout)
         self.assertIn("0.0.0.0", r_init.stdout)
 
         r_join = subprocess.run(
@@ -43,6 +44,7 @@ class SwarmIngressAndBindTests(unittest.TestCase):
             capture_output=True, text=True, timeout=10,
         )
         self.assertEqual(r_join.returncode, 0, r_join.stderr)
+        self.assertIn("default: 127.0.0.1", r_join.stdout)
         self.assertIn("0.0.0.0", r_join.stdout)
 
     def test_parse_port_spec_both_formats(self):
