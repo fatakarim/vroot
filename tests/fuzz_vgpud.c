@@ -254,14 +254,96 @@ int main(void) {
             return 1;
         }
     }
+    //    (g) Pre-auth & post-auth MEM_SYNC_CTRL / CREATE_BUFFER_EX bounds checks
+    {
+        struct vgpu_vk_hdr hdr = { VGPU_VK_MAGIC, VGPU_VK_OP_MEM_SYNC_CTRL, sizeof(struct vgpu_vk_mem_sync_ctrl_req), 0 };
+        uint8_t pkt[sizeof(hdr) + sizeof(struct vgpu_vk_mem_sync_ctrl_req)];
+        memset(pkt, 0, sizeof(pkt));
+        memcpy(pkt, &hdr, sizeof(hdr));
+        uint32_t st = 0;
+        if (run_session(pkt, sizeof(pkt), &st) != 0 || st == 0) {
+            fprintf(stderr, "FAIL: pre-auth MEM_SYNC_CTRL was not rejected!\n");
+            return 1;
+        }
+    }
+    for (int t = 0; t < 3; t++) {
+        uint8_t pkt[512];
+        size_t off = 0;
+        struct vgpu_vk_hdr h1 = { VGPU_VK_MAGIC, VGPU_VK_OP_HELLO, sizeof(struct vgpu_vk_hello_auth_req), 0 };
+        struct vgpu_vk_hello_auth_req req;
+        memset(&req, 0, sizeof(req));
+        req.proto_ver = VGPU_VK_PROTO_VER;
+        req.client_flags = VGPU_HELLO_FLAG_HAS_TOKEN | VGPU_HELLO_FLAG_SYNC_V2;
+        memcpy(req.auth_token, g_auth_token, sizeof(req.auth_token));
+        memcpy(pkt + off, &h1, sizeof(h1)); off += sizeof(h1);
+        memcpy(pkt + off, &req, sizeof(req)); off += sizeof(req);
+        if (t == 0) {
+            struct vgpu_vk_hdr h2 = { VGPU_VK_MAGIC, VGPU_VK_OP_MEM_SYNC_CTRL, 8U, 0 };
+            memcpy(pkt + off, &h2, sizeof(h2)); off += sizeof(h2);
+            memset(pkt + off, 0, 8U); off += 8U;
+        } else if (t == 1) {
+            struct vgpu_vk_hdr h2 = { VGPU_VK_MAGIC, VGPU_VK_OP_MEM_SYNC_CTRL, sizeof(struct vgpu_vk_mem_sync_ctrl_req), 0 };
+            struct vgpu_vk_mem_sync_ctrl_req sq = { 99ULL, 88ULL, 0ULL, 4096ULL, VGPU_MEM_SYNC_FLAG_MAP_READBACK, 1U };
+            memcpy(pkt + off, &h2, sizeof(h2)); off += sizeof(h2);
+            memcpy(pkt + off, &sq, sizeof(sq)); off += sizeof(sq);
+        } else {
+            struct vgpu_vk_hdr h2 = { VGPU_VK_MAGIC, VGPU_VK_OP_CREATE_BUFFER_EX, 8U, 0 };
+            memcpy(pkt + off, &h2, sizeof(h2)); off += sizeof(h2);
+            memset(pkt + off, 0, 8U); off += 8U;
+        }
+        uint32_t st1 = 0, st2 = 0;
+        if (run_session_2frame(pkt, off, &st1, &st2) != 0 || st1 != 0 || st2 == 0) {
+            fprintf(stderr, "FAIL: bad MEM_SYNC_CTRL/CREATE_BUFFER_EX (case %d) unexpected (st1=%u st2=%u)\n", t, st1, st2);
+            return 1;
+        }
+    }
+    //    (h) Post-auth QUEUE_SUBMIT with HAS_MAP_UPDATES (oversized count/truncated) & RESET_FENCE bogus ID
+    for (int t = 0; t < 3; t++) {
+        uint8_t pkt[512];
+        size_t off = 0;
+        struct vgpu_vk_hdr h1 = { VGPU_VK_MAGIC, VGPU_VK_OP_HELLO, sizeof(struct vgpu_vk_hello_auth_req), 0 };
+        struct vgpu_vk_hello_auth_req req;
+        memset(&req, 0, sizeof(req));
+        req.proto_ver = VGPU_VK_PROTO_VER;
+        req.client_flags = VGPU_HELLO_FLAG_HAS_TOKEN | VGPU_HELLO_FLAG_SYNC_V2;
+        memcpy(req.auth_token, g_auth_token, sizeof(req.auth_token));
+        memcpy(pkt + off, &h1, sizeof(h1)); off += sizeof(h1);
+        memcpy(pkt + off, &req, sizeof(req)); off += sizeof(req);
+
+        struct vgpu_vk_queue_submit_req q = { 99ULL, 99ULL, 0ULL, 0U, VGPU_SUBMIT_FLAG_HAS_MAP_UPDATES };
+        struct vgpu_vk_submit_map_hdr mh = { 0xFFFFFFFFU, 0U };
+        if (t == 1) mh.count = 65U;
+        if (t == 2) { q.flags = VGPU_SUBMIT_FLAG_RESET_FENCE; q.fence_id = 7777ULL; }
+        uint32_t plen = (t == 2) ? (uint32_t)sizeof(q) : (uint32_t)(sizeof(q) + sizeof(mh));
+        struct vgpu_vk_hdr h2 = { VGPU_VK_MAGIC, VGPU_VK_OP_QUEUE_SUBMIT, plen, 0 };
+        memcpy(pkt + off, &h2, sizeof(h2)); off += sizeof(h2);
+        memcpy(pkt + off, &q, sizeof(q)); off += sizeof(q);
+        if (t != 2) { memcpy(pkt + off, &mh, sizeof(mh)); off += sizeof(mh); }
+        uint32_t st1 = 0, st2 = 0;
+        if (run_session_2frame(pkt, off, &st1, &st2) != 0 || st1 != 0 || st2 == 0) {
+            fprintf(stderr, "FAIL: bad QUEUE_SUBMIT tail/reset (case %d) unexpected (st1=%u st2=%u)\n", t, st1, st2);
+            return 1;
+        }
+    }
+    //    (i) Malformed SPIR-V directly exercised through vgpu_spv_analyze_access()
+    {
+        uint32_t bad_spv1[8] = { 0x07230203U, 0x00010000U, 0U, 64U, 0U, 0x00000011U, 0x0002003BU, 1U };
+        uint32_t bad_spv2[6] = { 0x07230203U, 0x00010000U, 0U, 0x7FFFFFFFU, 0U, 0x00040047U };
+        struct vgpu_pipe_access_map am;
+        vgpu_spv_analyze_access(bad_spv1, 8, &am);
+        if (!am.conservative) { fprintf(stderr, "FAIL: zero-wc SPIR-V not marked conservative!\n"); return 1; }
+        vgpu_spv_analyze_access(bad_spv2, 6, &am);
+        if (!am.conservative) { fprintf(stderr, "FAIL: huge-bound SPIR-V not marked conservative!\n"); return 1; }
+    }
 
     // 2. 2,000 live socketpair adversarial session fuzz iterations (fast + ASan/UBSan clean)
     //    covering pre-auth rejects, post-auth malformed opcodes, huge payload_len, truncated frames!
     const int N = 2000;
     int rejected = 0, authed = 0;
     uint32_t opcodes[] = {
-        VGPU_VK_OP_HELLO, VGPU_VK_OP_CREATE_BUFFER, VGPU_VK_OP_DESTROY_BUFFER,
+        VGPU_VK_OP_HELLO, VGPU_VK_OP_CREATE_BUFFER, VGPU_VK_OP_CREATE_BUFFER_EX, VGPU_VK_OP_DESTROY_BUFFER,
         VGPU_VK_OP_ALLOCATE_MEMORY, VGPU_VK_OP_FREE_MEMORY, VGPU_VK_OP_BIND_BUFFER_MEMORY,
+        VGPU_VK_OP_MEM_SYNC_CTRL,
         VGPU_VK_OP_CREATE_SHADER_MODULE, VGPU_VK_OP_CREATE_DESC_SET_LAYOUT,
         VGPU_VK_OP_CREATE_DESC_POOL, VGPU_VK_OP_ALLOC_DESC_SETS,
         VGPU_VK_OP_UPDATE_DESC_SETS, VGPU_VK_OP_CREATE_PIPELINE_LAYOUT,

@@ -581,21 +581,37 @@ static int vgpu_ckpt_dump_all_sessions(const char *out_path, struct vgpu_ctl_sta
             VkResult vr = vk.DeviceWaitIdle(d->dev);
             if (vr != VGPU_VK_SUCCESS) { rc = (vr < 0) ? vr : -EIO; break; }
             sess_reclaim_pending_cbs(s, d, 0, 1);
-            // Explicitly invalidate non-coherent staged GPU mappings if any were left dirty
+            // Pagar #2: Forced readback of all deferred gpu_dirty Path 3 buffers before freeze,
+            // plus explicit cache invalidate for DMA-BUF / non-coherent staged GPU mappings!
             for (int mi = 0; mi < VGPU_SESS_MAX_MEMS; mi++) {
                 struct vgpu_sess_mem *m = &s->mems[mi];
                 if (!m->in_use || m->dev_id != d->id) continue;
                 if (m->is_dmabuf && m->shm_fd >= 0) {
                     struct dma_buf_sync_data sd = { .flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_RW };
                     (void)ioctl(m->shm_fd, DMA_BUF_IOCTL_SYNC, &sd);
-                } else if (!(m->mem_flags & VGPU_MEM_FLAG_ZERO_COPY) && m->gpu_mapped_ptr &&
-                           m->mem_type_idx < g_memprops.memoryTypeCount &&
-                           !(g_memprops.memoryTypes[m->mem_type_idx].propertyFlags & 0x4U) &&
-                           vk.InvalidateMappedMemoryRanges) {
-                    struct { uint32_t sType; const void *pNext; VkDeviceMemory mem; VkDeviceSize off; VkDeviceSize sz; } mr = {
-                        6, NULL, m->mem, 0, UINT64_MAX
-                    };
-                    (void)vk.InvalidateMappedMemoryRanges(d->dev, 1, &mr);
+                    m->dmabuf_cpu_synced = 1;
+                    m->gpu_dirty = 0;
+                    m->gpu_dirty_off = 0;
+                    m->gpu_dirty_end = 0;
+                } else if (!(m->mem_flags & VGPU_MEM_FLAG_ZERO_COPY) && m->host_shm_ptr && m->gpu_mapped_ptr) {
+                    if (m->gpu_dirty) {
+                        uint64_t r_off = (m->gpu_dirty_off < m->alloc_sz) ? m->gpu_dirty_off : 0;
+                        uint64_t r_end = (m->gpu_dirty_end > r_off && m->gpu_dirty_end <= m->alloc_sz)
+                                             ? m->gpu_dirty_end : m->alloc_sz;
+                        if (r_end > r_off) {
+                            sess_sync_mem_slice(d, m, r_off, r_end - r_off, 0);
+                        }
+                        m->gpu_dirty = 0;
+                        m->gpu_dirty_off = 0;
+                        m->gpu_dirty_end = 0;
+                    } else if (m->mem_type_idx < g_memprops.memoryTypeCount &&
+                               !(g_memprops.memoryTypes[m->mem_type_idx].propertyFlags & 0x4U) &&
+                               vk.InvalidateMappedMemoryRanges) {
+                        struct { uint32_t sType; const void *pNext; VkDeviceMemory mem; VkDeviceSize off; VkDeviceSize sz; } mr = {
+                            6, NULL, m->mem, 0, UINT64_MAX
+                        };
+                        (void)vk.InvalidateMappedMemoryRanges(d->dev, 1, &mr);
+                    }
                 }
             }
         }
@@ -1037,6 +1053,7 @@ static int ckpt_restore_one_mem(int fd, struct vgpu_vk_session *sess, size_t hos
     ms->dev_id = d->id;
     ms->mem = hmem;
     ms->alloc_sz = rec.alloc_sz;
+    ms->vk_alloc_sz = rec.alloc_sz;
     ms->charged_bytes = reserved_bytes;
     ms->mapped_sz = mapped_sz;
     ms->shm_fd = shm_fd;
@@ -1045,6 +1062,12 @@ static int ckpt_restore_one_mem(int fd, struct vgpu_vk_session *sess, size_t hos
     ms->mem_flags = mflags;
     ms->mem_type_idx = mtype;
     ms->is_dmabuf = is_dmabuf;
+    ms->is_coherent = (prop_flags & 0x4U) ? 1U : 0U;
+    ms->guest_mapped = (prop_flags & 0x2U) ? 1U : 0U;
+    ms->host_dirty = 0U;
+    ms->gpu_dirty = 0U;
+    ms->dmabuf_cpu_synced = is_dmabuf ? 1U : 0U;
+    ms->pool_fd_held = 0U;
     sess->allocated_bytes += reserved_bytes;
 
     // Decode zero-page bitmap + LZ4/RAW blocks directly into target VRAM
@@ -1459,6 +1482,7 @@ static int vgpu_ckpt_restore_replay(const char *in_path, struct vgpu_ctl_stats_r
             smeta->flags = sr.flags;
             smeta->code_size = sr.code_size;
             smeta->code = code;
+            vgpu_spv_analyze_access(code, (size_t)sr.code_size / 4U, &smeta->access_map);
             struct vgpu_sess_obj *slot = &sess->shaders[i];
             slot->in_use = 1;
             slot->alive = sr.alive ? 1 : 0;
@@ -1707,6 +1731,11 @@ static int vgpu_ckpt_restore_replay(const char *in_path, struct vgpu_ctl_stats_r
             pm->spec_data = sdata;
             sm->refcnt++;
             pl->refcnt++;
+            if (sm->meta) {
+                pm->access_map = ((const struct vgpu_shader_meta *)sm->meta)->access_map;
+            } else {
+                pm->access_map.conservative = 1;
+            }
             struct vgpu_sess_obj *slot = &sess->pipelines[i];
             slot->in_use = 1; slot->alive = 1; slot->refcnt = 1;
             slot->id = pr.pipeline_id; slot->dev_id = d->id;
@@ -1951,6 +1980,7 @@ static int vgpu_ckpt_restore_replay(const char *in_path, struct vgpu_ctl_stats_r
                     be->binding = wr->binding;
                     be->elem = wr->elem;
                     be->whole_size = (wr->range == UINT64_MAX) ? 1U : 0U;
+                    be->descriptor_type = (uint8_t)wr->descriptor_type;
                     nw++;
                 }
                 if (rc == 0 && nw > 0) vk.UpdateDescriptorSets(d->dev, nw, writes, 0, NULL);
