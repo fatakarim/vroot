@@ -58,11 +58,12 @@ jobs:
       - name: Run fuzz harnesses (152k iters across 6 subsystems under ASan+UBSan)
         run: make fuzz FUZZ_CFLAGS="-O2 -g -Wall -Wextra -fsanitize=address,undefined -fno-omit-frame-pointer"
 
-      - name: Lint Python (hard gate)
+      - name: Lint & Typecheck Python (hard gate)
         run: |
-          python3 -m pip install --quiet --break-system-packages pyflakes
+          python3 -m pip install --quiet --break-system-packages pyflakes "mypy>=1.14,<1.19"
           python3 -m pyflakes *.py scripts/*.py
           python3 -m py_compile *.py scripts/*.py
+          make typecheck
 
       - name: Security regression tests (untrusted layers, bundles & build paths)
         run: python3 -m unittest discover -s tests -p 'test_*.py' -v

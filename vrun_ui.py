@@ -91,7 +91,7 @@ def proc_group_stats(pgid: int):
     if not root_pid or not pid_alive(root_pid):
         return 0, 0.0
     procs = {}
-    children = {}
+    children: dict[int, list[int]] = {}
     try:
         for entry in os.listdir("/proc"):
             if not entry.isdigit():

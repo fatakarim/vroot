@@ -174,8 +174,8 @@ def parse_duration(val, default=2.0) -> float:
     return num
 
 
-def load_env_file(path: Path) -> dict:
-    env = {}
+def load_env_file(path: Path) -> dict[str, str]:
+    env: dict[str, str] = {}
     if not path.exists():
         return env
     for raw in path.read_text(encoding="utf-8").splitlines():
@@ -203,7 +203,7 @@ def expand_vars(val: str, env_map: dict) -> str:
 
 def topo_sort_services(services: dict):
     order = []
-    visited = {}
+    visited: dict[str, int] = {}
 
     def visit(name):
         if visited.get(name) == 2:
@@ -335,7 +335,7 @@ def compose_up(compose_file: Path, debug: bool = False):
                     if dep_hc:
                         print(f"[vrun compose] Waiting for '{dep_cname}' to become healthy...")
                         sys.stdout.flush()
-                        ok = wait_for_healthy(dep_cname, dep_hc)
+                        ok = wait_for_healthy(str(dep_cname), dep_hc)
                         if not ok:
                             print(f"[vrun compose] ERROR: dependency '{dep_cname}' failed healthcheck!", file=sys.stderr)
                             sys.exit(1)

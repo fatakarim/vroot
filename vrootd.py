@@ -28,6 +28,7 @@ import threading
 import time
 import urllib.parse
 from pathlib import Path
+from typing import Any
 
 BASE_DIR = Path(__file__).resolve().parent
 VRUN_PY = BASE_DIR / "vrun.py"
@@ -42,7 +43,7 @@ MIN_API_VERSION = "1.24"
 
 # Real-time event pub/sub hub for /events streaming (Traefik / Dozzle / Portainer!)
 _event_lock = threading.Lock()
-_event_subs = []  # list of queue.Queue
+_event_subs: list[queue.Queue[bytes]] = []  # list of queue.Queue
 
 
 def broadcast_event(action: str, st: dict):
@@ -188,7 +189,7 @@ def container_watcher_loop():
     """Watches container transitions for live /events + enforces --restart & --mem RSS watchdog!"""
     import signal as _sig
     prev = {}  # name -> (alive, pid, labels_json)
-    last_restart = {}  # name -> monotonic timestamp
+    last_restart: dict[str, float] = {}  # name -> monotonic timestamp
     tick = 0
     for st in load_all_containers():
         prev[st["name"]] = (st["_alive"], st.get("pid", 0), json.dumps(st.get("labels") or {}, sort_keys=True))
@@ -320,8 +321,8 @@ def container_to_inspect(st):
     alive = st["_alive"]
     ip = st.get("ip", "127.10.0.2")
     port_bindings = {}
-    exposed = {}
-    ports_map = {}
+    exposed: dict[str, dict[str, Any]] = {}
+    ports_map: dict[str, Any] = {}
     for ep in st.get("exposed_ports") or []:
         key = ep if "/" in ep else f"{ep}/tcp"
         exposed[key] = {}
@@ -544,7 +545,7 @@ class DockerAPIHandler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.flush()
 
-            sub_q = queue.Queue(maxsize=128)
+            sub_q: queue.Queue[bytes] = queue.Queue(maxsize=128)
             with _event_lock:
                 _event_subs.append(sub_q)
             try:

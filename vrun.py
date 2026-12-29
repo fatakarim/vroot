@@ -37,6 +37,7 @@ import urllib.parse
 import urllib.request
 import zlib
 from pathlib import Path, PurePosixPath
+from typing import Any, Literal, overload
 
 BASE_DIR = Path(__file__).resolve().parent
 VROOT_BIN = BASE_DIR / "vroot"
@@ -475,7 +476,7 @@ def _safe_tar_rel(name: str) -> str:
     p = PurePosixPath(name)
     if p.is_absolute():
         raise ValueError(f"absolute archive path {name!r}")
-    parts = []
+    parts: list[str] = []
     for part in p.parts:
         if part == "..":
             raise ValueError(f"path traversal in archive path {name!r}")
@@ -833,7 +834,7 @@ def cmd_logs(args):
 
 def _collect_container_pids(root_pid: int, container_dir: Path) -> list:
     """Collect root_pid, all descendants via /proc/<pid>/stat PPID, and any orphans matching container_dir."""
-    children = {}
+    children: dict[int, list[int]] = {}
     upper_marker = str(container_dir / "upper").encode()
     ckpt_marker = str(container_dir / "ckpt.ctl").encode()
     self_pid = os.getpid()
@@ -1319,7 +1320,7 @@ def _normalize_path_parts(path: str, what: str):
     """
     if "\x00" in path:
         raise RuntimeError(f"{what} contains a NUL byte: {path!r}")
-    parts = []
+    parts: list[str] = []
     for part in PurePosixPath(path).parts:
         if part in ("/", "//", "", "."):
             continue
@@ -1462,9 +1463,9 @@ def cmd_build(args):
 
     print(f"[vrun build] Building {repo}:{tag} from {df}")
     build_tmp = Path(tempfile.mkdtemp(prefix="vrun-build-", dir=str(STORE_DIR)))
-    stages = {}
-    cur_rootfs = None
-    cur_cfg = {"Env": [], "Entrypoint": None, "Cmd": None, "WorkingDir": "/", "ExposedPorts": {}}
+    stages: dict[str, Path] = {}
+    cur_rootfs: Path | None = None
+    cur_cfg: dict[str, Any] = {"Env": [], "Entrypoint": None, "Cmd": None, "WorkingDir": "/", "ExposedPorts": {}}
     cur_env = {
         "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
         "HOME": "/root",
@@ -1522,9 +1523,11 @@ def cmd_build(args):
                 cur_env.update(clean_cfg_env)
 
             elif op == "WORKDIR":
+                if cur_rootfs is None:
+                    raise RuntimeError("WORKDIR requires a preceding FROM instruction")
                 wd = arg.strip()
                 if not wd.startswith("/"):
-                    wd = str(PurePosixPath(cur_cfg["WorkingDir"]) / wd)
+                    wd = str(PurePosixPath(str(cur_cfg["WorkingDir"])) / wd)
                 wd_parts = _normalize_path_parts(wd, "WORKDIR")
                 wd = "/" + "/".join(wd_parts) if wd_parts else "/"
                 cur_cfg["WorkingDir"] = wd
@@ -1546,10 +1549,14 @@ def cmd_build(args):
                 cur_cfg["Env"] = [f"{k}={v}" for k, v in cur_env.items()]
 
             elif op == "EXPOSE":
+                exposed = cur_cfg.setdefault("ExposedPorts", {})
+                assert isinstance(exposed, dict)
                 for p in arg.split():
-                    cur_cfg["ExposedPorts"][p if "/" in p else f"{p}/tcp"] = {}
+                    exposed[p if "/" in p else f"{p}/tcp"] = {}
 
             elif op in ("COPY", "ADD"):
+                if cur_rootfs is None:
+                    raise RuntimeError(f"{op} requires a preceding FROM instruction")
                 toks = shlex.split(arg)
                 from_stage = None
                 filtered = []
@@ -1564,7 +1571,7 @@ def cmd_build(args):
                     raise RuntimeError(f"Invalid {op}: {arg}")
                 srcs, dst_guest = filtered[:-1], filtered[-1]
                 if not dst_guest.startswith("/"):
-                    dst_guest = str(PurePosixPath(cur_cfg["WorkingDir"]) / dst_guest)
+                    dst_guest = str(PurePosixPath(str(cur_cfg["WorkingDir"])) / dst_guest)
                 if from_stage and from_stage not in stages:
                     raise RuntimeError(f"{op} --from={from_stage} refers to an unknown stage")
                 src_base = stages[from_stage] if from_stage else ctx
@@ -1573,6 +1580,8 @@ def cmd_build(args):
                     copy_into_rootfs(sp, cur_rootfs, dst_guest)
 
             elif op == "RUN":
+                if cur_rootfs is None:
+                    raise RuntimeError("RUN requires a preceding FROM instruction")
                 _safe_write_confined_text(cur_rootfs, ["etc", "resolv.conf"], "nameserver 8.8.8.8\nnameserver 1.1.1.1\n", 0o644)
                 _safe_write_confined_text(cur_rootfs, ["etc", "hosts"], "127.0.0.1 localhost vroot-build\n::1 localhost\n", 0o644)
                 run_cmd = parse_json_or_shell(arg)
@@ -1586,7 +1595,7 @@ def cmd_build(args):
                     str(VROOT_BIN),
                     *sbx_flags,
                     "--hostname", "vroot-build",
-                    "--workdir", cur_cfg["WorkingDir"],
+                    "--workdir", str(cur_cfg["WorkingDir"]),
                     "--inherit-env",
                     str(cur_rootfs),
                 ] + run_cmd
@@ -1796,7 +1805,7 @@ VGPU_CTL_OP_RESTORE_REPLAY = 3
 VGPU_CTL_OP_DROP_STAGED = 4
 
 
-def _vgpu_ctl_call(ctl_sock: Path, op: int, arg: str = None, timeout: float = 30.0) -> dict:
+def _vgpu_ctl_call(ctl_sock: Path, op: int, arg: str | None = None, timeout: float = 30.0) -> dict:
     """Send a single synchronous host-only control RPC to vgpud (--ctl-socket)."""
     payload = (arg.encode("utf-8") + b"\x00") if arg is not None else b""
     req = struct.pack("<IIIi", VGPU_CTL_MAGIC, op, len(payload), 0) + payload
@@ -2370,7 +2379,7 @@ def cmd_snapshot(args):
                     safe_copytree(hp, vdest)
                     backed_vols.append({"idx": idx, "host_path": str(hp), "guest_path": gp})
 
-        sz = dir_size_bytes(sdir)
+        sz_bytes = dir_size_bytes(sdir)
         meta = {
             "id": snap_id,
             "container": cname,
@@ -2378,12 +2387,12 @@ def cmd_snapshot(args):
             "created_at": time.time(),
             "was_running": pid_alive(st.get("pid", 0)),
             "volumes": backed_vols,
-            "size_bytes": sz,
+            "size_bytes": sz_bytes,
             "note": args.message or "",
         }
         (sdir / "snap.json").write_text(json.dumps(meta, indent=2))
         dt_ms = (time.monotonic() - t0) * 1000
-        print(f"[vrun snapshot] Created '{snap_id}' from '{cname}' ({format_bytes(sz)}, {len(backed_vols)} vol(s)) in {dt_ms:.1f} ms!")
+        print(f"[vrun snapshot] Created '{snap_id}' from '{cname}' ({format_bytes(sz_bytes)}, {len(backed_vols)} vol(s)) in {dt_ms:.1f} ms!")
         return
 
     if act == "restore":
@@ -2618,7 +2627,7 @@ def cmd_commit(args):
 
 def parse_cpuset(spec: str):
     """Parse CPU affinity spec like '0-3', '4-7', or '0,2,4-5' into a set of ints."""
-    cpus = set()
+    cpus: set[int] = set()
     for part in spec.split(","):
         part = part.strip()
         if not part:
@@ -3983,6 +3992,14 @@ def _read_exact_hmac_key(kpath: Path) -> bytes:
     return raw
 
 
+@overload
+def _get_or_create_ckpt_hmac_key(create: Literal[True] = ...) -> bytes: ...
+
+
+@overload
+def _get_or_create_ckpt_hmac_key(create: bool) -> bytes | None: ...
+
+
 def _get_or_create_ckpt_hmac_key(create: bool = True) -> bytes | None:
     kpath = _ckpt_hmac_key_path()
     try:
@@ -4366,8 +4383,8 @@ def parse_ckpt_v5_layout(img_bytes: bytes, _depth: int = 0):
             if len(img_bytes) < tbl_end:
                 raise ValueError("truncated mtree process table")
             all_vmas = []
-            seen_vpids = set()
-            slices = []
+            seen_vpids: set[int] = set()
+            slices: list[tuple[int, int]] = []
             for p_i in range(proc_c):
                 p_off = CKPT_MTREE_HDR_SZ + p_i * CKPT_MTREE_PROC_SZ
                 _vp, _pvp, _pg, _sid, _pfl, _pp, img_off, img_sz = struct.unpack_from(CKPT_MTREE_PROC_FMT, img_bytes, p_off)
@@ -5208,6 +5225,7 @@ def cmd_restore(args):
                     shutil.rmtree(ckdir, ignore_errors=True)
                 print(f"vrun restore: restored container '{cname}' exited immediately (rc={rc})\n{log_tail}", file=sys.stderr)
                 sys.exit(1)
+            assert proc is not None
             new_st = dict(orig_st)
             _strip_imported_runtime_state(new_st)
             new_st.update({
@@ -5427,9 +5445,9 @@ def _copy_tree_strict(src: Path, dst: Path, kind: str) -> None:
             os.chmod(tdir, dmode)
 
 
-def _hash_tree_manifest(root: Path) -> list:
+def _hash_tree_manifest(root: Path) -> list[dict[str, Any]]:
     """Build deterministic entry list with modes, symlink targets, and SHA-256 digests."""
-    entries = []
+    entries: list[dict[str, Any]] = []
     if not root.exists():
         return entries
     if root.is_symlink() or not root.is_dir():
@@ -5470,7 +5488,7 @@ def _hash_tree_manifest(root: Path) -> list:
     return entries
 
 
-def _verify_tree_manifest(root: Path, expected: list, label: str) -> None:
+def _verify_tree_manifest(root: Path, expected: list[dict[str, Any]] | None, label: str) -> None:
     if not isinstance(expected, list):
         raise RuntimeError(f"savepoint manifest '{label}' tree is invalid")
     actual = _hash_tree_manifest(root)
@@ -6596,7 +6614,7 @@ def cmd_wake(args):
             vroot_cmd.append("--read-only")
         if int(getattr(args, "pids_limit", 0) or 0) > 0:
             vroot_cmd.extend(["--pids-limit", str(int(args.pids_limit))])
-        wake_gpu_vols = []
+        wake_gpu_vols: list[str] = []
         if getattr(args, "gpu", False):
             if float(getattr(args, "idle_freeze", 0.0) or 0.0) > 0.0:
                 print(
