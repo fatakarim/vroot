@@ -5023,7 +5023,7 @@ def cmd_restore(args):
             mat_img.unlink(missing_ok=True)
         print(f"vrun restore: {e}", file=sys.stderr)
         sys.exit(1)
-    vnet_ip = args.ip or (orig_st.get("ip") if cname == meta["container"] else alloc_vnet_ip(cname))
+    vnet_ip = args.ip or (orig_st.get("ip") if cname == meta["container"] else None) or alloc_vnet_ip(cname)
     upper_dir = cdir / "upper"
     rw_dir = cdir / "rw"
     meta_dir = cdir / "meta"
@@ -6325,6 +6325,29 @@ def cmd_warm(args):
                 pass
 
 
+def _read_http_error_detail(err: urllib.error.HTTPError, limit: int = 8192) -> str:
+    """Safely read up to `limit` bytes of an HTTP error body and extract any JSON output/error."""
+    raw = b""
+    try:
+        raw = err.read(limit) or b""
+    except Exception:
+        return ""
+    if isinstance(raw, str):
+        raw = raw.encode("utf-8", errors="replace")
+    text = raw[:limit].decode("utf-8", errors="replace").strip()
+    if not text:
+        return ""
+    try:
+        obj = json.loads(text)
+        if isinstance(obj, dict):
+            msg = str(obj.get("output") or obj.get("error") or "").strip()
+            if msg:
+                return msg[:512]
+    except Exception:
+        pass
+    return text[:512]
+
+
 def cmd_migrate(args):
     """Live-migrate a running container (RAM + threads + pipes + OverlayFS) with atomic rollback on transfer failure."""
     cname = validate_safe_name(args.container, "container name")
@@ -6406,6 +6429,15 @@ def cmd_migrate(args):
         try:
             with urllib.request.urlopen(req, timeout=180) as resp:
                 res = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            detail = _read_http_error_detail(e)
+            try:
+                e.close()
+            except Exception:
+                pass
+            msg = f"HTTP Error {e.code}: {e.reason} ({detail})" if detail else str(e)
+            print(f"vrun migrate: transfer to {base_url} failed ({msg}); source '{cname}' left running (atomic rollback)!", file=sys.stderr)
+            sys.exit(1)
         except Exception as e:
             print(f"vrun migrate: transfer to {base_url} failed ({e}); source '{cname}' left running (atomic rollback)!", file=sys.stderr)
             sys.exit(1)

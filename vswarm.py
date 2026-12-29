@@ -143,6 +143,28 @@ def run_vrun(argv, timeout=180):
     return p.returncode, p.stdout
 
 
+def _read_http_error_detail(err: urllib.error.HTTPError, limit: int = 8192) -> str:
+    """Safely read up to `limit` bytes from an HTTPError response and extract output/error text."""
+    try:
+        raw = err.read(limit) or b""
+    except Exception:
+        return ""
+    if isinstance(raw, str):
+        raw = raw.encode("utf-8", errors="replace")
+    text = raw[:limit].decode("utf-8", errors="replace").strip()
+    if not text:
+        return ""
+    try:
+        obj = json.loads(text)
+        if isinstance(obj, dict):
+            msg = str(obj.get("output") or obj.get("error") or "").strip()
+            if msg:
+                return msg[:512]
+    except Exception:
+        pass
+    return text[:512]
+
+
 def http_api(base_url: str, path: str, token: str, payload=None, timeout=30):
     url = base_url.rstrip("/") + path
     headers = {"X-Swarm-Token": token}
@@ -153,8 +175,17 @@ def http_api(base_url: str, path: str, token: str, payload=None, timeout=30):
         data = json.dumps(payload).encode("utf-8")
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        detail = _read_http_error_detail(e)
+        try:
+            e.close()
+        except Exception:
+            pass
+        msg = f"HTTP {e.code} {e.reason}: {detail}" if detail else f"HTTP {e.code} {e.reason}"
+        raise RuntimeError(msg) from None
 
 
 class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
@@ -605,10 +636,14 @@ class SwarmManagerState:
                 out.append(nd)
         return out
 
-    def find_container_node(self, cname: str):
-        for nd in self.get_nodes_snapshot():
-            if not nd["ready"]:
-                continue
+    def find_container_node(self, cname: str, prefer_alive: bool = True):
+        nodes = [nd for nd in self.get_nodes_snapshot() if nd["ready"]]
+        if prefer_alive:
+            for nd in nodes:
+                for c in nd.get("containers") or []:
+                    if c["name"] == cname and c.get("alive"):
+                        return nd
+        for nd in nodes:
             for c in nd.get("containers") or []:
                 if c["name"] == cname:
                     return nd
@@ -854,7 +889,8 @@ def start_manager_daemon(args):
             if self.path == "/swarm/migrate":
                 cname = str(body.get("name") or "").strip()
                 dst_node_name = str(body.get("target_node") or "").strip()
-                if not _is_safe_name(cname) or not _is_safe_name(dst_node_name):
+                dest_name = str(body.get("dest_name") or cname).strip()
+                if not _is_safe_name(cname) or not _is_safe_name(dst_node_name) or not _is_safe_name(dest_name):
                     self._send_json({"ok": False, "output": "invalid container or node name"}, 400)
                     return
                 src_nd = state.find_container_node(cname)
@@ -866,9 +902,15 @@ def start_manager_daemon(args):
                 if not dst_nd:
                     self._send_json({"ok": False, "output": f"Target node '{dst_node_name}' not found or not Ready"}, 404)
                     return
+                if src_nd["name"] == dst_nd["name"] and dest_name == cname:
+                    self._send_json({
+                        "ok": False,
+                        "output": f"refusing self-migrate of '{cname}' onto the same node '{dst_nd['name']}' with the same name",
+                    }, 400)
+                    return
                 push_payload = {
                     "name": cname,
-                    "dest_name": body.get("dest_name") or cname,
+                    "dest_name": dest_name,
                     "target_url": dst_nd["advertise_url"],
                     "token": state.token,
                     "sandbox": bool(body.get("sandbox", False)),
@@ -879,9 +921,20 @@ def start_manager_daemon(args):
                 if src_nd["name"] == state.node_name:
                     res = handle_agent_post("/agent/migrate-push", push_payload)
                 else:
-                    res = http_api(src_nd["advertise_url"], "/agent/migrate-push", state.token, push_payload, timeout=200)
+                    try:
+                        res = http_api(src_nd["advertise_url"], "/agent/migrate-push", state.token, push_payload, timeout=200)
+                    except Exception as e:
+                        res = {"ok": False, "rc": 1, "output": str(e)}
                 res["source_node"] = src_nd["name"]
                 res["target_node"] = dst_nd["name"]
+                for nd in (src_nd, dst_nd):
+                    if nd["name"] != state.node_name:
+                        try:
+                            st_r = http_api(nd["advertise_url"], "/agent/metrics", state.token, timeout=5)
+                            if st_r.get("ok"):
+                                state.register_node(st_r["node"])
+                        except Exception:
+                            pass
                 state.refresh_self()
                 self._send_json(res, 200 if res.get("ok") else 500)
                 return
@@ -1179,7 +1232,11 @@ def cmd_swarm_migrate(args):
         "leave_running": args.leave_running,
         "ports": args.publish or [],
     }
-    res = http_api(url, "/swarm/migrate", token, payload, timeout=200)
+    try:
+        res = http_api(url, "/swarm/migrate", token, payload, timeout=200)
+    except RuntimeError as e:
+        print(f"[vswarm migrate] {e}", file=sys.stderr)
+        sys.exit(1)
     print(f"[vswarm migrate] ({res.get('source_node', '?')} -> {res.get('target_node', '?')}) {res.get('output', '').strip()}")
     if not res.get("ok"):
         sys.exit(1)

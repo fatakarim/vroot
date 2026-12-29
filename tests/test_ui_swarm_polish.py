@@ -422,6 +422,193 @@ class VrunUiPolishTests(unittest.TestCase):
                     t.join(timeout=3)
                     shutil.rmtree(swdir, ignore_errors=True)
 
+    def test_cmd_restore_same_name_stripped_bundle_allocates_vnet_ip(self):
+        with tempfile.TemporaryDirectory(prefix="vroot_rest_ip_") as td_raw:
+            td = Path(td_raw)
+            ck_dir = td / "checkpoints"
+            ct_dir = td / "containers"
+            im_dir = td / "images"
+            rf = im_dir / "library_alpine__latest" / "rootfs"
+            for d in (ck_dir / "ck_stripped" / "upper", ck_dir / "ck_local" / "upper", ct_dir, rf):
+                d.mkdir(parents=True, exist_ok=True)
+            (ck_dir / "ck_stripped" / "ckpt.img").write_bytes(b"VROOTCKP_DUMMY")
+            (ck_dir / "ck_local" / "ckpt.img").write_bytes(b"VROOTCKP_DUMMY")
+            base_meta = {"id": "ck", "container": "same-name", "image": "alpine:latest", "status": "OK"}
+            (ck_dir / "ck_stripped" / "ckpt.json").write_text(json.dumps(base_meta))
+            (ck_dir / "ck_local" / "ckpt.json").write_text(json.dumps(base_meta))
+            # Stripped bundle state.json lacks "ip" after _strip_imported_runtime_state()
+            (ck_dir / "ck_stripped" / "state.json").write_text(json.dumps({
+                "name": "same-name", "image": "alpine:latest", "rootfs": str(rf), "sandbox": True,
+            }))
+            # Local checkpoint preserves explicit "ip" for same-name restore
+            (ck_dir / "ck_local" / "state.json").write_text(json.dumps({
+                "name": "same-name", "image": "alpine:latest", "rootfs": str(rf), "ip": "127.10.42.99",
+            }))
+
+            captured = []
+
+            class _FakeProc:
+                pid = 424242
+
+                def poll(self):
+                    return None
+
+            def _fake_popen(cmd, **kw):
+                captured.append(list(cmd))
+                return _FakeProc()
+
+            from types import SimpleNamespace
+            with mock.patch.object(vrun, "STORE_DIR", td), \
+                 mock.patch.object(vrun, "CHECKPOINTS_DIR", ck_dir), \
+                 mock.patch.object(vrun, "CONTAINERS_DIR", ct_dir), \
+                 mock.patch.object(vrun, "IMAGES_DIR", im_dir), \
+                 mock.patch.object(vrun, "check_ckpt_va_compat"), \
+                 mock.patch.object(vrun.subprocess, "Popen", side_effect=_fake_popen):
+                vrun.cmd_restore(SimpleNamespace(
+                    checkpoint="ck_stripped", from_bundle=None, name="same-name", ip=None,
+                    detach=True, publish=None, sandbox=False, sandbox_strict=False,
+                    sandbox_audit=False, hardened=False, no_net=False, read_only=False,
+                    pids_limit=0, allow_loopback=None, vwake_reattach=0, gpu=False,
+                    no_rewrite=False, debug=False, ready_port=0, require_hmac=False,
+                ))
+                ip_stripped = captured[-1][captured[-1].index("--ip") + 1]
+                self.assertIsInstance(ip_stripped, str)
+                self.assertRegex(ip_stripped, r"^127\.10\.\d+\.\d+$")
+
+                vrun.cmd_restore(SimpleNamespace(
+                    checkpoint="ck_local", from_bundle=None, name="same-name", ip=None,
+                    detach=True, publish=None, sandbox=False, sandbox_strict=False,
+                    sandbox_audit=False, hardened=False, no_net=False, read_only=False,
+                    pids_limit=0, allow_loopback=None, vwake_reattach=0, gpu=False,
+                    no_rewrite=False, debug=False, ready_port=0, require_hmac=False,
+                ))
+                ip_local = captured[-1][captured[-1].index("--ip") + 1]
+                self.assertEqual(ip_local, "127.10.42.99")
+
+    def test_http_error_body_extraction_bounded_json_and_plain(self):
+        import urllib.error
+
+        class _ErrHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_GET(self):
+                if self.path == "/json":
+                    body = json.dumps({"ok": False, "output": "restore failed: bad rootfs"}).encode()
+                elif self.path == "/error_key":
+                    body = json.dumps({"ok": False, "error": "HMAC verification failed"}).encode()
+                elif self.path == "/oversize":
+                    body = b"\xff" + (b"X" * 16384)
+                else:
+                    body = b"plain backend failure"
+                self.send_response(500)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), _ErrHandler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with self.assertRaises(RuntimeError) as ctx:
+                vswarm.http_api(f"http://127.0.0.1:{port}", "/json", "tok")
+            self.assertIn("HTTP 500", str(ctx.exception))
+            self.assertIn("restore failed: bad rootfs", str(ctx.exception))
+
+            with self.assertRaises(RuntimeError) as ctx2:
+                vswarm.http_api(f"http://127.0.0.1:{port}", "/error_key", "tok")
+            self.assertIn("HMAC verification failed", str(ctx2.exception))
+
+            req = vrun.urllib.request.Request(f"http://127.0.0.1:{port}/oversize")
+            with self.assertRaises(urllib.error.HTTPError) as he:
+                vrun.urllib.request.urlopen(req, timeout=5)
+            try:
+                detail = vrun._read_http_error_detail(he.exception, limit=8192)
+            finally:
+                he.exception.close()
+            self.assertEqual(len(detail), 512)
+            self.assertTrue(detail.startswith("\ufffdX"))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=3)
+
+    def test_swarm_migrate_rejects_self_migrate_same_node_and_name(self):
+        with mock.patch.object(vswarm, "SWARM_DIR", Path(tempfile.mkdtemp(prefix="vroot_sw_self_"))) as swdir, \
+             mock.patch.object(vswarm, "MANAGER_CFG", swdir / "manager.json"), \
+             mock.patch.object(vswarm, "detect_lan_ip", return_value="127.0.0.1"), \
+             mock.patch.object(vswarm.SwarmManagerState, "find_container_node", lambda self, c: self.nodes.get(self.node_name)):
+            s_probe = vswarm.socket.socket(vswarm.socket.AF_INET, vswarm.socket.SOCK_STREAM)
+            s_probe.bind(("127.0.0.1", 0))
+            mport = s_probe.getsockname()[1]
+            s_probe.close()
+
+            holders = []
+            orig_srv_cls = vswarm.ThreadingHTTPServer
+
+            class _CapSrv(orig_srv_cls):
+                def __init__(self, addr, handler):
+                    super().__init__(addr, handler)
+                    holders.append(self)
+
+            from types import SimpleNamespace
+            args = SimpleNamespace(host="127.0.0.1", port=mport, advertise_ip="127.0.0.1", token="tok-self", name="phone-1")
+            with mock.patch.object(vswarm, "ThreadingHTTPServer", _CapSrv), \
+                 mock.patch.object(vswarm.signal, "signal"):
+                t = threading.Thread(target=vswarm.start_manager_daemon, args=(args,), daemon=True)
+                t.start()
+                for _ in range(40):
+                    if holders:
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(holders, "manager server failed to bind")
+                try:
+                    with self.assertRaises(RuntimeError) as ctx:
+                        vswarm.http_api(
+                            f"http://127.0.0.1:{mport}", "/swarm/migrate", "tok-self",
+                            {"name": "c1", "target_node": "phone-1", "dest_name": "c1"},
+                        )
+                    self.assertIn("HTTP 400", str(ctx.exception))
+                    self.assertIn("refusing self-migrate", str(ctx.exception))
+                finally:
+                    holders[0].shutdown()
+                    t.join(timeout=3)
+                    shutil.rmtree(swdir, ignore_errors=True)
+
+    def test_find_container_node_prefers_alive_over_exited_ghost(self):
+        mgr = vswarm.SwarmManagerState("mgr-1", "tok-ghost", "http://127.0.0.1:2377")
+        mgr.refresh_self = lambda: None
+        mgr.register_node({
+            "name": "node-a",
+            "role": "worker",
+            "ready": True,
+            "advertise_url": "http://127.0.0.1:2378",
+            "containers": [{"name": "live-mig", "alive": False}],
+        })
+        mgr.register_node({
+            "name": "node-b",
+            "role": "worker",
+            "ready": True,
+            "advertise_url": "http://127.0.0.1:2379",
+            "containers": [{"name": "live-mig", "alive": True}],
+        })
+        nd = mgr.find_container_node("live-mig")
+        self.assertIsNotNone(nd)
+        self.assertEqual(nd["name"], "node-b")
+
+        # When no node has an alive instance, fall back cleanly to an exited container
+        mgr.register_node({
+            "name": "node-b",
+            "role": "worker",
+            "ready": True,
+            "advertise_url": "http://127.0.0.1:2379",
+            "containers": [],
+        })
+        nd_dead = mgr.find_container_node("live-mig")
+        self.assertIsNotNone(nd_dead)
+        self.assertEqual(nd_dead["name"], "node-a")
+
 
 if __name__ == "__main__":
     unittest.main()
