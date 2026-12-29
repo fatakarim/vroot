@@ -3923,7 +3923,7 @@ static int supervisor_loop(int nfd, struct sandbox_policy *pol, int *reaped_stat
                 mode = (mode_t)a[3];
             }
             int follow = !(flags & O_NOFOLLOW);
-            int want_write = (flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND)) != 0;
+            int want_write = (flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND | 0x400000 /* __O_TMPFILE */)) != 0;
             if (want_write) {
                 sup_ro_cache_invalidate(pol);
             } else if (how.resolve == 0ULL) {
@@ -5677,7 +5677,7 @@ static void pt_handle_seccomp_stop(struct sandbox_policy *pol, struct pt_task_ta
             eff_mode = (mode_t)a[3];
         }
         int follow = !(eff_flags & O_NOFOLLOW);
-        int want_write = (eff_flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND)) != 0;
+        int want_write = (eff_flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND | 0x400000 /* __O_TMPFILE */)) != 0;
         int cache_hit = 0;
         int ckpt_open = 0;
         int internal_maps = 0;
@@ -5728,9 +5728,10 @@ static void pt_handle_seccomp_stop(struct sandbox_policy *pol, struct pt_task_ta
                 sup_ro_cache_store(pol, raw, follow, canon);
             }
         }
-        // Single-task zero-rewrite fast-path: no other guest task can race paths or scratch regs,
-        // and openat(AT_FDCWD, raw, ...) already has raw == canon, so resume with PTRACE_CONT!
-        if (nr == __NR_openat && tbl->live_count == 1 && (int)a[0] == AT_FDCWD &&
+        // Single-task zero-rewrite fast-path: strictly read-only, non-special openat(AT_FDCWD, raw, ...)
+        // where raw == canon and sole tracee is stopped in seccomp -> resume with PTRACE_CONT!
+        if (nr == __NR_openat && !want_write && !ckpt_open && !internal_maps &&
+            tbl->live_count == 1 && (int)a[0] == AT_FDCWD &&
             (cache_hit || strcmp(raw, canon) == 0)) {
             break;
         }

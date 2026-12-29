@@ -52,6 +52,7 @@ typedef unsigned long long u64;
 #define __NR_mknodat 33
 #define __NR_unlinkat 35
 #define __NR_symlinkat 36
+#define __NR_linkat 37
 #define __NR_renameat 38
 #define __NR_faccessat 48
 #define __NR_openat 56
@@ -106,6 +107,10 @@ static inline s64 sc6(s64 nr, s64 a0, s64 a1, s64 a2, s64 a3, s64 a4, s64 a5) {
 static int k_streq(const char *a, const char *b) {
     while (*a && *b && *a == *b) { a++; b++; }
     return *a == *b;
+}
+static int k_streq_n(const char *a, const char *b, int n) {
+    for (int i = 0; i < n; i++) if (a[i] != b[i]) return 0;
+    return 1;
 }
 static void k_bzero(void *p, s64 n) { u8 *b = (u8 *)p; for (s64 i = 0; i < n; i++) b[i] = 0; }
 static void put_s(const char *s) { s64 n = 0; while (s[n]) n++; sc3(__NR_write, 1, (s64)s, n); }
@@ -340,6 +345,109 @@ static int mode_mt_trans(void) {
     return 0;
 }
 
+static void mk_race_path(char *out, const char *pfx, int idx) {
+    int p = 0;
+    while (pfx[p]) { out[p] = pfx[p]; p++; }
+    out[p++] = (char)('0' + (idx / 10));
+    out[p++] = (char)('0' + (idx % 10));
+    out[p++] = '.'; out[p++] = 't'; out[p++] = 'x'; out[p++] = 't'; out[p] = 0;
+}
+
+static int mode_mut_vhl_fifo(void) {
+    char buf[32];
+    /* (a) Single-thread cache warm + mutating O_WRONLY|O_CREAT|O_TRUNC open */
+    s64 fd = sc4(__NR_openat, AT_FDCWD, (s64)"/work/mut.txt", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return 41;
+    sc3(__NR_write, fd, (s64)"INIT", 4);
+    sc1(__NR_close, fd);
+    for (int i = 0; i < 4; i++) {
+        fd = sc4(__NR_openat, AT_FDCWD, (s64)"/work/mut.txt", O_RDONLY, 0);
+        if (fd >= 0) sc1(__NR_close, fd);
+    }
+    fd = sc4(__NR_openat, AT_FDCWD, (s64)"/work/mut.txt", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) { sc3(__NR_write, fd, (s64)"MUTATED", 7); sc1(__NR_close, fd); }
+    fd = sc4(__NR_openat, AT_FDCWD, (s64)"/work/mut.txt", O_RDONLY, 0);
+    k_bzero(buf, sizeof(buf));
+    if (fd >= 0) { sc3(__NR_read, fd, (s64)buf, sizeof(buf) - 1); sc1(__NR_close, fd); }
+    kv_str("mut_val", buf);
+
+    /* (b) Upper FIFO open while vmeta_has_hl() == 1 must not hold vmeta_hl_lock! */
+    fd = sc4(__NR_openat, AT_FDCWD, (s64)"/work/hl_a.txt", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) { sc3(__NR_write, fd, (s64)"HL", 2); sc1(__NR_close, fd); }
+    s64 l1 = sc5(__NR_linkat, AT_FDCWD, (s64)"/work/hl_a.txt", AT_FDCWD, (s64)"/work/hl_b.txt", 0);
+    s64 mkn = sc4(__NR_mknodat, AT_FDCWD, (s64)"/work/hl_fifo", S_IFIFO | 0600, 0);
+    if (l1 != 0 || mkn != 0) return 42;
+
+    s64 cpid = sc5(__NR_clone, SIGCHLD, 0, 0, 0, 0);
+    if (cpid < 0) return 43;
+    if (cpid == 0) {
+        struct k_ts ts = { 0, 40000000LL };
+        sc2(__NR_nanosleep, (s64)&ts, 0);
+        /* Must acquire vmeta_hl_lock while parent blocks on /work/hl_fifo! */
+        s64 l2 = sc5(__NR_linkat, AT_FDCWD, (s64)"/work/hl_a.txt", AT_FDCWD, (s64)"/work/hl_c.txt", 0);
+        s64 wfd = sc4(__NR_openat, AT_FDCWD, (s64)"/work/hl_fifo", O_WRONLY, 0);
+        if (wfd >= 0) {
+            sc3(__NR_write, wfd, (s64)"VHL_FIFO", 8);
+            sc1(__NR_close, wfd);
+        }
+        sc1(__NR_exit_group, (l2 == 0 && wfd >= 0) ? 0 : 1);
+    }
+    fd = sc4(__NR_openat, AT_FDCWD, (s64)"/work/hl_fifo", O_RDONLY, 0);
+    k_bzero(buf, sizeof(buf));
+    if (fd >= 0) { sc3(__NR_read, fd, (s64)buf, sizeof(buf) - 1); sc1(__NR_close, fd); }
+    int wst = -1;
+    sc4(__NR_wait4, cpid, (s64)&wst, 0, 0);
+    fd = sc4(__NR_openat, AT_FDCWD, (s64)"/work/hl_c.txt", O_RDONLY, 0);
+    s64 c_ok = (fd >= 0) ? 1 : 0;
+    if (fd >= 0) sc1(__NR_close, fd);
+    kv_str("vhl_fifo", buf);
+    kv("hl_c_ok", c_ok);
+    kv("wst", wst);
+    put_s("\n");
+    return 0;
+}
+
+static int mode_vhl_first_race(void) {
+    char psrc[32], pdst[32], buf[32];
+    for (int i = 0; i < 20; i++) {
+        mk_race_path(psrc, "/work/r", i);
+        s64 fd = sc4(__NR_openat, AT_FDCWD, (s64)psrc, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd < 0) return 51;
+        sc3(__NR_write, fd, (s64)"NONEMPTY_PAYLOAD", 16);
+        sc1(__NR_close, fd);
+    }
+    s64 cpid = sc5(__NR_clone, SIGCHLD, 0, 0, 0, 0);
+    if (cpid < 0) return 52;
+    if (cpid == 0) {
+        int lerr = 0;
+        for (int i = 0; i < 20; i++) {
+            mk_race_path(psrc, "/work/r", i);
+            mk_race_path(pdst, "/work/l", i);
+            if (sc5(__NR_linkat, AT_FDCWD, (s64)psrc, AT_FDCWD, (s64)pdst, 0) != 0) lerr++;
+        }
+        sc1(__NR_exit_group, lerr);
+    }
+    int zero_reads = 0, bad_reads = 0;
+    for (int pass = 0; pass < 5; pass++) {
+        for (int i = 0; i < 20; i++) {
+            mk_race_path(psrc, "/work/r", i);
+            s64 fd = sc4(__NR_openat, AT_FDCWD, (s64)psrc, O_RDONLY, 0);
+            if (fd < 0) { bad_reads++; continue; }
+            s64 nr = sc3(__NR_read, fd, (s64)buf, sizeof(buf));
+            sc1(__NR_close, fd);
+            if (nr == 0) zero_reads++;
+            else if (nr != 16 || !k_streq_n(buf, "NONEMPTY_PAYLOAD", 16)) bad_reads++;
+        }
+    }
+    int wst = -1;
+    sc4(__NR_wait4, cpid, (s64)&wst, 0, 0);
+    kv("zero_reads", zero_reads);
+    kv("bad_reads", bad_reads);
+    kv("wst", wst);
+    put_s("\n");
+    return 0;
+}
+
 static void c_main(s64 *sp);
 __attribute__((naked)) void _start(void) { __asm__ volatile("mov x0, sp\n bl c_main\n"); }
 __attribute__((used)) static void c_main(s64 *sp) {
@@ -350,6 +458,8 @@ __attribute__((used)) static void c_main(s64 *sp) {
         if (k_streq(argv[1], "upper_inv")) rc = mode_upper_inv();
         else if (k_streq(argv[1], "scratch_guard")) rc = mode_scratch_guard();
         else if (k_streq(argv[1], "mt_trans")) rc = mode_mt_trans();
+        else if (k_streq(argv[1], "mut_vhl_fifo")) rc = mode_mut_vhl_fifo();
+        else if (k_streq(argv[1], "vhl_first_race")) rc = mode_vhl_first_race();
     }
     sc1(__NR_exit_group, rc);
 }
@@ -458,18 +568,21 @@ class TestPtraceSub3xOpt(unittest.TestCase):
     def tearDownClass(cls):
         shutil.rmtree(cls.td, ignore_errors=True)
 
-    def _run_sandbox_submode(self, submode: str, backend: str) -> dict[str, str]:
+    def _run_sandbox_submode(self, submode: str, backend: str, extra_env: dict[str, str] | None = None,
+                            timeout: int = 20) -> dict[str, str]:
         up = Path(tempfile.mkdtemp(dir=str(self.td), prefix="up_"))
         meta = Path(tempfile.mkdtemp(dir=str(self.td), prefix="md_"))
         os.chmod(meta, 0o700)
         env = dict(os.environ)
         env["VROOT_SANDBOX_BACKEND"] = backend
+        if extra_env:
+            env.update(extra_env)
         cmd = [
             str(VROOT_BIN), "--upper", str(up), "--meta-dir", str(meta),
             "--sandbox-strict", str(self.rootfs), "/bin/probe", submode,
         ]
         try:
-            r = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=20)
+            r = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=timeout)
             self.assertEqual(r.returncode, 0, f"submode={submode} be={backend} stderr={r.stderr!r}")
             return _parse_kv(r.stdout)
         finally:
@@ -557,6 +670,23 @@ class TestPtraceSub3xOpt(unittest.TestCase):
         kv = self._run_sandbox_submode("mt_trans", "ptrace")
         self.assertEqual(kv["main_err"], "0", kv)
         self.assertEqual(kv["th_err"], "0", kv)
+
+    def test_ptrace_write_path_and_vhl_fifo_and_first_linkat_race(self):
+        if not self.backends:
+            self.skipTest("no sandbox backend available")
+        vhl_env = {"VROOT_FORCE_VHL": "1"}
+        for be in self.backends:
+            with self.subTest(case="mut_vhl_fifo", backend=be):
+                kv = self._run_sandbox_submode("mut_vhl_fifo", be, extra_env=vhl_env, timeout=15)
+                self.assertEqual(kv["mut_val"], "MUTATED", kv)
+                self.assertEqual(kv["vhl_fifo"], "VHL_FIFO", kv)
+                self.assertEqual(kv["hl_c_ok"], "1", kv)
+                self.assertEqual(kv["wst"], "0", kv)
+            with self.subTest(case="vhl_first_race", backend=be):
+                kv = self._run_sandbox_submode("vhl_first_race", be, extra_env=vhl_env, timeout=15)
+                self.assertEqual(kv["zero_reads"], "0", kv)
+                self.assertEqual(kv["bad_reads"], "0", kv)
+                self.assertEqual(kv["wst"], "0", kv)
 
 
 if __name__ == "__main__":

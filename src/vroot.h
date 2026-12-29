@@ -953,6 +953,7 @@ int vmeta_internal_fd(void);
 int vmeta_is_internal_vma(uintptr_t start, uintptr_t end);
 int vmeta_has_entries(void);
 int vmeta_has_hl(void);
+int vmeta_hl_is_locked(void);
 int vmeta_is_writable_ready(void);
 int vmeta_ever_had_hl(void);
 int vmeta_hl_path_ok(const char *gpath);
