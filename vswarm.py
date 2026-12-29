@@ -33,6 +33,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
+from typing import Any
 
 BASE_DIR = Path(__file__).resolve().parent
 VRUN_PY = BASE_DIR / "vrun.py"
@@ -468,7 +469,7 @@ class SwarmIngressProxy:
         self.listen_port = listen_port
         self._rr = 0
         self._lock = threading.Lock()
-        self._server = None
+        self._server: Any = None
 
     def get_backends(self):
         """Return list of (node_name, container_name, host_ip, host_port) for running replicas."""
@@ -592,8 +593,8 @@ class SwarmManagerState:
         self.token = token
         self.advertise_url = advertise_url
         self.lock = threading.Lock()
-        self.nodes = {}  # node_name -> dict
-        self.ingresses = {}  # service_name -> (port, SwarmIngressProxy)
+        self.nodes: dict[str, dict[str, Any]] = {}  # node_name -> dict
+        self.ingresses: dict[str, tuple[int, SwarmIngressProxy]] = {}  # service_name -> (port, SwarmIngressProxy)
         self.refresh_self()
 
     def refresh_self(self):
@@ -784,7 +785,7 @@ def start_manager_daemon(args):
                 ))
 
                 # Track per-host-IP port bump so replicas on the same physical phone never collide!
-                host_port_bump = {}
+                host_port_bump: dict[str, int] = {}
                 results = []
                 for idx in range(replicas):
                     nd = ready_nodes[idx % len(ready_nodes)]

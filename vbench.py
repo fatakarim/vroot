@@ -43,7 +43,7 @@ def getprop(key: str) -> str:
 
 
 def get_device_info():
-    freqs = {}
+    freqs: dict[str, list[int]] = {}
     for cpu_idx in range(os.cpu_count() or 1):
         fp = Path(f"/sys/devices/system/cpu/cpu{cpu_idx}/cpufreq/cpuinfo_max_freq")
         if fp.exists():
@@ -72,7 +72,7 @@ def get_device_info():
     }
 
 
-def pick_sample_rootfs() -> Path:
+def pick_sample_rootfs() -> Path | None:
     if IMAGES_DIR.exists():
         for d in sorted(IMAGES_DIR.iterdir()):
             rf = d / "rootfs"

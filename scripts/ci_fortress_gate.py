@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from typing import NoReturn
 
 ROOT = Path(__file__).resolve().parent.parent
 CC = os.environ.get("CC", "clang")
@@ -32,7 +33,7 @@ POST_API26_SYMS = {
 }
 
 
-def fail(msg: str) -> None:
+def fail(msg: str) -> NoReturn:
     print(f"[FORTRESS GATE FAIL] {msg}", file=sys.stderr)
     sys.exit(1)
 
@@ -173,10 +174,10 @@ def gate_3_signal_and_lock_hygiene() -> None:
 
     # 3c. vmeta_is_internal_vma() must stay 100% lock-free (never call vmeta_lock)
     vmeta = _strip_c_comments((ROOT / "src/vmeta.c").read_text())
-    m = re.search(r"int\s+vmeta_is_internal_vma\s*\([^)]*\)\s*\{(.*?)\n\}", vmeta, flags=re.S)
-    if not m:
+    m_vma = re.search(r"int\s+vmeta_is_internal_vma\s*\([^)]*\)\s*\{(.*?)\n\}", vmeta, flags=re.S)
+    if not m_vma:
         fail("Gate 3c: could not locate vmeta_is_internal_vma() in src/vmeta.c")
-    if "vmeta_lock" in m.group(1):
+    if "vmeta_lock" in m_vma.group(1):
         fail("Gate 3c: vmeta_is_internal_vma() calls vmeta_lock() (async-signal deadlock risk!)")
 
     print("[GATE 3 PASS] Async-Signal & Lock Hygiene (0 heap/stdio in checkpoint.c, resilient g_vstate locks, lock-free vmeta VMA check)")

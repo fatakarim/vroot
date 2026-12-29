@@ -27,6 +27,7 @@ import tempfile
 import time
 import urllib.request
 from pathlib import Path
+from typing import Any
 
 BASE_DIR = Path(__file__).resolve().parent
 VROOT_BIN = BASE_DIR / "vroot"
@@ -539,7 +540,7 @@ def main():
     assert NGINX_RF.exists(), f"Missing {NGINX_RF}"
 
     tmp = Path(tempfile.mkdtemp(prefix="vtest-", dir=str(STORE_DIR)))
-    results = {}
+    results: dict[str, Any] = {}
     kp_early = json.loads(run_cmd([str(VROOT_BIN), "--probe-kernel"]).stdout.strip())
     has_unotif = bool(
         kp_early.get("user_notif") and kp_early.get("pidfd_open")
@@ -921,7 +922,7 @@ __asm__(".global _start\n_start:\n  mov x0, sp\n  bl _start_c\n");
             cp.write_bytes(cbuf)
             pr = subprocess.run([str(VROOT_BIN), "--pid1", "--upper", str(up_meta), "--restore", str(cp), str(NGINX_RF)],
                                 capture_output=True, timeout=15)
-            assert pr.returncode == 125, f"Malformed checkpoint #{idx} unexpected rc={pr.returncode}: {pr.stderr}"
+            assert pr.returncode == 125, f"Malformed checkpoint #{idx} unexpected rc={pr.returncode}: {pr.stderr!r}"
         print(f"  PASS: Adversarial Fuzz Gate ({fz_out}; {len(bad_elf_cases)} malformed ELFs & {len(bad_ckpts)} corrupt/forged-CRC checkpoints rejected cleanly)!")
 
         # --- TEST 4: vrun strace, vrun doctor, vrun top, --cores, vrootd --restart & --mem OOM watchdog ---
@@ -1651,6 +1652,7 @@ __asm__(".global _start\n_start:\n  mov x0, sp\n  bl _start_c\n");
                     rt_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
                 )
                 try:
+                    assert rt_proc.stdout is not None
                     first = rt_proc.stdout.readline()
                     oracle_ranges = []
                     if first.strip() == "READY_ORACLE":
@@ -3130,6 +3132,7 @@ void _start(void) {{
         # Verify vrun.py image@sha256: digest parsing & vrun doctor diagnostics
         import importlib.util
         spec = importlib.util.spec_from_file_location("vrun_mod", str(VRUN_PY))
+        assert spec is not None and spec.loader is not None
         vrun_mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(vrun_mod)
         d64 = "a" * 64
