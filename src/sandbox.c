@@ -1860,6 +1860,9 @@ static int sup_canonicalize_openat2(const struct sandbox_policy *pol, int nfd, u
             sup_is_magiclink_host(cur)) {
             return -ELOOP;
         }
+        if (should_follow && (is_beneath || is_in_root) && sup_is_magiclink_host(cur)) {
+            return -EXDEV;
+        }
 
         struct stat cst;
         if (lstat(cur, &cst) == 0) {
@@ -2580,6 +2583,8 @@ static void sup_ro_cache_store(struct sandbox_policy *pol, const char *raw,
     if (strncmp(raw, pol->rootfs, pol->rootfs_len) != 0 || raw[pol->rootfs_len] != '/') return;
     if (strncmp(canon, pol->rootfs, pol->rootfs_len) != 0 || canon[pol->rootfs_len] != '/') return;
     if (strstr(raw, "..") != NULL || strstr(canon, "..") != NULL) return;
+    struct stat st;
+    if (lstat(canon, &st) != 0 || (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode))) return;
     const char *rel = canon + pol->rootfs_len + 1;
     if (*rel == '\0' || strlen(rel) >= MAX_PATH) return;
     uint64_t h = sup_fnv1a(raw, follow);

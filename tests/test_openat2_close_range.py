@@ -31,10 +31,13 @@ typedef unsigned long long u64;
 #define O_TRUNC 0x200
 #define O_DIRECTORY 0x4000
 #define O_NOFOLLOW 0x8000
+#define O_NONBLOCK 0x800
 #define O_CLOEXEC 0x80000
 #define O_PATH 0x200000
 #define F_GETFD 1
+#define F_GETFL 3
 #define FD_CLOEXEC 1
+#define SIGCHLD 17
 
 #define RESOLVE_NO_XDEV       0x01ULL
 #define RESOLVE_NO_MAGICLINKS 0x02ULL
@@ -55,7 +58,11 @@ typedef unsigned long long u64;
 #define __NR_getdents64 61
 #define __NR_read 63
 #define __NR_write 64
+#define __NR_newfstatat 79
 #define __NR_exit_group 94
+#define __NR_nanosleep 101
+#define __NR_clone 220
+#define __NR_wait4 260
 #define __NR_close_range 436
 #define __NR_openat2 437
 
@@ -63,6 +70,11 @@ struct k_open_how {
     u64 flags;
     u64 mode;
     u64 resolve;
+};
+
+struct k_timespec {
+    s64 tv_sec;
+    s64 tv_nsec;
 };
 
 struct k_dirent64 {
@@ -104,6 +116,17 @@ static inline s64 sc4(s64 nr, s64 a0, s64 a1, s64 a2, s64 a3) {
     register s64 x2 __asm__("x2") = a2;
     register s64 x3 __asm__("x3") = a3;
     __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3) : "memory", "cc");
+    return x0;
+}
+
+static inline s64 sc5(s64 nr, s64 a0, s64 a1, s64 a2, s64 a3, s64 a4) {
+    register s64 x8 __asm__("x8") = nr;
+    register s64 x0 __asm__("x0") = a0;
+    register s64 x1 __asm__("x1") = a1;
+    register s64 x2 __asm__("x2") = a2;
+    register s64 x3 __asm__("x3") = a3;
+    register s64 x4 __asm__("x4") = a4;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4) : "memory", "cc");
     return x0;
 }
 
@@ -334,6 +357,67 @@ static int mode_cr_ovl_dir(void) {
     return 0;
 }
 
+static int mode_magic_scope(void) {
+    s64 ps_fd = sc4(__NR_openat, AT_FDCWD, (s64)"/proc/self", O_RDONLY | O_DIRECTORY, 0);
+    if (ps_fd < 0) return 15;
+    struct k_open_how oh;
+    k_bzero(&oh, sizeof(oh));
+    oh.resolve = RESOLVE_BENEATH;
+    kv("ps_root_ben", sc4(__NR_openat2, ps_fd, (s64)"root", (s64)&oh, 24));
+    kv("ps_cwd_ben", sc4(__NR_openat2, ps_fd, (s64)"cwd", (s64)&oh, 24));
+    oh.resolve = RESOLVE_IN_ROOT;
+    kv("ps_root_ir", sc4(__NR_openat2, ps_fd, (s64)"root", (s64)&oh, 24));
+    kv("ps_cwd_ir", sc4(__NR_openat2, ps_fd, (s64)"cwd", (s64)&oh, 24));
+    oh.resolve = RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS;
+    kv("ps_root_ben_ml", sc4(__NR_openat2, ps_fd, (s64)"root", (s64)&oh, 24));
+    oh.resolve = RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS;
+    kv("ps_cwd_ir_ml", sc4(__NR_openat2, ps_fd, (s64)"cwd", (s64)&oh, 24));
+    sc1(__NR_close, ps_fd);
+    put_str("\n");
+    return 0;
+}
+
+static int mode_direct_fifo(void) {
+    u8 stbuf[128];
+    k_bzero(stbuf, sizeof(stbuf));
+    /* First stat /direct_fifo to confirm sup_ro_cache_store rejects S_ISFIFO */
+    s64 st_rc = sc4(__NR_newfstatat, AT_FDCWD, (s64)"/direct_fifo", (s64)stbuf, 0);
+    struct k_open_how oh;
+    k_bzero(&oh, sizeof(oh));
+
+    s64 cpid = sc5(__NR_clone, SIGCHLD, 0, 0, 0, 0);
+    if (cpid < 0) return 16;
+    if (cpid == 0) {
+        struct k_timespec ts = { 0, 100000000LL };
+        sc2(__NR_nanosleep, (s64)&ts, 0);
+        oh.flags = O_WRONLY;
+        s64 wfd = sc4(__NR_openat2, AT_FDCWD, (s64)"/direct_fifo", (s64)&oh, 24);
+        if (wfd >= 0) {
+            sc3(__NR_write, wfd, (s64)"FIFO_OK", 7);
+            sc1(__NR_close, wfd);
+        }
+        sc1(__NR_exit_group, wfd >= 0 ? 0 : 1);
+    }
+
+    oh.flags = O_RDONLY;
+    s64 rfd = sc4(__NR_openat2, AT_FDCWD, (s64)"/direct_fifo", (s64)&oh, 24);
+    s64 r_fl = (rfd >= 0) ? sc2(__NR_fcntl, rfd, F_GETFL) : -1;
+    char fbuf[16];
+    k_bzero(fbuf, sizeof(fbuf));
+    if (rfd >= 0) {
+        sc3(__NR_read, rfd, (s64)fbuf, sizeof(fbuf) - 1);
+        sc1(__NR_close, rfd);
+    }
+    int wst = -1;
+    sc4(__NR_wait4, cpid, (s64)&wst, 0, 0);
+    kv("st_rc", st_rc);
+    kv("fifo_nb", (rfd >= 0 && r_fl >= 0) ? ((r_fl & O_NONBLOCK) ? 1 : 0) : -1);
+    kv_str("fifo_data", (rfd >= 0) ? fbuf : "ERR");
+    kv("wst", wst);
+    put_str("\n");
+    return 0;
+}
+
 static void c_main(s64 *sp);
 __attribute__((naked)) void _start(void) {
     __asm__ volatile("mov x0, sp\n bl c_main\n");
@@ -347,6 +431,8 @@ __attribute__((used)) static void c_main(s64 *sp) {
         else if (k_streq(argv[1], "resolve")) rc = mode_resolve();
         else if (k_streq(argv[1], "close_range")) rc = mode_close_range();
         else if (k_streq(argv[1], "cr_ovl_dir")) rc = mode_cr_ovl_dir();
+        else if (k_streq(argv[1], "magic_scope")) rc = mode_magic_scope();
+        else if (k_streq(argv[1], "direct_fifo")) rc = mode_direct_fifo();
     }
     sc1(__NR_exit_group, rc);
 }
@@ -540,6 +626,43 @@ class TestOpenat2CloseRange(unittest.TestCase):
                 self.assertEqual(kv["r_clo"], "0", kv)
                 self.assertEqual(kv["r_cls"], "0", kv)
                 self.assertEqual(kv["seen"], "6", kv)
+
+    def test_openat2_magiclink_scoping_and_direct_fifo_no_ro_cache_deadlock(self):
+        for name, flags, be in self.modes:
+            with self.subTest(magic_mode=name):
+                kv = self._run_case("magic_scope", flags, be)
+                self.assertEqual(kv["ps_root_ben"], "-18", kv)
+                self.assertEqual(kv["ps_cwd_ben"], "-18", kv)
+                self.assertEqual(kv["ps_root_ir"], "-18", kv)
+                self.assertEqual(kv["ps_cwd_ir"], "-18", kv)
+                self.assertEqual(kv["ps_root_ben_ml"], "-40", kv)
+                self.assertEqual(kv["ps_cwd_ir_ml"], "-40", kv)
+
+        # Direct-mode FIFO inside rootfs (no --upper): stat + blocking openat2(O_RDONLY)
+        # must not deadlock supervisor or leak O_NONBLOCK via sup_ro_cache!
+        dir_rf = Path(tempfile.mkdtemp(dir=str(self.td), prefix="direct_rf_"))
+        try:
+            (dir_rf / "bin").mkdir()
+            (dir_rf / "tmp").mkdir()
+            shutil.copy2(self.rootfs / "bin" / "probe", dir_rf / "bin" / "probe")
+            os.mkfifo(dir_rf / "direct_fifo", 0o600)
+            for name, flags, be in self.modes:
+                with self.subTest(fifo_mode=name):
+                    env = dict(os.environ)
+                    if be:
+                        env["VROOT_SANDBOX_BACKEND"] = be
+                    else:
+                        env.pop("VROOT_SANDBOX_BACKEND", None)
+                    cmd = [str(VROOT_BIN), *flags, str(dir_rf), "/bin/probe", "direct_fifo"]
+                    r = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=10)
+                    self.assertEqual(r.returncode, 0, f"fifo_mode={name} stderr={r.stderr!r}")
+                    kv = _parse_kv(r.stdout)
+                    self.assertEqual(kv["st_rc"], "0", kv)
+                    self.assertEqual(kv["fifo_nb"], "0", kv)
+                    self.assertEqual(kv["fifo_data"], "FIFO_OK", kv)
+                    self.assertEqual(kv["wst"], "0", kv)
+        finally:
+            shutil.rmtree(dir_rf, ignore_errors=True)
 
 
 if __name__ == "__main__":

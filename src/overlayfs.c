@@ -1754,6 +1754,9 @@ int __attribute__((noinline)) resolve_path_openat2(
             ovl_is_magiclink_guest(cur)) {
             return -ELOOP;
         }
+        if (should_follow && (is_beneath || is_in_root) && ovl_is_magiclink_guest(cur)) {
+            return -EXDEV;
+        }
 
         have_last_host = 0;
         int is_pt = is_host_passthrough(cur) ||
