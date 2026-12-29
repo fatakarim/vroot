@@ -99,6 +99,9 @@ struct sf { uint16_t code; uint8_t jt; uint8_t jf; uint32_t k; };
 struct fp { uint16_t len; uint16_t pad[3]; struct sf *filter; };
 struct ld64 { uint64_t ino; int64_t off; uint16_t reclen; uint8_t type; char name[]; };
 
+static volatile int g_fifo_alrm_hits = 0;
+static void on_fifo_alrm(int sig) { (void)sig; g_fifo_alrm_hits++; }
+
 static int run_main(int argc, char **argv) {
     if (argc < 2) return 2;
     const char *mode = argv[1];
@@ -624,6 +627,35 @@ static int run_main(int argc, char **argv) {
         sc6(260 /* wait4 */, p1, (long)&st, 0, 0, 0, 0);
         sc6(260, p2, (long)&st, 0, 0, 0, 0);
         put_str("race_done\n");
+        return 0;
+    }
+
+    if (streq(mode, "sandbox_fifo_sigalrm_term")) {
+        const char *ff = "/tmp/fifo_alrm_term";
+        sc6(33 /* mknodat */, -100, (long)ff, 0010000 | 0600, 0, 0, 0);
+        struct { long is; long iu; long vs; long vu; } it = { 0, 0, 0, 200000 };
+        sc6(103 /* setitimer */, 0 /* ITIMER_REAL */, (long)&it, 0, 0, 0, 0);
+        long fd = sc6(56 /* openat */, -100, (long)ff, 0 /* O_RDONLY */, 0, 0, 0);
+        put_str("unexpected_fd="); put_i64(fd); put_str("\n");
+        return 99;
+    }
+
+    if (streq(mode, "sandbox_fifo_sigalrm_handler")) {
+        struct {
+            void (*sa_handler)(int);
+            unsigned long sa_flags;
+            void (*sa_restorer)(void);
+            uint64_t sa_mask;
+        } sa = { on_fifo_alrm, 0, 0, 0 };
+        sc6(134 /* rt_sigaction */, 14 /* SIGALRM */, (long)&sa, 0, 8, 0, 0);
+        const char *ff = "/tmp/fifo_alrm_hdl";
+        sc6(33 /* mknodat */, -100, (long)ff, 0010000 | 0600, 0, 0, 0);
+        struct { long is; long iu; long vs; long vu; } it = { 0, 0, 0, 200000 };
+        sc6(103 /* setitimer */, 0 /* ITIMER_REAL */, (long)&it, 0, 0, 0, 0);
+        long fd = sc6(56 /* openat */, -100, (long)ff, 0 /* O_RDONLY */, 0, 0, 0);
+        put_str("fd="); put_i64(fd);
+        put_str(" hits="); put_i64(g_fifo_alrm_hits);
+        put_str("\n");
         return 0;
     }
 
@@ -1291,6 +1323,34 @@ class TestIssue3HighFixes(unittest.TestCase):
                     shutil.rmtree(tmp_base / sock_iso_name, ignore_errors=True)
                     for stale in tmp_base.glob("vroot_fifo_race_*"):
                         shutil.rmtree(stale, ignore_errors=True)
+
+    def test_sandbox_blocking_fifo_interrupted_by_sigalrm(self):
+        if not self.has_sandbox:
+            self.skipTest("requires --sandbox")
+        up1 = self.td / "up_fifo_alrm_term"
+        up1.mkdir(exist_ok=True)
+        t0 = time.monotonic()
+        r1 = subprocess.run(
+            [str(VROOT_BIN), "--upper", str(up1), "--sandbox-strict", str(self.rootfs),
+             "/probe", "sandbox_fifo_sigalrm_term"],
+            capture_output=True, text=True, timeout=5,
+        )
+        el1 = time.monotonic() - t0
+        self.assertLess(el1, 2.0, f"blocking FIFO open hung before SIGALRM termination ({el1:.2f}s): {r1.stdout} {r1.stderr}")
+        self.assertIn(r1.returncode, (-signal.SIGALRM, 128 + signal.SIGALRM), f"rc={r1.returncode} out={r1.stdout} err={r1.stderr}")
+
+        up2 = self.td / "up_fifo_alrm_hdl"
+        up2.mkdir(exist_ok=True)
+        t1 = time.monotonic()
+        r2 = subprocess.run(
+            [str(VROOT_BIN), "--upper", str(up2), "--sandbox-strict", str(self.rootfs),
+             "/probe", "sandbox_fifo_sigalrm_handler"],
+            capture_output=True, text=True, timeout=5,
+        )
+        el2 = time.monotonic() - t1
+        self.assertLess(el2, 2.0, f"blocking FIFO open hung before SIGALRM handler ({el2:.2f}s): {r2.stdout} {r2.stderr}")
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertIn("fd=-4 hits=1", r2.stdout, r2.stdout)
 
     def test_sandbox_published_udp_reply_allowed_and_arbitrary_loopback_still_blocked(self):
         if not self.has_sandbox:
