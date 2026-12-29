@@ -94,6 +94,8 @@
 #define VGPU_VK_OP_INVALIDATE_MEMORY     0x020AU /* GPU -> memfd (no-op on true DMA-BUF zero-copy) */
 #define VGPU_VK_OP_DEVICE_WAIT_IDLE      0x020BU
 #define VGPU_VK_OP_QUEUE_WAIT_IDLE       0x020CU
+#define VGPU_VK_OP_MEM_SYNC_CTRL         0x020DU
+#define VGPU_VK_OP_CREATE_BUFFER_EX      0x020EU
 
 // M2b: Shaders, Descriptors, Pipelines, Fences & Batched QueueSubmit (0x0220..0x023F)
 #define VGPU_VK_OP_CREATE_SHADER_MODULE       0x0220U
@@ -183,6 +185,8 @@ struct vgpu_vk_hdr {
 // Authentication token length (256-bit random token read from /run/vgpu.token)
 #define VGPU_AUTH_TOKEN_LEN              32U
 #define VGPU_HELLO_FLAG_HAS_TOKEN        (1U << 0)
+#define VGPU_HELLO_FLAG_SYNC_V2          (1U << 1)
+#define VGPU_HELLO_CAPS_SYNC_V2          (1U << 4)
 
 // M1 Payloads
 struct vgpu_vk_hello_req {
@@ -199,7 +203,7 @@ struct vgpu_vk_hello_auth_req {
 struct vgpu_vk_hello_resp {
     uint32_t proto_ver;
     uint32_t host_api_version;
-    uint32_t caps_flags;  // bit0: dmabuf_zero_copy, bit1: has_props2, bit2: has_feats2, bit3: ckpt_ready
+    uint32_t caps_flags;  // bit0: dmabuf_zero_copy, bit1: has_props2, bit2: has_feats2, bit3: ckpt_ready, bit4: sync_v2
     uint32_t session_id;  // Lab Exp #2: unique non-zero session ID (identical 16-byte ABI!)
 };
 
@@ -376,6 +380,27 @@ struct vgpu_vk_mem_range_req {
     uint64_t mem_id;
     uint64_t offset;
     uint64_t size; /* UINT64_MAX = VK_WHOLE_SIZE */
+};
+
+#define VGPU_MEM_SYNC_FLAG_MAP_READBACK  (1U << 0)
+#define VGPU_MEM_SYNC_FLAG_UNMAP_FLUSH   (1U << 1)
+#define VGPU_MEM_SYNC_FLAG_SET_STATE     (1U << 2)
+
+struct vgpu_vk_mem_sync_ctrl_req {
+    uint64_t device_id;
+    uint64_t mem_id;
+    uint64_t offset;
+    uint64_t size; /* UINT64_MAX = VK_WHOLE_SIZE */
+    uint32_t flags;
+    uint32_t is_mapped;
+};
+
+struct vgpu_vk_create_buf_ex_resp {
+    uint64_t buffer_id;
+    uint64_t mem_req_size;
+    uint64_t mem_req_alignment;
+    uint32_t mem_req_type_bits;
+    uint32_t _pad;
 };
 
 // --- M2b Payloads (8-byte aligned, zero hidden padding) ---
@@ -593,12 +618,29 @@ struct vgpu_cmd_update_buffer {
     uint32_t _pad;
 };
 
+#define VGPU_SUBMIT_FLAG_RESET_FENCE     (1U << 0)
+#define VGPU_SUBMIT_FLAG_HAS_MAP_UPDATES (1U << 1)
+#define VGPU_SUBMIT_MAX_MAP_UPDATES      64U
+
+struct vgpu_vk_submit_map_hdr {
+    uint32_t count;
+    uint32_t _pad;
+};
+
+struct vgpu_vk_mem_map_entry {
+    uint64_t mem_id;
+    uint64_t map_offset;
+    uint64_t map_size;
+    uint32_t is_mapped;
+    uint32_t flags; /* bit0: host_dirty_hint */
+};
+
 struct vgpu_vk_queue_submit_req {
     uint64_t device_id;
     uint64_t queue_id;
     uint64_t fence_id;     /* 0 if VK_NULL_HANDLE */
     uint32_t stream_bytes; /* concatenated command stream bytes following this struct */
-    uint32_t _pad;
+    uint32_t flags;        /* VGPU_SUBMIT_FLAG_* (0 for legacy callers) */
 };
 
 // Lab Exp #2: Guest session re-attach & memory FD rebind payloads
