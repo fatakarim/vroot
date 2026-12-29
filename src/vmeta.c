@@ -225,6 +225,11 @@ int vmeta_has_hl(void) {
     return __atomic_load_n(&g_vmeta_hdr->hl_count, __ATOMIC_ACQUIRE) > 0;
 }
 
+int vmeta_hl_is_locked(void) {
+    if (!g_vmeta_hdr) return 0;
+    return __atomic_load_n(&g_vmeta_hdr->lock, __ATOMIC_ACQUIRE) != 0;
+}
+
 int vmeta_is_writable_ready(void) {
     if (!g_vmeta_hdr || g_vmeta_readonly) return 0;
     if (g_vstate && g_vstate->read_only) return 0;

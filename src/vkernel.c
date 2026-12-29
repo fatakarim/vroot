@@ -1721,12 +1721,16 @@ static __attribute__((noinline)) long vk_ovl_open_read_locked(
     } else if (ovl_is_host_vhl_path(p1)) {
         struct stat ust;
         if (ovl_lstat_exists(up, &ust)) {
+            if (S_ISFIFO(ust.st_mode)) {
+                vmeta_hl_lock_exit(sm);
+                return svc4(__NR_openat, AT_FDCWD, (long)up, open_flags, mode);
+            }
             target = up;
         } else {
             vmeta_hl_lock_exit(sm);
             return -ENOENT;
         }
-    } else if (ovl_lstat_exists(up, NULL)) {
+    } else if (k_strcmp(p1, up) != 0 && ovl_lstat_exists(up, NULL)) {
         target = up;
     }
     long ret = svc4(__NR_openat, AT_FDCWD, (long)target, open_flags, mode);
@@ -2901,12 +2905,35 @@ static __attribute__((noinline)) long vk_finish_open_resolved(
                 ovl_bump_gen();
             }
         } else {
-            struct stat rust;
-            if (vmeta_is_writable_ready() && !(a2 & O_DIRECTORY) &&
-                (ovl_is_host_vhl_path(p1) || (ovl_lstat_exists(up, &rust) && S_ISREG(rust.st_mode)))) {
+            int is_vhl = ovl_is_host_vhl_path(p1);
+            int in_up = (k_strcmp(p1, up) == 0);
+            int use_locked = 0;
+            if (vmeta_is_writable_ready() && !(a2 & O_DIRECTORY)) {
+                if (is_vhl) {
+                    use_locked = 1;
+                } else if (in_up && vmeta_has_hl()) {
+                    struct stat rust;
+                    if (ovl_lstat_exists(up, &rust) && S_ISREG(rust.st_mode)) use_locked = 1;
+                }
+            }
+            if (use_locked) {
                 ret = vk_ovl_open_read_locked(gpath, p1, up, sizeof(up), a2, a3);
             } else {
                 ret = svc4(__NR_openat, AT_FDCWD, (long)p1, a2, a3);
+                if ((ret >= 0 || ret == -ENOENT) && in_up && !(a2 & O_DIRECTORY) &&
+                    vmeta_is_writable_ready() && (vmeta_has_hl() || vmeta_hl_is_locked())) {
+                    int need_reopen = (ret == -ENOENT);
+                    if (!need_reopen && ret >= 0) {
+                        struct stat ost;
+                        if (svc2(__NR_fstat, ret, (long)&ost) == 0 && S_ISREG(ost.st_mode)) {
+                            need_reopen = 1;
+                        }
+                    }
+                    if (need_reopen) {
+                        if (ret >= 0) svc1(__NR_close, ret);
+                        ret = vk_ovl_open_read_locked(gpath, p1, up, sizeof(up), a2, a3);
+                    }
+                }
             }
         }
         if (ret >= 0 && !want_write) {
