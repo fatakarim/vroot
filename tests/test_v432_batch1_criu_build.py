@@ -461,6 +461,26 @@ class V432Batch1CriuBuildTests(unittest.TestCase):
                 continue
         raise RuntimeError(f"Child process of {parent_pid} not found")
 
+    def _reap_proc_group(self, proc: subprocess.Popen):
+        """Terminate and reap the entire vroot test process group (including MTREE children)."""
+        for sig in (signal.SIGCONT, signal.SIGKILL):
+            try:
+                os.killpg(proc.pid, sig)
+            except (ProcessLookupError, PermissionError):
+                break
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+        for s in (proc.stdout, proc.stderr):
+            if s:
+                s.close()
+
     def test_1_mtree_child_never_hijacks_coordinator_and_epoch_recovers(self):
         if not self.has_cc:
             self.skipTest("clang/vroot unavailable")
@@ -474,6 +494,7 @@ class V432Batch1CriuBuildTests(unittest.TestCase):
              "--bind", f"{tb}:/tmp", "--ckpt-ctl", str(ctl), "--pid1",
              str(rf), "/bin/probe", "child_hijack"],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            start_new_session=True,
         )
         child_pid = None
         try:
@@ -512,12 +533,7 @@ class V432Batch1CriuBuildTests(unittest.TestCase):
                     os.kill(child_pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait(timeout=3)
-            for s in (proc.stdout, proc.stderr):
-                if s:
-                    s.close()
+            self._reap_proc_group(proc)
 
     def test_2_tcp_hold_restore_fail_closed_without_vwake_reattach(self):
         if not self.has_cc:
@@ -533,6 +549,7 @@ class V432Batch1CriuBuildTests(unittest.TestCase):
              "--bind", f"{tb}:/tmp", "--ckpt-ctl", str(ctl), "--pid1",
              str(rf), "/bin/probe", "tcp_hold_srv", str(be_port)],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            start_new_session=True,
         )
         cli = None
         try:
@@ -550,12 +567,7 @@ class V432Batch1CriuBuildTests(unittest.TestCase):
         finally:
             if cli:
                 cli.close()
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait(timeout=3)
-            for s in (proc.stdout, proc.stderr):
-                if s:
-                    s.close()
+            self._reap_proc_group(proc)
 
         # Restoring without --vwake-reattach MUST fail closed (never silently skip/continue!)
         r = None
@@ -584,6 +596,7 @@ class V432Batch1CriuBuildTests(unittest.TestCase):
              "--bind", f"{tb}:/tmp", "--ckpt-ctl", str(ctl), "--pid1",
              str(rf), "/bin/probe", "mtree_sentinel"],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            start_new_session=True,
         )
         try:
             self.assertTrue(_wait_file(tb / "child_ok"), "child did not open /tmp/peer_only.txt")
@@ -604,12 +617,7 @@ class V432Batch1CriuBuildTests(unittest.TestCase):
                 break
             self.assertTrue(st.startswith("OK procs=2"), st)
         finally:
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait(timeout=3)
-            for s in (proc.stdout, proc.stderr):
-                if s:
-                    s.close()
+            self._reap_proc_group(proc)
 
         # Corrupt proc 1's slice file FD path ".../peer_only.txt" -> ".../miss_only.txt" + fix CRC
         raw = bytearray(img.read_bytes())
@@ -654,6 +662,7 @@ class V432Batch1CriuBuildTests(unittest.TestCase):
              "--bind", f"{tb}:/tmp", "--ckpt-ctl", str(ctl), "--pid1",
              str(rf), "/bin/probe", "many_pipes"],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            start_new_session=True,
         )
         try:
             self.assertTrue(_wait_file(tb / "pipes_c1"))
@@ -668,12 +677,7 @@ class V432Batch1CriuBuildTests(unittest.TestCase):
             self.assertEqual(st, "ERR_TOO_MANY_PIPES", st)
             self.assertFalse(img.exists(), "unrestorable >64 pipe image should not remain on disk")
         finally:
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait(timeout=3)
-            for s in (proc.stdout, proc.stderr):
-                if s:
-                    s.close()
+            self._reap_proc_group(proc)
 
     def test_5_dgram_spair_queued_and_unsupported_tcp_socket_fail_closed(self):
         if not self.has_cc:
@@ -688,6 +692,7 @@ class V432Batch1CriuBuildTests(unittest.TestCase):
              "--bind", f"{tb1}:/tmp", "--ckpt-ctl", str(ctl1), "--pid1",
              str(rf1), "/bin/probe", "dgram_spair"],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            start_new_session=True,
         )
         try:
             self.assertTrue(_wait_file(tb1 / "dgram_ready"))
@@ -697,12 +702,7 @@ class V432Batch1CriuBuildTests(unittest.TestCase):
             self.assertTrue(_wait_file(done1, timeout=5.0))
             self.assertEqual(done1.read_text().strip(), "ERR_SPAIR_DGRAM_QUEUED")
         finally:
-            if p1.poll() is None:
-                p1.kill()
-                p1.wait(timeout=3)
-            for s in (p1.stdout, p1.stderr):
-                if s:
-                    s.close()
+            self._reap_proc_group(p1)
 
         # 5b: connected AF_INET TCP socket without VW_HOLD hints -> ERR_UNSUPPORTED_SOCK
         td2, rf2, up2, meta2, tb2 = self._mk_rf("t5b_tcp")
@@ -715,6 +715,7 @@ class V432Batch1CriuBuildTests(unittest.TestCase):
              "--bind", f"{tb2}:/tmp", "--ckpt-ctl", str(ctl2), "--pid1",
              str(rf2), "/bin/probe", "tcp_connected", str(port)],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            start_new_session=True,
         )
         cli = None
         try:
@@ -729,12 +730,7 @@ class V432Batch1CriuBuildTests(unittest.TestCase):
         finally:
             if cli:
                 cli.close()
-            if p2.poll() is None:
-                p2.kill()
-                p2.wait(timeout=3)
-            for s in (p2.stdout, p2.stderr):
-                if s:
-                    s.close()
+            self._reap_proc_group(p2)
 
     def test_6_vrun_build_sandbox_default_strict_and_opt_out(self):
         if not self.has_cc:
