@@ -709,7 +709,9 @@ static __attribute__((noinline)) long vk_handle_waitid(ucontext_t *uc, long a0, 
 static const char *vtrace_name(long nr) {
     switch (nr) {
     case __NR_openat: return "openat";
+    case __NR_openat2: return "openat2";
     case __NR_close: return "close";
+    case __NR_close_range: return "close_range";
     case __NR_getdents64: return "getdents64";
     case __NR_lseek: return "lseek";
     case __NR_newfstatat: return "newfstatat";
@@ -2725,8 +2727,6 @@ static __attribute__((noinline)) int vk_ops_proc_sig(
         }
         break;
     case __NR_rseq:
-    case 436: // __NR_close_range
-    case 437: // __NR_openat2
     case 425: // __NR_io_uring_setup
         ret = -ENOSYS;
         break;
@@ -2737,6 +2737,334 @@ static __attribute__((noinline)) int vk_ops_proc_sig(
     if (g_vstate && g_vstate->trace) vk_trace_emit_host(nr, NULL, ret);
     *ret_out = ret;
     return 1;
+}
+
+#ifndef F_SETFD
+#define F_SETFD 2
+#endif
+#ifndef RLIMIT_NOFILE
+#define RLIMIT_NOFILE 7
+#endif
+
+static int vk_is_internal_fd(int fd, int skip_dfd) {
+    if (fd < 0) return 0;
+    if (fd == skip_dfd) return 1;
+    if (fd == vmeta_internal_fd()) return 1;
+    if (ovl_is_internal_lower_fd(fd)) return 1;
+    return 0;
+}
+
+static __attribute__((noinline)) long vk_validate_open_how(
+    const void *u_how, size_t usize, struct vroot_open_how *out
+) {
+    if (!u_how) return -EFAULT;
+    if (usize < VROOT_OPEN_HOW_VER0_SIZE) return -EINVAL;
+    size_t max_sz = (g_page_size > 0) ? g_page_size : 4096UL;
+    if (usize > max_sz) return -E2BIG;
+
+    k_memcpy(out, u_how, sizeof(*out));
+    const uint8_t *tail = (const uint8_t *)u_how;
+    for (size_t i = VROOT_OPEN_HOW_VER0_SIZE; i < usize; i++) {
+        if (tail[i] != 0) return -E2BIG;
+    }
+
+    if ((out->flags & ~VROOT_VALID_OPEN_FLAGS_AARCH64) != 0ULL) return -EINVAL;
+    if ((out->resolve & ~VROOT_RESOLVE_ALL) != 0ULL) return -EINVAL;
+    if ((out->resolve & (VROOT_RESOLVE_BENEATH | VROOT_RESOLVE_IN_ROOT)) ==
+        (VROOT_RESOLVE_BENEATH | VROOT_RESOLVE_IN_ROOT)) {
+        return -EINVAL;
+    }
+    if (out->flags & (uint64_t)O_PATH) {
+        uint64_t opath_ok = (uint64_t)O_PATH | (uint64_t)O_DIRECTORY |
+                            (uint64_t)O_NOFOLLOW | (uint64_t)O_CLOEXEC;
+        if ((out->flags & ~opath_ok) != 0ULL) return -EINVAL;
+    }
+    if (out->flags & 0x400000ULL /* __O_TMPFILE */) {
+        if ((out->flags & 0x404000ULL) != 0x404000ULL) return -EINVAL;
+        if (out->flags & (uint64_t)O_CREAT) return -EINVAL;
+        uint64_t acc = out->flags & 3ULL;
+        if (acc != (uint64_t)O_WRONLY && acc != (uint64_t)O_RDWR) return -EINVAL;
+    }
+    int need_mode = ((out->flags & ((uint64_t)O_CREAT | 0x400000ULL)) != 0ULL);
+    if (!need_mode) {
+        if (out->mode != 0ULL) return -EINVAL;
+    } else {
+        if ((out->mode & ~07777ULL) != 0ULL) return -EINVAL;
+    }
+    if (out->resolve & VROOT_RESOLVE_CACHED) {
+        if (out->flags & ((uint64_t)O_CREAT | (uint64_t)O_TRUNC | 0x400000ULL)) {
+            return -EINVAL;
+        }
+        return -EAGAIN;
+    }
+    return 0;
+}
+
+static __attribute__((noinline)) long vk_finish_open_resolved(
+    long nr, const char *raw_open_p, char *p1, size_t p1_sz, const char *gpath,
+    long a2, long a3, int is_fast_path, int *need_fallback, int *early_ret
+) {
+    (void)p1_sz;
+    long ret = -ENOSYS;
+    *early_ret = 0;
+
+    if (is_vroot_internal_sidecar(gpath)) return -EACCES;
+    // POSIX: open("path/", O_CREAT) on a path with trailing slash must fail with -EISDIR!
+    if ((a2 & O_CREAT) && raw_open_p) {
+        size_t rl = k_strlen(raw_open_p);
+        if (rl > 0 && raw_open_p[rl - 1] == '/') return -EISDIR;
+    }
+    // Hardware GPU device (/dev/kgsl-3d0) requires explicit --gpu opt-in!
+    if (k_strcmp(gpath, "/dev/kgsl-3d0") == 0 && !(g_vstate && g_vstate->gpu)) {
+        return -EACCES;
+    }
+    // Virtual /dev/full fallback when Android SELinux blocks host /dev/full
+    if (k_strcmp(gpath, "/dev/full") == 0) {
+        ret = svc4(__NR_openat, AT_FDCWD, (long)p1, a2, a3);
+        if (ret == -EACCES || ret == -EPERM || ret == -ENOENT) {
+            ret = vk_open_virtual_devfull(a2);
+        }
+        return ret;
+    }
+    if (is_fast_path && g_vstate && g_vstate->init_pid > 0 &&
+        (k_strcmp(gpath, "/proc") == 0 || k_strcmp(gpath, "/proc/") == 0)) {
+        if (need_fallback) *need_fallback = 1;
+        *early_ret = 1;
+        return 0;
+    }
+    // Virtual /proc PID namespace access check & synthetic files (/proc/stat, /proc/<pid>/stat, status, hostname)
+    if (k_strncmp(gpath, "/proc", 5) == 0) {
+        if (g_vstate && g_vstate->init_pid > 0) {
+            int vprc = vproc_check_guest_path(gpath);
+            if (vprc < 0) return vprc;
+        }
+        int vfd = vproc_try_open_virtual(gpath, p1, a2);
+        if (vfd >= 0) return vfd;
+        if (g_vstate && g_vstate->sandbox && vproc_is_maps_path(gpath)) return -EACCES;
+    }
+    // On Android PTYs, opening /proc/self/fd/0..2 by path can fail with EACCES under SELinux;
+    // duping the fd directly always works on both PTY and pipes!
+    if (k_strcmp(p1, "/proc/self/fd/0") == 0 ||
+        k_strcmp(p1, "/proc/self/fd/1") == 0 ||
+        k_strcmp(p1, "/proc/self/fd/2") == 0) {
+        int src_fd = p1[14] - '0';
+        int cmd = (a2 & O_CLOEXEC) ? F_DUPFD_CLOEXEC : F_DUPFD;
+        ret = svc3(__NR_fcntl, src_fd, cmd, 0);
+        if (ret >= 0 && ret < CKPT_STAGE_FD_BASE) vofd_dup(src_fd, (int)ret);
+        if (g_vstate && g_vstate->trace) vk_trace_emit_host(nr, p1, ret);
+        *early_ret = 1;
+        return ret;
+    }
+    if (((a2 & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND)) != 0) && vk_is_ro_guest(gpath)) {
+        return -EROFS;
+    }
+    if (g_upper_len > 0 && is_overlay_path(gpath)) {
+        char up[MAX_PATH], lo[MAX_PATH];
+        ovl_join(g_upper, g_upper_len, gpath, up, sizeof(up));
+        int want_write = (a2 & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND)) != 0;
+        if (want_write) {
+            struct stat ust, lst;
+            int up_ex = ovl_lstat_exists(up, &ust);
+            int lo_ex = 0;
+            if (!up_ex && !ovl_is_hidden_lower(gpath)) {
+                ovl_join(g_rootfs, g_rootfs_len, gpath, lo, sizeof(lo));
+                lo_ex = ovl_lstat_exists(lo, &lst);
+            }
+            if ((a2 & O_CREAT) && (a2 & O_EXCL) && (up_ex || lo_ex)) {
+                return -EEXIST;
+            }
+            if (!up_ex) {
+                if (lo_ex) {
+                    int skip_data = ((a2 & O_TRUNC) != 0) && ((a2 & O_APPEND) == 0);
+                    int cu = ovl_copy_up(gpath, skip_data);
+                    if (cu < 0) return cu;
+                } else if (a2 & O_CREAT) {
+                    if (!ovl_parent_exists(gpath)) return -ENOENT;
+                    ovl_mkdir_parents(up);
+                }
+            }
+            int clear_wh = !up_ex;
+            if ((up_ex && S_ISFIFO(ust.st_mode)) || !vmeta_is_writable_ready()) {
+                if (up_ex && vmeta_has_hl()) {
+                    uint64_t hl_ino = vmeta_hl_lookup_path(gpath);
+                    if (hl_ino != 0) ovl_hl_backing_path(hl_ino, up, sizeof(up));
+                }
+                ret = svc4(__NR_openat, AT_FDCWD, (long)up, a2, a3);
+            } else {
+                int cleared_race = 0;
+                ret = vk_ovl_open_write_locked(gpath, up, sizeof(up), a2, a3, &cleared_race);
+                if (cleared_race) clear_wh = 1;
+            }
+            if (ret >= 0 && clear_wh) {
+                // H-10: Clear whiteout ONLY after openat(O_CREAT) succeeds!
+                if (a2 & O_CREAT) ovl_clear_whiteout(gpath);
+                ovl_bump_gen();
+            }
+        } else {
+            struct stat rust;
+            if (vmeta_is_writable_ready() && !(a2 & O_DIRECTORY) &&
+                (ovl_is_host_vhl_path(p1) || (ovl_lstat_exists(up, &rust) && S_ISREG(rust.st_mode)))) {
+                ret = vk_ovl_open_read_locked(gpath, p1, up, sizeof(up), a2, a3);
+            } else {
+                ret = svc4(__NR_openat, AT_FDCWD, (long)p1, a2, a3);
+            }
+        }
+        if (ret >= 0 && !want_write) {
+            int in_upper = (k_strcmp(p1, up) == 0);
+            int has_bind = ovl_has_child_bind(gpath);
+            if (in_upper || has_bind) {
+                struct stat ost;
+                if (svc2(__NR_fstat, ret, (long)&ost) == 0 && S_ISDIR(ost.st_mode)) {
+                    int open_lower = 0;
+                    if (in_upper) {
+                        struct stat ust;
+                        if (ovl_lstat_exists(up, &ust) && S_ISDIR(ust.st_mode)) open_lower = 1;
+                    }
+                    if (open_lower || has_bind) {
+                        if (is_fast_path) {
+                            svc1(__NR_close, ret);
+                            if (need_fallback) *need_fallback = 1;
+                            *early_ret = 1;
+                            return 0;
+                        }
+                        ovl_dir_track((int)ret, gpath, open_lower);
+                    }
+                }
+            }
+        }
+        return ret;
+    }
+
+    ret = svc4(__NR_openat, AT_FDCWD, (long)p1, a2, a3);
+    if (ret >= 0 && g_vstate && g_vstate->init_pid > 0 &&
+        (k_strcmp(gpath, "/proc") == 0 || k_strcmp(gpath, "/proc/") == 0)) {
+        vproc_dir_track_kind((int)ret, VPROC_DIR_ROOT);
+    } else if (ret >= 0 && k_strncmp(gpath, "/proc/", 6) == 0) {
+        const char *pp = gpath + 6;
+        const char *psl = NULL;
+        for (size_t pi = 0; pp[pi]; pi++) {
+            if (pp[pi] == '/') { psl = pp + pi; break; }
+        }
+        if (psl && (k_strcmp(psl, "/task") == 0 || k_strcmp(psl, "/task/") == 0)) {
+            size_t plen = (size_t)(psl - pp);
+            int is_my_task = ((plen == 4 && k_strncmp(pp, "self", 4) == 0) ||
+                              (plen == 11 && k_strncmp(pp, "thread-self", 11) == 0));
+            if (!is_my_task && plen > 0 && pp[0] >= '0' && pp[0] <= '9') {
+                int32_t qpid = (int32_t)k_atou(pp);
+                if (qpid == vtid_main_vtid() || qpid == vtid_main_host_tid()) is_my_task = 1;
+            }
+            if (is_my_task) vproc_dir_track_kind((int)ret, VPROC_DIR_TASK);
+        }
+    } else if (ret >= 0 && ovl_has_child_bind(gpath)) {
+        struct stat ost;
+        if (svc2(__NR_fstat, ret, (long)&ost) == 0 && S_ISDIR(ost.st_mode)) {
+            if (is_fast_path) {
+                svc1(__NR_close, ret);
+                if (need_fallback) *need_fallback = 1;
+                *early_ret = 1;
+                return 0;
+            }
+            ovl_dir_track((int)ret, gpath, 0);
+        }
+    }
+    return ret;
+}
+
+static __attribute__((noinline)) long vk_handle_close_range(
+    uint32_t first, uint32_t last, uint32_t flags
+) {
+    if (first > last) return -EINVAL;
+    if ((flags & ~(VROOT_CLOSE_RANGE_UNSHARE | VROOT_CLOSE_RANGE_CLOEXEC)) != 0U) return -EINVAL;
+
+    if (flags & VROOT_CLOSE_RANGE_UNSHARE) {
+        // Ask the kernel to unshare the FD table without closing anything if >= 5.9 supports it;
+        // on < 5.9 (-ENOSYS), proceed conservatively within the current task's FD table.
+        (void)svc3(__NR_close_range, 0x7FFFFFFEU, 0x7FFFFFFEU, VROOT_CLOSE_RANGE_UNSHARE);
+    }
+
+    int cloexec_only = (flags & VROOT_CLOSE_RANGE_CLOEXEC) != 0U;
+    int procfd_ok = 1;
+    for (int pass = 0; pass < 512; pass++) {
+        int dfd = (int)svc4(__NR_openat, AT_FDCWD, (long)"/proc/self/fd",
+                            O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+        if (dfd < 0) {
+            procfd_ok = 0;
+            break;
+        }
+        int batch[128];
+        int cnt = 0;
+        char dbuf[1024];
+        for (;;) {
+            long n = svc3(__NR_getdents64, dfd, (long)dbuf, (long)sizeof(dbuf));
+            if (n <= 0) break;
+            long pos = 0;
+            while (pos < n) {
+                struct v_dirent64 *d = (struct v_dirent64 *)(dbuf + pos);
+                if (d->d_name[0] >= '0' && d->d_name[0] <= '9') {
+                    uint64_t ufd = k_atou(d->d_name);
+                    if (ufd <= 0x7FFFFFFFULL) {
+                        int fd = (int)ufd;
+                        uint32_t u32 = (uint32_t)fd;
+                        if (u32 >= first && u32 <= last && !vk_is_internal_fd(fd, dfd)) {
+                            if (cloexec_only) {
+                                long fdf = svc2(__NR_fcntl, fd, F_GETFD);
+                                if (fdf >= 0 && (fdf & FD_CLOEXEC) == 0) {
+                                    if (cnt < 128) batch[cnt++] = fd;
+                                }
+                            } else {
+                                if (cnt < 128) batch[cnt++] = fd;
+                            }
+                        }
+                    }
+                }
+                pos += d->d_reclen;
+            }
+            if (cnt >= 128) break;
+        }
+        svc1(__NR_close, dfd);
+        if (cnt == 0) break;
+        for (int i = 0; i < cnt; i++) {
+            int fd = batch[i];
+            if (cloexec_only) {
+                (void)svc3(__NR_fcntl, fd, F_SETFD, FD_CLOEXEC);
+            } else {
+                vproc_dir_close(fd);
+                ovl_dir_close_slot(fd);
+                if (__atomic_load_n(&g_devfull_active, __ATOMIC_ACQUIRE) > 0) {
+                    devfull_fd_clear(fd);
+                }
+                if (svc1(__NR_close, fd) == 0) vofd_clear(fd);
+            }
+        }
+        if (cnt < 128) break;
+    }
+
+    if (!procfd_ok) {
+        struct { uint64_t cur; uint64_t max; } rl = { 1024ULL, 1024ULL };
+        (void)svc4(__NR_prlimit64, 0, RLIMIT_NOFILE, 0, (long)&rl);
+        uint32_t cap = (rl.cur > 0ULL && rl.cur <= 65536ULL) ? (uint32_t)rl.cur : 65536U;
+        uint32_t hi = (last < cap) ? last : cap;
+        for (uint32_t ufd = first; ufd <= hi; ufd++) {
+            int fd = (int)ufd;
+            if (vk_is_internal_fd(fd, -1)) continue;
+            if (cloexec_only) {
+                long fdf = svc2(__NR_fcntl, fd, F_GETFD);
+                if (fdf >= 0 && (fdf & FD_CLOEXEC) == 0) {
+                    (void)svc3(__NR_fcntl, fd, F_SETFD, FD_CLOEXEC);
+                }
+            } else {
+                if (svc2(__NR_fcntl, fd, F_GETFD) >= 0) {
+                    vproc_dir_close(fd);
+                    ovl_dir_close_slot(fd);
+                    if (__atomic_load_n(&g_devfull_active, __ATOMIC_ACQUIRE) > 0) {
+                        devfull_fd_clear(fd);
+                    }
+                    if (svc1(__NR_close, fd) == 0) vofd_clear(fd);
+                }
+            }
+        }
+    }
+    return 0;
 }
 
 static __attribute__((noinline)) int vk_ops_fs_read_fd(
@@ -2759,170 +3087,45 @@ static __attribute__((noinline)) int vk_ops_fs_read_fd(
         const char *raw_open_p = (const char *)a1;
         int rc = resolve_path((int)a0, raw_open_p, p1, sizeof(p1), gpath, sizeof(gpath), follow);
         if (rc < 0) { ret = rc; break; }
-        if (is_vroot_internal_sidecar(gpath)) { ret = -EACCES; break; }
-        // POSIX: open("path/", O_CREAT) on a path with trailing slash must fail with -EISDIR!
-        if ((a2 & O_CREAT) && raw_open_p) {
-            size_t rl = k_strlen(raw_open_p);
-            if (rl > 0 && raw_open_p[rl - 1] == '/') {
-                ret = -EISDIR;
-                break;
-            }
-        }
-        // Hardware GPU device (/dev/kgsl-3d0) requires explicit --gpu opt-in!
-        if (k_strcmp(gpath, "/dev/kgsl-3d0") == 0 && !(g_vstate && g_vstate->gpu)) {
-            ret = -EACCES;
-            break;
-        }
-        // Virtual /dev/full fallback when Android SELinux blocks host /dev/full
-        if (k_strcmp(gpath, "/dev/full") == 0) {
-            ret = svc4(__NR_openat, AT_FDCWD, (long)p1, a2, a3);
-            if (ret == -EACCES || ret == -EPERM || ret == -ENOENT) {
-                ret = vk_open_virtual_devfull(a2);
-            }
-            break;
-        }
-        if (is_fast_path && g_vstate && g_vstate->init_pid > 0 &&
-            (k_strcmp(gpath, "/proc") == 0 || k_strcmp(gpath, "/proc/") == 0)) {
-            if (need_fallback) *need_fallback = 1;
-            { *ret_out = 0; return 1; }
-        }
-        // Virtual /proc PID namespace access check & synthetic files (/proc/stat, /proc/<pid>/stat, status, hostname)
-        if (k_strncmp(gpath, "/proc", 5) == 0) {
-            if (g_vstate && g_vstate->init_pid > 0) {
-                int vprc = vproc_check_guest_path(gpath);
-                if (vprc < 0) { ret = vprc; break; }
-            }
-            int vfd = vproc_try_open_virtual(gpath, p1, a2);
-            if (vfd >= 0) { ret = vfd; break; }
-            if (g_vstate && g_vstate->sandbox && vproc_is_maps_path(gpath)) { ret = -EACCES; break; }
-        }
-        // On Android PTYs, opening /proc/self/fd/0..2 by path can fail with EACCES under SELinux;
-        // duping the fd directly always works on both PTY and pipes!
-        if (k_strcmp(p1, "/proc/self/fd/0") == 0 ||
-            k_strcmp(p1, "/proc/self/fd/1") == 0 ||
-            k_strcmp(p1, "/proc/self/fd/2") == 0) {
-            int src_fd = p1[14] - '0';
-            int cmd = (a2 & O_CLOEXEC) ? F_DUPFD_CLOEXEC : F_DUPFD;
-            ret = svc3(__NR_fcntl, src_fd, cmd, 0);
-            if (ret >= 0 && ret < CKPT_STAGE_FD_BASE) vofd_dup(src_fd, (int)ret);
-            if (g_vstate && g_vstate->trace) vk_trace_emit_host(nr, p1, ret);
-            *ret_out = ret;
-            return 1;
-        }
-        if (((a2 & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND)) != 0) && vk_is_ro_guest(gpath)) {
-            ret = -EROFS;
-            break;
-        }
-        if (g_upper_len > 0 && is_overlay_path(gpath)) {
-            char up[MAX_PATH], lo[MAX_PATH];
-            ovl_join(g_upper, g_upper_len, gpath, up, sizeof(up));
-            int want_write = (a2 & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND)) != 0;
-            if (want_write) {
-                struct stat ust, lst;
-                int up_ex = ovl_lstat_exists(up, &ust);
-                int lo_ex = 0;
-                if (!up_ex && !ovl_is_hidden_lower(gpath)) {
-                    ovl_join(g_rootfs, g_rootfs_len, gpath, lo, sizeof(lo));
-                    lo_ex = ovl_lstat_exists(lo, &lst);
-                }
-                if ((a2 & O_CREAT) && (a2 & O_EXCL) && (up_ex || lo_ex)) {
-                    ret = -EEXIST;
-                    break;
-                }
-                if (!up_ex) {
-                    if (lo_ex) {
-                        int skip_data = ((a2 & O_TRUNC) != 0) && ((a2 & O_APPEND) == 0);
-                        int cu = ovl_copy_up(gpath, skip_data);
-                        if (cu < 0) { ret = cu; break; }
-                    } else if (a2 & O_CREAT) {
-                        if (!ovl_parent_exists(gpath)) { ret = -ENOENT; break; }
-                        ovl_mkdir_parents(up);
-                    }
-                }
-                int clear_wh = !up_ex;
-                if ((up_ex && S_ISFIFO(ust.st_mode)) || !vmeta_is_writable_ready()) {
-                    if (up_ex && vmeta_has_hl()) {
-                        uint64_t hl_ino = vmeta_hl_lookup_path(gpath);
-                        if (hl_ino != 0) ovl_hl_backing_path(hl_ino, up, sizeof(up));
-                    }
-                    ret = svc4(__NR_openat, AT_FDCWD, (long)up, a2, a3);
-                } else {
-                    int cleared_race = 0;
-                    ret = vk_ovl_open_write_locked(gpath, up, sizeof(up), a2, a3, &cleared_race);
-                    if (cleared_race) clear_wh = 1;
-                }
-                if (ret >= 0 && clear_wh) {
-                    // H-10: Clear whiteout ONLY after openat(O_CREAT) succeeds!
-                    if (a2 & O_CREAT) ovl_clear_whiteout(gpath);
-                    ovl_bump_gen();
-                }
-            } else {
-                struct stat rust;
-                if (vmeta_is_writable_ready() && !(a2 & O_DIRECTORY) &&
-                    (ovl_is_host_vhl_path(p1) || (ovl_lstat_exists(up, &rust) && S_ISREG(rust.st_mode)))) {
-                    ret = vk_ovl_open_read_locked(gpath, p1, up, sizeof(up), a2, a3);
-                } else {
-                    ret = svc4(__NR_openat, AT_FDCWD, (long)p1, a2, a3);
-                }
-            }
-            if (ret >= 0 && !want_write) {
-                int in_upper = (k_strcmp(p1, up) == 0);
-                int has_bind = ovl_has_child_bind(gpath);
-                if (in_upper || has_bind) {
-                    struct stat ost;
-                    if (svc2(__NR_fstat, ret, (long)&ost) == 0 && S_ISDIR(ost.st_mode)) {
-                        int open_lower = 0;
-                        if (in_upper) {
-                            struct stat ust;
-                            if (ovl_lstat_exists(up, &ust) && S_ISDIR(ust.st_mode)) open_lower = 1;
-                        }
-                        if (open_lower || has_bind) {
-                            if (is_fast_path) {
-                                svc1(__NR_close, ret);
-                                if (need_fallback) *need_fallback = 1;
-                                { *ret_out = 0; return 1; }
-                            }
-                            ovl_dir_track((int)ret, gpath, open_lower);
-                        }
-                    }
-                }
-            }
-            break;
-        }
-        ret = svc4(__NR_openat, AT_FDCWD, (long)p1, a2, a3);
-        if (ret >= 0 && g_vstate && g_vstate->init_pid > 0 &&
-            (k_strcmp(gpath, "/proc") == 0 || k_strcmp(gpath, "/proc/") == 0)) {
-            vproc_dir_track_kind((int)ret, VPROC_DIR_ROOT);
-        } else if (ret >= 0 && k_strncmp(gpath, "/proc/", 6) == 0) {
-            const char *pp = gpath + 6;
-            const char *psl = NULL;
-            for (size_t pi = 0; pp[pi]; pi++) {
-                if (pp[pi] == '/') { psl = pp + pi; break; }
-            }
-            if (psl && (k_strcmp(psl, "/task") == 0 || k_strcmp(psl, "/task/") == 0)) {
-                size_t plen = (size_t)(psl - pp);
-                int is_my_task = ((plen == 4 && k_strncmp(pp, "self", 4) == 0) ||
-                                  (plen == 11 && k_strncmp(pp, "thread-self", 11) == 0));
-                if (!is_my_task && plen > 0 && pp[0] >= '0' && pp[0] <= '9') {
-                    int32_t qpid = (int32_t)k_atou(pp);
-                    if (qpid == vtid_main_vtid() || qpid == vtid_main_host_tid()) is_my_task = 1;
-                }
-                if (is_my_task) vproc_dir_track_kind((int)ret, VPROC_DIR_TASK);
-            }
-        } else if (ret >= 0 && ovl_has_child_bind(gpath)) {
-            struct stat ost;
-            if (svc2(__NR_fstat, ret, (long)&ost) == 0 && S_ISDIR(ost.st_mode)) {
-                if (is_fast_path) {
-                    svc1(__NR_close, ret);
-                    if (need_fallback) *need_fallback = 1;
-                    { *ret_out = 0; return 1; }
-                }
-                ovl_dir_track((int)ret, gpath, 0);
-            }
-        }
+        int early_ret = 0;
+        ret = vk_finish_open_resolved(nr, raw_open_p, p1, sizeof(p1), gpath, a2, a3,
+                                      is_fast_path, need_fallback, &early_ret);
+        if (early_ret) { *ret_out = ret; return 1; }
         if (ret >= 0 && ret < CKPT_STAGE_FD_BASE) vofd_assign_new((int)ret);
         break;
     }
+    case __NR_openat2: {
+        struct vroot_open_how how;
+        long vrc = vk_validate_open_how((const void *)a2, (size_t)a3, &how);
+        if (vrc < 0) { ret = vrc; break; }
+        if (is_fast_path && (how.flags & (uint64_t)O_DIRECTORY)) {
+            if (need_fallback) *need_fallback = 1;
+            { *ret_out = 0; return 1; }
+        }
+        int follow = !((how.flags & (uint64_t)O_NOFOLLOW) != 0ULL ||
+                       ((how.flags & (uint64_t)(O_CREAT | O_EXCL)) == (uint64_t)(O_CREAT | O_EXCL)));
+        char gpath[MAX_PATH];
+        const char *raw_open_p = (const char *)a1;
+        int rc = resolve_path_openat2((int)a0, raw_open_p, how.resolve,
+                                      p1, sizeof(p1), gpath, sizeof(gpath), follow);
+        if (rc < 0) { ret = rc; break; }
+        long open_flags = (long)how.flags;
+        if (how.resolve & VROOT_RESOLVE_NO_SYMLINKS) open_flags |= O_NOFOLLOW;
+        int early_ret = 0;
+        ret = vk_finish_open_resolved(nr, raw_open_p, p1, sizeof(p1), gpath,
+                                      open_flags, (long)how.mode,
+                                      is_fast_path, need_fallback, &early_ret);
+        if (early_ret) { *ret_out = ret; return 1; }
+        if (ret >= 0 && ret < CKPT_STAGE_FD_BASE) vofd_assign_new((int)ret);
+        break;
+    }
+    case __NR_close_range:
+        if (is_fast_path) {
+            if (need_fallback) *need_fallback = 1;
+            { *ret_out = 0; return 1; }
+        }
+        ret = vk_handle_close_range((uint32_t)a0, (uint32_t)a1, (uint32_t)a2);
+        break;
     case __NR_getdents64: {
         if (is_fast_path) { if (need_fallback) *need_fallback = 1; { *ret_out = 0; return 1; } }
         ret = vk_handle_getdents64(a0, a1, a2);
