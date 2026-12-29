@@ -603,6 +603,36 @@ long __attribute__((noinline)) vk_mmap_shmanon(long a0, long a1, long a2, long a
     return svc6(__NR_mmap, a0, a1, a2, a3, a4, a5);
 }
 
+static void vk_wait_shield_enter(ucontext_t *uc, uint64_t *smask_out,
+                                 stack_t *saved_ss_out, int *disabled_ss_out) {
+    ckpt_wait_uc_push(uc);
+    k_memset(saved_ss_out, 0, sizeof(*saved_ss_out));
+    *disabled_ss_out = 0;
+    stack_t dis_ss = { .ss_sp = NULL, .ss_flags = SS_DISABLE, .ss_size = 0 };
+    if (svc2(__NR_sigaltstack, (long)&dis_ss, (long)saved_ss_out) == 0) {
+        *disabled_ss_out = 1;
+    }
+    uint64_t wmask = 0;
+    k_memcpy(&wmask, &uc->uc_sigmask, 8);
+    wmask &= ~(1ULL << (VROOT_CKPT_SIG - 1));
+    *smask_out = 0;
+    svc4(__NR_rt_sigprocmask, SIG_SETMASK, (long)&wmask, (long)smask_out, 8);
+}
+
+static void vk_wait_shield_exit(uint64_t smask, stack_t *saved_ss, int disabled_ss) {
+    svc4(__NR_rt_sigprocmask, SIG_SETMASK, (long)&smask, 0, 8);
+    if (disabled_ss && !(saved_ss->ss_flags & SS_DISABLE)) {
+        stack_t cur_ss;
+        k_memset(&cur_ss, 0, sizeof(cur_ss));
+        if (svc2(__NR_sigaltstack, 0, (long)&cur_ss) == 0 &&
+            (cur_ss.ss_flags & SS_DISABLE)) {
+            saved_ss->ss_flags &= ~(int)SS_ONSTACK;
+            (void)svc2(__NR_sigaltstack, (long)saved_ss, 0);
+        }
+    }
+    ckpt_wait_uc_pop();
+}
+
 static __attribute__((noinline)) long vk_handle_wait4(ucontext_t *uc, long a0, long a1, long a2, long a3) {
     long qpid = a0;
     if (g_vstate && g_vstate->init_pid > 0) {
@@ -618,15 +648,12 @@ static __attribute__((noinline)) long vk_handle_wait4(ucontext_t *uc, long a0, l
     }
     long ret;
     if (uc != NULL && (a2 & WNOHANG) == 0) {
-        ckpt_wait_uc_push(uc);
-        uint64_t wmask = 0;
-        k_memcpy(&wmask, &uc->uc_sigmask, 8);
-        wmask &= ~(1ULL << (VROOT_CKPT_SIG - 1));
         uint64_t smask = 0;
-        svc4(__NR_rt_sigprocmask, SIG_SETMASK, (long)&wmask, (long)&smask, 8);
+        stack_t saved_ss;
+        int disabled_ss = 0;
+        vk_wait_shield_enter(uc, &smask, &saved_ss, &disabled_ss);
         ret = svc4(__NR_wait4, qpid, a1, a2, a3);
-        svc4(__NR_rt_sigprocmask, SIG_SETMASK, (long)&smask, 0, 8);
-        ckpt_wait_uc_pop();
+        vk_wait_shield_exit(smask, &saved_ss, disabled_ss);
     } else {
         ret = svc4(__NR_wait4, qpid, a1, a2, a3);
     }
@@ -655,15 +682,12 @@ static __attribute__((noinline)) long vk_handle_waitid(ucontext_t *uc, long a0, 
     }
     long ret;
     if (uc != NULL && (a3 & WNOHANG) == 0) {
-        ckpt_wait_uc_push(uc);
-        uint64_t wmask = 0;
-        k_memcpy(&wmask, &uc->uc_sigmask, 8);
-        wmask &= ~(1ULL << (VROOT_CKPT_SIG - 1));
         uint64_t smask = 0;
-        svc4(__NR_rt_sigprocmask, SIG_SETMASK, (long)&wmask, (long)&smask, 8);
+        stack_t saved_ss;
+        int disabled_ss = 0;
+        vk_wait_shield_enter(uc, &smask, &saved_ss, &disabled_ss);
         ret = svc5(__NR_waitid, a0, qid, a2, a3, a4);
-        svc4(__NR_rt_sigprocmask, SIG_SETMASK, (long)&smask, 0, 8);
-        ckpt_wait_uc_pop();
+        vk_wait_shield_exit(smask, &saved_ss, disabled_ss);
     } else {
         ret = svc5(__NR_waitid, a0, qid, a2, a3, a4);
     }
