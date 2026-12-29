@@ -1361,8 +1361,203 @@ static int vgpu_create_shm_fd(size_t size) {
     return fd;
 }
 
+#define VGPU_TRACE_DEFAULT_MAX_BYTES (16ULL * 1024ULL * 1024ULL)
+#define VGPU_TRACE_HARD_MAX_BYTES    (256ULL * 1024ULL * 1024ULL)
+
+struct vgpu_trace_rec {
+    uint64_t seq;
+    uint64_t ts_ns;
+    uint64_t dur_us;
+    uint64_t slab_alloc_us;
+    uint64_t sync_us;
+    uint64_t vk_exec_us;
+    uint64_t fence_wait_us;
+    uint64_t alloc_bytes;
+    uint64_t sync_bytes;
+    uint32_t session_id;
+    uint32_t opcode;
+    uint32_t req_bytes;
+    uint32_t resp_bytes;
+    int32_t  status;
+    uint32_t sync_ops;
+    uint32_t cmd_cnt;
+    uint8_t  alloc_path;
+    uint8_t  alloc_reused;
+    uint8_t  sent_fd;
+};
+
+static int g_trace_enabled = 0;
+static int g_trace_fd = -1;
+static uint64_t g_trace_max_bytes = VGPU_TRACE_DEFAULT_MAX_BYTES;
+static uint64_t g_trace_written = 0;
+static uint64_t g_trace_seq = 0;
+static uint64_t g_trace_dropped = 0;
+static pthread_mutex_t g_trace_mu = PTHREAD_MUTEX_INITIALIZER;
+static __thread struct vgpu_trace_rec *tls_trace_rec = NULL;
+
+static uint64_t vgpu_now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static const char *vgpu_vk_op_name(uint32_t op) {
+    switch (op) {
+        case VGPU_VK_OP_HELLO:                   return "HELLO";
+        case VGPU_VK_OP_CREATE_INSTANCE:         return "CREATE_INSTANCE";
+        case VGPU_VK_OP_DESTROY_INSTANCE:        return "DESTROY_INSTANCE";
+        case VGPU_VK_OP_ENUM_PHYS_DEVS:          return "ENUM_PHYS_DEVS";
+        case VGPU_VK_OP_GET_PHYS_PROPS:          return "GET_PHYS_PROPS";
+        case VGPU_VK_OP_GET_PHYS_FEATURES:       return "GET_PHYS_FEATURES";
+        case VGPU_VK_OP_GET_PHYS_MEM_PROPS:      return "GET_PHYS_MEM_PROPS";
+        case VGPU_VK_OP_GET_PHYS_QUEUE_FAMS:     return "GET_PHYS_QUEUE_FAMS";
+        case VGPU_VK_OP_ENUM_DEV_EXTS:           return "ENUM_DEV_EXTS";
+        case VGPU_VK_OP_GET_PHYS_FORMAT_PROPS:   return "GET_PHYS_FORMAT_PROPS";
+        case VGPU_VK_OP_CREATE_DEVICE:           return "CREATE_DEVICE";
+        case VGPU_VK_OP_DESTROY_DEVICE:          return "DESTROY_DEVICE";
+        case VGPU_VK_OP_GET_DEVICE_QUEUE:        return "GET_DEVICE_QUEUE";
+        case VGPU_VK_OP_CREATE_BUFFER:           return "CREATE_BUFFER";
+        case VGPU_VK_OP_DESTROY_BUFFER:          return "DESTROY_BUFFER";
+        case VGPU_VK_OP_GET_BUFFER_MEM_REQ:      return "GET_BUFFER_MEM_REQ";
+        case VGPU_VK_OP_ALLOCATE_MEMORY:         return "ALLOCATE_MEMORY";
+        case VGPU_VK_OP_FREE_MEMORY:             return "FREE_MEMORY";
+        case VGPU_VK_OP_BIND_BUFFER_MEMORY:      return "BIND_BUFFER_MEMORY";
+        case VGPU_VK_OP_FLUSH_MEMORY:            return "FLUSH_MEMORY";
+        case VGPU_VK_OP_INVALIDATE_MEMORY:       return "INVALIDATE_MEMORY";
+        case VGPU_VK_OP_DEVICE_WAIT_IDLE:        return "DEVICE_WAIT_IDLE";
+        case VGPU_VK_OP_QUEUE_WAIT_IDLE:         return "QUEUE_WAIT_IDLE";
+        case VGPU_VK_OP_CREATE_SHADER_MODULE:    return "CREATE_SHADER_MODULE";
+        case VGPU_VK_OP_DESTROY_SHADER_MODULE:   return "DESTROY_SHADER_MODULE";
+        case VGPU_VK_OP_CREATE_DESC_SET_LAYOUT:  return "CREATE_DESC_SET_LAYOUT";
+        case VGPU_VK_OP_DESTROY_DESC_SET_LAYOUT: return "DESTROY_DESC_SET_LAYOUT";
+        case VGPU_VK_OP_CREATE_PIPELINE_LAYOUT:  return "CREATE_PIPELINE_LAYOUT";
+        case VGPU_VK_OP_DESTROY_PIPELINE_LAYOUT: return "DESTROY_PIPELINE_LAYOUT";
+        case VGPU_VK_OP_CREATE_COMPUTE_PIPELINE: return "CREATE_COMPUTE_PIPELINE";
+        case VGPU_VK_OP_DESTROY_PIPELINE:        return "DESTROY_PIPELINE";
+        case VGPU_VK_OP_CREATE_DESC_POOL:        return "CREATE_DESC_POOL";
+        case VGPU_VK_OP_DESTROY_DESC_POOL:       return "DESTROY_DESC_POOL";
+        case VGPU_VK_OP_RESET_DESC_POOL:         return "RESET_DESC_POOL";
+        case VGPU_VK_OP_ALLOC_DESC_SETS:         return "ALLOC_DESC_SETS";
+        case VGPU_VK_OP_FREE_DESC_SETS:          return "FREE_DESC_SETS";
+        case VGPU_VK_OP_UPDATE_DESC_SETS:        return "UPDATE_DESC_SETS";
+        case VGPU_VK_OP_CREATE_FENCE:            return "CREATE_FENCE";
+        case VGPU_VK_OP_DESTROY_FENCE:           return "DESTROY_FENCE";
+        case VGPU_VK_OP_RESET_FENCES:            return "RESET_FENCES";
+        case VGPU_VK_OP_WAIT_FOR_FENCES:         return "WAIT_FOR_FENCES";
+        case VGPU_VK_OP_GET_FENCE_STATUS:        return "GET_FENCE_STATUS";
+        case VGPU_VK_OP_QUEUE_SUBMIT:            return "QUEUE_SUBMIT";
+        case VGPU_VK_OP_ATTACH_SESSION:          return "ATTACH_SESSION";
+        case VGPU_VK_OP_REBIND_MEM_FD:           return "REBIND_MEM_FD";
+        default:                                 return "UNKNOWN";
+    }
+}
+
+static void vgpu_trace_write_raw(int fd, const char *buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(fd, buf + off, len - off);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) break;
+        off += (size_t)w;
+    }
+}
+
+static int vgpu_trace_open(const char *path, uint64_t max_bytes) {
+    if (!path || !path[0]) return 0;
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return -1;
+    char safe_name[256];
+    size_t sp = 0;
+    for (size_t i = 0; g_gpu_name[i] && sp + 2 < sizeof(safe_name); i++) {
+        unsigned char ch = (unsigned char)g_gpu_name[i];
+        if (ch == '"' || ch == '\\') { safe_name[sp++] = '\\'; safe_name[sp++] = (char)ch; }
+        else if (ch >= 0x20 && ch < 0x7f) safe_name[sp++] = (char)ch;
+    }
+    safe_name[sp] = '\0';
+    uint64_t cap = (max_bytes > 0) ? max_bytes : VGPU_TRACE_DEFAULT_MAX_BYTES;
+    if (cap > VGPU_TRACE_HARD_MAX_BYTES) cap = VGPU_TRACE_HARD_MAX_BYTES;
+    char hdr_line[512];
+    int n = snprintf(
+        hdr_line, sizeof(hdr_line),
+        "{\"type\":\"meta\",\"gpu\":\"%s\",\"vulkan\":\"%u.%u.%u\",\"dmabuf_zero_copy\":%d,\"max_bytes\":%llu}\n",
+        safe_name, (g_api_ver >> 22), (g_api_ver >> 12) & 0x3ffU, g_api_ver & 0xfffU,
+        (g_has_dmabuf_ext && g_has_dma_heap) ? 1 : 0, (unsigned long long)cap
+    );
+    if (n > 0 && (size_t)n < sizeof(hdr_line)) {
+        vgpu_trace_write_raw(fd, hdr_line, (size_t)n);
+        g_trace_written = (uint64_t)n;
+    } else {
+        g_trace_written = 0;
+    }
+    g_trace_max_bytes = cap;
+    g_trace_seq = 0;
+    g_trace_dropped = 0;
+    g_trace_fd = fd;
+    g_trace_enabled = 1;
+    return 0;
+}
+
+static void vgpu_trace_emit(const struct vgpu_trace_rec *r) {
+    if (!__builtin_expect(g_trace_enabled, 0) || !r) return;
+    char line[640];
+    pthread_mutex_lock(&g_trace_mu);
+    if (g_trace_fd >= 0) {
+        uint64_t seq = ++g_trace_seq;
+        int fn = snprintf(
+            line, sizeof(line),
+            "{\"type\":\"rpc\",\"seq\":%llu,\"ts_ns\":%llu,\"sid\":%u,\"op\":\"%s\",\"op_hex\":\"0x%04x\","
+            "\"req_b\":%u,\"resp_b\":%u,\"status\":%d,\"dur_us\":%llu,"
+            "\"slab_alloc_us\":%llu,\"sync_us\":%llu,\"vk_exec_us\":%llu,\"fence_wait_us\":%llu,"
+            "\"alloc_b\":%llu,\"alloc_path\":%u,\"alloc_reused\":%u,"
+            "\"sync_ops\":%u,\"sync_b\":%llu,\"cmd_cnt\":%u,\"sent_fd\":%u}\n",
+            (unsigned long long)seq,
+            (unsigned long long)r->ts_ns, r->session_id,
+            vgpu_vk_op_name(r->opcode), r->opcode,
+            r->req_bytes, r->resp_bytes, r->status, (unsigned long long)r->dur_us,
+            (unsigned long long)r->slab_alloc_us, (unsigned long long)r->sync_us,
+            (unsigned long long)r->vk_exec_us, (unsigned long long)r->fence_wait_us,
+            (unsigned long long)r->alloc_bytes, (unsigned)r->alloc_path, (unsigned)r->alloc_reused,
+            r->sync_ops, (unsigned long long)r->sync_bytes, r->cmd_cnt, (unsigned)r->sent_fd
+        );
+        if (fn > 0 && (size_t)fn < sizeof(line) &&
+            g_trace_written + (uint64_t)fn <= g_trace_max_bytes) {
+            vgpu_trace_write_raw(g_trace_fd, line, (size_t)fn);
+            g_trace_written += (uint64_t)fn;
+        } else {
+            g_trace_dropped++;
+        }
+    }
+    pthread_mutex_unlock(&g_trace_mu);
+}
+
+static void vgpu_trace_close(void) {
+    pthread_mutex_lock(&g_trace_mu);
+    if (g_trace_fd >= 0) {
+        char sum_line[256];
+        int n = snprintf(
+            sum_line, sizeof(sum_line),
+            "{\"type\":\"summary\",\"total_rpcs\":%llu,\"dropped\":%llu,\"written_bytes\":%llu}\n",
+            (unsigned long long)g_trace_seq,
+            (unsigned long long)g_trace_dropped,
+            (unsigned long long)g_trace_written
+        );
+        if (n > 0 && (size_t)n < sizeof(sum_line)) {
+            vgpu_trace_write_raw(g_trace_fd, sum_line, (size_t)n);
+        }
+        close(g_trace_fd);
+        g_trace_fd = -1;
+    }
+    g_trace_enabled = 0;
+    pthread_mutex_unlock(&g_trace_mu);
+}
+
 static int vgpu_vk_send_fd(int cfd, uint32_t opcode, int32_t status,
                            const void *payload, uint32_t plen, int fd_to_send) {
+    if (__builtin_expect(tls_trace_rec != NULL, 0)) {
+        tls_trace_rec->resp_bytes += (uint32_t)sizeof(struct vgpu_vk_hdr) + plen;
+        tls_trace_rec->status = status;
+        if (fd_to_send >= 0) tls_trace_rec->sent_fd = 1;
+    }
     struct vgpu_vk_hdr rh = {
         .magic = VGPU_VK_MAGIC,
         .opcode = opcode,
@@ -1977,6 +2172,9 @@ static struct vgpu_sess_mem *sess_find_mem(struct vgpu_vk_session *s, uint64_t d
 // Auto-sync HOST_COHERENT DMA-BUF cache (0 bytes memcpy!) or staged memfd <-> host GPU VRAM!
 static void sess_sync_all_mems(struct vgpu_vk_session *s, struct vgpu_sess_dev *d, int to_gpu, int skip_staged_copy) {
     if (!s || !d || !d->dev) return;
+    uint64_t t_sync = __builtin_expect(tls_trace_rec != NULL, 0) ? vgpu_now_ns() : 0;
+    uint64_t bytes_synced = 0;
+    uint32_t ops_synced = 0;
     for (int i = 0; i < VGPU_SESS_MAX_MEMS; i++) {
         struct vgpu_sess_mem *m = &s->mems[i];
         if (!m->in_use || m->dev_id != d->id) continue;
@@ -1985,6 +2183,7 @@ static void sess_sync_all_mems(struct vgpu_vk_session *s, struct vgpu_sess_dev *
                 .flags = (to_gpu ? DMA_BUF_SYNC_END : DMA_BUF_SYNC_START) | DMA_BUF_SYNC_RW
             };
             (void)ioctl(m->shm_fd, DMA_BUF_IOCTL_SYNC, &sd);
+            ops_synced++;
             continue;
         }
         if (skip_staged_copy) continue;
@@ -2004,6 +2203,13 @@ static void sess_sync_all_mems(struct vgpu_vk_session *s, struct vgpu_sess_dev *
             }
             memcpy(m->host_shm_ptr, m->gpu_mapped_ptr, (size_t)m->alloc_sz);
         }
+        bytes_synced += m->alloc_sz;
+        ops_synced++;
+    }
+    if (__builtin_expect(tls_trace_rec != NULL, 0) && ops_synced > 0) {
+        tls_trace_rec->sync_us += (vgpu_now_ns() - t_sync) / 1000ULL;
+        tls_trace_rec->sync_bytes += bytes_synced;
+        tls_trace_rec->sync_ops += ops_synced;
     }
 }
 
@@ -2017,6 +2223,7 @@ static void sess_sync_mem_slice(struct vgpu_sess_dev *d, struct vgpu_sess_mem *m
     uint64_t avail = m->alloc_sz - offset;
     uint64_t n = (size > avail) ? avail : size;
     if (n == 0) return;
+    uint64_t t_sync = __builtin_expect(tls_trace_rec != NULL, 0) ? vgpu_now_ns() : 0;
     uint32_t pf = g_memprops.memoryTypes[m->mem_type_idx].propertyFlags;
     struct { uint32_t sType; const void *pNext; VkDeviceMemory mem; VkDeviceSize off; VkDeviceSize sz; } mr = {
         6 /* VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE */, NULL, m->mem, 0, UINT64_MAX
@@ -2031,6 +2238,11 @@ static void sess_sync_mem_slice(struct vgpu_sess_dev *d, struct vgpu_sess_mem *m
             (void)vk.InvalidateMappedMemoryRanges(d->dev, 1, &mr);
         }
         memcpy((uint8_t *)m->host_shm_ptr + offset, (const uint8_t *)m->gpu_mapped_ptr + offset, (size_t)n);
+    }
+    if (__builtin_expect(tls_trace_rec != NULL, 0)) {
+        tls_trace_rec->sync_us += (vgpu_now_ns() - t_sync) / 1000ULL;
+        tls_trace_rec->sync_bytes += n;
+        tls_trace_rec->sync_ops += 1U;
     }
 }
 
@@ -2816,6 +3028,9 @@ static __attribute__((noinline)) int vgpu_vk_handle_device_mem(
                 charge = (uint64_t)(((size_t)q.allocation_size + host_ps - 1) & ~(host_ps - 1));
             }
             if (!vram_try_reserve(charge)) {
+                if (__builtin_expect(tls_trace_rec != NULL, 0)) {
+                    tls_trace_rec->alloc_bytes = q.allocation_size;
+                }
                 fprintf(stderr, "[vgpud] global VRAM quota exceeded (req=%llu limit=%llu)\n",
                         (unsigned long long)charge,
                         (unsigned long long)g_max_vram_bytes);
@@ -2823,6 +3038,8 @@ static __attribute__((noinline)) int vgpu_vk_handle_device_mem(
                 break;
             }
             uint64_t reserved_bytes = charge;
+            uint64_t t_alloc = __builtin_expect(tls_trace_rec != NULL, 0) ? vgpu_now_ns() : 0;
+            uint8_t alloc_path_kind = 0;
 
             if (prop_flags & 0x2U /* VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT */) {
                 const char *force_staged_env = getenv("VGPU_FORCE_STAGED");
@@ -2854,6 +3071,7 @@ static __attribute__((noinline)) int vgpu_vk_handle_device_mem(
                                     struct dma_buf_sync_data sd = { .flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_RW };
                                     (void)ioctl(dfd, DMA_BUF_IOCTL_SYNC, &sd);
                                     imp_ok = 1;
+                                    alloc_path_kind = 1;
                                 } else {
                                     close(dup_fd);
                                 }
@@ -2880,6 +3098,7 @@ static __attribute__((noinline)) int vgpu_vk_handle_device_mem(
                             shm_fd = mfd;
                             host_shm_ptr = mptr;
                             mflags = VGPU_MEM_FLAG_HAS_FD | VGPU_MEM_FLAG_ZERO_COPY;
+                            alloc_path_kind = 2;
                         } else {
                             munmap(mptr, mapped_sz);
                             close(mfd);
@@ -2892,7 +3111,12 @@ static __attribute__((noinline)) int vgpu_vk_handle_device_mem(
                 // Path 3: Universal staged memfd fallback (vendor drivers without DMA-BUF / external_memory_host)
                 // H3.4: Path 3 allocates BOTH GPU VRAM and host staging memfd -> reserve the extra staging charge!
                 if (!hmem) {
+                    alloc_path_kind = 3;
                     if (!vram_try_reserve(q.allocation_size)) {
+                        if (__builtin_expect(tls_trace_rec != NULL, 0)) {
+                            tls_trace_rec->alloc_bytes = q.allocation_size;
+                            tls_trace_rec->alloc_path = 3;
+                        }
                         vram_release(reserved_bytes);
                         s_rc = vgpu_vk_send(cfd, hdr.opcode, VGPU_VK_ERROR_OUT_OF_DEVICE_MEMORY, NULL, 0);
                         break;
@@ -2904,6 +3128,11 @@ static __attribute__((noinline)) int vgpu_vk_handle_device_mem(
                     };
                     vr = vk.AllocateMemory(d->dev, &ai, NULL, &hmem);
                     if (vr != 0 || !hmem) {
+                        if (__builtin_expect(tls_trace_rec != NULL, 0)) {
+                            tls_trace_rec->slab_alloc_us += (vgpu_now_ns() - t_alloc) / 1000ULL;
+                            tls_trace_rec->alloc_bytes = q.allocation_size;
+                            tls_trace_rec->alloc_path = 3;
+                        }
                         vram_release(reserved_bytes);
                         s_rc = vgpu_vk_send(cfd, hdr.opcode, vr != 0 ? vr : VGPU_VK_ERROR_OUT_OF_DEVICE_MEMORY, NULL, 0);
                         break;
@@ -2916,6 +3145,11 @@ static __attribute__((noinline)) int vgpu_vk_handle_device_mem(
                     if (shm_fd < 0 || !host_shm_ptr ||
                         vk.MapMemory(d->dev, hmem, 0, q.allocation_size, 0, &gpu_mapped_ptr) != 0 ||
                         !gpu_mapped_ptr) {
+                        if (__builtin_expect(tls_trace_rec != NULL, 0)) {
+                            tls_trace_rec->slab_alloc_us += (vgpu_now_ns() - t_alloc) / 1000ULL;
+                            tls_trace_rec->alloc_bytes = q.allocation_size;
+                            tls_trace_rec->alloc_path = 3;
+                        }
                         if (gpu_mapped_ptr) vk.UnmapMemory(d->dev, hmem);
                         if (host_shm_ptr) munmap(host_shm_ptr, mapped_sz);
                         if (shm_fd >= 0) close(shm_fd);
@@ -2928,16 +3162,28 @@ static __attribute__((noinline)) int vgpu_vk_handle_device_mem(
                 }
             } else {
                 // Pure DEVICE_LOCAL allocation (e.g. LLM model weights): 0 memfd, 0 host staging!
+                alloc_path_kind = 4;
                 VkMemoryAllocateInfo ai = {
                     .sType = 5, .pNext = NULL,
                     .allocationSize = q.allocation_size, .memoryTypeIndex = q.memory_type_index,
                 };
                 vr = vk.AllocateMemory(d->dev, &ai, NULL, &hmem);
                 if (vr != 0 || !hmem) {
+                    if (__builtin_expect(tls_trace_rec != NULL, 0)) {
+                        tls_trace_rec->slab_alloc_us += (vgpu_now_ns() - t_alloc) / 1000ULL;
+                        tls_trace_rec->alloc_bytes = q.allocation_size;
+                        tls_trace_rec->alloc_path = 4;
+                    }
                     vram_release(reserved_bytes);
                     s_rc = vgpu_vk_send(cfd, hdr.opcode, vr != 0 ? vr : VGPU_VK_ERROR_OUT_OF_DEVICE_MEMORY, NULL, 0);
                     break;
                 }
+            }
+            if (__builtin_expect(tls_trace_rec != NULL, 0)) {
+                tls_trace_rec->slab_alloc_us += (vgpu_now_ns() - t_alloc) / 1000ULL;
+                tls_trace_rec->alloc_bytes = q.allocation_size;
+                tls_trace_rec->alloc_path = alloc_path_kind;
+                tls_trace_rec->alloc_reused = 0;
             }
 
             ms->in_use = 1;
@@ -3032,6 +3278,7 @@ static __attribute__((noinline)) int vgpu_vk_handle_device_mem(
             }
             if (!(m->mem_flags & VGPU_MEM_FLAG_ZERO_COPY) && m->host_shm_ptr && m->gpu_mapped_ptr &&
                 q.offset < m->alloc_sz) {
+                uint64_t t_sync = __builtin_expect(tls_trace_rec != NULL, 0) ? vgpu_now_ns() : 0;
                 uint64_t avail = m->alloc_sz - q.offset;
                 uint64_t sz = (q.size == UINT64_MAX || q.size > avail) ? avail : q.size;
                 uint32_t pf = g_memprops.memoryTypes[m->mem_type_idx].propertyFlags;
@@ -3049,6 +3296,11 @@ static __attribute__((noinline)) int vgpu_vk_handle_device_mem(
                     }
                     memcpy((uint8_t *)m->host_shm_ptr + q.offset, (const uint8_t *)m->gpu_mapped_ptr + q.offset, (size_t)sz);
                 }
+                if (__builtin_expect(tls_trace_rec != NULL, 0)) {
+                    tls_trace_rec->sync_us += (vgpu_now_ns() - t_sync) / 1000ULL;
+                    tls_trace_rec->sync_bytes += sz;
+                    tls_trace_rec->sync_ops += 1U;
+                }
             }
             s_rc = vgpu_vk_send(cfd, hdr.opcode, VGPU_VK_SUCCESS, NULL, 0);
             break;
@@ -3060,7 +3312,11 @@ static __attribute__((noinline)) int vgpu_vk_handle_device_mem(
                 memcpy(&q, pbuf, sizeof(q));
                 struct vgpu_sess_dev *d = sess_find_dev(sess, q.id);
                 if (d && d->dev) {
+                    uint64_t t_fw = __builtin_expect(tls_trace_rec != NULL, 0) ? vgpu_now_ns() : 0;
                     vr = vk.DeviceWaitIdle(d->dev);
+                    if (__builtin_expect(tls_trace_rec != NULL, 0)) {
+                        tls_trace_rec->fence_wait_us += (vgpu_now_ns() - t_fw) / 1000ULL;
+                    }
                     if (vr == VGPU_VK_SUCCESS) {
                         sess_reclaim_pending_cbs(sess, d, 0, 1);
                         sess_mark_inflight_fences_signaled(sess, d->id);
@@ -3106,7 +3362,11 @@ static __attribute__((noinline)) int vgpu_vk_handle_device_mem(
                 memcpy(&q, pbuf, sizeof(q));
                 struct vgpu_sess_dev *d = sess_find_dev(sess, q.id);
                 if (d && d->queue) {
+                    uint64_t t_fw = __builtin_expect(tls_trace_rec != NULL, 0) ? vgpu_now_ns() : 0;
                     vr = vk.QueueWaitIdle(d->queue);
+                    if (__builtin_expect(tls_trace_rec != NULL, 0)) {
+                        tls_trace_rec->fence_wait_us += (vgpu_now_ns() - t_fw) / 1000ULL;
+                    }
                     if (vr == VGPU_VK_SUCCESS) {
                         sess_reclaim_pending_cbs(sess, d, 0, 1);
                         sess_mark_inflight_fences_signaled(sess, d->id);
@@ -3184,7 +3444,11 @@ static __attribute__((noinline)) int vgpu_vk_handle_pipeline_exec(
                 .codeSize = q.code_size, .pCode = aligned_spv,
             };
             VkShaderModule sm = 0;
+            uint64_t t_vk = __builtin_expect(tls_trace_rec != NULL, 0) ? vgpu_now_ns() : 0;
             VkResult vr = vk.CreateShaderModule(d->dev, &ci, NULL, &sm);
+            if (__builtin_expect(tls_trace_rec != NULL, 0)) {
+                tls_trace_rec->vk_exec_us += (vgpu_now_ns() - t_vk) / 1000ULL;
+            }
             if (vr != 0 || !sm) {
                 vram_release(q.code_size);
                 free(aligned_spv);
@@ -3511,7 +3775,11 @@ static __attribute__((noinline)) int vgpu_vk_handle_pipeline_exec(
                 .basePipelineHandle = 0, .basePipelineIndex = -1,
             };
             VkPipeline hp = 0;
+            uint64_t t_vk = __builtin_expect(tls_trace_rec != NULL, 0) ? vgpu_now_ns() : 0;
             VkResult vr = vk.CreateComputePipelines(d->dev, 0, 1, &ci, NULL, &hp);
+            if (__builtin_expect(tls_trace_rec != NULL, 0)) {
+                tls_trace_rec->vk_exec_us += (vgpu_now_ns() - t_vk) / 1000ULL;
+            }
             if (vr != 0 || !hp) {
                 s_rc = vgpu_vk_send(cfd, hdr.opcode, vr != 0 ? vr : VGPU_VK_ERROR_INITIALIZATION_FAILED, NULL, 0);
                 break;
@@ -3918,7 +4186,11 @@ static __attribute__((noinline)) int vgpu_vk_handle_pipeline_exec(
             }
             if (nw > 0) {
                 sess_wait_idle_if_pending(sess, d);
+                uint64_t t_vk = __builtin_expect(tls_trace_rec != NULL, 0) ? vgpu_now_ns() : 0;
                 vk.UpdateDescriptorSets(d->dev, nw, writes, 0, NULL);
+                if (__builtin_expect(tls_trace_rec != NULL, 0)) {
+                    tls_trace_rec->vk_exec_us += (vgpu_now_ns() - t_vk) / 1000ULL;
+                }
                 for (uint32_t t = 0; t < nw; t++) {
                     struct vgpu_sess_ds_meta *dm = &sess->ds_meta[track_ops[t].sidx];
                     int replaced = 0;
@@ -4083,7 +4355,11 @@ static __attribute__((noinline)) int vgpu_vk_handle_pipeline_exec(
                 if (g_max_fence_ns > 0 && eff_timeout > g_max_fence_ns) {
                     eff_timeout = g_max_fence_ns;
                 }
+                uint64_t t_fw = __builtin_expect(tls_trace_rec != NULL, 0) ? vgpu_now_ns() : 0;
                 vr = vk.WaitForFences(d->dev, q.fence_count, hfences, q.wait_all ? 1U : 0U, eff_timeout);
+                if (__builtin_expect(tls_trace_rec != NULL, 0)) {
+                    tls_trace_rec->fence_wait_us += (vgpu_now_ns() - t_fw) / 1000ULL;
+                }
                 if (vr == VGPU_VK_SUCCESS) {
                     for (uint32_t i = 0; i < q.fence_count; i++) {
                         if (q.wait_all || vk.GetFenceStatus(d->dev, hfences[i]) == VGPU_VK_SUCCESS) {
@@ -4160,15 +4436,25 @@ static __attribute__((noinline)) int vgpu_vk_handle_pipeline_exec(
             if (q.stream_bytes == 0) {
                 sess_sync_all_mems(sess, d, 1, 1);
                 VkSubmitInfo si = { .sType = 4, .pNext = NULL };
+                uint64_t t_vk = __builtin_expect(tls_trace_rec != NULL, 0) ? vgpu_now_ns() : 0;
                 VkResult vr = vk.QueueSubmit(d->queue, 0, &si, hfence);
+                if (__builtin_expect(tls_trace_rec != NULL, 0)) {
+                    tls_trace_rec->vk_exec_us += (vgpu_now_ns() - t_vk) / 1000ULL;
+                }
                 if (vr == 0 && sub_fo) sub_fo->parent_id = 1U;
                 s_rc = vgpu_vk_send(cfd, hdr.opcode, vr, NULL, 0);
                 break;
             }
             if (d->pending_cb_count >= VGPU_SESS_MAX_PENDING_CBS) {
+                uint64_t t_fw = __builtin_expect(tls_trace_rec != NULL, 0) ? vgpu_now_ns() : 0;
                 (void)vk.QueueWaitIdle(d->queue);
+                if (__builtin_expect(tls_trace_rec != NULL, 0)) {
+                    tls_trace_rec->fence_wait_us += (vgpu_now_ns() - t_fw) / 1000ULL;
+                }
                 sess_reclaim_pending_cbs(sess, d, 0, 1);
             }
+            uint64_t t_cb = __builtin_expect(tls_trace_rec != NULL, 0) ? vgpu_now_ns() : 0;
+            uint32_t replay_cmds = 0;
             VkCommandBuffer hcb = NULL;
             VkCommandBufferAllocateInfo cbai = {
                 .sType = 40, .pNext = NULL, .commandPool = d->replay_pool,
@@ -4176,6 +4462,9 @@ static __attribute__((noinline)) int vgpu_vk_handle_pipeline_exec(
             };
             VkResult vr = vk.AllocateCommandBuffers(d->dev, &cbai, &hcb);
             if (vr != 0 || !hcb) {
+                if (__builtin_expect(tls_trace_rec != NULL, 0)) {
+                    tls_trace_rec->vk_exec_us += (vgpu_now_ns() - t_cb) / 1000ULL;
+                }
                 s_rc = vgpu_vk_send(cfd, hdr.opcode, vr != 0 ? vr : VGPU_VK_ERROR_OUT_OF_HOST_MEMORY, NULL, 0);
                 break;
             }
@@ -4183,6 +4472,9 @@ static __attribute__((noinline)) int vgpu_vk_handle_pipeline_exec(
             vr = vk.BeginCommandBuffer(hcb, &cbbi);
             if (vr != 0) {
                 vk.FreeCommandBuffers(d->dev, d->replay_pool, 1, &hcb);
+                if (__builtin_expect(tls_trace_rec != NULL, 0)) {
+                    tls_trace_rec->vk_exec_us += (vgpu_now_ns() - t_cb) / 1000ULL;
+                }
                 s_rc = vgpu_vk_send(cfd, hdr.opcode, vr, NULL, 0);
                 break;
             }
@@ -4206,6 +4498,7 @@ static __attribute__((noinline)) int vgpu_vk_handle_pipeline_exec(
                     replay_ok = 0;
                     break;
                 }
+                replay_cmds++;
                 const uint8_t *pkt = stream + off;
                 switch (ch.op) {
                 case VGPU_CMD_BIND_PIPELINE: {
@@ -4511,8 +4804,16 @@ static __attribute__((noinline)) int vgpu_vk_handle_pipeline_exec(
             if (off != q.stream_bytes) replay_ok = 0;
             if (!replay_ok || vk.EndCommandBuffer(hcb) != 0) {
                 vk.FreeCommandBuffers(d->dev, d->replay_pool, 1, &hcb);
+                if (__builtin_expect(tls_trace_rec != NULL, 0)) {
+                    tls_trace_rec->vk_exec_us += (vgpu_now_ns() - t_cb) / 1000ULL;
+                    tls_trace_rec->cmd_cnt = replay_cmds;
+                }
                 s_rc = vgpu_vk_send(cfd, hdr.opcode, VGPU_VK_ERROR_DEVICE_LOST, NULL, 0);
                 break;
+            }
+            if (__builtin_expect(tls_trace_rec != NULL, 0)) {
+                tls_trace_rec->vk_exec_us += (vgpu_now_ns() - t_cb) / 1000ULL;
+                tls_trace_rec->cmd_cnt = replay_cmds;
             }
             if (has_mem_ops && cb_rcnt == 0) cb_overflow = 1;
             // Always sync DMA-BUF CPU cache (0 bytes memcpy!)
@@ -4525,7 +4826,11 @@ static __attribute__((noinline)) int vgpu_vk_handle_pipeline_exec(
             }
             if (cb_overflow || pending_has_ovf) {
                 if (d->pending_cb_count > 0) {
+                    uint64_t t_fw = __builtin_expect(tls_trace_rec != NULL, 0) ? vgpu_now_ns() : 0;
                     (void)vk.QueueWaitIdle(d->queue);
+                    if (__builtin_expect(tls_trace_rec != NULL, 0)) {
+                        tls_trace_rec->fence_wait_us += (vgpu_now_ns() - t_fw) / 1000ULL;
+                    }
                     sess_reclaim_pending_cbs(sess, d, 0, 1);
                 }
                 sess_sync_all_mems(sess, d, 1, 0);
@@ -4551,7 +4856,11 @@ static __attribute__((noinline)) int vgpu_vk_handle_pipeline_exec(
                 .sType = 4, .pNext = NULL,
                 .commandBufferCount = 1, .pCommandBuffers = &hcb,
             };
+            uint64_t t_sub = __builtin_expect(tls_trace_rec != NULL, 0) ? vgpu_now_ns() : 0;
             vr = vk.QueueSubmit(d->queue, 1, &si, hfence);
+            if (__builtin_expect(tls_trace_rec != NULL, 0)) {
+                tls_trace_rec->vk_exec_us += (vgpu_now_ns() - t_sub) / 1000ULL;
+            }
             if (vr != 0) {
                 vk.FreeCommandBuffers(d->dev, d->replay_pool, 1, &hcb);
                 if (vr == VGPU_VK_ERROR_DEVICE_LOST) {
@@ -4672,8 +4981,22 @@ static void vgpu_handle_vk_session(int cfd, const struct vgpu_vk_hdr *first_hdr)
 
         int s_rc = 0;
         int session_fatal = 0;
+        struct vgpu_trace_rec tr;
+        if (__builtin_expect(g_trace_enabled, 0)) {
+            memset(&tr, 0, sizeof(tr));
+            tr.ts_ns = vgpu_now_ns();
+            tr.opcode = hdr.opcode;
+            tr.req_bytes = (uint32_t)sizeof(hdr) + hdr.payload_len;
+            tr.session_id = sess->session_id;
+            tls_trace_rec = &tr;
+        }
         if (g_require_auth && !sess->authenticated && hdr.opcode != VGPU_VK_OP_HELLO) {
             (void)vgpu_vk_send(cfd, hdr.opcode, VGPU_VK_ERROR_INITIALIZATION_FAILED, NULL, 0);
+            if (__builtin_expect(tls_trace_rec != NULL, 0)) {
+                tr.dur_us = (vgpu_now_ns() - tr.ts_ns) / 1000ULL;
+                tls_trace_rec = NULL;
+                vgpu_trace_emit(&tr);
+            }
             break;
         }
         if (hdr.opcode == VGPU_VK_OP_ATTACH_SESSION) {
@@ -4726,6 +5049,12 @@ static void vgpu_handle_vk_session(int cfd, const struct vgpu_vk_hdr *first_hdr)
             pthread_mutex_unlock(&sess->mu);
         }
 
+        if (__builtin_expect(tls_trace_rec != NULL, 0)) {
+            tr.session_id = sess->session_id;
+            tr.dur_us = (vgpu_now_ns() - tr.ts_ns) / 1000ULL;
+            tls_trace_rec = NULL;
+            vgpu_trace_emit(&tr);
+        }
         if (s_rc != 0 || session_fatal) break;
         if (pbuf_cap > 65536U) {
             uint8_t *sb = realloc(pbuf, 65536U);
@@ -4926,6 +5255,7 @@ int main(int argc, char **argv) {
     const char *sock_path = NULL;
     const char *ctl_sock_path = NULL;
     const char *token_file = NULL;
+    const char *trace_path = NULL;
     int self_test = 0;
     int cleanup_dir = 0;
     pid_t watch_pid = 0;
@@ -4933,20 +5263,24 @@ int main(int argc, char **argv) {
     uint64_t vram_mb_val = 0;
     int has_fence_ms = 0;
     uint64_t fence_ms_val = 0;
+    int has_trace_max = 0;
+    uint64_t trace_max_bytes = VGPU_TRACE_DEFAULT_MAX_BYTES;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
-            printf("Usage: vgpud [--socket PATH] [--ctl-socket PATH] [--max-vram-mb MB] [--max-fence-ms MS] [--token-file PATH] [--watch-pid PID] [--self-test]\n"
+            printf("Usage: vgpud [--socket PATH] [--ctl-socket PATH] [--max-vram-mb MB] [--max-fence-ms MS] [--trace PATH] [--trace-max-bytes B] [--token-file PATH] [--watch-pid PID] [--self-test]\n"
                    "Host Vulkan Compute Bridge for vroot containers (Adreno/Mali).\n"
-                   "  --socket PATH      Guest Unix socket path (default: $TMPDIR/vroot-vgpu.sock or /tmp/vroot-vgpu.sock)\n"
-                   "  --ctl-socket PATH  Host-only checkpoint control socket (mode 0600, never bind into container)\n"
-                   "  --max-vram-mb MB   Global GPU memory quota in MiB (default: min(2048, 25%% host RAM); 0=unlimited; env VGPU_MAX_VRAM_MB)\n"
-                   "  --max-fence-ms MS  Max vkWaitForFences timeout cap in ms (default: 10000; 0=unlimited; env VGPU_MAX_FENCE_MS)\n"
-                   "  --token-file PATH  Require 32-byte random session auth token from PATH on HELLO handshake\n"
-                   "  --watch-pid PID    Exit automatically and clean up socket when PID terminates\n"
-                   "  --cleanup-dir      Also remove token file and parent dir on exit (used with per-container sockets)\n"
-                   "  --self-test        Run standalone Vulkan SAXPY_1M & SGEMM_512 verification and exit\n"
-                   "  -h, --help         Show this help message and exit\n");
+                   "  --socket PATH           Guest Unix socket path (default: $TMPDIR/vroot-vgpu.sock or /tmp/vroot-vgpu.sock)\n"
+                   "  --ctl-socket PATH       Host-only checkpoint control socket (mode 0600, never bind into container)\n"
+                   "  --max-vram-mb MB        Global GPU memory quota in MiB (default: min(2048, 25%% host RAM); 0=unlimited; env VGPU_MAX_VRAM_MB)\n"
+                   "  --max-fence-ms MS       Max vkWaitForFences timeout cap in ms (default: 10000; 0=unlimited; env VGPU_MAX_FENCE_MS)\n"
+                   "  --trace PATH            Opt-in Wire/Flight Recorder NDJSON output (or env VROOT_VGPUD_TRACE)\n"
+                   "  --trace-max-bytes B     Max Flight Recorder trace bytes (default: 16777216, max: 268435456; env VROOT_VGPUD_TRACE_MAX_BYTES)\n"
+                   "  --token-file PATH       Require 32-byte random session auth token from PATH on HELLO handshake\n"
+                   "  --watch-pid PID         Exit automatically and clean up socket when PID terminates\n"
+                   "  --cleanup-dir           Also remove token file and parent dir on exit (used with per-container sockets)\n"
+                   "  --self-test             Run standalone Vulkan SAXPY_1M & SGEMM_512 verification and exit\n"
+                   "  -h, --help              Show this help message and exit\n");
             return 0;
         }
         if (strcmp(argv[i], "--socket") == 0 && i + 1 < argc) sock_path = argv[++i];
@@ -4963,6 +5297,16 @@ int main(int argc, char **argv) {
                 return 2;
             }
             has_fence_ms = 1;
+        } else if (strcmp(argv[i], "--trace") == 0 && i + 1 < argc) {
+            trace_path = argv[++i];
+        } else if (strcmp(argv[i], "--trace-max-bytes") == 0 && i + 1 < argc) {
+            if (parse_nonneg_u64_cap(argv[++i], VGPU_TRACE_HARD_MAX_BYTES, &trace_max_bytes) != 0 ||
+                trace_max_bytes == 0) {
+                fprintf(stderr, "vgpud: invalid --trace-max-bytes value (must be 1..%llu)\n",
+                        (unsigned long long)VGPU_TRACE_HARD_MAX_BYTES);
+                return 2;
+            }
+            has_trace_max = 1;
         }
         else if (strcmp(argv[i], "--token-file") == 0 && i + 1 < argc) token_file = argv[++i];
         else if (strcmp(argv[i], "--watch-pid") == 0 && i + 1 < argc) watch_pid = (pid_t)strtol(argv[++i], NULL, 10);
@@ -5017,6 +5361,24 @@ int main(int argc, char **argv) {
     }
     fprintf(stderr, "[vgpud] Initialized %s (Vulkan %u.%u.%u, GMEM=%u KB, Compute QueueFamily=%u)\n",
             g_gpu_name, (g_api_ver >> 22), (g_api_ver >> 12) & 0x3ff, g_api_ver & 0xfff, g_gmem_kb, g_qfam);
+
+    if (!self_test) {
+        if (!trace_path) {
+            const char *tv = getenv("VROOT_VGPUD_TRACE");
+            if (tv && tv[0]) trace_path = tv;
+        }
+        if (!has_trace_max) {
+            const char *tm = getenv("VROOT_VGPUD_TRACE_MAX_BYTES");
+            uint64_t ev_max = 0;
+            if (tm && tm[0] && parse_nonneg_u64_cap(tm, VGPU_TRACE_HARD_MAX_BYTES, &ev_max) == 0 && ev_max > 0) {
+                trace_max_bytes = ev_max;
+            }
+        }
+        if (trace_path && vgpu_trace_open(trace_path, trace_max_bytes) != 0) {
+            perror("vgpud --trace");
+            return 1;
+        }
+    }
 
     if (self_test) {
         // 1. SAXPY 1,048,576 float32 elements on Adreno 610!
@@ -5215,6 +5577,7 @@ int main(int argc, char **argv) {
         pthread_attr_destroy(&attr);
     }
     (void)vgpu_ckpt_drop_staged_sessions();
+    vgpu_trace_close();
     if (ctl_sfd >= 0) {
         close(ctl_sfd);
         unlink(ctl_sock_path);
