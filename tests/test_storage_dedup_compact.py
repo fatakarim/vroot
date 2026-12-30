@@ -69,7 +69,7 @@ enum {
     O_RDONLY = 0,
     O_WRONLY = 1,
     O_APPEND = 02000,
-    O_DIRECTORY = 0200000,
+    O_DIRECTORY = 040000,
     S_IFMT = 0170000,
     S_IFREG = 0100000,
 };
