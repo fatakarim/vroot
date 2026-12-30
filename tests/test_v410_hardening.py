@@ -6,7 +6,6 @@
 # - V9: vrun_ui.py fail-closed non-loopback auth guard + constant-time token enforcement
 # - Default -p HOST:GUEST loopback binding (parse_publish_spec)
 # - vwake --health-path HTTP readiness check
-import gzip
 import hashlib
 import http.client
 import io
