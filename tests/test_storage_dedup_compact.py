@@ -821,15 +821,28 @@ class TestDedupVrootRuntime(unittest.TestCase):
                     while time.monotonic() < dl and not (up / "tmp" / "dedup_ckpt_ready").exists():
                         time.sleep(0.02)
                     self.assertTrue((up / "tmp" / "dedup_ckpt_ready").exists(), "guest never reached ready")
-                    done.unlink(missing_ok=True)
-                    ctl.write_text(f"{img}\n", encoding="utf-8")
-                    os.kill(proc.pid, 63)
-                    dl = time.monotonic() + 5.0
-                    while time.monotonic() < dl and not done.exists():
-                        time.sleep(0.01)
+                    status_line = ""
+                    for _ in range(30):
+                        done.unlink(missing_ok=True)
+                        ctl.write_text(f"{img}\n", encoding="utf-8")
+                        os.kill(proc.pid, 63)
+                        dl = time.monotonic() + 2.5
+                        while time.monotonic() < dl:
+                            if done.exists():
+                                txt = done.read_text(encoding="utf-8").strip()
+                                if txt:
+                                    status_line = txt
+                                    break
+                            time.sleep(0.01)
+                        if status_line.startswith("OK"):
+                            break
+                        if status_line.startswith("RETRY"):
+                            time.sleep(0.01)
+                            continue
+                        break
                     self.assertTrue(
-                        done.exists() and done.read_text().startswith("OK"),
-                        done.read_text() if done.exists() else "ckpt done missing",
+                        status_line.startswith("OK"),
+                        status_line if status_line else "ckpt done missing",
                     )
                 finally:
                     try:

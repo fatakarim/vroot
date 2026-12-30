@@ -341,9 +341,17 @@ class ControlPlaneHardeningTests(unittest.TestCase):
             vrun_ui.UI_TOKEN = prev_tok
 
     def test_vrootd_containers_create_strict_json_schema(self):
-        td = Path(tempfile.mkdtemp(prefix="vrootd_schema_"))
+        td = Path(tempfile.mkdtemp(prefix="vs_"))
         cdir = td / "containers"
-        sock_path = td / "vrootd.sock"
+        sock_path = td / "d.sock"
+        if len(sock_path.as_posix().encode("utf-8")) >= 100:
+            for base in (Path(tempfile.gettempdir()), *td.parents, Path("/tmp")):
+                if base.is_dir() and os.access(base, os.W_OK | os.X_OK):
+                    cand = base / f"s{os.getpid()}.s"
+                    if len(cand.as_posix().encode("utf-8")) < 100:
+                        sock_path = cand
+                        break
+        sock_path.unlink(missing_ok=True)
         old_u = os.umask(0o077)
         try:
             dsrv = vrootd.ThreadingUnixHTTPServer(str(sock_path), vrootd.DockerAPIHandler)
@@ -421,6 +429,7 @@ class ControlPlaneHardeningTests(unittest.TestCase):
         finally:
             dsrv.shutdown()
             dsrv.server_close()
+            sock_path.unlink(missing_ok=True)
             shutil.rmtree(td, ignore_errors=True)
 
 

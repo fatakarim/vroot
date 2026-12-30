@@ -455,8 +455,8 @@ class TestVComposeAutoIdleFreezePolicy(unittest.TestCase):
 
 class TestVRootdAutoIdleFreezePolicy(unittest.TestCase):
     def setUp(self):
-        self.td = Path(tempfile.mkdtemp(prefix="vd_unit_"))
-        self.sock_path = self.td / "vrootd.sock"
+        self.td = Path(tempfile.mkdtemp(prefix="vd_"))
+        self.sock_path = self.td / "d.sock"
         self.cdir = self.td / "containers"
         self.cdir.mkdir(parents=True, exist_ok=True)
         self.orig_cdir = vrootd.CONTAINERS_DIR
@@ -825,7 +825,7 @@ class TestOrchestratorIdleFreezeE2E(unittest.TestCase):
         if not self.bins_ok:
             self.skipTest("vroot/vwake/clang unavailable")
         store_dir = Path(tempfile.mkdtemp(prefix="vr_"))
-        sock_path = store_dir / "vrootd.sock"
+        sock_path = store_dir / "d.sock"
         daemon_proc = None
         try:
             self._stage_local_image(store_dir, "test/tcpsrv", self.srv_bin, ["/srv", "8080"])
