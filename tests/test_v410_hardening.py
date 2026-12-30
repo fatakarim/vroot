@@ -6,13 +6,17 @@
 # - V9: vrun_ui.py fail-closed non-loopback auth guard + constant-time token enforcement
 # - Default -p HOST:GUEST loopback binding (parse_publish_spec)
 # - vwake --health-path HTTP readiness check
+import gzip
+import hashlib
 import http.client
+import io
 import json
 import os
 import shutil
 import socket
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -417,6 +421,227 @@ class ControlPlaneHardeningTests(unittest.TestCase):
         finally:
             dsrv.shutdown()
             dsrv.server_close()
+            shutil.rmtree(td, ignore_errors=True)
+
+
+class OciDigestTraversalHardeningTests(unittest.TestCase):
+    def test_validate_oci_digest_strict_format(self):
+        good = "sha256:" + ("a" * 64)
+        self.assertEqual(vrun._validate_oci_digest(good), good)
+        bad_values = [
+            good + "\n",
+            " " + good,
+            good + " ",
+            "sha256:" + ("A" * 64),
+            "sha256:" + ("a" * 63),
+            "sha256:" + ("a" * 65),
+            "sha512:" + ("a" * 128),
+            "latest",
+            "../victim",
+            "../../../dir/prefix:" + ("a" * 64),
+            good + "\x00",
+            "",
+            None,
+            123,
+            {},
+            [],
+        ]
+        for bad in bad_values:
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    vrun._validate_oci_digest(bad)
+
+    def test_download_blob_rejects_traversal_and_symlink_before_fs_touch(self):
+        td = Path(tempfile.mkdtemp(prefix="vroot-oci-dl-"))
+        blobs = td / "blobs"
+        blobs.mkdir()
+        victim = td / "victim"
+        victim.write_bytes(b"keep-me-intact")
+        victim_sha = hashlib.sha256(b"keep-me-intact").hexdigest()
+        try:
+            with mock.patch.object(vrun, "BLOBS_DIR", blobs), mock.patch.object(
+                vrun._SAFE_URL_OPENER, "open"
+            ) as mock_open:
+                with self.assertRaises(ValueError):
+                    vrun.download_blob("library/alpine", f"sha256:{victim_sha}", "", blobs / "../victim")
+
+                tricky = f"../prefix:{victim_sha}"
+                with self.assertRaises(ValueError):
+                    vrun.download_blob("library/alpine", tricky, "", blobs / tricky.replace(":", "_"))
+
+                with self.assertRaises(ValueError):
+                    vrun.download_blob(
+                        "library/alpine",
+                        f"../../../dir/prefix:{victim_sha}",
+                        "",
+                        blobs / f"sha256_{victim_sha}",
+                    )
+
+                with self.assertRaises(ValueError):
+                    vrun.download_blob(
+                        "library/alpine",
+                        f"sha256:{victim_sha}\n",
+                        "",
+                        blobs / f"sha256_{victim_sha}",
+                    )
+
+                with self.assertRaises(ValueError):
+                    vrun.download_blob("library/alpine", f"sha256:{victim_sha}", "", td / "outside")
+
+                sym = blobs / f"sha256_{victim_sha}"
+                sym.symlink_to(victim)
+                with self.assertRaises(ValueError):
+                    vrun.download_blob("library/alpine", f"sha256:{victim_sha}", "", sym)
+
+                self.assertEqual(victim.read_bytes(), b"keep-me-intact")
+                mock_open.assert_not_called()
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
+    def test_pull_image_rejects_config_and_layer_digest_traversal(self):
+        td = Path(tempfile.mkdtemp(prefix="vroot-oci-pull-bad-"))
+        imgs = td / "images"
+        blobs = td / "blobs"
+        imgs.mkdir()
+        blobs.mkdir()
+        victim = td / "outside_victim"
+        victim.write_bytes(b"victim-intact")
+        victim_sha = hashlib.sha256(b"victim-intact").hexdigest()
+        valid_cfg = json.dumps({"config": {}}).encode("utf-8")
+        valid_cfg_digest = "sha256:" + hashlib.sha256(valid_cfg).hexdigest()
+        bad_manifests = [
+            {"config": {"digest": "../outside_victim"}, "layers": []},
+            {"config": {"digest": f"../../../dir/prefix:{victim_sha}"}, "layers": []},
+            {"config": {"digest": f"sha256:{victim_sha}\n"}, "layers": []},
+            {"config": "not-a-dict", "layers": []},
+            {
+                "config": {"digest": valid_cfg_digest},
+                "layers": "not-a-list",
+            },
+            {
+                "config": {"digest": valid_cfg_digest},
+                "layers": [{"digest": f"../../../dir/prefix:{victim_sha}", "size": 14}],
+            },
+        ]
+        try:
+            with mock.patch.object(vrun, "IMAGES_DIR", imgs), mock.patch.object(
+                vrun, "BLOBS_DIR", blobs
+            ), mock.patch.object(vrun, "_registry_auth_header", return_value=""), mock.patch.object(
+                vrun._SAFE_URL_OPENER, "open"
+            ) as mock_open:
+                # For the final case, avoid touching network on valid config by checking failure before layers,
+                # or verify _SAFE_URL_OPENER isn't called when config fails / fake valid config cache exists.
+                cfg_blob = blobs / valid_cfg_digest.replace(":", "_")
+                cfg_blob.write_bytes(valid_cfg)
+                for mf in bad_manifests:
+                    raw = json.dumps(mf).encode("utf-8")
+                    with mock.patch.object(vrun, "http_bytes", return_value=raw):
+                        with self.assertRaises(ValueError):
+                            vrun.pull_image("example.test/app:v1")
+                self.assertEqual(victim.read_bytes(), b"victim-intact")
+                mock_open.assert_not_called()
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
+    def test_pull_image_rejects_bad_child_manifest_digest_before_http(self):
+        td = Path(tempfile.mkdtemp(prefix="vroot-oci-child-"))
+        imgs = td / "images"
+        blobs = td / "blobs"
+        imgs.mkdir()
+        blobs.mkdir()
+        bad_digests = [
+            "latest",
+            "../../evil",
+            f"sha256:{'a' * 64}\n",
+            123,
+        ]
+        try:
+            with mock.patch.object(vrun, "IMAGES_DIR", imgs), mock.patch.object(
+                vrun, "BLOBS_DIR", blobs
+            ), mock.patch.object(vrun, "_registry_auth_header", return_value=""):
+                for bad in bad_digests:
+                    raw_index = json.dumps({
+                        "manifests": [
+                            {"platform": {"os": "linux", "architecture": "arm64"}, "digest": bad}
+                        ]
+                    }).encode("utf-8")
+                    with mock.patch.object(vrun, "http_bytes", return_value=raw_index) as mock_http:
+                        with self.assertRaises(ValueError):
+                            vrun.pull_image("example.test/app:v1")
+                        self.assertEqual(mock_http.call_count, 1)
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
+    def test_pull_image_valid_sha256_end_to_end_mock(self):
+        td = Path(tempfile.mkdtemp(prefix="vroot-oci-ok-"))
+        imgs = td / "images"
+        blobs = td / "blobs"
+        imgs.mkdir()
+        blobs.mkdir()
+
+        layer_buf = io.BytesIO()
+        with tarfile.open(fileobj=layer_buf, mode="w:gz") as tf:
+            ti = tarfile.TarInfo("etc/hello.txt")
+            payload = b"hello-vroot\n"
+            ti.size = len(payload)
+            tf.addfile(ti, io.BytesIO(payload))
+        layer_bytes = layer_buf.getvalue()
+        layer_digest = "sha256:" + hashlib.sha256(layer_bytes).hexdigest()
+
+        cfg_bytes = json.dumps({"config": {"Cmd": ["/bin/sh"]}}).encode("utf-8")
+        cfg_digest = "sha256:" + hashlib.sha256(cfg_bytes).hexdigest()
+
+        child_bytes = json.dumps({
+            "config": {"digest": cfg_digest, "size": len(cfg_bytes)},
+            "layers": [{"digest": layer_digest, "size": len(layer_bytes)}],
+        }).encode("utf-8")
+        child_digest = "sha256:" + hashlib.sha256(child_bytes).hexdigest()
+
+        index_bytes = json.dumps({
+            "manifests": [
+                {"platform": {"os": "linux", "architecture": "arm64"}, "digest": child_digest}
+            ]
+        }).encode("utf-8")
+
+        def fake_http_bytes(url, headers=None, timeout=30):
+            if url.endswith("/manifests/v1"):
+                return index_bytes
+            if url.endswith(f"/manifests/{child_digest}"):
+                return child_bytes
+            raise AssertionError(f"Unexpected http_bytes URL: {url}")
+
+        class _Resp(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                self.close()
+                return False
+
+        def fake_open(req, timeout=120):
+            if req.full_url.endswith(f"/blobs/{cfg_digest}"):
+                return _Resp(cfg_bytes)
+            if req.full_url.endswith(f"/blobs/{layer_digest}"):
+                return _Resp(layer_bytes)
+            raise AssertionError(f"Unexpected blob URL: {req.full_url}")
+
+        try:
+            with mock.patch.object(vrun, "IMAGES_DIR", imgs), mock.patch.object(
+                vrun, "BLOBS_DIR", blobs
+            ), mock.patch.object(vrun, "_registry_auth_header", return_value=""), mock.patch.object(
+                vrun, "http_bytes", side_effect=fake_http_bytes
+            ), mock.patch.object(vrun._SAFE_URL_OPENER, "open", side_effect=fake_open):
+                img_dir, meta = vrun.pull_image("example.test/app:v1")
+
+            self.assertTrue((img_dir / "meta.json").is_file())
+            self.assertEqual((img_dir / "rootfs" / "etc" / "hello.txt").read_bytes(), b"hello-vroot\n")
+            self.assertEqual(meta["config"], {"Cmd": ["/bin/sh"]})
+            cfg_blob = blobs / cfg_digest.replace(":", "_")
+            layer_blob = blobs / layer_digest.replace(":", "_")
+            self.assertTrue(cfg_blob.is_file() and not cfg_blob.is_symlink())
+            self.assertTrue(layer_blob.is_file() and not layer_blob.is_symlink())
+            self.assertEqual([p.name for p in blobs.iterdir() if ".tmp." in p.name], [])
+        finally:
             shutil.rmtree(td, ignore_errors=True)
 
 
