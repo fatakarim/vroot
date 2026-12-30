@@ -589,35 +589,95 @@ class DockerAPIHandler(http.server.BaseHTTPRequestHandler):
             if not _is_safe_arg(image):
                 self.send_json({"message": "vrootd: invalid image reference"}, 400)
                 return
-            hc = body.get("HostConfig") or {}
+            raw_hc = body.get("HostConfig")
+            if raw_hc is None:
+                hc = {}
+            elif not isinstance(raw_hc, dict):
+                self.send_json({"message": "vrootd: HostConfig must be an object"}, 400)
+                return
+            else:
+                hc = raw_hc
+            raw_pb = hc.get("PortBindings")
+            if raw_pb is not None and not isinstance(raw_pb, dict):
+                self.send_json({"message": "vrootd: PortBindings must be an object"}, 400)
+                return
             ports = []
-            for gp_proto, bindings in (hc.get("PortBindings") or {}).items():
-                gp_str = str(gp_proto).split("/")[0]
+            for gp_proto, bindings in (raw_pb or {}).items():
+                if not isinstance(gp_proto, str) or "\x00" in gp_proto:
+                    self.send_json({"message": "vrootd: invalid container port"}, 400)
+                    return
+                gp_str = gp_proto.split("/")[0]
                 if not gp_str.isdigit() or not (1 <= int(gp_str) <= 65535):
                     self.send_json({"message": "vrootd: invalid container port"}, 400)
                     return
+                if bindings is not None and not isinstance(bindings, list):
+                    self.send_json({"message": "vrootd: PortBindings entry must be a list"}, 400)
+                    return
                 for b in bindings or []:
-                    hp_str = str(b.get("HostPort") or gp_str)
-                    if not hp_str.isdigit() or not (1 <= int(hp_str) <= 65535):
+                    if not isinstance(b, dict):
+                        self.send_json({"message": "vrootd: invalid port binding entry"}, 400)
+                        return
+                    raw_hp = b.get("HostPort")
+                    if raw_hp in (None, ""):
+                        hp_str = gp_str
+                    elif isinstance(raw_hp, bool) or not isinstance(raw_hp, (str, int)):
+                        self.send_json({"message": "vrootd: invalid host port"}, 400)
+                        return
+                    else:
+                        hp_str = str(raw_hp)
+                    if "\x00" in hp_str or not hp_str.isdigit() or not (1 <= int(hp_str) <= 65535):
                         self.send_json({"message": "vrootd: invalid host port"}, 400)
                         return
                     ports.append(f"{hp_str}:{gp_str}")
-            binds = hc.get("Binds") or []
-            if not all(_is_safe_arg(b) for b in binds):
+            raw_binds = hc.get("Binds")
+            if raw_binds is None:
+                binds = []
+            elif not isinstance(raw_binds, list) or not all(_is_safe_arg(b) for b in raw_binds):
                 self.send_json({"message": "vrootd: invalid bind spec"}, 400)
                 return
+            else:
+                binds = raw_binds
+            raw_env = body.get("Env")
+            if raw_env is not None and not isinstance(raw_env, list):
+                self.send_json({"message": "vrootd: Env must be a list of strings"}, 400)
+                return
             env = {}
-            for kv in body.get("Env") or []:
+            for kv in raw_env or []:
                 if not isinstance(kv, str) or "\x00" in kv:
                     self.send_json({"message": "vrootd: invalid env entry"}, 400)
                     return
                 if "=" in kv:
                     k, v = kv.split("=", 1)
                     env[k] = v
-            labels = body.get("Labels") or {}
-            if not isinstance(labels, dict) or not all(_is_safe_arg(f"{k}={v}") for k, v in labels.items()):
+            raw_labels = body.get("Labels")
+            if raw_labels is None:
+                labels = {}
+            elif not isinstance(raw_labels, dict) or not all(
+                isinstance(k, str) and isinstance(v, str) and _is_safe_arg(f"{k}={v}")
+                for k, v in raw_labels.items()
+            ):
                 self.send_json({"message": "vrootd: invalid labels"}, 400)
                 return
+            else:
+                labels = raw_labels
+            raw_wd = body.get("WorkingDir")
+            if raw_wd is None:
+                workdir = "/"
+            elif not isinstance(raw_wd, str) or "\x00" in raw_wd:
+                self.send_json({"message": "vrootd: invalid WorkingDir"}, 400)
+                return
+            else:
+                workdir = raw_wd or "/"
+            raw_cmd = body.get("Cmd")
+            if raw_cmd is None:
+                cmd_list = []
+            elif not isinstance(raw_cmd, list) or not all(
+                isinstance(c, str) and "\x00" not in c for c in raw_cmd
+            ):
+                self.send_json({"message": "vrootd: invalid Cmd"}, 400)
+                return
+            else:
+                cmd_list = list(raw_cmd)
             cdir = CONTAINERS_DIR / name
             cdir.mkdir(parents=True, exist_ok=True)
             state = {
@@ -629,9 +689,9 @@ class DockerAPIHandler(http.server.BaseHTTPRequestHandler):
                 "user_volumes": binds,
                 "volumes": binds,
                 "env": env,
-                "workdir": body.get("WorkingDir") or "/",
-                "cmd": body.get("Cmd") or [],
-                "labels": body.get("Labels") or {},
+                "workdir": workdir,
+                "cmd": cmd_list,
+                "labels": labels,
                 "started_at": time.time(),
             }
             (cdir / "state.json").write_text(json.dumps(state, indent=2))

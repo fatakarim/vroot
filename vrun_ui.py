@@ -20,6 +20,7 @@ import os
 import platform
 import re
 import shlex
+import socket
 import socketserver
 import subprocess
 import sys
@@ -893,6 +894,71 @@ _STR_BODY_FIELDS = (
 )
 
 
+def _parse_host_port(raw: str) -> tuple[str, int | None] | None:
+    """Parse an HTTP Host authority (host[:port] or [ipv6][:port]) strictly."""
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s or any(c.isspace() or c in "@/\\?#\x00" for c in s):
+        return None
+    port: int | None = None
+    if s.startswith("["):
+        end = s.find("]")
+        if end <= 1:
+            return None
+        host = s[1:end]
+        rest = s[end + 1 :]
+        try:
+            host = str(ipaddress.ip_address(host))
+        except ValueError:
+            return None
+        if rest:
+            if not rest.startswith(":") or not rest[1:].isdigit():
+                return None
+            port = int(rest[1:])
+    else:
+        if s.count(":") > 1:
+            return None
+        if ":" in s:
+            host, pstr = s.split(":", 1)
+            if not host or not pstr.isdigit():
+                return None
+            port = int(pstr)
+        else:
+            host = s
+        try:
+            host = str(ipaddress.ip_address(host))
+        except ValueError:
+            host = host.lower().rstrip(".")
+            if not host:
+                return None
+    if port is not None and not (1 <= port <= 65535):
+        return None
+    return host, port
+
+
+def _parse_origin_authority(raw_url: str) -> tuple[str, int] | None:
+    """Extract normalized (host, port) from an HTTP(S) Origin or Referer URL."""
+    if not isinstance(raw_url, str):
+        return None
+    s = raw_url.strip()
+    if not s or s.lower() == "null" or any(c in "\r\n\x00" for c in s):
+        return None
+    try:
+        u = urllib.parse.urlparse(s)
+    except ValueError:
+        return None
+    if u.scheme.lower() not in ("http", "https") or not u.netloc or u.username or u.password:
+        return None
+    parsed = _parse_host_port(u.netloc)
+    if parsed is None:
+        return None
+    host, port = parsed
+    if port is None:
+        port = 80 if u.scheme.lower() == "http" else 443
+    return host, port
+
+
 class UIHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
@@ -910,24 +976,105 @@ class UIHandler(http.server.BaseHTTPRequestHandler):
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(data)))
+            self.send_header("X-Content-Type-Options", "nosniff")
             self.end_headers()
             self.wfile.write(data)
         except OSError as e:
             if not _is_client_disconnect(e):
                 raise
 
-    def read_json(self):
+    def _reject_forbidden(self, msg: str):
+        self.send_json({"ok": False, "error": msg, "output": msg}, 403)
+
+    def _check_request_origin(self, mutating: bool = False) -> bool:
+        """Verify Host (anti-DNS-rebinding), Sec-Fetch-Site, Origin, and Referer."""
+        host_vals = self.headers.get_all("Host") or []
+        if len(host_vals) != 1:
+            self._reject_forbidden("forbidden: missing or duplicate Host header")
+            return False
+        parsed_host = _parse_host_port(host_vals[0])
+        if parsed_host is None:
+            self._reject_forbidden("forbidden: invalid Host header")
+            return False
+        req_host, req_port = parsed_host
+
+        srv_addr = self.server.server_address
+        bound_host_raw = str(srv_addr[0]) if isinstance(srv_addr, tuple) and len(srv_addr) >= 1 else ""
+        bound_port = int(srv_addr[1]) if isinstance(srv_addr, tuple) and len(srv_addr) >= 2 else 0
+        if req_port is not None and bound_port > 0 and req_port != bound_port:
+            self._reject_forbidden("forbidden: Host port mismatch")
+            return False
         try:
-            n = int(self.headers.get("Content-Length", "0"))
-        except ValueError as e:
-            raise ValueError("invalid Content-Length") from e
+            bound_host_norm = str(ipaddress.ip_address(bound_host_raw.strip("[]")))
+        except ValueError:
+            bound_host_norm = bound_host_raw.strip().lower().rstrip(".")
+
+        if is_loopback_host(bound_host_norm):
+            if not is_loopback_host(req_host):
+                self._reject_forbidden("forbidden: non-loopback Host header")
+                return False
+        elif bound_host_norm in ("0.0.0.0", "::", ""):
+            is_ip = False
+            try:
+                ipaddress.ip_address(req_host)
+                is_ip = True
+            except ValueError:
+                pass
+            local_hn = socket.gethostname().lower().rstrip(".")
+            if not is_loopback_host(req_host) and not is_ip and req_host != local_hn:
+                self._reject_forbidden("forbidden: untrusted Host header")
+                return False
+        else:
+            if req_host != bound_host_norm and not is_loopback_host(req_host):
+                self._reject_forbidden("forbidden: Host header mismatch")
+                return False
+
+        sfs_vals = [v.strip().lower() for v in (self.headers.get_all("Sec-Fetch-Site") or []) if v.strip()]
+        for sfs in sfs_vals:
+            if sfs == "cross-site":
+                self._reject_forbidden("forbidden: cross-site request blocked")
+                return False
+            if mutating and sfs not in ("same-origin", "none"):
+                self._reject_forbidden("forbidden: cross-origin Sec-Fetch-Site blocked")
+                return False
+
+        eff_port = req_port if req_port is not None else bound_port
+        expected_auth = (req_host, eff_port)
+        origins = [v for v in (self.headers.get_all("Origin") or []) if v.strip()]
+        for orig in origins:
+            orig_auth = _parse_origin_authority(orig)
+            if orig_auth is None or orig_auth != expected_auth:
+                self._reject_forbidden("forbidden: Origin mismatch")
+                return False
+
+        referers = [v for v in (self.headers.get_all("Referer") or []) if v.strip()]
+        for ref in referers:
+            ref_auth = _parse_origin_authority(ref)
+            if ref_auth is None or ref_auth != expected_auth:
+                self._reject_forbidden("forbidden: Referer mismatch")
+                return False
+
+        return True
+
+    def _parse_content_length(self) -> int:
+        n = int(self.headers.get("Content-Length", "0"))
         if n < 0:
             raise ValueError("negative Content-Length")
         if n > 1024 * 1024:
             raise OverflowError("payload too large")
-        if n == 0:
+        return n
+
+    def _has_json_content_type(self) -> bool:
+        raw_ct = self.headers.get("Content-Type", "")
+        media = raw_ct.split(";", 1)[0].strip().lower()
+        return media == "application/json"
+
+    def read_json(self, content_len: int | None = None):
+        if content_len is None:
+            content_len = self._parse_content_length()
+        if content_len == 0:
             return {}
-        data = json.loads(self.rfile.read(n).decode("utf-8"))
+        data = json.loads(self.rfile.read(content_len).decode("utf-8"))
         if not isinstance(data, dict):
             raise ValueError("JSON body must be an object")
         return data
@@ -962,6 +1109,8 @@ class UIHandler(http.server.BaseHTTPRequestHandler):
         self.send_json({"ok": False, "error": "unauthorized"}, 401)
 
     def do_GET(self):
+        if not self._check_request_origin(mutating=False):
+            return
         u = urllib.parse.urlparse(self.path)
         q = urllib.parse.parse_qs(u.query)
         qtok = (q.get("token") or [""])[0]
@@ -974,6 +1123,8 @@ class UIHandler(http.server.BaseHTTPRequestHandler):
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(data)))
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("X-Frame-Options", "DENY")
                 if UI_TOKEN and qtok and hmac.compare_digest(qtok, UI_TOKEN):
                     self.send_header("Set-Cookie", f"vrun_token={UI_TOKEN}; Path=/; HttpOnly; SameSite=Strict")
                 self.end_headers()
@@ -1005,12 +1156,41 @@ class UIHandler(http.server.BaseHTTPRequestHandler):
                 if not _is_client_disconnect(e):
                     raise
 
-    def do_POST(self):
+    def _preflight_mutating(self) -> int | None:
+        if not self._check_request_origin(mutating=True):
+            return None
         if not self._check_auth():
             self._reject_unauthorized()
+            return None
+        try:
+            content_len = self._parse_content_length()
+        except OverflowError:
+            self.send_json({"ok": False, "output": "payload too large"}, 413)
+            return None
+        except ValueError as e:
+            self.send_json({"ok": False, "output": f"invalid JSON body: {e}"}, 400)
+            return None
+        if not self._has_json_content_type():
+            self.send_json({"ok": False, "error": "Content-Type must be application/json", "output": "Content-Type must be application/json"}, 415)
+            return None
+        return content_len
+
+    def do_PUT(self):
+        if self._preflight_mutating() is None:
+            return
+        self.send_json({"ok": False, "error": "method not allowed"}, 405)
+
+    def do_DELETE(self):
+        if self._preflight_mutating() is None:
+            return
+        self.send_json({"ok": False, "error": "method not allowed"}, 405)
+
+    def do_POST(self):
+        content_len = self._preflight_mutating()
+        if content_len is None:
             return
         try:
-            body = self.read_json()
+            body = self.read_json(content_len)
         except OverflowError:
             self.send_json({"ok": False, "output": "payload too large"}, 413)
             return
