@@ -28,13 +28,22 @@ import threading
 import time
 import urllib.parse
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping, Optional
 
 BASE_DIR = Path(__file__).resolve().parent
 VRUN_PY = BASE_DIR / "vrun.py"
 if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
-from vrun import STORE_DIR, VROOT_VERSION, is_safe_name  # noqa: E402
+from vrun import (  # noqa: E402
+    DEFAULT_AUTO_IDLE_FREEZE_SEC,
+    STORE_DIR,
+    VROOT_VERSION,
+    is_safe_name,
+    parse_idle_freeze_toggle,
+    parse_idle_timeout,
+    parse_wakeable_tcp_port,
+    resolve_idle_freeze_policy,
+)
 IMAGES_DIR = STORE_DIR / "images"
 CONTAINERS_DIR = STORE_DIR / "containers"
 
@@ -269,6 +278,87 @@ def _parse_port_entry(p: str):
 
 def _is_safe_arg(val) -> bool:
     return isinstance(val, str) and bool(val) and not val.startswith("-") and "\x00" not in val
+
+
+def parse_vrootd_auto_policy(raw: Optional[str]) -> str:
+    """Parse VROOTD_AUTO_IDLE_FREEZE / --auto-idle-freeze ('auto', 'on', 'off')."""
+    if raw is None:
+        return "auto"
+    if not isinstance(raw, str) or "\x00" in raw:
+        raise ValueError("vrootd: invalid auto-idle-freeze policy")
+    s = raw.strip().lower()
+    if not s or s == "auto":
+        return "auto"
+    if s in ("true", "1", "on", "yes"):
+        return "on"
+    if s in ("false", "0", "off", "no"):
+        return "off"
+    raise ValueError(f"vrootd: invalid auto-idle-freeze policy {raw!r} (expected auto|on|off)")
+
+
+def get_vrootd_idle_freeze_config(env: Optional[Mapping[str, str]] = None) -> tuple[str, int]:
+    """Read daemon auto-idle-freeze policy and default timeout from environment."""
+    src_env = env if env is not None else os.environ
+    policy = parse_vrootd_auto_policy(src_env.get("VROOTD_AUTO_IDLE_FREEZE"))
+    raw_to = src_env.get("VROOTD_IDLE_TIMEOUT")
+    if raw_to is not None and raw_to.strip():
+        timeout = parse_idle_timeout(raw_to, "VROOTD_IDLE_TIMEOUT")
+    else:
+        timeout = DEFAULT_AUTO_IDLE_FREEZE_SEC
+    return policy, timeout
+
+
+def validate_vrootd_idle_freeze_labels(
+    labels: Mapping[str, str],
+    tcp_ports: list[str],
+) -> tuple[Optional[bool], Optional[int]]:
+    """Validate vroot.idle_freeze / vroot.idle_timeout container labels strictly."""
+    explicit_enable: Optional[bool] = None
+    explicit_timeout: Optional[int] = None
+    if "vroot.idle_freeze" in labels:
+        explicit_enable, _ = parse_idle_freeze_toggle(
+            labels["vroot.idle_freeze"],
+            field="vroot.idle_freeze",
+            allow_timeout_int=False,
+        )
+    if "vroot.idle_timeout" in labels:
+        explicit_timeout = parse_idle_timeout(labels["vroot.idle_timeout"], field="vroot.idle_timeout")
+    if explicit_enable is True and not tcp_ports:
+        raise ValueError("vrootd: vroot.idle_freeze=true requires at least one wakeable TCP PortBinding")
+    if explicit_enable is True and len(tcp_ports) > 1:
+        raise ValueError("vrootd: vroot.idle_freeze=true only supports a single wakeable TCP PortBinding")
+    return explicit_enable, explicit_timeout
+
+
+def resolve_vrootd_container_idle_freeze(
+    st: Mapping[str, Any],
+    *,
+    daemon_policy: Optional[str] = None,
+    daemon_timeout: Optional[int] = None,
+    android_ppk: Optional[bool] = None,
+) -> Optional[int]:
+    """Resolve effective --idle-freeze seconds for a vrootd container."""
+    env_policy, env_timeout = get_vrootd_idle_freeze_config()
+    eff_policy = daemon_policy if daemon_policy is not None else env_policy
+    eff_timeout = daemon_timeout if daemon_timeout is not None else env_timeout
+    raw_labels = st.get("labels") or {}
+    labels: dict[str, str] = {str(k): str(v) for k, v in raw_labels.items()} if isinstance(raw_labels, Mapping) else {}
+    if "tcp_ports" in st:
+        raw_tcp = st.get("tcp_ports") or []
+        tcp_ports = [str(p) for p in raw_tcp if parse_wakeable_tcp_port(str(p)) is not None]
+    else:
+        tcp_ports = [str(p) for p in (st.get("ports") or []) if parse_wakeable_tcp_port(str(p)) is not None]
+    explicit_enable, explicit_timeout = validate_vrootd_idle_freeze_labels(labels, tcp_ports)
+    return resolve_idle_freeze_policy(
+        has_tcp_ports=bool(tcp_ports),
+        tcp_port_count=len(tcp_ports),
+        has_gpu=bool(st.get("gpu", False)),
+        explicit_enable=explicit_enable,
+        explicit_timeout=explicit_timeout,
+        default_policy=eff_policy,
+        default_timeout=eff_timeout,
+        android_ppk=android_ppk,
+    )
 
 
 def container_to_summary(st):
@@ -601,12 +691,20 @@ class DockerAPIHandler(http.server.BaseHTTPRequestHandler):
             if raw_pb is not None and not isinstance(raw_pb, dict):
                 self.send_json({"message": "vrootd: PortBindings must be an object"}, 400)
                 return
-            ports = []
+            ports: list[str] = []
+            tcp_ports: list[str] = []
             for gp_proto, bindings in (raw_pb or {}).items():
                 if not isinstance(gp_proto, str) or "\x00" in gp_proto:
                     self.send_json({"message": "vrootd: invalid container port"}, 400)
                     return
-                gp_str = gp_proto.split("/")[0]
+                if "/" in gp_proto:
+                    gp_str, proto_str = gp_proto.split("/", 1)
+                    proto_l = proto_str.strip().lower()
+                    if proto_l not in ("tcp", "udp"):
+                        self.send_json({"message": "vrootd: invalid port protocol"}, 400)
+                        return
+                else:
+                    gp_str, proto_l = gp_proto, "tcp"
                 if not gp_str.isdigit() or not (1 <= int(gp_str) <= 65535):
                     self.send_json({"message": "vrootd: invalid container port"}, 400)
                     return
@@ -617,6 +715,20 @@ class DockerAPIHandler(http.server.BaseHTTPRequestHandler):
                     if not isinstance(b, dict):
                         self.send_json({"message": "vrootd: invalid port binding entry"}, 400)
                         return
+                    raw_hip = b.get("HostIp")
+                    hip_prefix = ""
+                    if raw_hip not in (None, ""):
+                        if not isinstance(raw_hip, str) or "\x00" in raw_hip:
+                            self.send_json({"message": "vrootd: invalid host IP"}, 400)
+                            return
+                        hip_s = raw_hip.strip()
+                        if hip_s:
+                            try:
+                                socket.inet_pton(socket.AF_INET, hip_s)
+                            except OSError:
+                                self.send_json({"message": "vrootd: invalid host IP"}, 400)
+                                return
+                            hip_prefix = f"{hip_s}:"
                     raw_hp = b.get("HostPort")
                     if raw_hp in (None, ""):
                         hp_str = gp_str
@@ -628,7 +740,14 @@ class DockerAPIHandler(http.server.BaseHTTPRequestHandler):
                     if "\x00" in hp_str or not hp_str.isdigit() or not (1 <= int(hp_str) <= 65535):
                         self.send_json({"message": "vrootd: invalid host port"}, 400)
                         return
-                    ports.append(f"{hp_str}:{gp_str}")
+                    spec = (
+                        f"{hip_prefix}{hp_str}:{gp_str}"
+                        if proto_l == "tcp"
+                        else f"{hip_prefix}{hp_str}:{gp_str}/{proto_l}"
+                    )
+                    ports.append(spec)
+                    if proto_l == "tcp":
+                        tcp_ports.append(spec)
             raw_binds = hc.get("Binds")
             if raw_binds is None:
                 binds = []
@@ -660,6 +779,11 @@ class DockerAPIHandler(http.server.BaseHTTPRequestHandler):
                 return
             else:
                 labels = raw_labels
+            try:
+                validate_vrootd_idle_freeze_labels(labels, tcp_ports)
+            except ValueError as e:
+                self.send_json({"message": str(e)}, 400)
+                return
             raw_wd = body.get("WorkingDir")
             if raw_wd is None:
                 workdir = "/"
@@ -686,6 +810,7 @@ class DockerAPIHandler(http.server.BaseHTTPRequestHandler):
                 "pid": 0,
                 "ip": f"127.10.{(hash(name) & 0x7f) + 1}.{(hash(name + 'x') & 0x7f) + 2}",
                 "ports": ports,
+                "tcp_ports": tcp_ports,
                 "user_volumes": binds,
                 "volumes": binds,
                 "env": env,
@@ -713,6 +838,22 @@ class DockerAPIHandler(http.server.BaseHTTPRequestHandler):
                 argv += ["-e", f"{k}={v}"]
             for k, v in (st.get("labels") or {}).items():
                 argv += ["-l", f"{k}={v}"]
+            srv_policy: Optional[str] = None
+            srv_timeout: Optional[int] = None
+            if isinstance(self.server, ThreadingUnixHTTPServer):
+                srv_policy = self.server.auto_idle_freeze_policy
+                srv_timeout = self.server.idle_freeze_timeout
+            try:
+                idle_freeze_sec = resolve_vrootd_container_idle_freeze(
+                    st,
+                    daemon_policy=srv_policy,
+                    daemon_timeout=srv_timeout,
+                )
+            except ValueError as e:
+                self.send_json({"message": str(e)}, 400)
+                return
+            if idle_freeze_sec is not None:
+                argv += ["--idle-freeze", str(idle_freeze_sec)]
             argv.append("--")
             argv.append(st["image"])
             if st.get("cmd"):
@@ -753,6 +894,8 @@ class DockerAPIHandler(http.server.BaseHTTPRequestHandler):
 
 class ThreadingUnixHTTPServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     daemon_threads = True
+    auto_idle_freeze_policy: Optional[str] = None
+    idle_freeze_timeout: Optional[int] = None
 
 
 def parse_dns_qname(pkt: bytes, offset: int = 12):
@@ -887,7 +1030,37 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--socket", default=str(BASE_DIR / "vroot.sock"))
     ap.add_argument("--dns-port", type=int, default=10053)
+    ap.add_argument(
+        "--auto-idle-freeze",
+        default=None,
+        help="Auto idle-freeze policy for wakeable TCP containers: auto (default on Android API 31+), on, off",
+    )
+    ap.add_argument(
+        "--no-auto-idle-freeze",
+        action="store_true",
+        help="Disable automatic idle-freeze daemon-wide",
+    )
+    ap.add_argument(
+        "--idle-timeout",
+        default=None,
+        help="Default auto idle-freeze timeout in seconds (1..86400, default: 30)",
+    )
     args = ap.parse_args()
+    if args.no_auto_idle_freeze and args.auto_idle_freeze is not None:
+        print("vrootd: --auto-idle-freeze and --no-auto-idle-freeze are mutually exclusive", file=sys.stderr)
+        sys.exit(2)
+    try:
+        env_policy, env_timeout = get_vrootd_idle_freeze_config()
+        if args.no_auto_idle_freeze:
+            eff_policy = "off"
+        elif args.auto_idle_freeze is not None:
+            eff_policy = parse_vrootd_auto_policy(args.auto_idle_freeze)
+        else:
+            eff_policy = env_policy
+        eff_timeout = parse_idle_timeout(args.idle_timeout, "--idle-timeout") if args.idle_timeout is not None else env_timeout
+    except ValueError as e:
+        print(f"vrootd: {e}", file=sys.stderr)
+        sys.exit(2)
     sock_path = Path(args.socket).expanduser()
     if sock_path.exists():
         sock_path.unlink()
@@ -904,8 +1077,13 @@ def main():
         srv = ThreadingUnixHTTPServer(str(sock_path), DockerAPIHandler)
     finally:
         os.umask(old_umask)
+    srv.auto_idle_freeze_policy = eff_policy
+    srv.idle_freeze_timeout = eff_timeout
     os.chmod(sock_path, 0o600)
-    print(f"[vrootd] Docker Engine API v{API_VERSION} (+ live /events) listening on unix://{sock_path}")
+    print(
+        f"[vrootd] Docker Engine API v{API_VERSION} (+ live /events, "
+        f"idle_freeze={eff_policy}/{eff_timeout}s) listening on unix://{sock_path}"
+    )
     sys.stdout.flush()
     try:
         srv.serve_forever()
