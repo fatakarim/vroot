@@ -33,7 +33,7 @@ from vrun import (  # noqa: E402
     STORE_DIR,
     _path_within,
     alloc_vnet_ip,
-    has_wakeable_tcp_ports,
+    count_wakeable_tcp_ports,
     is_safe_name,
     parse_idle_freeze_toggle,
     parse_idle_timeout,
@@ -383,8 +383,10 @@ def resolve_service_idle_freeze(
     if cli_no_idle_freeze:
         return None
 
+    tcp_count = count_wakeable_tcp_ports(scfg.get("ports") or [])
     return resolve_idle_freeze_policy(
-        has_tcp_ports=has_wakeable_tcp_ports(scfg.get("ports") or []),
+        has_tcp_ports=tcp_count > 0,
+        tcp_port_count=tcp_count,
         has_gpu=bool(scfg.get("gpu")),
         explicit_enable=explicit_enable,
         explicit_timeout=explicit_timeout,

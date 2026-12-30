@@ -7,6 +7,7 @@
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 """Tests for PR #49: Anti-PPK Android API 31+ automatic --idle-freeze policy in vcompose.py & vrootd.py."""
 
+import argparse
 import http.client
 import json
 import os
@@ -393,6 +394,16 @@ class TestVComposeAutoIdleFreezePolicy(unittest.TestCase):
         # CLI --no-idle-freeze disables all
         self.assertIsNone(vcompose.resolve_service_idle_freeze("ext", ext_cfg, cli_no_idle_freeze=True, android_ppk=True))
 
+        # Multi-port TCP: auto-skipped safely (even under CLI --idle-freeze), rejected on explicit opt-in
+        multi_tcp = {"image": "nginx:alpine", "ports": ["8080:80", "8443:443"]}
+        self.assertIsNone(vcompose.resolve_service_idle_freeze("multi", multi_tcp, android_ppk=True))
+        self.assertIsNone(vcompose.resolve_service_idle_freeze("multi", multi_tcp, cli_idle_freeze=15, android_ppk=True))
+        with self.assertRaises(ValueError):
+            vcompose.resolve_service_idle_freeze("multi_force", {**multi_tcp, "idle_freeze": True}, android_ppk=True)
+        # 1 TCP + 1 UDP still has only 1 wakeable TCP port -> auto-enabled safely
+        mixed_tcp_udp = {"image": "nginx:alpine", "ports": ["8080:80", "5353:53/udp"]}
+        self.assertEqual(vcompose.resolve_service_idle_freeze("mixed", mixed_tcp_udp, android_ppk=True), 30)
+
     def test_vcompose_validation_errors(self):
         for bad_cfg in (
             {"image": "a", "ports": ["8080:80"], "idle_timeout": True},
@@ -476,6 +487,19 @@ class TestVRootdAutoIdleFreezePolicy(unittest.TestCase):
             ("bad_to_nul", {"Image": "alpine:latest", "Labels": {"vroot.idle_timeout": "10\x00"}}),
             ("portless_force", {"Image": "alpine:latest", "Labels": {"vroot.idle_freeze": "true"}}),
             (
+                "multi_tcp_force",
+                {
+                    "Image": "alpine:latest",
+                    "Labels": {"vroot.idle_freeze": "true"},
+                    "HostConfig": {
+                        "PortBindings": {
+                            "80/tcp": [{"HostPort": "19180"}],
+                            "443/tcp": [{"HostPort": "19443"}],
+                        }
+                    },
+                },
+            ),
+            (
                 "bad_proto",
                 {
                     "Image": "alpine:latest",
@@ -521,6 +545,18 @@ class TestVRootdAutoIdleFreezePolicy(unittest.TestCase):
                     "HostConfig": {"PortBindings": {"80/tcp": [{"HostPort": "19083"}]}},
                 },
             ),
+            (
+                "multi_tcp_auto",
+                {
+                    "Image": "alpine:latest",
+                    "HostConfig": {
+                        "PortBindings": {
+                            "80/tcp": [{"HostPort": "19084"}],
+                            "443/tcp": [{"HostPort": "19444"}],
+                        }
+                    },
+                },
+            ),
         ]
         for name, body in specs:
             st, raw = _unix_http_request(self.sock_path, "POST", f"/containers/create?name={name}", body)
@@ -545,6 +581,13 @@ class TestVRootdAutoIdleFreezePolicy(unittest.TestCase):
                 self.assertNotIn("--idle-freeze", recorded["worker"])
                 self.assertIn("--idle-freeze", recorded["tcp_custom_to"])
                 self.assertEqual(recorded["tcp_custom_to"][recorded["tcp_custom_to"].index("--idle-freeze") + 1], "11")
+                self.assertNotIn("--idle-freeze", recorded["multi_tcp_auto"])
+
+            # Explicit daemon policy='on' also skips multi-port TCP safely
+            with mock.patch.dict(os.environ, {"VROOT_ANDROID_SDK": "30", "VROOTD_AUTO_IDLE_FREEZE": "on"}):
+                st, _ = _unix_http_request(self.sock_path, "POST", "/containers/multi_tcp_auto/start")
+                self.assertEqual(st, 204)
+                self.assertNotIn("--idle-freeze", recorded["multi_tcp_auto"])
 
             # Non-PPK SDK (< 31): auto OFF unless daemon policy="on"
             recorded.clear()
@@ -564,6 +607,86 @@ class TestVRootdAutoIdleFreezePolicy(unittest.TestCase):
                 st, _ = _unix_http_request(self.sock_path, "POST", "/containers/tcp_auto/start")
                 self.assertEqual(st, 204)
                 self.assertNotIn("--idle-freeze", recorded["tcp_auto"])
+
+
+class TestMultiPortCLIAndPidReuseSafety(unittest.TestCase):
+    def test_vrun_cli_rejects_multi_port_idle_freeze(self):
+        with self.assertRaises(SystemExit) as ctx:
+            vrun.cmd_run(
+                argparse.Namespace(
+                    image="alpine:latest",
+                    name="multi-cli-test",
+                    publish=["18080:80", "18443:443"],
+                    idle_freeze=10,
+                    gpu=False,
+                )
+            )
+        self.assertEqual(ctx.exception.code, 2)
+
+    def test_pid_reuse_foreign_process_never_signaled(self):
+        import signal as _sig
+
+        td = Path(tempfile.mkdtemp(prefix="vr_pidreuse_"))
+        foreign_proc = None
+        try:
+            ready_file = td / "foreign.ready"
+            sig_file = td / "foreign.signaled"
+            foreign_proc = subprocess.Popen([
+                sys.executable,
+                "-c",
+                "import signal, sys, time\n"
+                "def on_sig(s, _f):\n"
+                "    open(sys.argv[2], 'w').write(str(s))\n"
+                "    sys.exit(0)\n"
+                "signal.signal(signal.SIGTERM, on_sig)\n"
+                "open(sys.argv[1], 'w').write('ready')\n"
+                "time.sleep(30)\n",
+                str(ready_file),
+                str(sig_file),
+            ])
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and not ready_file.exists():
+                time.sleep(0.02)
+            self.assertTrue(ready_file.exists())
+
+            cdir = td / "containers" / "reused_app"
+            cdir.mkdir(parents=True)
+            ctl_sock = cdir / "vwake.ctl"
+            idle_img = cdir / "idle_ckpt.img"
+            ctl_sock.write_text("stale", encoding="utf-8")
+            idle_img.write_text("stale", encoding="utf-8")
+            st_data = {
+                "name": "reused_app",
+                "image": "alpine:latest",
+                "pid": foreign_proc.pid,
+                "upper": str(cdir / "upper"),
+                "ckpt_ctl": str(cdir / "ckpt.ctl"),
+                "vwake_ctl": str(ctl_sock),
+                "idle_freeze": 30,
+                "idle_freeze_img": str(idle_img),
+            }
+            (cdir / "state.json").write_text(json.dumps(st_data), encoding="utf-8")
+
+            self.assertEqual(vrun._collect_container_pids(foreign_proc.pid, cdir, st=st_data), [])
+            with mock.patch.object(vrun, "CONTAINERS_DIR", td / "containers"):
+                self.assertTrue(vrun._stop_one_container("reused_app"))
+                self.assertFalse(ctl_sock.exists())
+                self.assertFalse(idle_img.exists())
+                self.assertIsNone(foreign_proc.poll())
+                self.assertFalse(sig_file.exists())
+
+                self.assertTrue(vrun._rm_one_container("reused_app", force=False))
+                self.assertFalse(cdir.exists())
+                self.assertIsNone(foreign_proc.poll())
+                self.assertFalse(sig_file.exists())
+        finally:
+            if foreign_proc is not None and foreign_proc.poll() is None:
+                try:
+                    os.kill(foreign_proc.pid, _sig.SIGKILL)
+                except OSError:
+                    pass
+                foreign_proc.wait(timeout=3)
+            shutil.rmtree(td, ignore_errors=True)
 
 
 class TestOrchestratorIdleFreezeE2E(unittest.TestCase):

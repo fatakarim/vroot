@@ -220,16 +220,22 @@ def parse_wakeable_tcp_port(spec: Any) -> Optional[tuple[str, int, int]]:
     return (bip, hp, gp)
 
 
+def count_wakeable_tcp_ports(ports: Any) -> int:
+    """Count valid wakeable TCP port mappings in ports."""
+    if not isinstance(ports, (list, tuple)):
+        return 0
+    return sum(1 for p in ports if parse_wakeable_tcp_port(p) is not None)
+
+
 def has_wakeable_tcp_ports(ports: Any) -> bool:
     """Return True if ports contains at least one valid wakeable TCP port mapping."""
-    if not isinstance(ports, (list, tuple)):
-        return False
-    return any(parse_wakeable_tcp_port(p) is not None for p in ports)
+    return count_wakeable_tcp_ports(ports) > 0
 
 
 def resolve_idle_freeze_policy(
     *,
-    has_tcp_ports: bool,
+    has_tcp_ports: bool = False,
+    tcp_port_count: Optional[int] = None,
     has_gpu: bool = False,
     explicit_enable: Optional[bool] = None,
     explicit_timeout: Optional[int] = None,
@@ -242,17 +248,20 @@ def resolve_idle_freeze_policy(
         raise ValueError(f"invalid default idle-freeze policy: {default_policy!r}")
     base_timeout = parse_idle_timeout(default_timeout, "default_timeout")
     eff_timeout = parse_idle_timeout(explicit_timeout, "idle_timeout") if explicit_timeout is not None else base_timeout
+    n_tcp = tcp_port_count if tcp_port_count is not None else (1 if has_tcp_ports else 0)
     if explicit_enable is False:
         return None
     if explicit_enable is True:
         if has_gpu:
             raise ValueError("idle_freeze is not supported together with GPU passthrough")
-        if not has_tcp_ports:
+        if n_tcp <= 0:
             raise ValueError("idle_freeze requires at least one wakeable TCP port")
+        if n_tcp > 1:
+            raise ValueError("idle_freeze only supports a single wakeable TCP port")
         return eff_timeout
     if default_policy == "off":
         return None
-    if has_gpu or not has_tcp_ports:
+    if has_gpu or n_tcp != 1:
         return None
     if default_policy == "on":
         return eff_timeout
@@ -1061,12 +1070,90 @@ def cmd_logs(args):
         sys.stdout.write(lf.read_text(errors="replace"))
 
 
-def _collect_container_pids(root_pid: int, container_dir: Path, extra_markers: tuple[bytes, ...] = ()) -> list:
-    """Collect root_pid, all descendants via /proc/<pid>/stat PPID, and any orphans matching container_dir."""
+def _container_cmdline_markers(
+    container_dir: Path,
+    st: Optional[Mapping[str, Any]] = None,
+    extra_markers: tuple[bytes, ...] = (),
+) -> set[bytes]:
+    """Build per-container argv markers used to verify process ownership safely against PID reuse."""
+    markers: set[bytes] = set()
+    cdirs = [container_dir]
+    try:
+        resolved = container_dir.resolve()
+        if resolved != container_dir:
+            cdirs.append(resolved)
+    except OSError:
+        pass
+    for cdir_i in cdirs:
+        for sub in ("upper", "ckpt.ctl", "meta"):
+            markers.add(str(cdir_i / sub).encode())
+    for m in extra_markers:
+        if m:
+            markers.add(m)
+    if st:
+        for key in ("upper", "ckpt_ctl", "meta_dir"):
+            val = st.get(key)
+            if isinstance(val, str) and val and "\x00" not in val:
+                markers.add(val.encode())
+        if int(st.get("idle_freeze") or 0) > 0:
+            for cdir_i in cdirs:
+                markers.add(str(cdir_i / "vwake.ctl").encode())
+            for key in ("vwake_ctl", "idle_freeze_img"):
+                val = st.get(key)
+                if isinstance(val, str) and val and "\x00" not in val:
+                    markers.add(val.encode())
+    return markers
+
+
+def _pid_is_vwake_binary(parts: list[bytes]) -> bool:
+    """Return True iff argv[0] is the vwake proxy binary."""
+    return bool(parts) and parts[0].rsplit(b"/", 1)[-1] == b"vwake"
+
+
+def _pid_belongs_to_container(
+    pid: int,
+    container_dir: Path,
+    st: Optional[Mapping[str, Any]] = None,
+    extra_markers: tuple[bytes, ...] = (),
+) -> bool:
+    """Confirm a live PID belongs to this container (blocks signaling unrelated PIDs after PID reuse)."""
+    if not pid or pid <= 1 or not pid_alive(pid):
+        return False
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return False
+    parts = [p for p in raw.split(b"\x00") if p]
+    if not parts:
+        return False
+    allow_vwake = bool(extra_markers) or bool(st and int(st.get("idle_freeze") or 0) > 0)
+    if not allow_vwake and _pid_is_vwake_binary(parts):
+        return False
+    if _pid_matches_vroot(pid):
+        markers = _container_cmdline_markers(container_dir, st=st, extra_markers=extra_markers)
+        return any(m in parts for m in markers)
+    # Synthetic non-vroot container PIDs only exist in unit tests with minimal state.json;
+    # real containers always carry runtime fields and never match non-vroot/vwake binaries.
+    if st and any(st.get(k) for k in ("image", "rootfs", "upper", "ckpt_ctl", "vwake_ctl", "meta_dir")):
+        return False
+    cdir_prefixes = {(str(container_dir) + os.sep).encode()}
+    try:
+        cdir_prefixes.add((str(container_dir.resolve()) + os.sep).encode())
+    except OSError:
+        pass
+    return any(part.startswith(pfx) for part in parts for pfx in cdir_prefixes)
+
+
+def _collect_container_pids(
+    root_pid: int,
+    container_dir: Path,
+    extra_markers: tuple[bytes, ...] = (),
+    st: Optional[Mapping[str, Any]] = None,
+) -> list:
+    """Collect verified root_pid, all descendants via /proc/<pid>/stat PPID, and matching orphans."""
     children: dict[int, list[int]] = {}
-    upper_marker = str(container_dir / "upper").encode()
-    ckpt_marker = str(container_dir / "ckpt.ctl").encode()
-    markers = {upper_marker, ckpt_marker, *(m for m in extra_markers if m)}
+    markers = _container_cmdline_markers(container_dir, st=st, extra_markers=extra_markers)
+    allow_vwake = bool(extra_markers) or bool(st and int(st.get("idle_freeze") or 0) > 0)
     self_pid = os.getpid()
     extra_pids = set()
     try:
@@ -1090,14 +1177,16 @@ def _collect_container_pids(root_pid: int, container_dir: Path, extra_markers: t
         try:
             cmd = Path(f"/proc/{p}/cmdline").read_bytes()
             if any(m in cmd for m in markers):
-                parts = cmd.split(b"\x00")
-                if any(m in parts for m in markers):
+                parts = [seg for seg in cmd.split(b"\x00") if seg]
+                if not allow_vwake and _pid_is_vwake_binary(parts):
+                    continue
+                if any(m in parts for m in markers) and _pid_matches_vroot(p):
                     extra_pids.add(p)
         except Exception:
             pass
     ordered = []
     seen = set()
-    if root_pid > 1 and pid_alive(root_pid):
+    if root_pid > 1 and _pid_belongs_to_container(root_pid, container_dir, st=st, extra_markers=extra_markers):
         queue = [root_pid]
         while queue:
             cur = queue.pop(0)
@@ -1302,10 +1391,10 @@ def _stop_one_container(cname: str, timeout: int = 10) -> bool:
         if is_idle_freeze_owned
         else ()
     )
-    tree = _collect_container_pids(pid, cdir, extra_markers)
+    tree = _collect_container_pids(pid, cdir, extra_markers, st=st)
     if tree:
         pgid = None
-        if pid_alive(pid) and _pid_matches_vroot(pid):
+        if _pid_belongs_to_container(pid, cdir, st=st, extra_markers=extra_markers) and _pid_matches_vroot(pid):
             try:
                 pgid = os.getpgid(pid)
             except OSError:
@@ -1340,7 +1429,7 @@ def _stop_one_container(cname: str, timeout: int = 10) -> bool:
                 if not any(pid_alive(tp) for tp in tree):
                     break
                 time.sleep(0.05)
-        leftovers = _collect_container_pids(0, cdir, extra_markers)
+        leftovers = _collect_container_pids(0, cdir, extra_markers, st=st)
         if leftovers:
             for tp in reversed(leftovers):
                 try:
@@ -1390,14 +1479,24 @@ def _rm_one_container(cname: str, force: bool) -> bool:
     sf = cdir / "state.json"
     if sf.exists():
         st = json.loads(sf.read_text())
-        if pid_alive(st.get("pid", 0)):
+        is_idle_freeze_owned = int(st.get("idle_freeze") or 0) > 0
+        vw_ctl_raw = st.get("vwake_ctl") or ""
+        extra_markers = (
+            (
+                (str(cdir / "vwake.ctl").encode(),)
+                + ((vw_ctl_raw.encode(),) if isinstance(vw_ctl_raw, str) and vw_ctl_raw else ())
+            )
+            if is_idle_freeze_owned
+            else ()
+        )
+        if _collect_container_pids(int(st.get("pid") or 0), cdir, extra_markers, st=st):
             if force:
                 _stop_one_container(cname)
             else:
                 print(f"vrun: container '{cname}' is still running (use -f or stop first)", file=sys.stderr)
                 return False
         else:
-            if int(st.get("idle_freeze") or 0) > 0:
+            if is_idle_freeze_owned:
                 _cleanup_container_idle_freeze(cdir, st)
             _cleanup_container_vgpu(st)
     shutil.rmtree(cdir, ignore_errors=True)
@@ -3984,14 +4083,18 @@ def cmd_run(args):
         if not VWAKE_BIN.exists():
             print(f"vrun: native proxy binary not found at {VWAKE_BIN} (run 'make vwake')", file=sys.stderr)
             sys.exit(1)
+        tcp_ports_parsed: list[tuple[str, int, int]] = []
         for pm in args.publish or []:
             parsed_tcp = parse_wakeable_tcp_port(pm)
             if parsed_tcp is not None:
-                primary_tcp = parsed_tcp
-                break
-        if primary_tcp is None:
+                tcp_ports_parsed.append(parsed_tcp)
+        if not tcp_ports_parsed:
             print("vrun: --idle-freeze requires at least one wakeable TCP -p/--publish mapping", file=sys.stderr)
             sys.exit(2)
+        if len(tcp_ports_parsed) > 1:
+            print("vrun: --idle-freeze only supports a single wakeable TCP -p/--publish mapping", file=sys.stderr)
+            sys.exit(2)
+        primary_tcp = tcp_ports_parsed[0]
 
     repo, tag = parse_image_ref(args.image)
     key = image_key(repo, tag)
@@ -4348,14 +4451,44 @@ def cmd_run(args):
                 time.sleep(0.03)
             if not ctl_ready:
                 try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except OSError:
+                    pass
+                try:
                     proc.terminate()
                     proc.wait(timeout=2)
                 except Exception:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except OSError:
+                        pass
                     try:
                         proc.kill()
                         proc.wait(timeout=2)
                     except Exception:
                         pass
+                fail_markers = (str(cdir / "vwake.ctl").encode(), vwake_ctl_path.encode())
+                leftovers = _collect_container_pids(0, cdir, fail_markers)
+                if leftovers:
+                    for tp in reversed(leftovers):
+                        try:
+                            os.kill(tp, signal.SIGTERM)
+                        except OSError:
+                            pass
+                    for _ in range(10):
+                        if not any(pid_alive(tp) for tp in leftovers):
+                            break
+                        time.sleep(0.05)
+                    for tp in reversed(leftovers):
+                        if pid_alive(tp):
+                            try:
+                                os.kill(tp, signal.SIGKILL)
+                            except OSError:
+                                pass
+                    for _ in range(10):
+                        if not any(pid_alive(tp) for tp in leftovers):
+                            break
+                        time.sleep(0.05)
                 _cleanup_container_idle_freeze(cdir, {"vwake_ctl": vwake_ctl_path})
                 err_txt = ""
                 try:

@@ -325,6 +325,8 @@ def validate_vrootd_idle_freeze_labels(
         explicit_timeout = parse_idle_timeout(labels["vroot.idle_timeout"], field="vroot.idle_timeout")
     if explicit_enable is True and not tcp_ports:
         raise ValueError("vrootd: vroot.idle_freeze=true requires at least one wakeable TCP PortBinding")
+    if explicit_enable is True and len(tcp_ports) > 1:
+        raise ValueError("vrootd: vroot.idle_freeze=true only supports a single wakeable TCP PortBinding")
     return explicit_enable, explicit_timeout
 
 
@@ -349,6 +351,7 @@ def resolve_vrootd_container_idle_freeze(
     explicit_enable, explicit_timeout = validate_vrootd_idle_freeze_labels(labels, tcp_ports)
     return resolve_idle_freeze_policy(
         has_tcp_ports=bool(tcp_ports),
+        tcp_port_count=len(tcp_ports),
         has_gpu=bool(st.get("gpu", False)),
         explicit_enable=explicit_enable,
         explicit_timeout=explicit_timeout,
