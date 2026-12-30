@@ -229,7 +229,7 @@ def _build_craft_elf(phdrs_spec, e_entry=0x10000):
 class TestV424SecurityHardening(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.td = tempfile.TemporaryDirectory(prefix="vroot_v424_")
+        cls.td = tempfile.TemporaryDirectory(prefix="v424_")
         cls.tmp = Path(cls.td.name)
         cls.rootfs = cls.tmp / "rootfs"
         (cls.rootfs / "data").mkdir(parents=True)
@@ -480,7 +480,15 @@ class TestV424SecurityHardening(unittest.TestCase):
             srv.server_close()
 
         # 5. vrootd read_json / create arg-injection rejection
-        sock_path = self.tmp / "vrootd_test.sock"
+        sock_path = self.tmp / "d.sock"
+        if len(sock_path.as_posix().encode("utf-8")) >= 100:
+            for base in (Path(tempfile.gettempdir()), *self.tmp.parents, Path("/tmp")):
+                if base.is_dir() and os.access(base, os.W_OK | os.X_OK):
+                    cand = base / f"v{os.getpid()}.s"
+                    if len(cand.as_posix().encode("utf-8")) < 100:
+                        sock_path = cand
+                        break
+        sock_path.unlink(missing_ok=True)
         old_u = os.umask(0o077)
         try:
             dsrv = vrootd.ThreadingUnixHTTPServer(str(sock_path), vrootd.DockerAPIHandler)

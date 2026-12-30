@@ -10,6 +10,7 @@
 import argparse
 import gc
 import os
+import secrets
 import shutil
 import subprocess
 import sys
@@ -87,6 +88,19 @@ def build_module_env(
     return env
 
 
+def _make_short_work_root() -> Path:
+    """Create a short working directory (t4_<4hex>) to avoid AF_UNIX 108-byte sun_path overflows."""
+    base = Path(tempfile.gettempdir())
+    for _ in range(16):
+        cand = base / f"t4_{secrets.token_hex(2)}"
+        try:
+            cand.mkdir(mode=0o700)
+            return cand
+        except FileExistsError:
+            continue
+    return Path(tempfile.mkdtemp(prefix="t4_"))
+
+
 def run_suite(
     modules: list[str],
     *,
@@ -94,8 +108,8 @@ def run_suite(
     dry_run: bool = False,
     verbose: bool = False,
 ) -> int:
-    work_root = Path(tempfile.mkdtemp(prefix="vr419_")) if compact else None
-    compact_store = (work_root / "store") if work_root is not None else None
+    work_root = _make_short_work_root() if compact else None
+    compact_store = (work_root / "s") if work_root is not None else None
     if compact_store is not None:
         compact_store.mkdir(parents=True, exist_ok=True)
     caller_store = os.environ.get("VROOT_STORE_DIR", "")
@@ -107,7 +121,7 @@ def run_suite(
             if dry_run:
                 print(f"[test-419 DRY-RUN {idx}/{len(modules)}] {mod}")
                 continue
-            mod_tmp = (work_root / f"m{idx}") if work_root is not None else Path(tempfile.mkdtemp(prefix="vr419_m_"))
+            mod_tmp = (work_root / str(idx)) if work_root is not None else Path(tempfile.mkdtemp(prefix="t4m_"))
             mod_tmp.mkdir(parents=True, exist_ok=True)
             env = build_module_env(
                 dict(os.environ),

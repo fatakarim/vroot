@@ -1091,9 +1091,6 @@ def _dedup_store_lock(
     lock_path = dedup_dir / ".dedup.lock"
     if lock_path.is_symlink():
         raise ValueError(f"vrun dedup: refusing symlinked lock file {lock_path}")
-    if not create_dir and not lock_path.exists():
-        yield
-        return
     lflags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(str(lock_path), lflags, 0o600)
     try:
