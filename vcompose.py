@@ -22,12 +22,23 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Any, Optional
 
 BASE_DIR = Path(__file__).resolve().parent
 VRUN_PY = BASE_DIR / "vrun.py"
 if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
-from vrun import STORE_DIR, alloc_vnet_ip, is_safe_name, _path_within  # noqa: E402
+from vrun import (  # noqa: E402
+    DEFAULT_AUTO_IDLE_FREEZE_SEC,
+    STORE_DIR,
+    _path_within,
+    alloc_vnet_ip,
+    has_wakeable_tcp_ports,
+    is_safe_name,
+    parse_idle_freeze_toggle,
+    parse_idle_timeout,
+    resolve_idle_freeze_policy,
+)
 CONTAINERS_DIR = STORE_DIR / "containers"
 
 
@@ -290,7 +301,105 @@ def expand_vars_tree(obj, env_map: dict):
     return obj
 
 
-def compose_up(compose_file: Path, debug: bool = False):
+def _extract_raw_labels(scfg: dict[str, Any]) -> dict[str, Any]:
+    raw_labels = scfg.get("labels")
+    out: dict[str, Any] = {}
+    if raw_labels is None:
+        return out
+    if isinstance(raw_labels, dict):
+        for k, v in raw_labels.items():
+            out[str(k)] = v
+        return out
+    if isinstance(raw_labels, list):
+        for item in raw_labels:
+            s = str(item)
+            if "=" in s:
+                k, v = s.split("=", 1)
+                out[k] = v
+            else:
+                out[s] = ""
+        return out
+    raise ValueError("vcompose: service 'labels' must be a mapping or list")
+
+
+def resolve_service_idle_freeze(
+    sname: str,
+    scfg: dict[str, Any],
+    *,
+    cli_idle_freeze: Optional[int] = None,
+    cli_no_idle_freeze: bool = False,
+    android_ppk: Optional[bool] = None,
+) -> Optional[int]:
+    """Resolve effective --idle-freeze seconds for a compose service with strict validation."""
+    if not isinstance(scfg, dict):
+        raise ValueError(f"vcompose: service '{sname}' config must be a mapping")
+
+    labels_map = _extract_raw_labels(scfg)
+
+    # Validate label forms first so malformed labels never silently slip past overrides.
+    lbl_enable: Optional[bool] = None
+    if "vroot.idle_freeze" in labels_map:
+        lbl_enable, _ = parse_idle_freeze_toggle(
+            labels_map["vroot.idle_freeze"],
+            field=f"{sname}.labels['vroot.idle_freeze']",
+            allow_timeout_int=False,
+        )
+    lbl_timeout: Optional[int] = None
+    if "vroot.idle_timeout" in labels_map:
+        lbl_timeout = parse_idle_timeout(
+            labels_map["vroot.idle_timeout"],
+            field=f"{sname}.labels['vroot.idle_timeout']",
+        )
+
+    # Parse per-service idle_freeze / x-vroot-idle-freeze.
+    svc_enable: Optional[bool] = None
+    svc_toggle_timeout: Optional[int] = None
+    seen_toggle = False
+    for key in ("idle_freeze", "x-vroot-idle-freeze"):
+        if key in scfg and scfg[key] is not None:
+            en, to = parse_idle_freeze_toggle(scfg[key], field=f"{sname}.{key}", allow_timeout_int=True)
+            if seen_toggle and (en != svc_enable or to != svc_toggle_timeout):
+                raise ValueError(f"vcompose: conflicting idle_freeze and x-vroot-idle-freeze in '{sname}'")
+            svc_enable, svc_toggle_timeout = en, to
+            seen_toggle = True
+
+    # Parse per-service idle_timeout / x-vroot-idle-timeout.
+    svc_timeout: Optional[int] = None
+    seen_timeout = False
+    for key in ("idle_timeout", "x-vroot-idle-timeout"):
+        if key in scfg and scfg[key] is not None:
+            tval = parse_idle_timeout(scfg[key], field=f"{sname}.{key}")
+            if seen_timeout and tval != svc_timeout:
+                raise ValueError(f"vcompose: conflicting idle_timeout and x-vroot-idle-timeout in '{sname}'")
+            svc_timeout = tval
+            seen_timeout = True
+
+    if svc_toggle_timeout is not None and svc_timeout is not None and svc_toggle_timeout != svc_timeout:
+        raise ValueError(f"vcompose: conflicting timeout values in '{sname}' ({svc_toggle_timeout} vs {svc_timeout})")
+
+    explicit_enable = svc_enable if seen_toggle else lbl_enable
+    explicit_timeout = svc_toggle_timeout if svc_toggle_timeout is not None else (svc_timeout if seen_timeout else lbl_timeout)
+
+    if cli_no_idle_freeze:
+        return None
+
+    return resolve_idle_freeze_policy(
+        has_tcp_ports=has_wakeable_tcp_ports(scfg.get("ports") or []),
+        has_gpu=bool(scfg.get("gpu")),
+        explicit_enable=explicit_enable,
+        explicit_timeout=explicit_timeout,
+        default_policy="on" if cli_idle_freeze is not None else "auto",
+        default_timeout=cli_idle_freeze if cli_idle_freeze is not None else DEFAULT_AUTO_IDLE_FREEZE_SEC,
+        android_ppk=android_ppk,
+    )
+
+
+def compose_up(
+    compose_file: Path,
+    debug: bool = False,
+    idle_freeze: Optional[int] = None,
+    no_idle_freeze: bool = False,
+):
     base_dir = compose_file.parent.resolve()
     dot_env = load_env_file(base_dir / ".env")
     doc = expand_vars_tree(parse_yaml(compose_file.read_text(encoding="utf-8")), dot_env)
@@ -302,9 +411,10 @@ def compose_up(compose_file: Path, debug: bool = False):
     order = topo_sort_services(services)
     print(f"[vrun compose] Launching {len(order)} services in order: {' -> '.join(order)}")
 
-    # Pre-compute container names, VNET IPs & extra hosts so inter-service DNS works without vrootd!
+    # Pre-compute container names, VNET IPs, extra hosts & validate idle-freeze policy up front!
     svc_to_cname = {}
     svc_ips = {}
+    svc_idle_freeze: dict[str, Optional[int]] = {}
     extra_hosts = []
     for sname in order:
         scfg = services[sname] or {}
@@ -312,6 +422,16 @@ def compose_up(compose_file: Path, debug: bool = False):
         if not is_safe_name(cname):
             print(f"vrun compose: invalid container name {cname!r}", file=sys.stderr)
             sys.exit(1)
+        try:
+            svc_idle_freeze[sname] = resolve_service_idle_freeze(
+                sname,
+                scfg,
+                cli_idle_freeze=idle_freeze,
+                cli_no_idle_freeze=no_idle_freeze,
+            )
+        except ValueError as e:
+            print(f"vrun compose: {e}", file=sys.stderr)
+            sys.exit(2)
         svc_to_cname[sname] = cname
         ip = str(scfg.get("ip") or alloc_vnet_ip(cname))
         svc_ips[sname] = ip
@@ -425,6 +545,10 @@ def compose_up(compose_file: Path, debug: bool = False):
         elif isinstance(labels, list):
             for item in labels:
                 argv += ["-l", str(item)]
+        freeze_sec = svc_idle_freeze.get(sname)
+        if freeze_sec is not None:
+            argv += ["--idle-freeze", str(freeze_sec)]
+            print(f"[vrun compose] Auto/explicit --idle-freeze {freeze_sec}s enabled for '{cname}'")
 
         argv.append(str(image))
         cmd = scfg.get("command")
@@ -460,10 +584,15 @@ def compose_up(compose_file: Path, debug: bool = False):
 
 
 def compose_down(compose_file: Path):
-    doc = parse_yaml(compose_file.read_text(encoding="utf-8"))
+    base_dir = compose_file.parent.resolve()
+    dot_env = load_env_file(base_dir / ".env")
+    doc = expand_vars_tree(parse_yaml(compose_file.read_text(encoding="utf-8")), dot_env)
     services = doc.get("services") or {}
     for sname, scfg in reversed(list(services.items())):
         cname = str((scfg or {}).get("container_name") or sname)
+        if not is_safe_name(cname):
+            print(f"vrun compose: invalid container name {cname!r}", file=sys.stderr)
+            sys.exit(1)
         if (CONTAINERS_DIR / cname / "state.json").exists():
             subprocess.run([sys.executable, str(VRUN_PY), "stop", cname])
     print("[vrun compose] Compose stack DOWN.")
@@ -475,7 +604,29 @@ def main():
     ap.add_argument("action", choices=["up", "down", "ps"])
     ap.add_argument("-d", "--detach", action="store_true")
     ap.add_argument("--debug", action="store_true")
+    ap.add_argument(
+        "--idle-freeze",
+        nargs="?",
+        const=str(DEFAULT_AUTO_IDLE_FREEZE_SEC),
+        default=None,
+        help="Enable idle-freeze for wakeable TCP services (optional timeout seconds, default 30)",
+    )
+    ap.add_argument(
+        "--no-idle-freeze",
+        action="store_true",
+        help="Disable automatic and configured idle-freeze for all services",
+    )
     args = ap.parse_args()
+    if args.idle_freeze is not None and args.no_idle_freeze:
+        print("vrun compose: --idle-freeze and --no-idle-freeze are mutually exclusive", file=sys.stderr)
+        sys.exit(2)
+    idle_freeze_val: Optional[int] = None
+    if args.idle_freeze is not None:
+        try:
+            idle_freeze_val = parse_idle_timeout(args.idle_freeze, "--idle-freeze")
+        except ValueError as e:
+            print(f"vrun compose: {e}", file=sys.stderr)
+            sys.exit(2)
     cf = Path(args.file).expanduser()
     if args.action == "ps":
         subprocess.run([sys.executable, str(VRUN_PY), "ps"])
@@ -484,7 +635,7 @@ def main():
         print(f"vrun compose: file not found: {cf}", file=sys.stderr)
         sys.exit(1)
     if args.action == "up":
-        compose_up(cf, debug=args.debug)
+        compose_up(cf, debug=args.debug, idle_freeze=idle_freeze_val, no_idle_freeze=args.no_idle_freeze)
     elif args.action == "down":
         compose_down(cf)
 

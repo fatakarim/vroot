@@ -36,8 +36,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zlib
+from collections.abc import Mapping
 from pathlib import Path, PurePosixPath
-from typing import Any, Literal, overload
+from typing import Any, Literal, Optional, overload
 
 BASE_DIR = Path(__file__).resolve().parent
 VROOT_BIN = BASE_DIR / "vroot"
@@ -75,6 +76,188 @@ CONTAINERS_DIR = STORE_DIR / "containers"
 SNAPSHOTS_DIR = STORE_DIR / "snapshots"
 AUTH_FILE = STORE_DIR / "auth.json"
 DEFAULT_REGISTRY = "registry-1.docker.io"
+
+ANDROID_PPK_MIN_SDK: int = 31
+DEFAULT_AUTO_IDLE_FREEZE_SEC: int = 30
+IDLE_FREEZE_MIN_SEC: int = 1
+IDLE_FREEZE_MAX_SEC: int = 86400
+_PROBED_ANDROID_SDK: Optional[int] = None
+
+
+def detect_android_sdk(env: Optional[Mapping[str, str]] = None) -> int:
+    """Detect Android API level via VROOT_ANDROID_SDK override or getprop/build.prop."""
+    global _PROBED_ANDROID_SDK
+    src_env = env if env is not None else os.environ
+    override = src_env.get("VROOT_ANDROID_SDK")
+    if override is not None:
+        s = override.strip()
+        if s:
+            if s.isascii() and s.isdigit():
+                return int(s)
+            return 0
+    if env is None and _PROBED_ANDROID_SDK is not None:
+        return _PROBED_ANDROID_SDK
+
+    sdk = 0
+    getprop = shutil.which("getprop") or ("/system/bin/getprop" if Path("/system/bin/getprop").exists() else None)
+    has_android_markers = (
+        getprop is not None
+        or Path("/system/build.prop").exists()
+        or bool(src_env.get("ANDROID_ROOT") or src_env.get("TERMUX_VERSION"))
+    )
+    if has_android_markers and getprop is not None:
+        try:
+            r = subprocess.run([getprop, "ro.build.version.sdk"], capture_output=True, text=True, timeout=2)
+            out = r.stdout.strip()
+            if r.returncode == 0 and out.isascii() and out.isdigit():
+                sdk = int(out)
+        except Exception:
+            sdk = 0
+    if sdk <= 0 and Path("/system/build.prop").exists():
+        try:
+            for ln in Path("/system/build.prop").read_text(encoding="utf-8", errors="ignore").splitlines():
+                if ln.startswith("ro.build.version.sdk="):
+                    val = ln.split("=", 1)[1].strip()
+                    if val.isascii() and val.isdigit():
+                        sdk = int(val)
+                        break
+        except OSError:
+            pass
+    if env is None:
+        _PROBED_ANDROID_SDK = sdk
+    return sdk
+
+
+def is_android_ppk_restricted(env: Optional[Mapping[str, str]] = None) -> bool:
+    """Return True on Android API 31+ where PhantomProcessKiller enforces the 32-process cap."""
+    return detect_android_sdk(env) >= ANDROID_PPK_MIN_SDK
+
+
+def parse_idle_timeout(val: Any, field: str = "idle_timeout") -> int:
+    """Validate an idle-freeze timeout in integer seconds (1..86400), rejecting bool/NUL/floats."""
+    if isinstance(val, bool):
+        raise ValueError(f"invalid {field}: boolean is not a valid timeout")
+    if isinstance(val, int):
+        n = val
+    elif isinstance(val, str):
+        if "\x00" in val:
+            raise ValueError(f"invalid {field}: NUL byte not allowed")
+        s = val.strip()
+        if not s or not s.isascii() or not s.isdigit():
+            raise ValueError(f"invalid {field}: expected integer seconds ({IDLE_FREEZE_MIN_SEC}..{IDLE_FREEZE_MAX_SEC})")
+        n = int(s)
+    else:
+        raise ValueError(f"invalid {field}: expected integer seconds ({IDLE_FREEZE_MIN_SEC}..{IDLE_FREEZE_MAX_SEC})")
+    if not (IDLE_FREEZE_MIN_SEC <= n <= IDLE_FREEZE_MAX_SEC):
+        raise ValueError(f"invalid {field}: {n} out of range ({IDLE_FREEZE_MIN_SEC}..{IDLE_FREEZE_MAX_SEC})")
+    return n
+
+
+def parse_idle_freeze_toggle(
+    val: Any,
+    field: str = "idle_freeze",
+    allow_timeout_int: bool = False,
+) -> tuple[Optional[bool], Optional[int]]:
+    """Parse idle_freeze toggle (bool/auto/true/false, plus optional integer seconds)."""
+    if val is None:
+        return None, None
+    if isinstance(val, bool):
+        return val, None
+    if isinstance(val, int):
+        if val == 0:
+            return False, None
+        if allow_timeout_int:
+            return True, parse_idle_timeout(val, field)
+        raise ValueError(f"invalid {field}: integer {val} not allowed")
+    if isinstance(val, str):
+        if "\x00" in val:
+            raise ValueError(f"invalid {field}: NUL byte not allowed")
+        s = val.strip().lower()
+        if s in ("true", "1", "yes", "on"):
+            return True, None
+        if s in ("false", "0", "no", "off"):
+            return False, None
+        if s == "auto":
+            return None, None
+        if allow_timeout_int and s and s.isascii() and s.isdigit():
+            return True, parse_idle_timeout(s, field)
+        raise ValueError(f"invalid {field}: {val!r}")
+    raise ValueError(f"invalid {field}: unexpected type {type(val).__name__}")
+
+
+def parse_wakeable_tcp_port(spec: Any) -> Optional[tuple[str, int, int]]:
+    """Parse a published port spec and return (bind_ip, host_port, guest_port) iff wakeable TCP."""
+    if not isinstance(spec, str) or "\x00" in spec:
+        return None
+    raw = spec.strip()
+    if not raw:
+        return None
+    if "/" in raw:
+        port_part, proto = raw.rsplit("/", 1)
+        if proto.strip().lower() != "tcp":
+            return None
+    else:
+        port_part = raw
+    parts = port_part.split(":")
+    if len(parts) == 2:
+        bip = "127.0.0.1"
+        hp_s, gp_s = parts[0].strip(), parts[1].strip()
+    elif len(parts) == 3:
+        bip = parts[0].strip() or "127.0.0.1"
+        hp_s, gp_s = parts[1].strip(), parts[2].strip()
+    else:
+        return None
+    if not (hp_s.isascii() and hp_s.isdigit() and gp_s.isascii() and gp_s.isdigit()):
+        return None
+    hp = int(hp_s)
+    gp = int(gp_s)
+    if not (1 <= hp <= 65535 and 1 <= gp <= 65535):
+        return None
+    try:
+        socket.inet_pton(socket.AF_INET, bip)
+    except OSError:
+        return None
+    return (bip, hp, gp)
+
+
+def has_wakeable_tcp_ports(ports: Any) -> bool:
+    """Return True if ports contains at least one valid wakeable TCP port mapping."""
+    if not isinstance(ports, (list, tuple)):
+        return False
+    return any(parse_wakeable_tcp_port(p) is not None for p in ports)
+
+
+def resolve_idle_freeze_policy(
+    *,
+    has_tcp_ports: bool,
+    has_gpu: bool = False,
+    explicit_enable: Optional[bool] = None,
+    explicit_timeout: Optional[int] = None,
+    default_policy: str = "auto",
+    default_timeout: int = DEFAULT_AUTO_IDLE_FREEZE_SEC,
+    android_ppk: Optional[bool] = None,
+) -> Optional[int]:
+    """Resolve effective --idle-freeze timeout (seconds) or None, preventing blind worker freezes."""
+    if default_policy not in ("auto", "on", "off"):
+        raise ValueError(f"invalid default idle-freeze policy: {default_policy!r}")
+    base_timeout = parse_idle_timeout(default_timeout, "default_timeout")
+    eff_timeout = parse_idle_timeout(explicit_timeout, "idle_timeout") if explicit_timeout is not None else base_timeout
+    if explicit_enable is False:
+        return None
+    if explicit_enable is True:
+        if has_gpu:
+            raise ValueError("idle_freeze is not supported together with GPU passthrough")
+        if not has_tcp_ports:
+            raise ValueError("idle_freeze requires at least one wakeable TCP port")
+        return eff_timeout
+    if default_policy == "off":
+        return None
+    if has_gpu or not has_tcp_ports:
+        return None
+    if default_policy == "on":
+        return eff_timeout
+    ppk = is_android_ppk_restricted() if android_ppk is None else bool(android_ppk)
+    return eff_timeout if ppk else None
 
 
 def _normalize_registry(reg: str) -> str:
@@ -878,11 +1061,12 @@ def cmd_logs(args):
         sys.stdout.write(lf.read_text(errors="replace"))
 
 
-def _collect_container_pids(root_pid: int, container_dir: Path) -> list:
+def _collect_container_pids(root_pid: int, container_dir: Path, extra_markers: tuple[bytes, ...] = ()) -> list:
     """Collect root_pid, all descendants via /proc/<pid>/stat PPID, and any orphans matching container_dir."""
     children: dict[int, list[int]] = {}
     upper_marker = str(container_dir / "upper").encode()
     ckpt_marker = str(container_dir / "ckpt.ctl").encode()
+    markers = {upper_marker, ckpt_marker, *(m for m in extra_markers if m)}
     self_pid = os.getpid()
     extra_pids = set()
     try:
@@ -905,9 +1089,9 @@ def _collect_container_pids(root_pid: int, container_dir: Path) -> list:
             pass
         try:
             cmd = Path(f"/proc/{p}/cmdline").read_bytes()
-            if upper_marker in cmd or ckpt_marker in cmd:
+            if any(m in cmd for m in markers):
                 parts = cmd.split(b"\x00")
-                if upper_marker in parts or ckpt_marker in parts:
+                if any(m in parts for m in markers):
                     extra_pids.add(p)
         except Exception:
             pass
@@ -1073,6 +1257,30 @@ def _pause_vwake_for_ckpt(vwake_ctl: str):
     return hold_lines, (lambda: paused), _resume_once
 
 
+def _cleanup_container_idle_freeze(cdir: Path, st: dict) -> None:
+    """Remove transient vwake/idle-freeze sockets, done markers, and staged checkpoint artifacts."""
+    for name in ("vwake.ctl", "idle_ckpt.img", "ckpt.ctl", "ckpt.ctl.done"):
+        try:
+            (cdir / name).unlink(missing_ok=True)
+        except OSError:
+            pass
+    for tmpf in cdir.glob("idle_ckpt.img.tmp.*"):
+        try:
+            tmpf.unlink(missing_ok=True)
+        except OSError:
+            pass
+    vw_ctl_raw = st.get("vwake_ctl")
+    if isinstance(vw_ctl_raw, str) and vw_ctl_raw and "\x00" not in vw_ctl_raw:
+        try:
+            vw_ctl = Path(vw_ctl_raw)
+            if not vw_ctl.is_symlink() and vw_ctl.name.endswith(".ctl"):
+                allowed_roots = [cdir.resolve()] + _vgpu_runtime_roots()
+                if any(_path_within(root, vw_ctl) for root in allowed_roots):
+                    vw_ctl.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def _stop_one_container(cname: str, timeout: int = 10) -> bool:
     validate_safe_name(cname, "container name")
     cdir = CONTAINERS_DIR / cname
@@ -1084,7 +1292,17 @@ def _stop_one_container(cname: str, timeout: int = 10) -> bool:
     st["stopped_by_user"] = True
     _write_json_atomic(sf, st)
     pid = st.get("pid", 0)
-    tree = _collect_container_pids(pid, cdir)
+    is_idle_freeze_owned = int(st.get("idle_freeze") or 0) > 0
+    vw_ctl_raw = st.get("vwake_ctl") or ""
+    extra_markers = (
+        (
+            (str(cdir / "vwake.ctl").encode(),)
+            + ((vw_ctl_raw.encode(),) if isinstance(vw_ctl_raw, str) and vw_ctl_raw else ())
+        )
+        if is_idle_freeze_owned
+        else ()
+    )
+    tree = _collect_container_pids(pid, cdir, extra_markers)
     if tree:
         pgid = None
         if pid_alive(pid) and _pid_matches_vroot(pid):
@@ -1122,9 +1340,32 @@ def _stop_one_container(cname: str, timeout: int = 10) -> bool:
                 if not any(pid_alive(tp) for tp in tree):
                     break
                 time.sleep(0.05)
+        leftovers = _collect_container_pids(0, cdir, extra_markers)
+        if leftovers:
+            for tp in reversed(leftovers):
+                try:
+                    os.kill(tp, signal.SIGTERM)
+                except OSError:
+                    pass
+            for _ in range(10):
+                if not any(pid_alive(tp) for tp in leftovers):
+                    break
+                time.sleep(0.05)
+            for tp in reversed(leftovers):
+                if pid_alive(tp):
+                    try:
+                        os.kill(tp, signal.SIGKILL)
+                    except OSError:
+                        pass
+            for _ in range(10):
+                if not any(pid_alive(tp) for tp in leftovers):
+                    break
+                time.sleep(0.05)
         print(f"Stopped {cname} (pid {pid})")
     else:
         print(f"{cname} is already stopped")
+    if is_idle_freeze_owned:
+        _cleanup_container_idle_freeze(cdir, st)
     _cleanup_container_vgpu(st)
     return True
 
@@ -1156,6 +1397,8 @@ def _rm_one_container(cname: str, force: bool) -> bool:
                 print(f"vrun: container '{cname}' is still running (use -f or stop first)", file=sys.stderr)
                 return False
         else:
+            if int(st.get("idle_freeze") or 0) > 0:
+                _cleanup_container_idle_freeze(cdir, st)
             _cleanup_container_vgpu(st)
     shutil.rmtree(cdir, ignore_errors=True)
     print(f"Removed {cname}")
@@ -1327,6 +1570,7 @@ def cmd_start(args):
         restart=st.get("restart") or "no",
         mem=st.get("mem_limit_mb") or 0,
         extra_hosts=st.get("extra_hosts") or [],
+        idle_freeze=int(st.get("idle_freeze") or 0),
     )
     cmd_run(run_ns)
 
@@ -1739,7 +1983,12 @@ def cmd_exec(args):
 
 def parse_publish_spec(spec: str):
     """Parse -p spec: 'HOST:GUEST' (default bind 127.0.0.1) or 'BIND_IP:HOST:GUEST'."""
-    parts = str(spec).strip().split(":")
+    raw = str(spec).strip()
+    if "/" in raw:
+        port_part, proto = raw.rsplit("/", 1)
+        if proto.strip().lower() in ("tcp", "udp"):
+            raw = port_part
+    parts = raw.split(":")
     if len(parts) == 2:
         hp, gp = parts
         return ("127.0.0.1", hp, gp)
@@ -3717,6 +3966,33 @@ def cmd_doctor(args=None):
 
 
 def cmd_run(args):
+    raw_idle_freeze = getattr(args, "idle_freeze", 0)
+    idle_freeze_sec = 0
+    primary_tcp: Optional[tuple[str, int, int]] = None
+    if isinstance(raw_idle_freeze, bool):
+        print("vrun: invalid --idle-freeze: boolean is not a valid timeout", file=sys.stderr)
+        sys.exit(2)
+    if raw_idle_freeze not in (None, 0, "0", ""):
+        try:
+            idle_freeze_sec = parse_idle_timeout(raw_idle_freeze, "--idle-freeze")
+        except ValueError as e:
+            print(f"vrun: {e}", file=sys.stderr)
+            sys.exit(2)
+        if getattr(args, "gpu", False):
+            print("vrun: --idle-freeze is not supported together with --gpu", file=sys.stderr)
+            sys.exit(2)
+        if not VWAKE_BIN.exists():
+            print(f"vrun: native proxy binary not found at {VWAKE_BIN} (run 'make vwake')", file=sys.stderr)
+            sys.exit(1)
+        for pm in args.publish or []:
+            parsed_tcp = parse_wakeable_tcp_port(pm)
+            if parsed_tcp is not None:
+                primary_tcp = parsed_tcp
+                break
+        if primary_tcp is None:
+            print("vrun: --idle-freeze requires at least one wakeable TCP -p/--publish mapping", file=sys.stderr)
+            sys.exit(2)
+
     repo, tag = parse_image_ref(args.image)
     key = image_key(repo, tag)
     img_dir = IMAGES_DIR / key
@@ -3833,7 +4109,29 @@ def cmd_run(args):
         vroot_cmd.append("--no-rewrite")
     if getattr(args, "anon_exec", False) or os.environ.get("VROOT_ANON_EXEC") == "1":
         vroot_cmd.append("--anon-exec")
+    published_host_ports: list[int] = []
     for pm in args.publish or []:
+        parsed = parse_publish_spec(pm)
+        if parsed:
+            _, hp_s, _ = parsed
+            if hp_s.isascii() and hp_s.isdigit():
+                published_host_ports.append(int(hp_s))
+
+    vwake_backend_port = 0
+    vwake_reattach_port = 0
+    mapped_primary_proxy = False
+    if idle_freeze_sec > 0 and primary_tcp is not None:
+        vwake_backend_port = _alloc_vwake_reattach_port(published_host_ports)
+        vwake_reattach_port = _alloc_vwake_reattach_port(published_host_ports + [vwake_backend_port])
+
+    for pm in args.publish or []:
+        if idle_freeze_sec > 0 and not mapped_primary_proxy:
+            parsed_tcp = parse_wakeable_tcp_port(pm)
+            if parsed_tcp is not None:
+                _, _, gp_num = parsed_tcp
+                vroot_cmd.extend(["--map-port", f"{gp_num}:{vwake_backend_port}:127.0.0.1"])
+                mapped_primary_proxy = True
+                continue
         parsed = parse_publish_spec(pm)
         if parsed:
             bip, hp, gp = parsed
@@ -3899,6 +4197,7 @@ def cmd_run(args):
     for vol in all_volumes:
         vroot_cmd.extend(["--bind", vol])
 
+    vroot_base = list(vroot_cmd)
     vroot_cmd.append(str(rootfs))
     vroot_cmd.extend(cmd_parts)
 
@@ -3912,6 +4211,53 @@ def cmd_run(args):
             labels[k] = v
         else:
             labels[lb] = ""
+
+    cdir = CONTAINERS_DIR / cname
+    cdir.mkdir(parents=True, exist_ok=True)
+
+    vwake_ctl_path = ""
+    vwake_argv: list[str] = []
+    idle_img = cdir / "idle_ckpt.img"
+    if idle_freeze_sec > 0 and primary_tcp is not None:
+        primary_bip, primary_hp, _ = primary_tcp
+        ctl_cand = cdir / "vwake.ctl"
+        if len(str(ctl_cand).encode("utf-8")) >= 104:
+            tmpdir = Path(os.environ.get("TMPDIR") or tempfile.gettempdir())
+            tmpdir.mkdir(parents=True, exist_ok=True)
+            ctl_cand = tmpdir / f"vw-{hashlib.sha256(str(cdir).encode()).hexdigest()[:12]}.ctl"
+        vwake_ctl_path = str(ctl_cand)
+        _cleanup_container_idle_freeze(cdir, {"vwake_ctl": vwake_ctl_path})
+        restore_cmd = vroot_base + [
+            "--restore", str(idle_img),
+            "--vwake-reattach", str(vwake_reattach_port),
+            str(rootfs),
+        ]
+        ready_timeout = float(getattr(args, "ready_timeout", 15.0) or 15.0)
+        vwake_argv = [
+            str(VWAKE_BIN),
+            "--host", primary_bip,
+            "--port", str(primary_hp),
+            "--backend-port", str(vwake_backend_port),
+            "--idle", "0",
+            "--ready-timeout", str(ready_timeout),
+            "--name", cname,
+            "--ctl-sock", vwake_ctl_path,
+            "--reattach-port", str(vwake_reattach_port),
+            "--log", str(cdir / "container.log"),
+        ]
+        _append_vwake_idle_freeze_args(
+            vwake_argv,
+            argparse.Namespace(
+                idle_freeze=idle_freeze_sec,
+                idle_freeze_cpu_ticks=getattr(args, "idle_freeze_cpu_ticks", 1),
+                idle_freeze_io_bytes=getattr(args, "idle_freeze_io_bytes", 64),
+                hold_timeout=getattr(args, "hold_timeout", 120.0),
+            ),
+            ckpt_ctl,
+            idle_img,
+            list(vroot_cmd),
+            restore_cmd,
+        )
 
     def _make_state(pid_val: int) -> dict:
         return {
@@ -3935,7 +4281,11 @@ def cmd_run(args):
             "stopped_by_user": False,
             "cmd": cmd_parts,
             "ckpt_ctl": str(ckpt_ctl),
-            "vwake_ctl": getattr(args, "vwake_ctl", None) or "",
+            "vwake_ctl": vwake_ctl_path or getattr(args, "vwake_ctl", None) or "",
+            "idle_freeze": idle_freeze_sec,
+            "idle_freeze_img": str(idle_img) if idle_freeze_sec > 0 else "",
+            "vwake_backend_port": vwake_backend_port,
+            "vwake_reattach_port": vwake_reattach_port,
             "meta_dir": str(meta_dir),
             "sandbox": bool(
                 getattr(args, "sandbox", False)
@@ -3959,10 +4309,10 @@ def cmd_run(args):
             "started_at": time.time(),
         }
 
-    cdir = CONTAINERS_DIR / cname
-    cdir.mkdir(parents=True, exist_ok=True)
     if args.detach:
-        log_path = cdir / "container.log"
+        launch_argv = vwake_argv if idle_freeze_sec > 0 else vroot_cmd
+        launch_env = _with_host_vroot_env(_safe_host_exec_env(env) if idle_freeze_sec > 0 else env)
+        log_path = cdir / ("vwake.log" if idle_freeze_sec > 0 else "container.log")
         log_f = open(log_path, "wb")
 
         def _preexec():
@@ -3974,14 +4324,46 @@ def cmd_run(args):
                     pass
 
         proc = subprocess.Popen(
-            vroot_cmd,
-            env=_with_host_vroot_env(env),
+            launch_argv,
+            env=launch_env,
             stdin=subprocess.DEVNULL,
             stdout=log_f,
             stderr=subprocess.STDOUT,
             preexec_fn=_preexec,
         )
         log_f.close()
+        if idle_freeze_sec > 0:
+            ctl_ready = False
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    break
+                if os.path.exists(vwake_ctl_path):
+                    try:
+                        if _vwake_ctl_send(vwake_ctl_path, "STATUS\n", timeout=0.5).startswith("OK "):
+                            ctl_ready = True
+                            break
+                    except OSError:
+                        pass
+                time.sleep(0.03)
+            if not ctl_ready:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=2)
+                except Exception:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=2)
+                    except Exception:
+                        pass
+                _cleanup_container_idle_freeze(cdir, {"vwake_ctl": vwake_ctl_path})
+                err_txt = ""
+                try:
+                    err_txt = log_path.read_text(encoding="utf-8", errors="replace").strip()
+                except OSError:
+                    pass
+                print(f"vrun: vwake failed to start for '{cname}': {err_txt or 'control socket timeout'}", file=sys.stderr)
+                sys.exit(1)
         state = _make_state(proc.pid)
         _write_json_atomic(cdir / "state.json", state)
         extra_info = []
@@ -3991,6 +4373,8 @@ def cmd_run(args):
             extra_info.append(f"restart={state['restart']}")
         if state["mem_limit_mb"]:
             extra_info.append(f"mem={state['mem_limit_mb']}MB")
+        if idle_freeze_sec > 0:
+            extra_info.append(f"idle_freeze={idle_freeze_sec}s")
         extra_s = (", " + ", ".join(extra_info)) if extra_info else ""
         print(f"[vrun] Started '{cname}' in background (pid={proc.pid}, ip={vnet_ip}{extra_s})")
         if args.publish:
@@ -4011,6 +4395,8 @@ def cmd_run(args):
             os.sched_setaffinity(0, cpu_set)
         except OSError:
             pass
+    if idle_freeze_sec > 0:
+        os.execve(str(VWAKE_BIN), vwake_argv, _with_host_vroot_env(_safe_host_exec_env(env)))
     os.execve(str(VROOT_BIN), vroot_cmd, _with_host_vroot_env(env))
 
 
@@ -7217,6 +7603,8 @@ def main():
     sp_comp.add_argument("compose_action", choices=["up", "down", "ps"])
     sp_comp.add_argument("-d", "--detach", action="store_true")
     sp_comp.add_argument("--debug", action="store_true")
+    sp_comp.add_argument("--idle-freeze", nargs="?", const=str(DEFAULT_AUTO_IDLE_FREEZE_SEC), default=None, help="Enable idle-freeze for wakeable TCP services (optional timeout seconds)")
+    sp_comp.add_argument("--no-idle-freeze", action="store_true", help="Disable automatic and configured idle-freeze")
 
     sp_snap = sub.add_parser("snapshot", help="Instant container snapshot create/list/restore/rm")
     sp_snap.add_argument("snap_action", choices=["create", "list", "ls", "restore", "rm", "delete"])
@@ -7395,6 +7783,11 @@ def main():
     sp_run.add_argument("--allow-loopback", type=int, action="append", help="Allow --sandbox container to connect to specific host loopback TCP/UDP port (repeatable)")
     sp_run.add_argument("--no-rewrite", action="store_true", help="Disable experimental Zero-SIGSYS binary rewriting (run in stable SIGSYS-only mode)")
     sp_run.add_argument("--anon-exec", action="store_true", help="Experimental: load ELF/shared-lib RX segments into anonymous memory (RW->clear_cache->RX) for targetSdk 35+ compat")
+    sp_run.add_argument("--idle-freeze", type=int, default=0, help="Wrap wakeable TCP container under vwake Mini-CRIU v7 auto-freeze after N idle seconds (0=off)")
+    sp_run.add_argument("--idle-freeze-cpu-ticks", type=int, default=1, help="Max process-tree CPU jiffies/window considered idle for --idle-freeze (default: 1)")
+    sp_run.add_argument("--idle-freeze-io-bytes", type=int, default=64, help="Max process-tree /proc/io bytes/window considered idle (<0=ignore, default: 64)")
+    sp_run.add_argument("--hold-timeout", type=float, default=120.0, help="Max seconds to hold paused TCP sockets while frozen (default: 120, 0=forever)")
+    sp_run.add_argument("--ready-timeout", type=float, default=15.0, help="Max seconds to wait for backend readiness after wake (default: 15)")
     sp_run.add_argument("image")
     sp_run.add_argument("cmd", nargs=argparse.REMAINDER)
 
@@ -7467,6 +7860,10 @@ def main():
             cargs.append("-d")
         if args.debug:
             cargs.append("--debug")
+        if getattr(args, "no_idle_freeze", False):
+            cargs.append("--no-idle-freeze")
+        elif getattr(args, "idle_freeze", None) is not None:
+            cargs.extend(["--idle-freeze", str(args.idle_freeze)])
         os.execv(sys.executable, cargs)
     elif args.action == "snapshot":
         cmd_snapshot(args)
