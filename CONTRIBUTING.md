@@ -13,7 +13,7 @@ Pick or propose a starter task using the **[Good First Issue](.github/ISSUE_TEMP
 
 ---
 
-## Codebase Map (`v4.3.2`)
+## Codebase Map (`v4.4.0`)
 
 | Path | Responsibility |
 |---|---|
@@ -26,7 +26,7 @@ Pick or propose a starter task using the **[Good First Issue](.github/ISSUE_TEMP
 | `src/vseccomp.c` | Userspace classic BPF (cBPF) VM for guest `seccomp()` & `PR_SET_NO_NEW_PRIVS` (`SECCOMP_RET_KILL_THREAD` semantics on div/mod by zero) |
 | `src/vproc.c` | Virtual `/proc` PID 1 & `vpid` namespace (`/proc/{self,thread-self,<pid>}[/task/<tid>]/*`), `/proc/stat` cpuidle telemetry, `memfd_create`, runtime `/proc/*/maps` anti-recon filtering |
 | `src/vtid.c` | Virtual TID (`vtid`) table, generation-tagged slot lifecycle, `boot_ss` `PROT_NONE` guard pages, and Go red-zone / signal safety |
-| `src/sandbox.c` | Out-of-process supervisor (`USER_NOTIF` `5.9+` & `SECCOMP_RET_TRACE` + `PTRACE_SEIZE` `4.14–5.8`), `81` cBPF hard-denies, `139`-syscall `--sandbox-strict` allowlist, `--no-net`, loopback, `.vroot_hl`/`.vroot_meta` confinement & `AF_UNIX` `O_NOFOLLOW` pinning |
+| `src/sandbox.c` | Out-of-process supervisor (`USER_NOTIF` `5.9+` & `SECCOMP_RET_TRACE` + `PTRACE_SEIZE` `4.14–5.8`), `83` cBPF hard-denies, `139`-syscall `--sandbox-strict` allowlist, `--no-net`, loopback, `.vroot_hl`/`.vroot_meta` confinement & `AF_UNIX` `O_NOFOLLOW` pinning |
 | `src/elf_loader.c` | In-process ARM64 ELF loader (`elf_validate_plan`, `4K`/`16K`/`64K` `PT_LOAD` merging), opt-in `--anon-exec`, `SHF_EXECINSTR` rewrite, `PR_SET_NAME`, `de_thread()`, `execve` trampoline |
 | `src/vkernel.c` | Decomposed virtual syscall dispatcher (`vk=128`, `vroot_dispatch_core` -> 5 `vk_ops_*`), `--read-only`, `--pids-limit`, `vshm`, unified `__NR_mmap` (`shmanon` + `--anon-exec`), non-EINTR retry, strict 64-bit `x8` rejection |
 | `src/main.c` | CLI parser (`--sandbox`, `--sandbox-strict`, `--sandbox-audit`, `--hardened`, `--meta-dir`, `--no-net`, `--read-only`, `--pids-limit`, `--anon-exec`, `--gpu`, `--probe-kernel`, `--restore`, `--no-rewrite`) |

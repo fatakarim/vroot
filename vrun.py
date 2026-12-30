@@ -45,7 +45,7 @@ from typing import Any, Literal, Optional, overload
 BASE_DIR = Path(__file__).resolve().parent
 VROOT_BIN = BASE_DIR / "vroot"
 VWAKE_BIN = BASE_DIR / "vwake"
-VROOT_VERSION = "4.3.2"
+VROOT_VERSION = "4.4.0"
 
 
 def resolve_store_dir(base_dir: Path) -> Path:

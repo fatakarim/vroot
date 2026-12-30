@@ -2,6 +2,29 @@
 
 All notable changes to `vroot` / `vrun` are documented in this file.
 
+## [4.4.0] — 2026-12-30 (Kernel `< 5.9` Speedups, Auto `--idle-freeze`, Cross-Image Dedup & Control-Plane Hardening)
+### Orchestration & Live Migration
+- **`vswarm` Same-Name Live Migration (PR #39, `vswarm.py`, `vrun.py`)**: Supported live/warm migration onto an existing stopped/stale target container name cleanly without name collisions or orphaned store metadata.
+- **Android API 31+ Auto `--idle-freeze` Anti-PPK Policy (PR #49, `vcompose.py`, `vrootd.py`, `vrun.py`)**: Added testable Android SDK detection (`VROOT_ANDROID_SDK` + `getprop ro.build.version.sdk`), automatic `--idle-freeze` enablement on Android API `>= 31` strictly for single-TCP-port wakeable services/containers (skipping non-port workers and multi-port containers cleanly on auto while rejecting multi-port explicit opt-in with HTTP `400`/validation error), strict label/timeout validation, anti-PID-reuse `_pid_belongs_to_container()` checks on stop/rm, and `killpg` failure cleanup on `vwake` startup failure.
+
+### Performance & Kernel `< 5.9` Compatibility
+- **`< 5.9` `ptrace` Hot-Path Acceleration (PR #41, #46, `src/sandbox.c`)**: Added single-shot `process_vm_readv()` / `/proc/<tgid>/mem` memory reads (`pt_read_mem`), expanded `ptrace` read-only cache / `PTRACE_CONT` zero-rewrite fast-paths for single-task read-only `openat(AT_FDCWD)`, and pushed `< 5.9` supervisor overhead toward sub-3× on `newfstatat`/`openat` hot paths.
+- **`openat2` & `close_range` Virtualization / Mediation (PR #45, `src/overlayfs.c`, `src/vkernel.c`, `src/sandbox.c`)**: Implemented full in-process `openat2` (`#437`, `resolve_how` flags + `RESOLVE_NO_SYMLINKS`/`BENEATH`/`IN_ROOT`/`NO_XDEV`/`NO_MAGICLINKS`) and `close_range` (`#436`, `UNSHARE`/`CLOEXEC` + internal-FD protection) in `vkernel.c` plus `--sandbox` mediation in `sandbox.c` across both `USER_NOTIF` and `ptrace`.
+- **`USER_NOTIF` Blocking FIFO Signal Wake Fix (PR #44, `src/sandbox.c`)**: Fixed worker teardown & notification cancellation when a guest blocked in an offloaded FIFO `openat()` receives a fatal/interrupting signal.
+
+### GPU Virtualization (`vgpud`)
+- **GPU Flight Recorder (PR #42, `src/vgpud.c`, `scripts/vgpud_trace.py`)**: Added opt-in bounded NDJSON RPC wire & stage latency tracing (`--trace`, `--trace-max-bytes`, `VROOT_VGPUD_TRACE`) with offline percentile analysis and zero overhead when disabled (leaving zero-libc `libvulkan_vroot.so` untouched).
+- **Mali-G57 Path 3 Staging & Batching Optimization (PR #43, `src/vgpud.c`, `src/libvulkan_vroot.c`)**: Added reusable staging slab pool eviction/isolation, forced readback only for lazy GPU-dirty buffers (`OpExtInst` pointer write-marking -> `RW`), and batched non-coherent range syncs.
+
+### Storage Efficiency & Compact Testing
+- **Dual-Mode Cross-Image Deduplication (PR #50, #51, `vrun.py`, `src/overlayfs.c`, `src/vkernel.c`, `src/checkpoint.c`, `src/sandbox.c`, `src/main.c`)**: Implemented automatic `vrun pull` & idempotent `vrun prune --dedup [--dry-run]` deduplication keyed on `(sha256, mode)` for files `>= 4096 B` — using POSIX hardlinks on Linux and 0-block `/.vroot_dedup/<2hex>/<64hex>_<4oct>` pointers backed by read-only `--dedup-dir` on Android SELinux — with `getdents64` `g_rootfs` anti-spoofing (`vk_fd_host_under_prefix`), Mini-CRIU RO Open-FD / `MAP_SHARED` dedup restore (`ovl_dedup_backing_path` + `O_NOFOLLOW`), `fcntl.flock` + `os.fsync()` + corrupted-blob SHA-256 self-healing, and `CONTAINERS_DIR` (`state.json["rootfs"]` + live `/proc/<pid>/fd/*`) GC retention.
+- **Low-Storage Compact `< 5.9` Runner & Termux `sun_path` Fixes (PR #50, #51, `Makefile`, `scripts/test_419.py`, `tests/`)**: Added `make test-419` (`14` `< 5.9`-compatible modules) and `VROOT_TEST_COMPACT=1` cleanup, shortened `test-419`/`AF_UNIX` `d.sock` paths (`< 100 B`) to prevent 108-byte `sun_path` overflows on nested Termux `TMPDIR`, and aligned Mini-CRIU `RETRY` handling — field-verified on physical Xiaomi Android 13 (`4.19.191`) with `4.87 MiB` peak `store+tmp`, `10/10` `test_storage_dedup_compact`, and `0` oracle drifts across all 5 active modes.
+
+### Security Hardening & Quality Gates
+- **Strict Typing & Differential Oracle (PR #40, `Makefile`, `pyproject.toml`, `scripts/diff_oracle.py`, `Makefile` `typecheck`/`oracle`)**: Enforced `mypy` strict across 12 Python files (`0` issues, `0 # type: ignore`) and introduced the 6-mode Differential Syscall & OverlayFS Oracle (`native`, `fast`, `sigsys`, `sandbox-unotif`, `sandbox-ptrace`, `sandbox-strict`).
+- **Control-Plane, OCI & Sandbox Hardening (PR #47, #48, #50, `vrun_ui.py`, `vrootd.py`, `vrun.py`, `src/sandbox.c`, `src/vkernel.c`)**: Hardened `vrun_ui.py` Origin/Host CSRF & DNS-rebinding guards, tightened `vrootd.py` `/containers/create` JSON schema & `sandbox.c` `pt_task_find` invariants (#47); fixed OCI `sha256` digest path-traversal validation (`_validate_oci_digest`) + `BLOBS_DIR` confinement in `vrun.py` (#48); added `O_NOFOLLOW` on `pol->dedup_fd` and hard-denied `fsetxattr`/`fremovexattr` (`deny: 81 -> 83`, `strict_bpf: 256 -> 258`, #50).
+- **Coverage (`v4.4.0`)**: `vk=130`, `deny=83`, `notif=33`, `strict_allow=139`, `strict_bpf=258`, `union=272`, `sec_tests=343`, Fortress Gates `6/6` (`0 @plt`), `152k` fuzz PASS, `make oracle` `0` drifts.
+
 ## [4.3.2] — 2026-12-29 (Mini-CRIU v7 Anti-Corruption, Shared OFD/Altstack & Build/Control-Plane Hardening)
 ### Security & Reliability
 - **Mini-CRIU v7 & `MTREE` Anti-Silent-Corruption (`src/checkpoint.c`, Batch 1)**:
