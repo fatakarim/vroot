@@ -18,6 +18,8 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -61,17 +63,32 @@ enum {
     AT_SYMLINK_NOFOLLOW = 0x100,
     NR_close = 57,
     NR_getdents64 = 61,
+    NR_lseek = 62,
     NR_read = 63,
     NR_write = 64,
     NR_newfstatat = 79,
     NR_exit_group = 94,
+    NR_nanosleep = 101,
+    NR_munmap = 215,
+    NR_mmap = 222,
     NR_openat = 56,
     O_RDONLY = 0,
     O_WRONLY = 1,
+    O_CREAT = 0100,
+    O_TRUNC = 01000,
     O_APPEND = 02000,
     O_DIRECTORY = 040000,
+    SEEK_SET = 0,
+    PROT_READ = 1,
+    MAP_SHARED = 1,
     S_IFMT = 0170000,
     S_IFREG = 0100000,
+    S_IFLNK = 0120000,
+};
+
+struct v_timespec_k {
+    long tv_sec;
+    long tv_nsec;
 };
 
 struct linux_dirent64_k {
@@ -93,6 +110,31 @@ __attribute__((naked)) void _start(void) {
     __asm__ volatile("mov x0, sp\n bl main_entry\n");
 }
 
+static int check_fake_dir(const char *dpath, int base_err) {
+    int dfd = (int)sc4(NR_openat, AT_FDCWD, (long)dpath, O_RDONLY | O_DIRECTORY, 0);
+    if (dfd < 0) return base_err;
+    char dbuf[1024];
+    int saw_fake_lnk = 0;
+    for (;;) {
+        long n = sc3(NR_getdents64, dfd, (long)dbuf, sizeof(dbuf));
+        if (n <= 0) break;
+        long pos = 0;
+        while (pos < n) {
+            struct linux_dirent64_k *d = (struct linux_dirent64_k *)(dbuf + pos);
+            if (streq(d->d_name, "fake_ptr")) {
+                if (d->d_type != 10 /* DT_LNK */) {
+                    sc1(NR_close, dfd);
+                    return base_err + 1;
+                }
+                saw_fake_lnk = 1;
+            }
+            pos += d->d_reclen;
+        }
+    }
+    sc1(NR_close, dfd);
+    return saw_fake_lnk ? 0 : (base_err + 2);
+}
+
 __attribute__((used)) static void main_entry(long *sp) {
     int argc = (int)sp[0];
     char **argv = (char **)(sp + 1);
@@ -105,6 +147,65 @@ __attribute__((used)) static void main_entry(long *sp) {
             sc1(NR_close, fd);
             sc1(NR_exit_group, 20);
         }
+        sc1(NR_exit_group, 0);
+    }
+
+    if (streq(mode, "check_fake_symlinks")) {
+        const char *dedup_ptr = (argc >= 3) ? argv[2] : "";
+        int dfd = (int)sc4(NR_openat, AT_FDCWD, (long)dedup_ptr, O_RDONLY, 0);
+        if (dfd >= 0) {
+            sc1(NR_close, dfd);
+            sc1(NR_exit_group, 30);
+        }
+        int e1 = check_fake_dir("/bind_dir", 31);
+        if (e1 != 0) sc1(NR_exit_group, e1);
+        int e2 = check_fake_dir("/upper_only", 34);
+        if (e2 != 0) sc1(NR_exit_group, e2);
+        sc3(NR_write, 1, (long)"FAKE_SYM_OK\n", 12);
+        sc1(NR_exit_group, 0);
+    }
+
+    if (streq(mode, "ckpt_dedup")) {
+        const char *dedup_ptr = (argc >= 3) ? argv[2] : "";
+        int dfd = (int)sc4(NR_openat, AT_FDCWD, (long)"/usr/share/data.bin", O_RDONLY, 0);
+        if (dfd < 0) sc1(NR_exit_group, 40);
+        char pre[8];
+        if (sc3(NR_read, dfd, (long)pre, 4) != 4 || pre[0] != 'D') sc1(NR_exit_group, 41);
+        if (sc3(NR_lseek, dfd, 4096, SEEK_SET) != 4096) sc1(NR_exit_group, 42);
+        long m = sc6(NR_mmap, 0, 8192, PROT_READ, MAP_SHARED, dfd, 0);
+        if (m < 0 && m > -4096) sc1(NR_exit_group, 43);
+        volatile const unsigned char *mp = (volatile const unsigned char *)(uintptr_t)m;
+        if (mp[0] != 'D' || mp[4096] != 'D') sc1(NR_exit_group, 44);
+
+        int rdy = (int)sc4(NR_openat, AT_FDCWD, (long)"/tmp/dedup_ckpt_ready", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (rdy < 0) sc1(NR_exit_group, 45);
+        sc3(NR_write, rdy, (long)"1", 1);
+        sc1(NR_close, rdy);
+
+        struct v_timespec_k ts = { 0, 20000000L };
+        for (;;) {
+            int gfd = (int)sc4(NR_openat, AT_FDCWD, (long)"/tmp/dedup_ckpt_go", O_RDONLY, 0);
+            if (gfd >= 0) {
+                sc1(NR_close, gfd);
+                break;
+            }
+            sc3(NR_nanosleep, (long)&ts, 0, 0);
+        }
+
+        char post[8];
+        if (sc3(NR_read, dfd, (long)post, 4) != 4 || post[0] != 'D' || post[3] != 'D') {
+            sc1(NR_exit_group, 46);
+        }
+        if (mp[0] != 'D' || mp[4096] != 'D') sc1(NR_exit_group, 47);
+
+        int bad_fd = (int)sc4(NR_openat, AT_FDCWD, (long)dedup_ptr, O_RDONLY, 0);
+        if (bad_fd >= 0) {
+            sc1(NR_close, bad_fd);
+            sc1(NR_exit_group, 48);
+        }
+        sc3(NR_munmap, m, 8192, 0);
+        sc1(NR_close, dfd);
+        sc3(NR_write, 1, (long)"CKPT_DEDUP_OK\n", 14);
         sc1(NR_exit_group, 0);
     }
 
@@ -412,6 +513,104 @@ class TestCrossImageStorageDedup(unittest.TestCase):
         with self.assertRaises(ValueError):
             vrun.deduplicate_rootfs(img1 / "rootfs", dedup_dir=sym_dd, store_root=self.images)
 
+    def test_gc_retains_container_rootfs_refs_and_heals_corrupted_pool_blob(self):
+        rf_a = self._populate_image("library/c_a", "v1", b"CONT_ONLY_" * 1024)
+        with mock.patch.dict(os.environ, {"VROOT_DEDUP_MODE": "symlink"}):
+            vrun.deduplicate_rootfs(rf_a, dedup_dir=self.dedup, store_root=self.images)
+            rel_ptr = vrun._parse_dedup_pointer(os.readlink(rf_a / "usr" / "share" / "unique.dat"))
+            assert rel_ptr is not None
+            pool_file = self.dedup / rel_ptr
+            self.assertTrue(pool_file.exists())
+
+            # Move/detach rootfs under a container state even when image dir is deleted
+            cdir = self.containers / "ctr_hold"
+            cdir.mkdir(parents=True, exist_ok=True)
+            detached_rf = cdir / "rootfs"
+            shutil.copytree(rf_a, detached_rf, symlinks=True)
+            (cdir / "state.json").write_text(
+                json.dumps({"name": "ctr_hold", "rootfs": str(detached_rf), "pid": 0}),
+                encoding="utf-8",
+            )
+            shutil.rmtree(self.images / vrun.image_key("library/c_a", "v1"))
+
+            removed, _ = vrun.gc_dedup_store(
+                dedup_dir=self.dedup,
+                images_dir=self.images,
+                containers_dir=self.containers,
+            )
+            self.assertEqual(removed, 0)
+            self.assertTrue(pool_file.exists())
+            self.assertTrue((self.dedup / ".dedup.lock").exists())
+
+            # Removing the container allows GC to reclaim the blob cleanly
+            shutil.rmtree(cdir)
+            removed2, _ = vrun.gc_dedup_store(
+                dedup_dir=self.dedup,
+                images_dir=self.images,
+                containers_dir=self.containers,
+            )
+            self.assertGreaterEqual(removed2, 1)
+            self.assertFalse(pool_file.exists())
+
+            # Corrupted pool blob (same size & mode, wrong SHA-256) must be detected and healed
+            rf_b = self._populate_image("library/c_b", "v1", b"GOOD_PAYLOAD_" * 512)
+            good_bytes = (rf_b / "usr" / "share" / "unique.dat").read_bytes()
+            good_dig = hashlib.sha256(good_bytes).hexdigest()
+            rel_good = f"{good_dig[:2]}/{good_dig}_0644"
+            corrupt_pool = self.dedup / rel_good
+            corrupt_pool.parent.mkdir(parents=True, exist_ok=True)
+            corrupt_pool.write_bytes(b"X" * len(good_bytes))
+            os.chmod(corrupt_pool, 0o644)
+
+            vrun.deduplicate_rootfs(rf_b, dedup_dir=self.dedup, store_root=self.images)
+            self.assertTrue((rf_b / "usr" / "share" / "unique.dat").is_symlink())
+            self.assertEqual(hashlib.sha256(corrupt_pool.read_bytes()).hexdigest(), good_dig)
+
+    def test_concurrent_dedup_and_gc_locking(self):
+        errors: list[BaseException] = []
+        stop_gc = threading.Event()
+        with mock.patch.dict(os.environ, {"VROOT_DEDUP_MODE": "symlink"}):
+            for idx in range(4):
+                self._populate_image(f"library/conc_{idx}", "v1", (f"C_{idx}_".encode() * 1024))
+
+            def gc_worker() -> None:
+                try:
+                    while not stop_gc.is_set():
+                        vrun.gc_dedup_store(
+                            dedup_dir=self.dedup,
+                            images_dir=self.images,
+                            containers_dir=self.containers,
+                        )
+                except BaseException as exc:  # pragma: no cover
+                    errors.append(exc)
+
+            def dedup_worker(img_idx: int) -> None:
+                try:
+                    rf = self.images / vrun.image_key(f"library/conc_{img_idx}", "v1") / "rootfs"
+                    vrun.deduplicate_rootfs(rf, dedup_dir=self.dedup, store_root=self.images)
+                except BaseException as exc:  # pragma: no cover
+                    errors.append(exc)
+
+            gc_t = threading.Thread(target=gc_worker)
+            gc_t.start()
+            workers = [threading.Thread(target=dedup_worker, args=(i,)) for i in range(4)]
+            for w in workers:
+                w.start()
+            for w in workers:
+                w.join(timeout=15)
+            stop_gc.set()
+            gc_t.join(timeout=15)
+
+            self.assertEqual(errors, [])
+            for idx in range(4):
+                rf = self.images / vrun.image_key(f"library/conc_{idx}", "v1") / "rootfs"
+                for sub in ("usr/bin/app", "usr/share/shared.dat", "usr/share/unique.dat"):
+                    p = rf / sub
+                    self.assertTrue(p.is_symlink(), f"missing symlink {p}")
+                    rel = vrun._parse_dedup_pointer(os.readlink(p))
+                    assert rel is not None
+                    self.assertTrue((self.dedup / rel).is_file(), f"dangling dedup target {rel}")
+
 
 class TestDedupVrootRuntime(unittest.TestCase):
     @classmethod
@@ -499,6 +698,173 @@ class TestDedupVrootRuntime(unittest.TestCase):
             )
             self.assertEqual(ro_res.returncode, 0, f"ro_write failed: {ro_res.stdout!r} {ro_res.stderr!r}")
             self.assertEqual(pool_data.stat().st_size, 8192)
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
+    def _setup_rt_dedup_pair(self, td: Path) -> tuple[Path, Path, str, bytes]:
+        store = td / "store"
+        images = store / "images"
+        dedup = store / "dedup"
+        data_bytes = b"D" * 8192
+        for name in ("app1", "app2"):
+            rf = images / vrun.image_key("test/" + name, "v1") / "rootfs"
+            (rf / "usr" / "bin").mkdir(parents=True, exist_ok=True)
+            (rf / "usr" / "share").mkdir(parents=True, exist_ok=True)
+            (rf / "tmp").mkdir(parents=True, exist_ok=True)
+            os.chmod(rf / "tmp", 0o777)
+            shutil.copy2(self.probe_bin, rf / "usr" / "bin" / "probe")
+            os.chmod(rf / "usr" / "bin" / "probe", 0o755)
+            (rf / "usr" / "share" / "data.bin").write_bytes(data_bytes)
+            os.chmod(rf / "usr" / "share" / "data.bin", 0o644)
+            (rf.parent / "meta.json").write_text(
+                json.dumps({"ref": f"test/{name}:v1", "config": {"Cmd": ["/usr/bin/probe"]}}),
+                encoding="utf-8",
+            )
+        with mock.patch.dict(os.environ, {"VROOT_DEDUP_MODE": "symlink"}):
+            vrun.deduplicate_all_images(dedup_dir=dedup, images_dir=images, dry_run=False)
+        rf2 = images / vrun.image_key("test/app2", "v1") / "rootfs"
+        data_ptr = os.readlink(rf2 / "usr" / "share" / "data.bin")
+        return rf2, dedup, data_ptr, data_bytes
+
+    def test_fake_dedup_symlinks_in_bind_and_upper_not_spoofed_in_getdents64(self):
+        if not self.has_probe:
+            self.skipTest("vroot/clang unavailable")
+        td = Path(tempfile.mkdtemp(prefix="vr_dd_fake_"))
+        try:
+            rf2, dedup, data_ptr, _ = self._setup_rt_dedup_pair(td)
+            bind_host = td / "bind_host"
+            bind_host.mkdir()
+            os.symlink(data_ptr, bind_host / "fake_ptr")
+            (rf2 / "bind_dir").mkdir(exist_ok=True)
+
+            modes: list[list[str]] = [[]]
+            pk_raw = subprocess.run([str(VROOT_BIN), "--probe-kernel"], capture_output=True, text=True, timeout=5)
+            pk = json.loads(pk_raw.stdout.strip()) if pk_raw.returncode == 0 and pk_raw.stdout.strip() else {}
+            if pk.get("user_notif") or pk.get("ptrace_seccomp"):
+                modes.append(["--sandbox-strict"])
+
+            for idx, extra_flags in enumerate(modes):
+                up = td / f"upper_{idx}"
+                meta = td / f"meta_{idx}"
+                (up / "upper_only").mkdir(parents=True, exist_ok=True)
+                os.symlink(data_ptr, up / "upper_only" / "fake_ptr")
+                meta.mkdir(parents=True, exist_ok=True)
+                os.chmod(meta, 0o700)
+                res = subprocess.run(
+                    [
+                        str(VROOT_BIN),
+                        *extra_flags,
+                        "--pid1",
+                        "--upper", str(up),
+                        "--meta-dir", str(meta),
+                        "--bind", f"{bind_host}:/bind_dir:ro",
+                        "--dedup-dir", str(dedup),
+                        str(rf2),
+                        "/usr/bin/probe",
+                        "check_fake_symlinks",
+                        data_ptr,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                self.assertEqual(res.returncode, 0, f"flags={extra_flags}: out={res.stdout!r} err={res.stderr!r}")
+                self.assertIn("FAKE_SYM_OK", res.stdout)
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
+    def test_checkpoint_restore_dedup_open_fd_and_mmap_shared_ro(self):
+        if not self.has_probe:
+            self.skipTest("vroot/clang unavailable")
+        td = Path(tempfile.mkdtemp(prefix="vr_dd_ckpt_"))
+        try:
+            rf2, dedup, data_ptr, data_bytes = self._setup_rt_dedup_pair(td)
+            data_rel = vrun._parse_dedup_pointer(data_ptr)
+            assert data_rel is not None
+            pool_data = dedup / data_rel
+
+            modes: list[list[str]] = [[]]
+            pk_raw = subprocess.run([str(VROOT_BIN), "--probe-kernel"], capture_output=True, text=True, timeout=5)
+            pk = json.loads(pk_raw.stdout.strip()) if pk_raw.returncode == 0 and pk_raw.stdout.strip() else {}
+            if pk.get("user_notif"):
+                modes.append(["--sandbox-strict"])
+
+            for idx, extra_flags in enumerate(modes):
+                up = td / f"upper_{idx}"
+                meta = td / f"meta_{idx}"
+                up.mkdir(parents=True, exist_ok=True)
+                meta.mkdir(parents=True, exist_ok=True)
+                os.chmod(meta, 0o700)
+                ctl = td / f"ckpt_{idx}.ctl"
+                done = td / f"ckpt_{idx}.ctl.done"
+                img = td / f"ckpt_{idx}.vckpt"
+                out_log = td / f"guest_{idx}.out"
+                with open(out_log, "wb") as lf:
+                    proc = subprocess.Popen(
+                        [
+                            str(VROOT_BIN),
+                            *extra_flags,
+                            "--upper", str(up),
+                            "--meta-dir", str(meta),
+                            "--dedup-dir", str(dedup),
+                            "--ckpt-ctl", str(ctl),
+                            str(rf2),
+                            "/usr/bin/probe",
+                            "ckpt_dedup",
+                            data_ptr,
+                        ],
+                        stdout=lf,
+                        stderr=subprocess.STDOUT,
+                    )
+                try:
+                    dl = time.monotonic() + 5.0
+                    while time.monotonic() < dl and not (up / "tmp" / "dedup_ckpt_ready").exists():
+                        time.sleep(0.02)
+                    self.assertTrue((up / "tmp" / "dedup_ckpt_ready").exists(), "guest never reached ready")
+                    done.unlink(missing_ok=True)
+                    ctl.write_text(f"{img}\n", encoding="utf-8")
+                    os.kill(proc.pid, 63)
+                    dl = time.monotonic() + 5.0
+                    while time.monotonic() < dl and not done.exists():
+                        time.sleep(0.01)
+                    self.assertTrue(
+                        done.exists() and done.read_text().startswith("OK"),
+                        done.read_text() if done.exists() else "ckpt done missing",
+                    )
+                finally:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=5)
+                    except Exception:
+                        pass
+
+                (up / "tmp" / "dedup_ckpt_go").write_text("1", encoding="utf-8")
+                r_res = None
+                for _ in range(6):
+                    r_res = subprocess.run(
+                        [
+                            str(VROOT_BIN),
+                            *extra_flags,
+                            "--upper", str(up),
+                            "--meta-dir", str(meta),
+                            "--dedup-dir", str(dedup),
+                            "--restore", str(img),
+                            str(rf2),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                    )
+                    if r_res.returncode != 75:
+                        break
+                assert r_res is not None
+                self.assertEqual(
+                    r_res.returncode,
+                    0,
+                    f"flags={extra_flags} restore rc={r_res.returncode} out={r_res.stdout!r} err={r_res.stderr!r}",
+                )
+                self.assertIn("CKPT_DEDUP_OK", r_res.stdout)
+                self.assertEqual(pool_data.read_bytes(), data_bytes)
         finally:
             shutil.rmtree(td, ignore_errors=True)
 

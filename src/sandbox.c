@@ -4653,8 +4653,8 @@ static const uint32_t g_sandbox_deny_syscalls[] = {
     __NR_reboot, __NR_swapon, __NR_swapoff,
     __NR_pidfd_getfd, __NR_pidfd_send_signal, __NR_process_madvise,
     __NR_migrate_pages, __NR_move_pages,
-    __NR_setxattr, __NR_lsetxattr, __NR_getxattr, __NR_lgetxattr,
-    __NR_listxattr, __NR_llistxattr, __NR_removexattr, __NR_lremovexattr,
+    __NR_setxattr, __NR_lsetxattr, __NR_fsetxattr, __NR_getxattr, __NR_lgetxattr,
+    __NR_listxattr, __NR_llistxattr, __NR_removexattr, __NR_lremovexattr, __NR_fremovexattr,
     __NR_fchownat,
     __NR_fanotify_init, __NR_fanotify_mark,
     __NR_mq_open, __NR_mq_unlink,
@@ -6301,7 +6301,7 @@ static void sup_init_policy(struct sandbox_policy *pol, int no_net, int sandbox_
 static void sup_open_anchor_fds(struct sandbox_policy *pol) {
     if (pol->rootfs_len > 0) pol->rootfs_fd = open(pol->rootfs, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (pol->upper_len > 0) pol->upper_fd = open(pol->upper, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (pol->dedup_dir_len > 0) pol->dedup_fd = open(pol->dedup_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (pol->dedup_dir_len > 0) pol->dedup_fd = open(pol->dedup_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (pol->sock_dir_len > 0) pol->sock_dir_fd = open(pol->sock_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     for (int i = 0; i < pol->bind_count; i++) {
         pol->bind_fds[i] = open(pol->binds[i].host_prefix, O_RDONLY | O_DIRECTORY | O_CLOEXEC);

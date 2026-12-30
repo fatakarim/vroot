@@ -546,7 +546,9 @@ static int g_host_vma_overflow = 0;
 static unsigned int g_ckpt_mfd_seq = 0;
 
 static int ckpt_is_ro_guest(const char *gpath) {
-    if (!g_vstate || !gpath || !gpath[0]) return 0;
+    if (!gpath || !gpath[0]) return 0;
+    if (ovl_is_dedup_gpath(gpath)) return 1;
+    if (!g_vstate) return 0;
     int best_len = 0;
     int best_ro = 0;
     for (int i = 0; i < g_vstate->bind_count; i++) {
@@ -3039,7 +3041,9 @@ static __attribute__((noinline)) int dump_proc_v6_to_sink(
                             k_strncmp(mpath, "/memfd:", 7) != 0 &&
                             !ckpt_ends_with(mpath, " (deleted)") &&
                             host_to_guest(mpath, sh_gpath, sizeof(sh_gpath)) &&
-                            (vmeta_parse_hl_gpath(sh_gpath, &sh_hl_ino) == 1 || !is_vroot_internal_sidecar(sh_gpath)) &&
+                            (vmeta_parse_hl_gpath(sh_gpath, &sh_hl_ino) == 1 ||
+                             ovl_is_dedup_gpath(sh_gpath) ||
+                             !is_vroot_internal_sidecar(sh_gpath)) &&
                             k_strncmp(sh_gpath, "/proc/", 6) != 0 &&
                             k_strncmp(sh_gpath, "/sys/", 5) != 0 &&
                             svc4(__NR_newfstatat, AT_FDCWD, (long)mpath, (long)&sh_st, AT_SYMLINK_NOFOLLOW) == 0 &&
@@ -5874,9 +5878,17 @@ static __attribute__((noinline)) int ckpt_open_one_file_fd(
     uint64_t hl_ino = 0;
     int is_hl_blob = (!f->is_dir && g_upper_len > 0 &&
                       vmeta_parse_hl_gpath(f->guest_path, &hl_ino) == 1);
+    int is_dedup_blob = (!f->is_dir && !is_hl_blob && g_dedup_dir_len > 0 &&
+                         ovl_dedup_backing_path(f->guest_path, hpath, sizeof(hpath)) == 1);
     if (is_hl_blob) {
         ovl_hl_backing_path(hl_ino, hpath, sizeof(hpath));
         k_strlcpy(gpath, f->guest_path, sizeof(gpath));
+    } else if (is_dedup_blob) {
+        k_strlcpy(gpath, f->guest_path, sizeof(gpath));
+        if ((f->open_flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND)) != 0) {
+            k_write_str(2, "vroot-restore: refusing writable FD reopen on dedup pool object\n");
+            return -2;
+        }
     } else if (resolve_path(AT_FDCWD, f->guest_path, hpath, sizeof(hpath), gpath, sizeof(gpath), 1) != 0 ||
                is_vroot_internal_sidecar(gpath) ||
                (k_strcmp(gpath, "/dev/kgsl-3d0") == 0 && !(g_vstate && g_vstate->gpu))) {
@@ -5884,7 +5896,7 @@ static __attribute__((noinline)) int ckpt_open_one_file_fd(
     }
     int ofl = f->open_flags & ~(O_CREAT | O_EXCL | O_TRUNC | O_CLOEXEC | O_NOCTTY | O_TMPFILE);
     if (f->is_dir) ofl |= O_DIRECTORY;
-    if (is_hl_blob) ofl |= O_NOFOLLOW;
+    if (is_hl_blob || is_dedup_blob) ofl |= O_NOFOLLOW;
     int acc = ofl & O_ACCMODE;
     int want_write = (acc == O_WRONLY || acc == O_RDWR || (ofl & O_APPEND) != 0);
     if (want_write && ckpt_is_ro_guest(gpath)) {
@@ -5907,7 +5919,7 @@ static __attribute__((noinline)) int ckpt_open_one_file_fd(
         if (nfd >= 0) used_vf = 1;
     }
     if (nfd < 0) return -1;
-    if (is_hl_blob) {
+    if (is_hl_blob || is_dedup_blob) {
         static struct stat hlst;
         if (svc2(__NR_fstat, nfd, (long)&hlst) != 0 || !S_ISREG(hlst.st_mode)) {
             svc1(__NR_close, nfd);
@@ -6003,8 +6015,12 @@ static __attribute__((noinline)) int ckpt_restore_one_shfile(
     static char hpath[MAX_PATH], gpath[MAX_PATH];
     uint64_t hl_ino = 0;
     int is_hl_blob = (g_upper_len > 0 && vmeta_parse_hl_gpath(sf->guest_path, &hl_ino) == 1);
+    int is_dedup_blob = (!is_hl_blob && g_dedup_dir_len > 0 &&
+                         ovl_dedup_backing_path(sf->guest_path, hpath, sizeof(hpath)) == 1);
     if (is_hl_blob) {
         ovl_hl_backing_path(hl_ino, hpath, sizeof(hpath));
+        k_strlcpy(gpath, sf->guest_path, sizeof(gpath));
+    } else if (is_dedup_blob) {
         k_strlcpy(gpath, sf->guest_path, sizeof(gpath));
     } else if (resolve_path(AT_FDCWD, sf->guest_path, hpath, sizeof(hpath), gpath, sizeof(gpath), 1) != 0 ||
                is_vroot_internal_sidecar(gpath) ||
@@ -6014,7 +6030,7 @@ static __attribute__((noinline)) int ckpt_restore_one_shfile(
     }
     int want_write = (vma->prot & PROT_WRITE) != 0;
     if (want_write && ckpt_is_ro_guest(gpath)) return 125;
-    if (want_write && !is_hl_blob && g_upper_len > 0 && is_overlay_path(gpath)) {
+    if (want_write && !is_hl_blob && !is_dedup_blob && g_upper_len > 0 && is_overlay_path(gpath)) {
         static char up_path[MAX_PATH];
         ovl_join(g_upper, g_upper_len, gpath, up_path, sizeof(up_path));
         if (!ovl_lstat_exists(up_path, NULL)) {
@@ -6022,7 +6038,7 @@ static __attribute__((noinline)) int ckpt_restore_one_shfile(
         }
         k_strlcpy(hpath, up_path, sizeof(hpath));
     }
-    int ofl = (want_write ? O_RDWR : O_RDONLY) | O_CLOEXEC | (is_hl_blob ? O_NOFOLLOW : 0);
+    int ofl = (want_write ? O_RDWR : O_RDONLY) | O_CLOEXEC | ((is_hl_blob || is_dedup_blob) ? O_NOFOLLOW : 0);
     int sfd = (int)svc4(__NR_openat, AT_FDCWD, (long)hpath, ofl, 0);
     if (sfd < 0) return 125;
     static struct stat st;

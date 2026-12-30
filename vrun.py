@@ -12,6 +12,8 @@ Runs real ARM64 Linux Docker Hub images natively without root, PRoot, or QEMU.
 """
 import argparse
 import base64
+import contextlib
+import fcntl
 import getpass
 import hashlib
 import hmac
@@ -36,7 +38,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zlib
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal, Optional, overload
 
@@ -1060,6 +1062,7 @@ def _copy_regular_nofollow_to_pool(src_path: Path, pool_path: Path, mode: int) -
                     n = os.write(wfd, mv[written:])
                     written += n
             os.fchmod(wfd, mode)
+            os.fsync(wfd)
         finally:
             os.close(wfd)
         os.replace(tmp_pool, pool_path)
@@ -1070,6 +1073,39 @@ def _copy_regular_nofollow_to_pool(src_path: Path, pool_path: Path, mode: int) -
         os.close(rfd)
 
 
+@contextlib.contextmanager
+def _dedup_store_lock(
+    dedup_dir: Path,
+    *,
+    shared: bool = False,
+    create_dir: bool = True,
+) -> Iterator[None]:
+    """Coordinate concurrent dedup pool mutations and garbage collection."""
+    if dedup_dir.is_symlink():
+        raise ValueError(f"vrun dedup: refusing symlinked dedup dir {dedup_dir}")
+    if create_dir:
+        dedup_dir.mkdir(parents=True, exist_ok=True)
+    elif not dedup_dir.is_dir():
+        yield
+        return
+    lock_path = dedup_dir / ".dedup.lock"
+    if lock_path.is_symlink():
+        raise ValueError(f"vrun dedup: refusing symlinked lock file {lock_path}")
+    if not create_dir and not lock_path.exists():
+        yield
+        return
+    lflags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(lock_path), lflags, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
 def deduplicate_rootfs(
     rootfs_dir: Path,
     *,
@@ -1078,6 +1114,7 @@ def deduplicate_rootfs(
     min_bytes: int = DEDUP_MIN_BYTES,
     dry_run: bool = False,
     seen_keys: Optional[set[str]] = None,
+    _locked: bool = False,
 ) -> dict[str, int]:
     """Deduplicate regular files >= min_bytes in rootfs_dir using (sha256, mode) pool keys."""
     stats = {
@@ -1097,133 +1134,204 @@ def deduplicate_rootfs(
     rf_real = rootfs_dir.resolve()
     if not _path_within(sroot_real, rf_real):
         raise ValueError(f"vrun dedup: rootfs escapes store root: {rootfs_dir}")
-    mode_kind = _detect_dedup_mode(ddir)
-    if mode_kind == "off":
-        return stats
-    if not dry_run:
-        ddir.mkdir(parents=True, exist_ok=True)
-    ddir_real = ddir.resolve() if ddir.exists() else ddir
     if seen_keys is None:
         seen_keys = set()
 
-    for cur_root, dirnames, filenames in os.walk(rf_real, followlinks=False):
-        cur_p = Path(cur_root)
-        dirnames[:] = [d for d in sorted(dirnames) if not (cur_p / d).is_symlink()]
-        for fname in sorted(filenames):
-            fpath = cur_p / fname
-            if not _path_within(rf_real, fpath.parent):
-                continue
-            try:
-                fst = os.lstat(fpath)
-            except OSError:
-                continue
-            if stat.S_ISLNK(fst.st_mode):
-                try:
-                    if _parse_dedup_pointer(os.readlink(fpath)) is not None:
-                        stats["already_deduped"] += 1
-                except OSError:
-                    pass
-                continue
-            if not stat.S_ISREG(fst.st_mode) or fst.st_size < min_bytes:
-                continue
-            stats["scanned_files"] += 1
-            fmode = fst.st_mode & 0o7777
-            try:
-                digest = _sha256_regular_nofollow(fpath)
-            except (OSError, ValueError):
-                continue
-            rel_key = f"{digest[:2]}/{digest}_{fmode:04o}"
-            pool_path = ddir_real / rel_key
-            if not _path_within(ddir_real, pool_path) or pool_path.is_symlink():
-                continue
+    lock_ctx = (
+        contextlib.nullcontext()
+        if _locked
+        else _dedup_store_lock(ddir, shared=dry_run, create_dir=not dry_run)
+    )
+    with lock_ctx:
+        mode_kind = _detect_dedup_mode(ddir)
+        if mode_kind == "off":
+            return stats
+        if not dry_run:
+            ddir.mkdir(parents=True, exist_ok=True)
+        ddir_real = ddir.resolve() if ddir.exists() else ddir
 
-            pool_exists = False
-            pool_st: Optional[os.stat_result] = None
-            if pool_path.exists():
+        for cur_root, dirnames, filenames in os.walk(rf_real, followlinks=False):
+            cur_p = Path(cur_root)
+            dirnames[:] = [d for d in sorted(dirnames) if not (cur_p / d).is_symlink()]
+            for fname in sorted(filenames):
+                fpath = cur_p / fname
+                if not _path_within(rf_real, fpath.parent):
+                    continue
                 try:
-                    pool_st = os.lstat(pool_path)
-                    if (
-                        stat.S_ISREG(pool_st.st_mode)
-                        and (pool_st.st_mode & 0o7777) == fmode
-                        and pool_st.st_size == fst.st_size
-                    ):
-                        pool_exists = True
-                    else:
+                    fst = os.lstat(fpath)
+                except OSError:
+                    continue
+                if stat.S_ISLNK(fst.st_mode):
+                    try:
+                        if _parse_dedup_pointer(os.readlink(fpath)) is not None:
+                            stats["already_deduped"] += 1
+                    except OSError:
+                        pass
+                    continue
+                if not stat.S_ISREG(fst.st_mode) or fst.st_size < min_bytes:
+                    continue
+                stats["scanned_files"] += 1
+                fmode = fst.st_mode & 0o7777
+                try:
+                    digest = _sha256_regular_nofollow(fpath)
+                except (OSError, ValueError):
+                    continue
+                rel_key = f"{digest[:2]}/{digest}_{fmode:04o}"
+                pool_path = ddir_real / rel_key
+                if not _path_within(ddir_real, pool_path) or pool_path.is_symlink():
+                    continue
+
+                pool_exists = False
+                pool_corrupt = False
+                pool_st: Optional[os.stat_result] = None
+                if pool_path.exists():
+                    try:
+                        pool_st = os.lstat(pool_path)
+                        if (
+                            stat.S_ISREG(pool_st.st_mode)
+                            and (pool_st.st_mode & 0o7777) == fmode
+                            and pool_st.st_size == fst.st_size
+                        ):
+                            if (
+                                mode_kind == "hardlink"
+                                and pool_st.st_ino == fst.st_ino
+                                and pool_st.st_dev == fst.st_dev
+                            ):
+                                stats["already_deduped"] += 1
+                                continue
+                            if _sha256_regular_nofollow(pool_path) == digest:
+                                pool_exists = True
+                            else:
+                                pool_corrupt = True
+                        elif stat.S_ISREG(pool_st.st_mode):
+                            pool_corrupt = True
+                        else:
+                            continue
+                    except (OSError, ValueError):
                         continue
-                except OSError:
+
+                already_in_pool = pool_exists or (rel_key in seen_keys)
+                if dry_run:
+                    if already_in_pool:
+                        stats["deduped_files"] += 1
+                        stats["saved_bytes"] += fst.st_size
+                    else:
+                        seen_keys.add(rel_key)
+                        stats["pool_added"] += 1
                     continue
 
-            if mode_kind == "hardlink" and pool_st is not None:
-                if pool_st.st_ino == fst.st_ino and pool_st.st_dev == fst.st_dev:
-                    stats["already_deduped"] += 1
-                    continue
-
-            already_in_pool = pool_exists or (rel_key in seen_keys)
-            if dry_run:
-                if already_in_pool:
-                    stats["deduped_files"] += 1
-                    stats["saved_bytes"] += fst.st_size
-                else:
+                if not pool_exists:
+                    linked_new = False
+                    if mode_kind == "hardlink" and not pool_corrupt:
+                        pool_path.parent.mkdir(parents=True, exist_ok=True)
+                        link_fn = getattr(os, "link", None)
+                        if link_fn is not None:
+                            try:
+                                link_fn(fpath, pool_path)
+                                seen_keys.add(rel_key)
+                                stats["pool_added"] += 1
+                                stats["already_deduped"] += 1
+                                linked_new = True
+                            except OSError:
+                                pass
+                    if linked_new:
+                        continue
+                    _copy_regular_nofollow_to_pool(fpath, pool_path, fmode)
                     seen_keys.add(rel_key)
                     stats["pool_added"] += 1
-                continue
 
-            if not pool_exists:
-                if mode_kind == "hardlink":
-                    pool_path.parent.mkdir(parents=True, exist_ok=True)
-                    link_fn = getattr(os, "link", None)
-                    if link_fn is not None:
-                        try:
-                            link_fn(fpath, pool_path)
-                            seen_keys.add(rel_key)
-                            stats["pool_added"] += 1
-                            stats["already_deduped"] += 1
-                            continue
-                        except OSError:
-                            pass
-                _copy_regular_nofollow_to_pool(fpath, pool_path, fmode)
-                seen_keys.add(rel_key)
-                stats["pool_added"] += 1
-
-            tmp_rep = fpath.parent / f".vdedup.{os.getpid()}.{os.urandom(4).hex()}"
-            try:
-                if mode_kind == "hardlink":
-                    link_fn = getattr(os, "link", None)
-                    if link_fn is None:
-                        raise OSError("os.link unavailable")
-                    link_fn(pool_path, tmp_rep)
-                else:
-                    os.symlink(f"{DEDUP_SYMLINK_PREFIX}{rel_key}", tmp_rep)
-                os.replace(tmp_rep, fpath)
-                stats["deduped_files"] += 1
-                if already_in_pool:
-                    stats["saved_bytes"] += fst.st_size
-            except OSError:
-                tmp_rep.unlink(missing_ok=True)
+                tmp_rep = fpath.parent / f".vdedup.{os.getpid()}.{os.urandom(4).hex()}"
+                try:
+                    if mode_kind == "hardlink":
+                        link_fn = getattr(os, "link", None)
+                        if link_fn is None:
+                            raise OSError("os.link unavailable")
+                        link_fn(pool_path, tmp_rep)
+                    else:
+                        os.symlink(f"{DEDUP_SYMLINK_PREFIX}{rel_key}", tmp_rep)
+                    os.replace(tmp_rep, fpath)
+                    stats["deduped_files"] += 1
+                    if already_in_pool:
+                        stats["saved_bytes"] += fst.st_size
+                except OSError:
+                    tmp_rep.unlink(missing_ok=True)
     return stats
 
 
-def _collect_active_dedup_refs(images_dir: Path) -> set[str]:
-    refs: set[str] = set()
-    if not images_dir.exists() or images_dir.is_symlink():
-        return refs
-    for img_dir in sorted(images_dir.iterdir()):
-        if img_dir.is_symlink() or not img_dir.is_dir():
-            continue
-        rf = img_dir / "rootfs"
-        if rf.is_symlink() or not rf.is_dir():
-            continue
+def _scan_rootfs_dedup_refs(rf: Path, refs: set[str], scanned: set[Path]) -> None:
+    if rf.is_symlink() or not rf.is_dir():
+        return
+    try:
         rf_real = rf.resolve()
-        for cur_root, dirnames, filenames in os.walk(rf_real, followlinks=False):
-            cur_p = Path(cur_root)
-            dirnames[:] = [d for d in dirnames if not (cur_p / d).is_symlink()]
-            for fname in filenames:
-                fpath = cur_p / fname
+    except OSError:
+        return
+    if rf_real in scanned:
+        return
+    scanned.add(rf_real)
+    for cur_root, dirnames, filenames in os.walk(rf_real, followlinks=False):
+        cur_p = Path(cur_root)
+        dirnames[:] = [d for d in dirnames if not (cur_p / d).is_symlink()]
+        for fname in filenames:
+            fpath = cur_p / fname
+            try:
+                if stat.S_ISLNK(os.lstat(fpath).st_mode):
+                    rel = _parse_dedup_pointer(os.readlink(fpath))
+                    if rel is not None:
+                        refs.add(rel)
+            except OSError:
+                pass
+
+
+def _collect_active_dedup_refs(
+    images_dir: Path,
+    containers_dir: Optional[Path] = None,
+    dedup_dir: Optional[Path] = None,
+) -> set[str]:
+    refs: set[str] = set()
+    scanned: set[Path] = set()
+    if images_dir.exists() and not images_dir.is_symlink():
+        for img_dir in sorted(images_dir.iterdir()):
+            if img_dir.is_symlink() or not img_dir.is_dir():
+                continue
+            _scan_rootfs_dedup_refs(img_dir / "rootfs", refs, scanned)
+
+    eff_cdir = containers_dir if containers_dir is not None else (
+        CONTAINERS_DIR if images_dir == IMAGES_DIR else None
+    )
+    ddir_real: Optional[Path] = None
+    if dedup_dir is not None and dedup_dir.exists() and not dedup_dir.is_symlink():
+        try:
+            ddir_real = dedup_dir.resolve()
+        except OSError:
+            ddir_real = None
+    if eff_cdir is not None and eff_cdir.exists() and not eff_cdir.is_symlink():
+        for cd in sorted(eff_cdir.iterdir()):
+            if cd.is_symlink() or not cd.is_dir():
+                continue
+            sf = cd / "state.json"
+            if not sf.exists() or sf.is_symlink():
+                continue
+            try:
+                st = json.loads(sf.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            crf = st.get("rootfs")
+            if isinstance(crf, str) and crf:
+                _scan_rootfs_dedup_refs(Path(crf), refs, scanned)
+            cpid = st.get("pid", 0)
+            if isinstance(cpid, int) and cpid > 0 and ddir_real is not None and pid_alive(cpid):
+                fd_dir = Path(f"/proc/{cpid}/fd")
                 try:
-                    if stat.S_ISLNK(os.lstat(fpath).st_mode):
-                        rel = _parse_dedup_pointer(os.readlink(fpath))
-                        if rel is not None:
-                            refs.add(rel)
+                    for fd_ent in fd_dir.iterdir():
+                        try:
+                            tgt = os.readlink(fd_ent)
+                        except OSError:
+                            continue
+                        tp = Path(tgt)
+                        if _path_within(ddir_real, tp):
+                            rel = str(tp.relative_to(ddir_real)).replace(os.sep, "/")
+                            if _DEDUP_KEY_RE.fullmatch(rel):
+                                refs.add(rel)
                 except OSError:
                     pass
     return refs
@@ -1233,7 +1341,9 @@ def gc_dedup_store(
     *,
     dedup_dir: Optional[Path] = None,
     images_dir: Optional[Path] = None,
+    containers_dir: Optional[Path] = None,
     dry_run: bool = False,
+    _locked: bool = False,
 ) -> tuple[int, int]:
     """Remove unreferenced regular files and stale temp entries from dedup store."""
     ddir = dedup_dir if dedup_dir is not None else _effective_dedup_dir()
@@ -1241,41 +1351,51 @@ def gc_dedup_store(
     if not ddir.exists() or ddir.is_symlink() or not ddir.is_dir():
         return 0, 0
     ddir_real = ddir.resolve()
-    active_refs = _collect_active_dedup_refs(idir)
     removed_files = 0
     reclaimed_bytes = 0
-    for cur_root, dirnames, filenames in os.walk(ddir_real, topdown=False, followlinks=False):
-        cur_p = Path(cur_root)
-        for fname in filenames:
-            fpath = cur_p / fname
-            if not _path_within(ddir_real, fpath):
-                continue
-            try:
-                fst = os.lstat(fpath)
-            except OSError:
-                continue
-            if stat.S_ISLNK(fst.st_mode):
-                continue
-            if fname.startswith((".tmp.", ".hl_probe_")):
-                if not dry_run:
-                    fpath.unlink(missing_ok=True)
-                continue
-            if not stat.S_ISREG(fst.st_mode):
-                continue
-            rel = str(fpath.relative_to(ddir_real)).replace(os.sep, "/")
-            if _DEDUP_KEY_RE.fullmatch(rel) and fst.st_nlink <= 1 and rel not in active_refs:
-                removed_files += 1
-                reclaimed_bytes += fst.st_size
-                if not dry_run:
-                    fpath.unlink(missing_ok=True)
-        for d in dirnames:
-            dp = cur_p / d
-            if not dp.is_symlink() and dp.is_dir() and not dry_run:
+    lock_ctx = (
+        contextlib.nullcontext()
+        if _locked
+        else _dedup_store_lock(ddir_real, shared=dry_run, create_dir=False)
+    )
+    with lock_ctx:
+        active_refs = _collect_active_dedup_refs(
+            idir, containers_dir=containers_dir, dedup_dir=ddir_real
+        )
+        for cur_root, dirnames, filenames in os.walk(ddir_real, topdown=False, followlinks=False):
+            cur_p = Path(cur_root)
+            for fname in filenames:
+                if fname == ".dedup.lock":
+                    continue
+                fpath = cur_p / fname
+                if not _path_within(ddir_real, fpath):
+                    continue
                 try:
-                    if not any(dp.iterdir()):
-                        dp.rmdir()
+                    fst = os.lstat(fpath)
                 except OSError:
-                    pass
+                    continue
+                if stat.S_ISLNK(fst.st_mode):
+                    continue
+                if fname.startswith((".tmp.", ".hl_probe_")):
+                    if not dry_run:
+                        fpath.unlink(missing_ok=True)
+                    continue
+                if not stat.S_ISREG(fst.st_mode):
+                    continue
+                rel = str(fpath.relative_to(ddir_real)).replace(os.sep, "/")
+                if _DEDUP_KEY_RE.fullmatch(rel) and fst.st_nlink <= 1 and rel not in active_refs:
+                    removed_files += 1
+                    reclaimed_bytes += fst.st_size
+                    if not dry_run:
+                        fpath.unlink(missing_ok=True)
+            for d in dirnames:
+                dp = cur_p / d
+                if not dp.is_symlink() and dp.is_dir() and not dry_run:
+                    try:
+                        if not any(dp.iterdir()):
+                            dp.rmdir()
+                    except OSError:
+                        pass
     return removed_files, reclaimed_bytes
 
 
@@ -1283,6 +1403,7 @@ def deduplicate_all_images(
     *,
     dedup_dir: Optional[Path] = None,
     images_dir: Optional[Path] = None,
+    containers_dir: Optional[Path] = None,
     min_bytes: int = DEDUP_MIN_BYTES,
     dry_run: bool = False,
 ) -> dict[str, int]:
@@ -1300,25 +1421,33 @@ def deduplicate_all_images(
     if not idir.exists() or idir.is_symlink():
         return totals
     seen_keys: set[str] = set()
-    for img_dir in sorted(idir.iterdir()):
-        if img_dir.is_symlink() or not img_dir.is_dir():
-            continue
-        rf = img_dir / "rootfs"
-        if rf.is_symlink() or not rf.is_dir():
-            continue
-        totals["images_scanned"] += 1
-        st = deduplicate_rootfs(
-            rf,
-            dedup_dir=ddir,
-            store_root=idir,
-            min_bytes=min_bytes,
-            dry_run=dry_run,
-            seen_keys=seen_keys,
-        )
-        for k in ("scanned_files", "deduped_files", "already_deduped", "saved_bytes", "pool_added"):
-            totals[k] += st[k]
-    if not dry_run:
-        gc_dedup_store(dedup_dir=ddir, images_dir=idir, dry_run=False)
+    with _dedup_store_lock(ddir, shared=dry_run, create_dir=not dry_run):
+        for img_dir in sorted(idir.iterdir()):
+            if img_dir.is_symlink() or not img_dir.is_dir():
+                continue
+            rf = img_dir / "rootfs"
+            if rf.is_symlink() or not rf.is_dir():
+                continue
+            totals["images_scanned"] += 1
+            st = deduplicate_rootfs(
+                rf,
+                dedup_dir=ddir,
+                store_root=idir,
+                min_bytes=min_bytes,
+                dry_run=dry_run,
+                seen_keys=seen_keys,
+                _locked=True,
+            )
+            for k in ("scanned_files", "deduped_files", "already_deduped", "saved_bytes", "pool_added"):
+                totals[k] += st[k]
+        if not dry_run:
+            gc_dedup_store(
+                dedup_dir=ddir,
+                images_dir=idir,
+                containers_dir=containers_dir,
+                dry_run=False,
+                _locked=True,
+            )
     return totals
 
 

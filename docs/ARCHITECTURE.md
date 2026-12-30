@@ -57,7 +57,7 @@ In Fast Mode the guest shares an address space with the virtual kernel, so a mal
 
 | Class | Mechanism | Race exposure |
 |---|---|---|
-| `81` hard-denied syscalls (`ptrace`, `io_uring_*`, `mount`-family, `unshare`, `pidfd_getfd`, `execve(at)`, `chdir`, `*xattr`, `fchownat`, `mknodat` non-FIFO, `fanotify_*`, `mq_*`, `quotactl`, `acct`, `shm*`, `msg*`, `sem*`, Linux 6.x `statmount`/`listmount`, …) + `clone3 -> ENOSYS`, mediated `openat2` (+ `139`-syscall `--sandbox-strict` binary-search allowlist) | `SECCOMP_RET_ERRNO` in cBPF (`execve` runs in-process; `chdir` lowers to `openat`+`fchdir`; `fchownat`/`shm*` emulated in higher-priority inner `RET_TRAP`) | none |
+| `83` hard-denied syscalls (`ptrace`, `io_uring_*`, `mount`-family, `unshare`, `pidfd_getfd`, `execve(at)`, `chdir`, `*xattr`, `fchownat`, `mknodat` non-FIFO, `fanotify_*`, `mq_*`, `quotactl`, `acct`, `shm*`, `msg*`, `sem*`, Linux 6.x `statmount`/`listmount`, …) + `clone3 -> ENOSYS`, mediated `openat2` (+ `139`-syscall `--sandbox-strict` binary-search allowlist) | `SECCOMP_RET_ERRNO` in cBPF (`execve` runs in-process; `chdir` lowers to `openat`+`fchdir`; `fchownat`/`shm*` emulated in higher-priority inner `RET_TRAP`) | none |
 | All path syscalls (`openat`, `unlinkat`, `mkdirat`, `symlinkat`, `linkat`, `renameat(2)`, `truncate`, `fchmodat(2)`, `utimensat`, `newfstatat`, `statx`, `faccessat(2)`, `readlinkat`, `statfs`, `inotify_add_watch`) + `connect`/`bind`/unconnected `send*` (abstract `AF_UNIX` & loopback blocked) | supervisor runs with `PR_SET_DUMPABLE=0`, walks anchor `dirfd`s component-by-component with `O_DIRECTORY\|O_NOFOLLOW`, executes directly (`ADDFD`, `pidfd_open(tgid)` + `pidfd_getfd()`, `process_vm_writev`, or `SECCOMP_RET_TRACE` + `PTRACE_SEIZE` + `PTRACE_O_EXITKILL` with 64 KiB cBPF-guarded scratch pool on `< 5.9`), plus `/proc/*/maps` anti-recon sanitization | path-buffer, `upper/` symlink-swap & `connect`/`bind` FD-swap TOCTOU closed |
 | `kill`, `tgkill`, task-limit `clone` | scalar PID/pgrp lineage check (`kill(-1)` hard-blocked; child isolated via `setpgid(0,0)` + `PR_SET_PDEATHSIG(SIGKILL)`), then `CONTINUE` | none (scalar values only) |
 
@@ -76,7 +76,7 @@ Four subtle Linux 5.15 Android behaviors shaped this design: (1) `pidfd_open()` 
 
 ## 7. Testing, Fuzzing & Release CI
 
-`make gate` enforces **6** static/ABI/ELF/Runtime-ABI Fortress gates (`Gate 1`..`Gate 5` + `Gate 6` `-ffixed-x18`/`-ffixed-x28`/0 NEON/0 `@plt`), `make fuzz` runs **152,000 ASan+UBSan iterations** across 6 subsystems (`fuzz_vroot` 50k cBPF, `fuzz_elf` 30k, `fuzz_sandbox` 30k, `fuzz_checkpoint` 20k, `fuzz_vproc` 20k, `fuzz_vgpud` 2k), `make test-security` executes **339+ automated security/regression tests** across `tests/test_*.py`, and `python3 test_vroot.py` runs the 11-part end-to-end suite. Tag pushes (`v*`) build, checksum, SLSA-attest, and publish Linux ARM64 `-static-pie` (`>= 0x10000` `LOAD` align) and Android/Termux Bionic NDK API 26 (`>= 0x4000` `LOAD` align, `.tar.gz` & `.deb`) artifacts.
+`make gate` enforces **6** static/ABI/ELF/Runtime-ABI Fortress gates (`Gate 1`..`Gate 5` + `Gate 6` `-ffixed-x18`/`-ffixed-x28`/0 NEON/0 `@plt`), `make fuzz` runs **152,000 ASan+UBSan iterations** across 6 subsystems (`fuzz_vroot` 50k cBPF, `fuzz_elf` 30k, `fuzz_sandbox` 30k, `fuzz_checkpoint` 20k, `fuzz_vproc` 20k, `fuzz_vgpud` 2k), `make test-security` executes **343+ automated security/regression tests** across `tests/test_*.py`, and `python3 test_vroot.py` runs the 11-part end-to-end suite. Tag pushes (`v*`) build, checksum, SLSA-attest, and publish Linux ARM64 `-static-pie` (`>= 0x10000` `LOAD` align) and Android/Termux Bionic NDK API 26 (`>= 0x4000` `LOAD` align, `.tar.gz` & `.deb`) artifacts.
 
 ### Automated 11-Part End-to-End Suite (`python3 test_vroot.py`)
 
@@ -109,7 +109,7 @@ src/
 ├── vtid.c              # Persistent Virtual TID table (vtid <-> host_tid, tgkill, sched_*, /proc/self/task) across fork/CRIU
 ├── vseccomp.c          # Userspace classic BPF (cBPF) VM for guest seccomp() + PR_SET_NO_NEW_PRIVS
 ├── vproc.c             # Virtual /proc PID namespace, vpid tree, /proc/self/task virtual TIDs, /proc/stat & memfd_create
-├── sandbox.c           # Out-of-process USER_NOTIF + SECCOMP_RET_TRACE supervisor (81 hard-denies, strict allowlist, loopback isolation, --read-only, --pids-limit, /proc/*/maps anti-recon)
+├── sandbox.c           # Out-of-process USER_NOTIF + SECCOMP_RET_TRACE supervisor (83 hard-denies, strict allowlist, loopback isolation, --read-only, --pids-limit, /proc/*/maps anti-recon)
 ├── elf_loader.c        # In-process ARM64 ELF loader (elf_validate_plan, 4K/16K/64K PT_LOAD, --anon-exec), RWX-safe SHF_EXECINSTR rewrite, PR_SET_NAME, de_thread()
 ├── vkernel.c           # Decomposed syscall dispatcher, --read-only, --pids-limit, VNET, sendmmsg/recvmmsg, vshm + GC, supervisor non-EINTR retry, --trace
 ├── main.c              # CLI parser (--sandbox, --sandbox-strict, --hardened, --meta-dir, --anon-exec, --no-net, --read-only, --pids-limit, --allow-loopback, --gpu, --probe-kernel, --restore, --no-rewrite)
