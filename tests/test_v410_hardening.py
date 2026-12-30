@@ -9,18 +9,22 @@
 import http.client
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+import vrootd  # noqa: E402
 import vrun  # noqa: E402
 import vrun_ui  # noqa: E402
 
@@ -228,6 +232,191 @@ class StopTimeoutTests(unittest.TestCase):
                     os.kill(gpid, signal.SIGKILL)
                 except OSError:
                     pass
+            shutil.rmtree(td, ignore_errors=True)
+
+
+class ControlPlaneHardeningTests(unittest.TestCase):
+    def test_vrun_ui_blocks_cors_simple_requests_cross_origin_and_dns_rebinding(self):
+        prev_tok = vrun_ui.UI_TOKEN
+        vrun_ui.UI_TOKEN = ""
+        srv = vrun_ui.ThreadingHTTPServer(("127.0.0.1", 0), vrun_ui.UIHandler)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            with mock.patch.object(vrun_ui, "run_vrun") as mock_run:
+                mock_run.return_value = (0, "ok")
+
+                def raw_req(method: str, path: str, body: bytes | None, hdrs: dict[str, str]):
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    conn.request(method, path, body=body, headers=hdrs)
+                    resp = conn.getresponse()
+                    raw = resp.read()
+                    res_hdrs = {k.lower(): v for k, v in resp.getheaders()}
+                    conn.close()
+                    return resp.status, raw, res_hdrs
+
+                # 1. CORS simple requests / missing or non-JSON Content-Type on POST/PUT/DELETE -> 415
+                payload = b'{"image":"alpine:latest"}'
+                for bad_ct in ("text/plain", "application/x-www-form-urlencoded", "multipart/form-data; boundary=abc", None):
+                    hdrs = {"Host": f"127.0.0.1:{port}", "Content-Length": str(len(payload))}
+                    if bad_ct is not None:
+                        hdrs["Content-Type"] = bad_ct
+                    for meth in ("POST", "PUT", "DELETE"):
+                        st, _raw, _rh = raw_req(meth, "/api/run", payload, hdrs)
+                        self.assertEqual(st, 415, (meth, bad_ct))
+
+                # Valid JSON Content-Type on PUT/DELETE -> 405 (no mutation)
+                for meth in ("PUT", "DELETE"):
+                    st, _raw, _rh = raw_req(
+                        meth,
+                        "/api/run",
+                        b"{}",
+                        {"Host": f"127.0.0.1:{port}", "Content-Type": "application/json", "Content-Length": "2"},
+                    )
+                    self.assertEqual(st, 405, meth)
+
+                # 2. Cross-origin / Sec-Fetch-Site / Referer -> 403
+                bad_origin_cases = [
+                    ("POST", "/api/swarm/stop", {"Origin": "http://evil.example"}),
+                    ("POST", "/api/swarm/stop", {"Origin": "null"}),
+                    ("POST", "/api/swarm/stop", {"Origin": "http://127.0.0.1:1"}),
+                    ("POST", "/api/swarm/stop", {"Referer": "https://evil.example/csrf.html"}),
+                    ("POST", "/api/swarm/stop", {"Sec-Fetch-Site": "cross-site"}),
+                    ("POST", "/api/swarm/stop", {"Sec-Fetch-Site": "same-site"}),
+                    ("GET", "/api/state", {"Origin": "http://evil.example"}),
+                    ("GET", "/api/state", {"Sec-Fetch-Site": "cross-site"}),
+                ]
+                for meth, path, extra in bad_origin_cases:
+                    hdrs = {"Host": f"127.0.0.1:{port}"}
+                    if meth == "POST":
+                        hdrs.update({"Content-Type": "application/json", "Content-Length": "2"})
+                    hdrs.update(extra)
+                    st, _raw, _rh = raw_req(meth, path, b"{}" if meth == "POST" else None, hdrs)
+                    self.assertEqual(st, 403, (meth, path, extra))
+
+                # 3. DNS rebinding (Host mismatch) -> 403
+                for bad_host in (f"evil.example:{port}", "evil.example", f"192.168.1.50:{port}", f"127.0.0.1:{port + 1}"):
+                    for meth, path in (("GET", "/"), ("POST", "/api/swarm/stop")):
+                        hdrs = {"Host": bad_host}
+                        if meth == "POST":
+                            hdrs.update({"Content-Type": "application/json", "Content-Length": "2"})
+                        st, _raw, _rh = raw_req(meth, path, b"{}" if meth == "POST" else None, hdrs)
+                        self.assertEqual(st, 403, (meth, bad_host))
+
+                mock_run.assert_not_called()
+
+                # 4. Same-origin JSON POST & loopback Host variants succeed, with no ACAO header
+                st, raw, rh = raw_req(
+                    "POST",
+                    "/api/swarm/stop",
+                    b"{}",
+                    {
+                        "Host": f"localhost:{port}",
+                        "Origin": f"http://localhost:{port}",
+                        "Sec-Fetch-Site": "same-origin",
+                        "Content-Type": "application/json",
+                        "Content-Length": "2",
+                    },
+                )
+                self.assertEqual(st, 200)
+                self.assertTrue(json.loads(raw.decode())["ok"])
+                self.assertNotIn("access-control-allow-origin", rh)
+                mock_run.assert_called_once_with(["swarm", "leave"])
+
+                st_v6, _raw_v6, rh_v6 = raw_req(
+                    "GET",
+                    "/api/state",
+                    None,
+                    {"Host": f"[::1]:{port}", "Origin": f"http://[::1]:{port}"},
+                )
+                self.assertEqual(st_v6, 200)
+                self.assertNotIn("access-control-allow-origin", rh_v6)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            vrun_ui.UI_TOKEN = prev_tok
+
+    def test_vrootd_containers_create_strict_json_schema(self):
+        td = Path(tempfile.mkdtemp(prefix="vrootd_schema_"))
+        cdir = td / "containers"
+        sock_path = td / "vrootd.sock"
+        old_u = os.umask(0o077)
+        try:
+            dsrv = vrootd.ThreadingUnixHTTPServer(str(sock_path), vrootd.DockerAPIHandler)
+        finally:
+            os.umask(old_u)
+        threading.Thread(target=dsrv.serve_forever, daemon=True).start()
+
+        def post_create(query: str, payload: dict) -> tuple[int, dict]:
+            body = json.dumps(payload).encode("utf-8")
+            cs = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            cs.settimeout(5)
+            cs.connect(str(sock_path))
+            req = (
+                f"POST /containers/create{query} HTTP/1.1\r\n"
+                f"Host: localhost\r\n"
+                f"Content-Type: application/json\r\n"
+                f"Content-Length: {len(body)}\r\n"
+                f"Connection: close\r\n\r\n"
+            ).encode("ascii") + body
+            cs.sendall(req)
+            resp = b""
+            while True:
+                chunk = cs.recv(4096)
+                if not chunk:
+                    break
+                resp += chunk
+            cs.close()
+            head, _, rbody = resp.partition(b"\r\n\r\n")
+            status = int(head.splitlines()[0].split()[1])
+            return status, json.loads(rbody.decode("utf-8"))
+
+        try:
+            with mock.patch.object(vrootd, "CONTAINERS_DIR", cdir):
+                invalid_payloads = [
+                    {"Image": "alpine:latest", "Cmd": "sh"},
+                    {"Image": "alpine:latest", "Cmd": [123]},
+                    {"Image": "alpine:latest", "Cmd": ["sh\x00id"]},
+                    {"Image": "alpine:latest", "WorkingDir": 123},
+                    {"Image": "alpine:latest", "WorkingDir": "/app\x00x"},
+                    {"Image": "alpine:latest", "Env": "FOO=bar"},
+                    {"Image": "alpine:latest", "HostConfig": "bad"},
+                    {"Image": "alpine:latest", "HostConfig": []},
+                    {"Image": "alpine:latest", "HostConfig": {"PortBindings": "80/tcp"}},
+                    {"Image": "alpine:latest", "HostConfig": {"PortBindings": {"80/tcp": "8080"}}},
+                    {"Image": "alpine:latest", "HostConfig": {"PortBindings": {"80/tcp": ["8080"]}}},
+                    {"Image": "alpine:latest", "HostConfig": {"PortBindings": {"80/tcp": [{"HostPort": True}]}}},
+                    {"Image": "alpine:latest", "HostConfig": {"Binds": "/a:/b"}},
+                    {"Image": "alpine:latest", "Labels": {"k": 123}},
+                ]
+                for idx, bad in enumerate(invalid_payloads):
+                    st, res = post_create(f"?name=bad-{idx}", bad)
+                    self.assertEqual(st, 400, (bad, res))
+                    self.assertFalse((cdir / f"bad-{idx}").exists())
+
+                st, res = post_create(
+                    "?name=good-c1",
+                    {
+                        "Image": "alpine:latest",
+                        "Cmd": ["sh", "-c", "id"],
+                        "WorkingDir": "/app",
+                        "Env": ["A=1"],
+                        "HostConfig": {
+                            "PortBindings": {"80/tcp": [{"HostPort": "18080"}]},
+                            "Binds": ["/tmp/in:/in:ro"],
+                        },
+                        "Labels": {"env": "prod"},
+                    },
+                )
+                self.assertEqual(st, 201, res)
+                saved = json.loads((cdir / "good-c1" / "state.json").read_text())
+                self.assertEqual(saved["cmd"], ["sh", "-c", "id"])
+                self.assertEqual(saved["workdir"], "/app")
+                self.assertEqual(saved["ports"], ["18080:80"])
+                self.assertEqual(saved["env"], {"A": "1"})
+        finally:
+            dsrv.shutdown()
+            dsrv.server_close()
             shutil.rmtree(td, ignore_errors=True)
 
 

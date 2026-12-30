@@ -5196,6 +5196,7 @@ struct pt_task_table {
 };
 
 static struct pt_task_entry *pt_task_find(struct pt_task_table *tbl, pid_t tid) {
+    if (!tbl || tid <= 0) return NULL;
     if (tid <= 0) return NULL;
     if (tbl->last_tid == tid && tbl->last_idx >= 0 && tbl->last_idx <= tbl->max_used_idx &&
         tbl->entries[tbl->last_idx].in_use && tbl->entries[tbl->last_idx].tid == tid) {
