@@ -4,8 +4,6 @@
 """Tests for PR #43 Path 3 & vgpud sync optimizations, guardrails, and slab pool."""
 import os
 import shutil
-import socket
-import struct
 import subprocess
 import sys
 import tempfile

@@ -61,8 +61,8 @@ jobs:
       - name: Lint & Typecheck Python (hard gate)
         run: |
           python3 -m pip install --quiet --break-system-packages pyflakes "mypy>=1.14,<1.19"
-          python3 -m pyflakes *.py scripts/*.py
-          python3 -m py_compile *.py scripts/*.py
+          python3 -m pyflakes $(git ls-files '*.py')
+          python3 -m py_compile $(git ls-files '*.py')
           make typecheck
 
       - name: Security regression tests (untrusted layers, bundles & build paths)
