@@ -750,6 +750,8 @@ extern char g_upper[MAX_PATH];
 extern size_t g_upper_len;
 extern char g_meta_dir[MAX_PATH];
 extern size_t g_meta_dir_len;
+__attribute__((weak)) char g_dedup_dir[MAX_PATH] = {0};
+__attribute__((weak)) size_t g_dedup_dir_len = 0;
 
 static inline const char *vroot_meta_base(size_t *len_out) {
     if (g_meta_dir_len > 0) {
@@ -816,6 +818,8 @@ void ovl_clear_whiteout(const char *guest);
 void ovl_create_whiteout(const char *guest);
 int ovl_copy_fd_data(int sfd, int dfd);
 int ovl_copy_up(const char *guest, int skip_file_contents);
+int ovl_resolve_dedup_lower(const char *lo_path, char *out, size_t osz);
+int ovl_is_dedup_pointer_at(int dirfd, const char *name);
 void ovl_dir_close_slot(int fd);
 void ovl_dir_dup_slot(int oldfd, int newfd);
 void ovl_dir_track(int fd, const char *guest, int open_lower);

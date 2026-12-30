@@ -283,6 +283,9 @@ struct sandbox_policy {
     int upper_fd;
     char meta_dir[MAX_PATH];
     size_t meta_dir_len;
+    char dedup_dir[MAX_PATH];
+    size_t dedup_dir_len;
+    int dedup_fd;
     char sock_dir[128];
     size_t sock_dir_len;
     int sock_dir_fd;
@@ -753,6 +756,12 @@ static int safe_resolve_confined(const struct sandbox_policy *pol, const char *c
         (canon[pol->rootfs_len] == '\0' || canon[pol->rootfs_len] == '/')) {
         root_fd = pol->rootfs_fd;
         rel = canon + pol->rootfs_len;
+    }
+    if (root_fd < 0 && pol->dedup_dir_len > 0 && pol->dedup_fd >= 0 &&
+        strncmp(canon, pol->dedup_dir, pol->dedup_dir_len) == 0 &&
+        (canon[pol->dedup_dir_len] == '\0' || canon[pol->dedup_dir_len] == '/')) {
+        root_fd = pol->dedup_fd;
+        rel = canon + pol->dedup_dir_len;
     }
     if (root_fd < 0 && pol->sock_dir_len > 0 && pol->sock_dir_fd >= 0 &&
         strncmp(canon, pol->sock_dir, pol->sock_dir_len) == 0 &&
@@ -1958,6 +1967,11 @@ static int sandbox_path_allowed(const struct sandbox_policy *pol, pid_t req_pid,
         }
         return 1;
     }
+    // 3b. Read-only cross-image dedup pool (--dedup-dir): never writable by guest
+    if (pol->dedup_dir_len > 0 && is_under_prefix(canon, pol->dedup_dir, pol->dedup_dir_len)) {
+        if (want_write) return pol->read_only ? -EROFS : 0;
+        return 1;
+    }
     // 4. AF_UNIX short-path sockets & isolated vshm ONLY matching <isolated_sock_dir>/vr-* (no nested subdirs!)
     if (pol->sock_dir_len > 0 && strncmp(canon, pol->sock_dir, pol->sock_dir_len) == 0 &&
         strncmp(canon + pol->sock_dir_len, "/vr-", 4) == 0 &&
@@ -2637,6 +2651,11 @@ static int sup_openat_confined(const struct sandbox_policy *pol, const char *can
                    canon[pol->rootfs_len] == '/') {
             anchor_fd = pol->rootfs_fd;
             rel = canon + pol->rootfs_len + 1;
+        } else if (pol->dedup_dir_len > 0 && pol->dedup_fd >= 0 &&
+                   strncmp(canon, pol->dedup_dir, pol->dedup_dir_len) == 0 &&
+                   canon[pol->dedup_dir_len] == '/') {
+            anchor_fd = pol->dedup_fd;
+            rel = canon + pol->dedup_dir_len + 1;
         }
         if (anchor_fd >= 0 && rel && *rel != '\0') {
             struct vroot_open_how how;
@@ -6224,6 +6243,7 @@ static void sup_init_policy(struct sandbox_policy *pol, int no_net, int sandbox_
     memset(pol, 0, sizeof(*pol));
     pol->rootfs_fd = -1;
     pol->upper_fd = -1;
+    pol->dedup_fd = -1;
     pol->sock_dir_fd = -1;
     for (int i = 0; i < MAX_BIND_MOUNTS; i++) pol->bind_fds[i] = -1;
     pol->no_net = no_net;
@@ -6237,6 +6257,8 @@ static void sup_init_policy(struct sandbox_policy *pol, int no_net, int sandbox_
     pol->upper_len = g_upper_len;
     snprintf(pol->meta_dir, sizeof(pol->meta_dir), "%s", g_meta_dir);
     pol->meta_dir_len = g_meta_dir_len;
+    snprintf(pol->dedup_dir, sizeof(pol->dedup_dir), "%s", g_dedup_dir);
+    pol->dedup_dir_len = g_dedup_dir_len;
     snprintf(pol->sock_dir, sizeof(pol->sock_dir), "%s", g_sock_dir);
     pol->sock_dir_len = strlen(pol->sock_dir);
     if (g_ckpt_ctl_path[0]) {
@@ -6279,6 +6301,7 @@ static void sup_init_policy(struct sandbox_policy *pol, int no_net, int sandbox_
 static void sup_open_anchor_fds(struct sandbox_policy *pol) {
     if (pol->rootfs_len > 0) pol->rootfs_fd = open(pol->rootfs, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (pol->upper_len > 0) pol->upper_fd = open(pol->upper, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (pol->dedup_dir_len > 0) pol->dedup_fd = open(pol->dedup_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (pol->sock_dir_len > 0) pol->sock_dir_fd = open(pol->sock_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     for (int i = 0; i < pol->bind_count; i++) {
         pol->bind_fds[i] = open(pol->binds[i].host_prefix, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
@@ -6288,7 +6311,8 @@ static void sup_open_anchor_fds(struct sandbox_policy *pol) {
 static void sup_close_anchor_fds(struct sandbox_policy *pol) {
     if (pol->rootfs_fd >= 0) { close(pol->rootfs_fd); pol->rootfs_fd = -1; }
     if (pol->upper_fd >= 0) { close(pol->upper_fd); pol->upper_fd = -1; }
-    if (pol->sock_dir_fd >= 0) { close(pol->sock_dir_fd); pol->sock_dir_fd = -1; }
+    if (pol->dedup_fd >= 0) { close(pol->dedup_fd); pol->dedup_fd = -1; }
+    if (pol->sock_dir_len > 0 && pol->sock_dir_fd >= 0) { close(pol->sock_dir_fd); pol->sock_dir_fd = -1; }
     for (int i = 0; i < pol->bind_count; i++) {
         if (pol->bind_fds[i] >= 0) { close(pol->bind_fds[i]); pol->bind_fds[i] = -1; }
     }

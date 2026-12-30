@@ -74,8 +74,12 @@ BLOBS_DIR = STORE_DIR / "blobs"
 IMAGES_DIR = STORE_DIR / "images"
 CONTAINERS_DIR = STORE_DIR / "containers"
 SNAPSHOTS_DIR = STORE_DIR / "snapshots"
+DEDUP_DIR = STORE_DIR / "dedup"
 AUTH_FILE = STORE_DIR / "auth.json"
 DEFAULT_REGISTRY = "registry-1.docker.io"
+DEDUP_MIN_BYTES: int = 4096
+DEDUP_SYMLINK_PREFIX: str = "/.vroot_dedup/"
+_DEDUP_KEY_RE = re.compile(r"^([0-9a-f]{2})/([0-9a-f]{64})_([0-7]{4})$")
 
 ANDROID_PPK_MIN_SDK: int = 31
 DEFAULT_AUTO_IDLE_FREEZE_SEC: int = 30
@@ -802,6 +806,8 @@ def extract_oci_layer(blob_path: Path, rootfs: Path):
                 except OSError:
                     pass
             elif m.issym():
+                if m.linkname == "/.vroot_dedup" or m.linkname.startswith(DEDUP_SYMLINK_PREFIX):
+                    raise RuntimeError(f"unsafe OCI layer symlink targeting {DEDUP_SYMLINK_PREFIX}: {m.name!r}")
                 if dest.exists() or dest.is_symlink():
                     if dest.is_dir() and not dest.is_symlink():
                         shutil.rmtree(dest, ignore_errors=True)
@@ -946,10 +952,374 @@ def pull_image(ref: str):
     for d in ("tmp", "etc", "root", "proc", "sys", "dev", "run"):
         (rootfs_dir / d).mkdir(parents=True, exist_ok=True)
 
+    dedup_on_pull = os.environ.get("VROOT_DEDUP_ON_PULL", "1").strip().lower()
+    if dedup_on_pull not in ("0", "false", "off", "no") and _detect_dedup_mode(_effective_dedup_dir()) != "off":
+        dstats = deduplicate_rootfs(
+            rootfs_dir,
+            dedup_dir=_effective_dedup_dir(),
+            store_root=IMAGES_DIR,
+        )
+        if dstats["saved_bytes"] > 0:
+            print(
+                f"[vrun] Deduped {dstats['deduped_files']} file(s) "
+                f"(saved {format_bytes(dstats['saved_bytes'])})"
+            )
+
     meta = {"ref": disp_ref, "config": cfg.get("config", {})}
     meta_file.write_text(json.dumps(meta, indent=2), encoding="utf-8")
     print(f"[vrun] Ready: {disp_ref}")
     return img_dir, meta
+
+
+def _effective_dedup_dir() -> Path:
+    default_dedup = STORE_DIR / "dedup"
+    default_imgs = STORE_DIR / "images"
+    if DEDUP_DIR != default_dedup or IMAGES_DIR == default_imgs:
+        return DEDUP_DIR
+    return IMAGES_DIR.parent / "dedup"
+
+
+def _append_dedup_dir_arg(vroot_cmd: list[str]) -> None:
+    ddir = _effective_dedup_dir()
+    if ddir.is_dir() and not ddir.is_symlink():
+        vroot_cmd.extend(["--dedup-dir", str(ddir)])
+
+
+def _parse_dedup_pointer(target: str) -> Optional[str]:
+    if not target.startswith(DEDUP_SYMLINK_PREFIX):
+        return None
+    rel = target[len(DEDUP_SYMLINK_PREFIX):]
+    m = _DEDUP_KEY_RE.fullmatch(rel)
+    if not m or not m.group(2).startswith(m.group(1)):
+        return None
+    return rel
+
+
+def _detect_dedup_mode(dedup_dir: Path) -> str:
+    raw = os.environ.get("VROOT_DEDUP_MODE", "auto").strip().lower()
+    if raw in ("off", "false", "0", "no"):
+        return "off"
+    if raw == "symlink":
+        return "symlink"
+    if raw == "hardlink":
+        return "hardlink" if hasattr(os, "link") else "symlink"
+    link_fn = getattr(os, "link", None)
+    if link_fn is None:
+        return "symlink"
+    dedup_dir.mkdir(parents=True, exist_ok=True)
+    probe_a = dedup_dir / f".hl_probe_a.{os.getpid()}.{os.urandom(4).hex()}"
+    probe_b = dedup_dir / f".hl_probe_b.{os.getpid()}.{os.urandom(4).hex()}"
+    try:
+        probe_a.write_bytes(b"v")
+        link_fn(probe_a, probe_b)
+        return "hardlink"
+    except OSError:
+        return "symlink"
+    finally:
+        probe_b.unlink(missing_ok=True)
+        probe_a.unlink(missing_ok=True)
+
+
+def _sha256_regular_nofollow(fpath: Path) -> str:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(fpath), flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"not a regular file: {fpath}")
+        h = hashlib.sha256()
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            h.update(chunk)
+        return h.hexdigest()
+    finally:
+        os.close(fd)
+
+
+def _copy_regular_nofollow_to_pool(src_path: Path, pool_path: Path, mode: int) -> None:
+    pool_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_pool = pool_path.parent / f".tmp.{os.getpid()}.{os.urandom(4).hex()}"
+    rflags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    wflags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    rfd = os.open(str(src_path), rflags)
+    try:
+        rst = os.fstat(rfd)
+        if not stat.S_ISREG(rst.st_mode):
+            raise ValueError(f"source changed to non-regular file: {src_path}")
+        wfd = os.open(str(tmp_pool), wflags, mode | 0o600)
+        try:
+            while True:
+                buf = os.read(rfd, 65536)
+                if not buf:
+                    break
+                mv = memoryview(buf)
+                written = 0
+                while written < len(buf):
+                    n = os.write(wfd, mv[written:])
+                    written += n
+            os.fchmod(wfd, mode)
+        finally:
+            os.close(wfd)
+        os.replace(tmp_pool, pool_path)
+    except Exception:
+        tmp_pool.unlink(missing_ok=True)
+        raise
+    finally:
+        os.close(rfd)
+
+
+def deduplicate_rootfs(
+    rootfs_dir: Path,
+    *,
+    dedup_dir: Optional[Path] = None,
+    store_root: Optional[Path] = None,
+    min_bytes: int = DEDUP_MIN_BYTES,
+    dry_run: bool = False,
+    seen_keys: Optional[set[str]] = None,
+) -> dict[str, int]:
+    """Deduplicate regular files >= min_bytes in rootfs_dir using (sha256, mode) pool keys."""
+    stats = {
+        "scanned_files": 0,
+        "deduped_files": 0,
+        "already_deduped": 0,
+        "saved_bytes": 0,
+        "pool_added": 0,
+    }
+    ddir = dedup_dir if dedup_dir is not None else _effective_dedup_dir()
+    sroot = store_root if store_root is not None else IMAGES_DIR
+    if rootfs_dir.is_symlink() or not rootfs_dir.is_dir():
+        raise ValueError(f"vrun dedup: invalid rootfs directory {rootfs_dir}")
+    if ddir.is_symlink():
+        raise ValueError(f"vrun dedup: refusing symlinked dedup dir {ddir}")
+    sroot_real = sroot.resolve()
+    rf_real = rootfs_dir.resolve()
+    if not _path_within(sroot_real, rf_real):
+        raise ValueError(f"vrun dedup: rootfs escapes store root: {rootfs_dir}")
+    mode_kind = _detect_dedup_mode(ddir)
+    if mode_kind == "off":
+        return stats
+    if not dry_run:
+        ddir.mkdir(parents=True, exist_ok=True)
+    ddir_real = ddir.resolve() if ddir.exists() else ddir
+    if seen_keys is None:
+        seen_keys = set()
+
+    for cur_root, dirnames, filenames in os.walk(rf_real, followlinks=False):
+        cur_p = Path(cur_root)
+        dirnames[:] = [d for d in sorted(dirnames) if not (cur_p / d).is_symlink()]
+        for fname in sorted(filenames):
+            fpath = cur_p / fname
+            if not _path_within(rf_real, fpath.parent):
+                continue
+            try:
+                fst = os.lstat(fpath)
+            except OSError:
+                continue
+            if stat.S_ISLNK(fst.st_mode):
+                try:
+                    if _parse_dedup_pointer(os.readlink(fpath)) is not None:
+                        stats["already_deduped"] += 1
+                except OSError:
+                    pass
+                continue
+            if not stat.S_ISREG(fst.st_mode) or fst.st_size < min_bytes:
+                continue
+            stats["scanned_files"] += 1
+            fmode = fst.st_mode & 0o7777
+            try:
+                digest = _sha256_regular_nofollow(fpath)
+            except (OSError, ValueError):
+                continue
+            rel_key = f"{digest[:2]}/{digest}_{fmode:04o}"
+            pool_path = ddir_real / rel_key
+            if not _path_within(ddir_real, pool_path) or pool_path.is_symlink():
+                continue
+
+            pool_exists = False
+            pool_st: Optional[os.stat_result] = None
+            if pool_path.exists():
+                try:
+                    pool_st = os.lstat(pool_path)
+                    if (
+                        stat.S_ISREG(pool_st.st_mode)
+                        and (pool_st.st_mode & 0o7777) == fmode
+                        and pool_st.st_size == fst.st_size
+                    ):
+                        pool_exists = True
+                    else:
+                        continue
+                except OSError:
+                    continue
+
+            if mode_kind == "hardlink" and pool_st is not None:
+                if pool_st.st_ino == fst.st_ino and pool_st.st_dev == fst.st_dev:
+                    stats["already_deduped"] += 1
+                    continue
+
+            already_in_pool = pool_exists or (rel_key in seen_keys)
+            if dry_run:
+                if already_in_pool:
+                    stats["deduped_files"] += 1
+                    stats["saved_bytes"] += fst.st_size
+                else:
+                    seen_keys.add(rel_key)
+                    stats["pool_added"] += 1
+                continue
+
+            if not pool_exists:
+                if mode_kind == "hardlink":
+                    pool_path.parent.mkdir(parents=True, exist_ok=True)
+                    link_fn = getattr(os, "link", None)
+                    if link_fn is not None:
+                        try:
+                            link_fn(fpath, pool_path)
+                            seen_keys.add(rel_key)
+                            stats["pool_added"] += 1
+                            stats["already_deduped"] += 1
+                            continue
+                        except OSError:
+                            pass
+                _copy_regular_nofollow_to_pool(fpath, pool_path, fmode)
+                seen_keys.add(rel_key)
+                stats["pool_added"] += 1
+
+            tmp_rep = fpath.parent / f".vdedup.{os.getpid()}.{os.urandom(4).hex()}"
+            try:
+                if mode_kind == "hardlink":
+                    link_fn = getattr(os, "link", None)
+                    if link_fn is None:
+                        raise OSError("os.link unavailable")
+                    link_fn(pool_path, tmp_rep)
+                else:
+                    os.symlink(f"{DEDUP_SYMLINK_PREFIX}{rel_key}", tmp_rep)
+                os.replace(tmp_rep, fpath)
+                stats["deduped_files"] += 1
+                if already_in_pool:
+                    stats["saved_bytes"] += fst.st_size
+            except OSError:
+                tmp_rep.unlink(missing_ok=True)
+    return stats
+
+
+def _collect_active_dedup_refs(images_dir: Path) -> set[str]:
+    refs: set[str] = set()
+    if not images_dir.exists() or images_dir.is_symlink():
+        return refs
+    for img_dir in sorted(images_dir.iterdir()):
+        if img_dir.is_symlink() or not img_dir.is_dir():
+            continue
+        rf = img_dir / "rootfs"
+        if rf.is_symlink() or not rf.is_dir():
+            continue
+        rf_real = rf.resolve()
+        for cur_root, dirnames, filenames in os.walk(rf_real, followlinks=False):
+            cur_p = Path(cur_root)
+            dirnames[:] = [d for d in dirnames if not (cur_p / d).is_symlink()]
+            for fname in filenames:
+                fpath = cur_p / fname
+                try:
+                    if stat.S_ISLNK(os.lstat(fpath).st_mode):
+                        rel = _parse_dedup_pointer(os.readlink(fpath))
+                        if rel is not None:
+                            refs.add(rel)
+                except OSError:
+                    pass
+    return refs
+
+
+def gc_dedup_store(
+    *,
+    dedup_dir: Optional[Path] = None,
+    images_dir: Optional[Path] = None,
+    dry_run: bool = False,
+) -> tuple[int, int]:
+    """Remove unreferenced regular files and stale temp entries from dedup store."""
+    ddir = dedup_dir if dedup_dir is not None else _effective_dedup_dir()
+    idir = images_dir if images_dir is not None else IMAGES_DIR
+    if not ddir.exists() or ddir.is_symlink() or not ddir.is_dir():
+        return 0, 0
+    ddir_real = ddir.resolve()
+    active_refs = _collect_active_dedup_refs(idir)
+    removed_files = 0
+    reclaimed_bytes = 0
+    for cur_root, dirnames, filenames in os.walk(ddir_real, topdown=False, followlinks=False):
+        cur_p = Path(cur_root)
+        for fname in filenames:
+            fpath = cur_p / fname
+            if not _path_within(ddir_real, fpath):
+                continue
+            try:
+                fst = os.lstat(fpath)
+            except OSError:
+                continue
+            if stat.S_ISLNK(fst.st_mode):
+                continue
+            if fname.startswith((".tmp.", ".hl_probe_")):
+                if not dry_run:
+                    fpath.unlink(missing_ok=True)
+                continue
+            if not stat.S_ISREG(fst.st_mode):
+                continue
+            rel = str(fpath.relative_to(ddir_real)).replace(os.sep, "/")
+            if _DEDUP_KEY_RE.fullmatch(rel) and fst.st_nlink <= 1 and rel not in active_refs:
+                removed_files += 1
+                reclaimed_bytes += fst.st_size
+                if not dry_run:
+                    fpath.unlink(missing_ok=True)
+        for d in dirnames:
+            dp = cur_p / d
+            if not dp.is_symlink() and dp.is_dir() and not dry_run:
+                try:
+                    if not any(dp.iterdir()):
+                        dp.rmdir()
+                except OSError:
+                    pass
+    return removed_files, reclaimed_bytes
+
+
+def deduplicate_all_images(
+    *,
+    dedup_dir: Optional[Path] = None,
+    images_dir: Optional[Path] = None,
+    min_bytes: int = DEDUP_MIN_BYTES,
+    dry_run: bool = False,
+) -> dict[str, int]:
+    """Deduplicate all cached image rootfs trees under images_dir."""
+    ddir = dedup_dir if dedup_dir is not None else _effective_dedup_dir()
+    idir = images_dir if images_dir is not None else IMAGES_DIR
+    totals = {
+        "images_scanned": 0,
+        "scanned_files": 0,
+        "deduped_files": 0,
+        "already_deduped": 0,
+        "saved_bytes": 0,
+        "pool_added": 0,
+    }
+    if not idir.exists() or idir.is_symlink():
+        return totals
+    seen_keys: set[str] = set()
+    for img_dir in sorted(idir.iterdir()):
+        if img_dir.is_symlink() or not img_dir.is_dir():
+            continue
+        rf = img_dir / "rootfs"
+        if rf.is_symlink() or not rf.is_dir():
+            continue
+        totals["images_scanned"] += 1
+        st = deduplicate_rootfs(
+            rf,
+            dedup_dir=ddir,
+            store_root=idir,
+            min_bytes=min_bytes,
+            dry_run=dry_run,
+            seen_keys=seen_keys,
+        )
+        for k in ("scanned_files", "deduped_files", "already_deduped", "saved_bytes", "pool_added"):
+            totals[k] += st[k]
+    if not dry_run:
+        gc_dedup_store(dedup_dir=ddir, images_dir=idir, dry_run=False)
+    return totals
 
 
 def cmd_login(args):
@@ -1516,15 +1886,21 @@ def cmd_rm(args):
 
 
 def cmd_prune(args):
-    """Reclaim disk space by removing OCI blob cache, exited containers, and optionally unused snapshots/images."""
+    """Reclaim disk space by removing OCI blob cache, exited containers, and optionally snapshots/dedup."""
     freed = 0
+    dry_run = bool(getattr(args, "dry_run", False))
+    do_dedup = bool(getattr(args, "dedup", False))
+    prefix = "[vrun prune --dry-run]" if dry_run else "[vrun prune]"
+
     if BLOBS_DIR.exists():
         b_sz = dir_size_bytes(BLOBS_DIR)
-        shutil.rmtree(BLOBS_DIR, ignore_errors=True)
-        BLOBS_DIR.mkdir(parents=True, exist_ok=True)
+        if not dry_run:
+            shutil.rmtree(BLOBS_DIR, ignore_errors=True)
+            BLOBS_DIR.mkdir(parents=True, exist_ok=True)
         freed += b_sz
         if b_sz:
-            print(f"[vrun prune] Cleared OCI blob cache ({format_bytes(b_sz)})")
+            verb = "Would clear" if dry_run else "Cleared"
+            print(f"{prefix} {verb} OCI blob cache ({format_bytes(b_sz)})")
 
     if CONTAINERS_DIR.exists():
         for d in sorted(CONTAINERS_DIR.iterdir()):
@@ -1536,21 +1912,44 @@ def cmd_prune(args):
             except Exception:
                 continue
             if not pid_alive(st.get("pid", 0)):
-                _cleanup_container_vgpu(st)
                 csz = dir_size_bytes(d)
-                shutil.rmtree(d, ignore_errors=True)
+                if not dry_run:
+                    _cleanup_container_vgpu(st)
+                    shutil.rmtree(d, ignore_errors=True)
                 freed += csz
-                print(f"[vrun prune] Removed stopped container '{d.name}' ({format_bytes(csz)})")
+                verb = "Would remove" if dry_run else "Removed"
+                print(f"{prefix} {verb} stopped container '{d.name}' ({format_bytes(csz)})")
 
-    if args.snapshots and SNAPSHOTS_DIR.exists():
+    if getattr(args, "snapshots", False) and SNAPSHOTS_DIR.exists():
         ssz = dir_size_bytes(SNAPSHOTS_DIR)
-        shutil.rmtree(SNAPSHOTS_DIR, ignore_errors=True)
-        SNAPSHOTS_DIR.mkdir(parents=True, exist_ok=True)
+        if not dry_run:
+            shutil.rmtree(SNAPSHOTS_DIR, ignore_errors=True)
+            SNAPSHOTS_DIR.mkdir(parents=True, exist_ok=True)
         freed += ssz
         if ssz:
-            print(f"[vrun prune] Cleared snapshots ({format_bytes(ssz)})")
+            verb = "Would clear" if dry_run else "Cleared"
+            print(f"{prefix} {verb} snapshots ({format_bytes(ssz)})")
 
-    print(f"[vrun prune] Total reclaimed: {format_bytes(freed)}")
+    if do_dedup:
+        dstats = deduplicate_all_images(dry_run=dry_run)
+        saved = dstats["saved_bytes"]
+        freed += saved
+        verb = "Would deduplicate" if dry_run else "Deduplicated"
+        print(
+            f"{prefix} {verb} {dstats['deduped_files']} file(s) across {dstats['images_scanned']} image(s) "
+            f"(saved {format_bytes(saved)}, already_deduped={dstats['already_deduped']})"
+        )
+
+    eff_ddir = _effective_dedup_dir()
+    if eff_ddir.exists():
+        gc_files, gc_bytes = gc_dedup_store(dedup_dir=eff_ddir, images_dir=IMAGES_DIR, dry_run=dry_run)
+        freed += gc_bytes
+        if gc_files > 0:
+            verb = "Would reclaim" if dry_run else "Reclaimed"
+            print(f"{prefix} {verb} {gc_files} unreferenced dedup object(s) ({format_bytes(gc_bytes)})")
+
+    total_lbl = "Estimated reclaimable" if dry_run else "Total reclaimed"
+    print(f"{prefix} {total_lbl}: {format_bytes(freed)}")
 
 
 def cmd_rmi(args):
@@ -1626,6 +2025,7 @@ def cmd_rmi(args):
         freed = dir_size_bytes(target_dir)
         shutil.rmtree(target_dir, ignore_errors=False)
         print(f"Removed image {target_ref} ({format_bytes(freed)})")
+    gc_dedup_store(dedup_dir=_effective_dedup_dir(), images_dir=IMAGES_DIR, dry_run=False)
     if failed:
         sys.exit(1)
 
@@ -1986,8 +2386,9 @@ def cmd_build(args):
                     "--hostname", "vroot-build",
                     "--workdir", str(cur_cfg["WorkingDir"]),
                     "--inherit-env",
-                    str(cur_rootfs),
-                ] + run_cmd
+                ]
+                _append_dedup_dir_arg(vcmd)
+                vcmd = vcmd + [str(cur_rootfs)] + run_cmd
                 res = subprocess.run(vcmd, env=_safe_host_exec_env(cur_env))
                 if res.returncode != 0:
                     raise RuntimeError(f"RUN step failed with exit code {res.returncode}")
@@ -2004,6 +2405,9 @@ def cmd_build(args):
             shutil.rmtree(img_dir)
         img_dir.mkdir(parents=True, exist_ok=True)
         shutil.move(str(cur_rootfs), str(img_dir / "rootfs"))
+        dedup_on_pull = os.environ.get("VROOT_DEDUP_ON_PULL", "1").strip().lower()
+        if dedup_on_pull not in ("0", "false", "off", "no") and _detect_dedup_mode(_effective_dedup_dir()) != "off":
+            deduplicate_rootfs(img_dir / "rootfs", dedup_dir=_effective_dedup_dir(), store_root=IMAGES_DIR)
         meta = {"ref": f"{repo}:{tag}", "config": cur_cfg, "built_locally": True}
         _write_json_atomic(img_dir / "meta.json", meta)
         print(f"[vrun build] Successfully built {repo}:{tag}!")
@@ -2075,6 +2479,7 @@ def cmd_exec(args):
             hp, gp = vol.split(":", 1)
             hp_real = os.path.abspath(os.path.expanduser(hp))
             vroot_cmd.extend(["--bind", f"{hp_real}:{gp}"])
+    _append_dedup_dir_arg(vroot_cmd)
     vroot_cmd.append(rootfs)
     vroot_cmd.extend(args.cmd if args.cmd else ["/bin/sh"])
     os.execve(str(VROOT_BIN), vroot_cmd, _with_host_vroot_env(env))
@@ -4300,6 +4705,7 @@ def cmd_run(args):
     for vol in all_volumes:
         vroot_cmd.extend(["--bind", vol])
 
+    _append_dedup_dir_arg(vroot_cmd)
     vroot_base = list(vroot_cmd)
     vroot_cmd.append(str(rootfs))
     vroot_cmd.extend(cmd_parts)
@@ -5732,6 +6138,7 @@ def cmd_restore(args):
                 vroot_cmd.extend(["--map-port", f"{gp}:{hp}:{bip}"])
         for b in binds:
             vroot_cmd.extend(["--bind", b])
+        _append_dedup_dir_arg(vroot_cmd)
         vroot_cmd.append(orig_st["rootfs"])
 
         if args.detach:
@@ -6736,6 +7143,7 @@ def cmd_rewind(args):
                 vroot_cmd.extend(["--map-port", f"{gp}:{hp}:{bip}"])
         for b in binds:
             vroot_cmd.extend(["--bind", b])
+        _append_dedup_dir_arg(vroot_cmd)
         vroot_cmd.append(orig_st["rootfs"])
 
         if is_fg:
@@ -7210,6 +7618,7 @@ def cmd_wake(args):
             if ":" in vol:
                 hp, gp = vol.split(":", 1)
                 vroot_cmd.extend(["--bind", f"{os.path.abspath(os.path.expanduser(hp))}:{gp}"])
+        _append_dedup_dir_arg(vroot_cmd)
         reattach_port_a = _alloc_vwake_reattach_port([listen_port, backend_port])
         restore_cmd_a = list(vroot_cmd) + [
             "--restore", str(cdir / "idle_ckpt.img"),
@@ -7395,6 +7804,7 @@ def cmd_wake(args):
                 vroot_cmd.extend(["--map-port", f"{gp}:{hp}:{bip}"])
         for b in binds:
             vroot_cmd.extend(["--bind", b])
+        _append_dedup_dir_arg(vroot_cmd)
         vroot_cmd.append(orig_st["rootfs"])
         _def_wenv = {
             "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
@@ -7683,8 +8093,10 @@ def main():
     sp_rmi.add_argument("-f", "--force", action="store_true")
     sp_rmi.add_argument("names", nargs="+", help="Image reference(s)")
 
-    sp_prune = sub.add_parser("prune", help="Reclaim storage (OCI blob cache, stopped containers, optional snapshots)")
+    sp_prune = sub.add_parser("prune", help="Reclaim storage (OCI blob cache, stopped containers, dedup, optional snapshots)")
     sp_prune.add_argument("--snapshots", action="store_true", help="Also delete all saved snapshots")
+    sp_prune.add_argument("--dedup", action="store_true", help="Deduplicate identical >=4 KiB regular files across cached images")
+    sp_prune.add_argument("--dry-run", action="store_true", help="Preview reclaimable storage without modifying files")
 
     sp_build = sub.add_parser("build", help="Build a container image from a Dockerfile")
     sp_build.add_argument("-t", "--tag", required=True, help="Image tag (e.g. myapp:v1)")
