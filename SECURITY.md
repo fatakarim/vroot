@@ -1,4 +1,4 @@
-# Security Policy & Threat Model (`v4.3.2`)
+# Security Policy & Threat Model (`v4.4.0`)
 
 `vroot` provides two execution modes (plus `--hardened` Fast Mode) with distinct trust boundaries. Because **100% non-root Android** does not grant Linux user/mount/network namespaces or cgroups v2, **neither mode should be treated as a formally audited, VM-grade sandbox for hostile untrusted binaries.**
 
@@ -6,8 +6,8 @@
 
 | Version | Supported | Notes |
 |---|---|---|
-| **`4.3.x`** (`v4.3.2`) | **Yes (Active)** | Current release with 6 Fortress Gates, `v4.3.1` red-team hardening (PR #34), and `v4.3.2` Mini-CRIU v7 / build / `.vckpt` HMAC hardening |
-| `<= 4.2.x` | End of life | Upgrade to `v4.3.2` |
+| **`4.4.x`** (`v4.4.0`) | **Yes (Active)** | Current release with 6 Fortress Gates (`deny=83`, `strict_bpf=258`), OCI/UI/schema & dedup confinement, and `< 5.9` `ptrace` optimizations |
+| `<= 4.3.x` | End of life | Upgrade to `v4.4.0` |
 
 ---
 
@@ -53,7 +53,12 @@ Inspecting guest memory and replying with `CONTINUE` is vulnerable to multithrea
    - `clone` (ONLY when `--pids-limit <N>` is enabled): Scalar task-quota gate only — supervisor counts live processes and `CLONE_THREAD` threads inside the sandbox directly via `/proc/<tgid>/task` and returns `-EAGAIN` when `live >= limit`, or replies with `CONTINUE` when under quota (no guest memory/path pointers inspected, so no new TOCTOU surface is introduced; `clone3` remains hard-denied with `-ENOSYS`).
    - *Residual surface note*: Bind-mounted host directories (`--bind`) shared concurrently with external host processes are still subject to normal host filesystem races outside the container's control; for `fchmodat`/`fchmodat2`, `src/sandbox.c` pins targets via `openat(pdir, leaf, O_PATH | O_NOFOLLOW | O_CLOEXEC)` -> `fstat(!S_ISLNK)` -> `/proc/self/fd/<tfd>` across both backends so concurrent symlink swaps cannot redirect mode changes onto host targets. Both `USER_NOTIF` (`5.9+`, via `dup_guest_fd()` + `/proc/self/fd/<sfd>`) and `ptrace` (`< 5.9`, via supervisor `openat("/proc/<tid>/fd/<gfd>", O_PATH | O_CLOEXEC)` pinning + `/proc/self/fd/<pfd>` `fchmodat`/`utimensat`, rejecting `O_PATH`/symlink guest FDs with `-EBADF`) close the multithreaded `CLONE_FILES` FD-swap race on `fchmod(fd)`, `fchmodat2(fd, "", ..., AT_EMPTY_PATH)`, and `utimensat(fd, NULL, ...)`.
 
-### Supply-Chain, Artifact Integrity & `v4.3.1` / `v4.3.2` Hardening Gates
+### Supply-Chain, Artifact Integrity & `v4.3.1`–`v4.4.0` Hardening Gates
+
+- **`v4.4.0` Control-Plane, OCI Digest, `fsetxattr`/`fremovexattr` & Dedup Confinement (PR #40, #45, #47–#51)**:
+  - Fixed OCI `sha256` digest path-traversal validation (`_validate_oci_digest`) + `BLOBS_DIR` confinement (`vrun.py`), hardened `vrun_ui.py` CSRF/CORS/DNS-rebinding guards + `vrootd.py` strict `/containers/create` JSON schema & `pt_task_find`, and enforced `mypy` strict (`0 # type: ignore`) + 6-mode Differential Oracle (`make oracle`).
+  - Hardened read-only `--dedup-dir` confinement (`O_NOFOLLOW` anchor FD, `g_rootfs`-gated `getdents64` `d_type` fixup, Mini-CRIU RO-only `/.vroot_dedup/<rel>` restore + `O_NOFOLLOW` + write-flag rejection, `flock`+`fsync`+`/proc/<pid>/fd/*` GC protection, and hard-denying `fsetxattr`/`fremovexattr` -> `deny=83`, `strict_bpf=258`).
+  - Added single-TCP multi-port guard & `_pid_belongs_to_container()` anti-PID-reuse verification for auto `--idle-freeze`, plus mediated `openat2`/`close_range` (`USER_NOTIF` & `ptrace`).
 
 - **OCI Manifest & Layer Blob Verification (`vrun.py`)**: `vrun pull` supports pinned digest references (`image@sha256:<digest>`), verifies manifest and index-child SHA-256 digests, and `download_blob()` recomputes the SHA-256 digest of every downloaded layer before extraction (deleting temporary files on failure).
 - **Mini-CRIU Checkpoint Integrity & Store-Local Authentication (`src/checkpoint.c`, `vrun.py`, format v7, v5/v6-compatible)**: Every checkpoint image carries a whole-file reflected CRC-32 (`0xEDB88320`) and optional `--sha256` bundle digest check verified before any FD/VMA descriptor table or memory page is restored. `vrun.py` additionally authenticates store-local `.vckpt` images with a per-store **HMAC-SHA256** tag (`hmac_vckpt()` / `--require-hmac`, stripped and re-sealed across `pack/unpack_checkpoint_bundle()` migrations so secret store keys never leave the host), while socket restore (`ckpt_restore_one_sock()`) enforces strict `(domain, type, protocol)` allowlists, `--no-net` rejection, abstract `AF_UNIX` rejection, parent-`dirfd` `O_NOFOLLOW` `unlinkat` pinning, and single-leaf `<sock_dir>/vr-*` path validation. `ckpt_validate_mtree_table()` / `spawn_tree_children_rec()` (and `parse_ckpt_v5_layout()` in `vrun.py`) reject duplicate `vpid`s, self-parent or cyclic `MTREE` DAGs, deep recursion (`fork-bomb` payloads), unpaired `CKPT_VMA_SHMANON` or disallowed `spair` types, and 64-bit offset overflows. Dump/restore also fails closed when guest `vseccomp` is active (`ERR_VSECCOMP`), `vpid > 1` attempts coordinator promotion, `CKPT_FD_TCP_HOLD` fails, unsupported `socketpair`/`MAP_SHARED` states occur (apart from strict idle `/[aio] (deleted)` probe rings), pipe/spair/shmanon objects exceed 64 tree slots, or duplicate/unrestorable FDs or writable lower-layer opens on `:ro`/`--read-only` mounts occur (while permitting `O_NOFOLLOW` + `S_ISREG` `.vroot_hl/<16hex>` backing FDs under strict path validation). **Warning: CRC-32 and `--sha256` detect accidental corruption only, and unauthenticated external `.vckpt` bundles without trusted store HMAC are NOT cryptographically verified.** Restoring an untrusted `.vckpt` file is equivalent to executing arbitrary code (especially in Fast Mode); never restore checkpoints obtained from untrusted parties.
