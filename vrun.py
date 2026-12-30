@@ -165,6 +165,15 @@ def _parse_www_authenticate(header: str):
     return scheme, params
 
 
+_OCI_SHA256_RE = re.compile(r"\Asha256:[0-9a-f]{64}\Z")
+
+
+def _validate_oci_digest(digest: object, label: str = "digest") -> str:
+    if not isinstance(digest, str) or not _OCI_SHA256_RE.fullmatch(digest):
+        raise ValueError(f"Invalid OCI {label}: {digest!r} (expected sha256:<64 lowercase hex chars>)")
+    return digest
+
+
 def parse_image_ref_full(ref: str):
     digest = None
     work = ref.strip()
@@ -432,14 +441,34 @@ def _pid_matches_vroot(pid: int) -> bool:
 
 
 def download_blob(repo: str, digest: str, auth_header: str, dest: Path, registry: str = DEFAULT_REGISTRY):
-    expected_hex = digest.split(":", 1)[1] if ":" in digest else digest
+    digest = _validate_oci_digest(digest, "blob digest")
+    expected_hex = digest.split(":", 1)[1]
+    dest = Path(dest)
+    blobs_root = BLOBS_DIR.resolve(strict=False)
+    dest_parent = dest.parent.resolve(strict=False)
+    dest_resolved = dest.resolve(strict=False)
+    if (
+        dest.is_symlink()
+        or dest_parent != blobs_root
+        or dest_resolved.parent != blobs_root
+        or dest_resolved == blobs_root
+        or not dest_resolved.is_relative_to(blobs_root)
+    ):
+        raise ValueError(f"Refusing blob destination outside BLOBS_DIR: {dest!r}")
     if dest.exists() and dest.stat().st_size > 0:
         # M9: Re-verify cached blob SHA-256 so tampered/corrupted cache files are never trusted!
         if _sha256_file(dest) == expected_hex:
             return
         dest.unlink(missing_ok=True)
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.parent / f".{dest.name}.tmp.{os.getpid()}.{threading.get_ident()}"
+    blobs_root.mkdir(parents=True, exist_ok=True)
+    tmp = blobs_root / f".{dest.name}.tmp.{os.getpid()}.{threading.get_ident()}"
+    tmp_resolved = tmp.resolve(strict=False)
+    if (
+        tmp.is_symlink()
+        or tmp_resolved.parent != blobs_root
+        or not tmp_resolved.is_relative_to(blobs_root)
+    ):
+        raise ValueError(f"Refusing unsafe temporary blob path: {tmp!r}")
     reg = _normalize_registry(registry)
     url = f"https://{reg}/v2/{repo}/blobs/{digest}"
     hdrs = {}
@@ -454,7 +483,7 @@ def download_blob(repo: str, digest: str, auth_header: str, dest: Path, registry
     if got_hex != expected_hex:
         tmp.unlink(missing_ok=True)
         raise RuntimeError(f"blob digest mismatch for {digest}: downloaded sha256:{got_hex}")
-    tmp.replace(dest)
+    tmp.replace(blobs_root / dest.name)
 
 
 def image_key(repo: str, tag: str) -> str:
@@ -665,32 +694,49 @@ def pull_image(ref: str):
         if got_digest != tag:
             raise RuntimeError(f"manifest digest mismatch for {disp_ref}: got {got_digest}")
     manifest = json.loads(raw_manifest.decode("utf-8"))
+    if not isinstance(manifest, dict):
+        raise ValueError(f"Invalid OCI manifest JSON for {disp_ref}: expected object")
 
     if "manifests" in manifest:
+        manifest_list = manifest["manifests"]
+        if not isinstance(manifest_list, list):
+            raise ValueError(f"Invalid OCI manifest list for {disp_ref}: 'manifests' must be a list")
         chosen = None
-        for m in manifest["manifests"]:
+        for m in manifest_list:
+            if not isinstance(m, dict):
+                continue
             plat = m.get("platform", {})
-            if plat.get("os") == "linux" and plat.get("architecture") == "arm64":
-                chosen = m["digest"]
+            if isinstance(plat, dict) and plat.get("os") == "linux" and plat.get("architecture") == "arm64":
+                chosen = _validate_oci_digest(m.get("digest"), "child manifest digest")
                 break
         if not chosen:
             raise RuntimeError(f"No linux/arm64 manifest found for {disp_ref}")
         raw_child = http_bytes(f"https://{registry}/v2/{repo}/manifests/{chosen}", headers)
-        if chosen.startswith("sha256:"):
-            got_child = "sha256:" + hashlib.sha256(raw_child).hexdigest()
-            if got_child != chosen:
-                raise RuntimeError(f"child manifest digest mismatch for {chosen}: got {got_child}")
+        got_child = "sha256:" + hashlib.sha256(raw_child).hexdigest()
+        if got_child != chosen:
+            raise RuntimeError(f"child manifest digest mismatch for {chosen}: got {got_child}")
         manifest = json.loads(raw_child.decode("utf-8"))
+        if not isinstance(manifest, dict):
+            raise ValueError(f"Invalid OCI child manifest JSON for {disp_ref}: expected object")
 
-    cfg_digest = manifest["config"]["digest"]
+    cfg_obj = manifest.get("config")
+    if not isinstance(cfg_obj, dict):
+        raise ValueError(f"Invalid OCI manifest for {disp_ref}: 'config' must be an object")
+    cfg_digest = _validate_oci_digest(cfg_obj.get("digest"), "config digest")
     cfg_blob = BLOBS_DIR / cfg_digest.replace(":", "_")
     download_blob(repo, cfg_digest, auth_hdr, cfg_blob, registry=registry)
     cfg = json.loads(cfg_blob.read_text(encoding="utf-8"))
+    if not isinstance(cfg, dict):
+        raise ValueError(f"Invalid OCI config JSON for {disp_ref}: expected object")
 
     layers = manifest.get("layers", [])
+    if not isinstance(layers, list):
+        raise ValueError(f"Invalid OCI manifest for {disp_ref}: 'layers' must be a list")
     layer_paths = []
     for idx, layer in enumerate(layers, 1):
-        d = layer["digest"]
+        if not isinstance(layer, dict):
+            raise ValueError(f"Invalid OCI layer {idx} entry for {disp_ref}: expected object")
+        d = _validate_oci_digest(layer.get("digest"), f"layer {idx} digest")
         sz_mb = layer.get("size", 0) / (1024 * 1024)
         blob = BLOBS_DIR / d.replace(":", "_")
         print(f"  layer {idx}/{len(layers)}: {d[:19]}... ({sz_mb:.2f} MB)")
@@ -4895,7 +4941,7 @@ def unpack_checkpoint_bundle(bundle_path: Path, ckpt_id: str, expected_sha256: s
                 local_rf = None
         if local_rf is None:
             img = st.get("image", "")
-            if not img:
+            if not isinstance(img, str) or not img:
                 raise RuntimeError("imported checkpoint bundle has no image reference and no local rootfs")
             repo, tag = parse_image_ref(img)
             local_rf = IMAGES_DIR / image_key(repo, tag) / "rootfs"

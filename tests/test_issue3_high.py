@@ -17,6 +17,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -1129,7 +1130,8 @@ class TestIssue3HighFixes(unittest.TestCase):
         bpath = self.td / "cached.blob"
         bpath.write_bytes(b"vroot-blob-content")
         good_digest = "sha256:" + hashlib.sha256(b"vroot-blob-content").hexdigest()
-        vrun.download_blob("library/alpine", good_digest, "", bpath)
+        with mock.patch.object(vrun, "BLOBS_DIR", self.td):
+            vrun.download_blob("library/alpine", good_digest, "", bpath)
         self.assertTrue(bpath.exists())
 
     def test_m1_unix_socket_stat_is_sock_and_rename_works(self):
