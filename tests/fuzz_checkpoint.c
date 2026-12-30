@@ -101,6 +101,10 @@ int vmeta_parse_hl_gpath(const char *gpath, uint64_t *ino_out) {
 void ovl_hl_backing_path(uint64_t hl_ino, char *out, size_t osz) {
     (void)hl_ino; if (out && osz > 0) out[0] = '\0';
 }
+int ovl_is_dedup_gpath(const char *gpath) { (void)gpath; return 0; }
+int ovl_dedup_backing_path(const char *gpath, char *out, size_t osz) {
+    (void)gpath; if (out && osz > 0) out[0] = '\0'; return 0;
+}
 int vtid_lookup_by_host_for_ckpt(int32_t host_tid, int32_t *vtid_out, uint64_t *ctid_out) {
     if (vtid_out) *vtid_out = host_tid;
     if (ctid_out) *ctid_out = 0;

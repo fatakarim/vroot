@@ -69,7 +69,9 @@ static uint16_t map_host_to_guest_port(uint16_t hport) {
 
 
 static inline int vk_is_ro_guest(const char *gpath) {
-    if (!g_vstate || !gpath || !gpath[0]) return 0;
+    if (!gpath || !gpath[0]) return 0;
+    if (ovl_is_dedup_gpath(gpath)) return 1;
+    if (!g_vstate) return 0;
     // Per-mount :ro bind enforcement (longest prefix match)
     int best_len = 0;
     int best_ro = 0;
@@ -857,12 +859,43 @@ static __attribute__((noinline)) uint64_t vk_hl_dirent_ino(const char *dir_gpath
     return vmeta_hl_lookup_path(child_g);
 }
 
+static __attribute__((noinline)) int vk_fd_host_under_prefix(int fd, const char *pfx, size_t plen) {
+    if (plen == 0 || !pfx || fd < 0) return 0;
+    char fdpath[64], host_p[MAX_PATH];
+    k_strlcpy(fdpath, "/proc/self/fd/", sizeof(fdpath));
+    k_utoa((unsigned long)(unsigned int)fd, fdpath + k_strlen(fdpath));
+    long n = svc_no_eintr4(__NR_readlinkat, AT_FDCWD, (long)fdpath, (long)host_p, sizeof(host_p) - 1);
+    if (n <= 0) return 0;
+    host_p[n] = '\0';
+    return (k_strncmp(host_p, pfx, plen) == 0 &&
+            (host_p[plen] == '\0' || host_p[plen] == '/'));
+}
+
+static void vk_fixup_dedup_dirents(int dirfd, uint8_t *buf, long n) {
+    if (g_dedup_dir_len == 0 || g_rootfs_len == 0 || !buf || n <= 0) return;
+    int is_lower = -1;
+    long pos = 0;
+    while (pos + (long)offsetof(struct v_dirent64, d_name) < n) {
+        struct v_dirent64 *d = (struct v_dirent64 *)(buf + pos);
+        if (d->d_reclen == 0 || pos + (long)d->d_reclen > n) break;
+        if (d->d_type == 10 /* DT_LNK */ || d->d_type == 0 /* DT_UNKNOWN */) {
+            if (is_lower < 0) is_lower = vk_fd_host_under_prefix(dirfd, g_rootfs, g_rootfs_len);
+            if (is_lower && ovl_is_dedup_pointer_at(dirfd, d->d_name)) {
+                d->d_type = 8; /* DT_REG */
+            }
+        }
+        pos += d->d_reclen;
+    }
+}
+
 static __attribute__((noinline)) long vk_handle_getdents64(long a0, long a1, long a2) {
     if (vproc_dir_is_tracked((int)a0)) {
         return vproc_getdents64((int)a0, (void *)a1, (size_t)a2);
     }
     if (__atomic_load_n(&g_ovl_dir_active, __ATOMIC_ACQUIRE) <= 0) {
-        return svc3(__NR_getdents64, a0, a1, a2);
+        long r = svc3(__NR_getdents64, a0, a1, a2);
+        vk_fixup_dedup_dirents((int)a0, (uint8_t *)a1, r);
+        return r;
     }
     uint64_t _sm_243; k_lock_shield(&g_ovl_lock, &_sm_243);
     struct ovl_dir_slot *slot = NULL;
@@ -874,7 +907,9 @@ static __attribute__((noinline)) long vk_handle_getdents64(long a0, long a1, lon
     }
     if (!slot) {
         k_unlock_shield(&g_ovl_lock, _sm_243);
-        return svc3(__NR_getdents64, a0, a1, a2);
+        long r = svc3(__NR_getdents64, a0, a1, a2);
+        vk_fixup_dedup_dirents((int)a0, (uint8_t *)a1, r);
+        return r;
     }
     if (slot->phase >= 3 || a2 <= 0) {
         k_unlock_shield(&g_ovl_lock, _sm_243);
@@ -905,6 +940,7 @@ static __attribute__((noinline)) long vk_handle_getdents64(long a0, long a1, lon
                 slot->phase = 1;
                 continue;
             }
+            int phase0_is_lower = -1;
             long pos = 0;
             while (pos < n) {
                 struct v_dirent64 *d = (struct v_dirent64 *)(tmp + pos);
@@ -937,6 +973,15 @@ static __attribute__((noinline)) long vk_handle_getdents64(long a0, long a1, lon
                             uint64_t hl_ino = vk_hl_dirent_ino(slot->guest_path, d->d_name);
                             if (hl_ino != 0) ((struct v_dirent64 *)(out_buf + out_pos))->d_ino = hl_ino;
                         }
+                        if (g_dedup_dir_len > 0 && !slot->open_lower &&
+                            (d->d_type == 10 /* DT_LNK */ || d->d_type == 0 /* DT_UNKNOWN */)) {
+                            if (phase0_is_lower < 0) {
+                                phase0_is_lower = vk_fd_host_under_prefix(slot->fd, g_rootfs, g_rootfs_len);
+                            }
+                            if (phase0_is_lower && ovl_is_dedup_pointer_at(slot->fd, d->d_name)) {
+                                ((struct v_dirent64 *)(out_buf + out_pos))->d_type = 8; /* DT_REG */
+                            }
+                        }
                         out_pos += d->d_reclen;
                     }
                 }
@@ -960,6 +1005,10 @@ static __attribute__((noinline)) long vk_handle_getdents64(long a0, long a1, lon
                     ovl_seen_add(slot, d->d_name);
                     if (out_pos + d->d_reclen <= out_cap) {
                         k_memcpy(out_buf + out_pos, d, d->d_reclen);
+                        if (g_dedup_dir_len > 0 && (d->d_type == 10 /* DT_LNK */ || d->d_type == 0 /* DT_UNKNOWN */) &&
+                            ovl_is_dedup_pointer_at(slot->lower_fd, d->d_name)) {
+                            ((struct v_dirent64 *)(out_buf + out_pos))->d_type = 8; /* DT_REG */
+                        }
                         out_pos += d->d_reclen;
                     }
                 }
@@ -1769,6 +1818,7 @@ static __attribute__((noinline)) long vk_ovl_fchownat_locked(
             int ok_lower = 0;
             if (!ovl_is_hidden_lower(gpath)) {
                 ovl_join(g_rootfs, g_rootfs_len, gpath, p1, p1_sz);
+                if (g_dedup_dir_len > 0) (void)ovl_resolve_dedup_lower(p1, p1, p1_sz);
                 if (svc_no_eintr4(__NR_newfstatat, AT_FDCWD, (long)p1, (long)&cst, st_flags) == 0) {
                     ok_lower = 1;
                 }
@@ -2862,6 +2912,12 @@ static __attribute__((noinline)) long vk_finish_open_resolved(
     if (((a2 & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND)) != 0) && vk_is_ro_guest(gpath)) {
         return -EROFS;
     }
+    if (g_dedup_dir_len > 0 && !(g_upper_len > 0 && is_overlay_path(gpath)) &&
+        ((a2 & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND)) != 0) &&
+        k_strncmp(p1, g_dedup_dir, g_dedup_dir_len) == 0 &&
+        (p1[g_dedup_dir_len] == '\0' || p1[g_dedup_dir_len] == '/')) {
+        return -EROFS;
+    }
     if (g_upper_len > 0 && is_overlay_path(gpath)) {
         char up[MAX_PATH], lo[MAX_PATH];
         ovl_join(g_upper, g_upper_len, gpath, up, sizeof(up));
@@ -3737,6 +3793,10 @@ static __attribute__((noinline)) int vk_ops_fs_mutate(
         long fl = svc3(__NR_fcntl, a0, F_GETFD, 0);
         if (fl < 0) { ret = fl; break; }
         if (g_vstate && g_vstate->read_only) { ret = -EROFS; break; }
+        if (g_dedup_dir_len > 0 && vk_fd_host_under_prefix((int)a0, g_dedup_dir, g_dedup_dir_len)) {
+            ret = -EROFS;
+            break;
+        }
         const char *xname = (const char *)a1;
         if (!xname || k_strncmp(xname, "security.", 9) == 0 || (g_vstate && g_vstate->sandbox)) {
             ret = -EOPNOTSUPP;

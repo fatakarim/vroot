@@ -45,6 +45,9 @@ docs-check:
 test-security:
 	python3 -m unittest discover -s tests -p 'test_*.py' -v
 
+test-419: all
+	VROOT_TEST_COMPACT=$${VROOT_TEST_COMPACT:-1} python3 scripts/test_419.py $(TEST_419_ARGS)
+
 typecheck:
 	python3 -m mypy --config-file pyproject.toml vrun.py vswarm.py vcompose.py vrootd.py vrun_ui.py vbench.py test_vroot.py scripts/*.py
 
@@ -54,4 +57,4 @@ oracle: vroot
 clean:
 	rm -f vroot vgpud vwake libvulkan_vroot.so build_fuzz_vroot build_fuzz_elf build_fuzz_sandbox build_fuzz_checkpoint build_fuzz_vproc build_fuzz_vgpud
 
-.PHONY: all fuzz gate docs-check test-security typecheck oracle clean
+.PHONY: all fuzz gate docs-check test-security test-419 typecheck oracle clean

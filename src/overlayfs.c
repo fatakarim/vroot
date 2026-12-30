@@ -158,6 +158,19 @@ int host_to_guest(const char *host, char *guest, size_t gsz) {
         k_strlcpy(guest, host + g_upper_len, gsz);
         return 1;
     }
+    if (g_dedup_dir_len > 0 && k_strncmp(host, g_dedup_dir, g_dedup_dir_len) == 0 &&
+        host[g_dedup_dir_len] == '/') {
+        const char *rel = host + g_dedup_dir_len + 1;
+        if (k_strlen(rel) == 72) {
+            char cand[96], chk[80];
+            k_memcpy(cand, "/.vroot_dedup/", 14);
+            k_memcpy(cand + 14, rel, 73);
+            if (ovl_parse_dedup_target(cand, 86, chk, sizeof(chk))) {
+                k_strlcpy(guest, cand, gsz);
+                return 1;
+            }
+        }
+    }
     // Reverse-map bind mounts next
     if (g_vstate && g_vstate->bind_count > 0) {
         for (int i = 0; i < g_vstate->bind_count; i++) {
@@ -310,6 +323,11 @@ int is_vroot_hl_path(const char *gpath) {
     return (k_strcmp(gpath, "/.vroot_hl") == 0 || k_strncmp(gpath, "/.vroot_hl/", 11) == 0);
 }
 
+int ovl_is_dedup_gpath(const char *gpath) {
+    if (!gpath) return 0;
+    return (k_strcmp(gpath, "/.vroot_dedup") == 0 || k_strncmp(gpath, "/.vroot_dedup/", 14) == 0);
+}
+
 int ovl_is_host_vhl_path(const char *hpath) {
     if (!hpath || g_upper_len == 0) return 0;
     if (k_strncmp(hpath, g_upper, g_upper_len) != 0) return 0;
@@ -320,7 +338,7 @@ int ovl_is_host_vhl_path(const char *hpath) {
 int is_vroot_internal_sidecar(const char *gpath) {
     if (!gpath) return 0;
     if (k_strcmp(gpath, "/.vroot_meta") == 0 || k_strcmp(gpath, "/.wh..wh..shm") == 0 ||
-        is_vroot_hl_path(gpath)) return 1;
+        is_vroot_hl_path(gpath) || ovl_is_dedup_gpath(gpath)) return 1;
     const char *base = gpath;
     for (const char *p = gpath; *p; p++) {
         if (*p == '/') base = p + 1;
@@ -579,6 +597,62 @@ static int ovl_copy_up_file_data(const char *lower, const char *upper, mode_t mo
     return 0;
 }
 
+static int ovl_is_lhex(char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+}
+
+int ovl_parse_dedup_target(const char *tgt, size_t tlen, char *rel_out, size_t rsz) {
+    // Format: "/.vroot_dedup/<2hex>/<64hex>_<4oct>" -> len = 14 + 2 + 1 + 64 + 1 + 4 = 86
+    if (!tgt || tlen != 86 || rsz < 73) return 0;
+    if (k_strncmp(tgt, "/.vroot_dedup/", 14) != 0) return 0;
+    const char *p = tgt + 14;
+    if (!ovl_is_lhex(p[0]) || !ovl_is_lhex(p[1]) || p[2] != '/') return 0;
+    for (int i = 3; i < 67; i++) {
+        if (!ovl_is_lhex(p[i])) return 0;
+    }
+    if (p[3] != p[0] || p[4] != p[1] || p[67] != '_') return 0;
+    for (int i = 68; i < 72; i++) {
+        if (p[i] < '0' || p[i] > '7') return 0;
+    }
+    k_memcpy(rel_out, p, 72);
+    rel_out[72] = '\0';
+    return 1;
+}
+
+int ovl_dedup_backing_path(const char *gpath, char *out, size_t osz) {
+    if (g_dedup_dir_len == 0 || !gpath || !out || osz == 0) return 0;
+    char rel[80];
+    if (!ovl_parse_dedup_target(gpath, k_strlen(gpath), rel, sizeof(rel))) return 0;
+    if (g_dedup_dir_len + 1 + 72 >= osz) return 0;
+    k_memcpy(out, g_dedup_dir, g_dedup_dir_len);
+    out[g_dedup_dir_len] = '/';
+    k_memcpy(out + g_dedup_dir_len + 1, rel, 73);
+    return 1;
+}
+
+int ovl_resolve_dedup_lower(const char *lo_path, char *out, size_t osz) {
+    if (g_dedup_dir_len == 0 || !lo_path || !out || osz == 0) return 0;
+    char lbuf[128];
+    long n = svc_no_eintr4(__NR_readlinkat, AT_FDCWD, (long)lo_path, (long)lbuf, (long)(sizeof(lbuf) - 1));
+    if (n != 86) return 0;
+    char rel[80];
+    if (!ovl_parse_dedup_target(lbuf, (size_t)n, rel, sizeof(rel))) return 0;
+    if (g_dedup_dir_len + 1 + 72 >= osz) return 0;
+    k_memcpy(out, g_dedup_dir, g_dedup_dir_len);
+    out[g_dedup_dir_len] = '/';
+    k_memcpy(out + g_dedup_dir_len + 1, rel, 73);
+    return 1;
+}
+
+int ovl_is_dedup_pointer_at(int dirfd, const char *name) {
+    if (g_dedup_dir_len == 0 || !name || !name[0]) return 0;
+    char lbuf[128];
+    long n = svc_no_eintr4(__NR_readlinkat, dirfd, (long)name, (long)lbuf, (long)(sizeof(lbuf) - 1));
+    if (n != 86) return 0;
+    char rel[80];
+    return ovl_parse_dedup_target(lbuf, (size_t)n, rel, sizeof(rel));
+}
+
 int ovl_copy_up(const char *guest, int skip_file_contents) {
     if (!is_overlay_path(guest)) return 0;
     char up[MAX_PATH], lo[MAX_PATH];
@@ -588,6 +662,9 @@ int ovl_copy_up(const char *guest, int skip_file_contents) {
     ovl_join(g_rootfs, g_rootfs_len, guest, lo, sizeof(lo));
     struct stat st;
     if (!ovl_lstat_exists(lo, &st)) return -ENOENT;
+    if (g_dedup_dir_len > 0 && S_ISLNK(st.st_mode) && ovl_resolve_dedup_lower(lo, lo, sizeof(lo))) {
+        if (!ovl_lstat_exists(lo, &st)) return -ENOENT;
+    }
 
     ovl_mkdir_parents(up);
     ovl_clear_whiteout(guest);
@@ -1228,6 +1305,7 @@ static int guest_to_host_checked_depth(const char *guest, char *host, size_t hsz
     if (g_rootfs_len + glen >= hsz) return -ENAMETOOLONG;
     k_memcpy(host, g_rootfs, g_rootfs_len);
     k_memcpy(host + g_rootfs_len, guest, glen + 1);
+    if (g_dedup_dir_len > 0) (void)ovl_resolve_dedup_lower(host, host, hsz);
     return 0;
 }
 

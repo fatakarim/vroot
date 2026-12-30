@@ -46,6 +46,23 @@ def _free_port() -> int:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
 
+
+def _compact_cleanup(tmp_dir: Path, store_dir: Path) -> None:
+    """When VROOT_TEST_COMPACT=1, prune finished scratch files & stopped containers between phases."""
+    if os.environ.get("VROOT_TEST_COMPACT") != "1":
+        return
+    croot = store_dir / "containers"
+    if croot.is_dir():
+        for cd in list(croot.iterdir()):
+            if cd.name.startswith("vt-") and not cd.is_symlink():
+                shutil.rmtree(cd, ignore_errors=True)
+    for item in list(tmp_dir.iterdir()):
+        if item.name.startswith(("mt_", "ckpt_", "up_")) and not item.is_symlink():
+            if item.is_dir():
+                shutil.rmtree(item, ignore_errors=True)
+            else:
+                item.unlink(missing_ok=True)
+
 # Standalone freestanding ARM64 Linux ELF (zero libc!) that runs IDENTICALLY on Native Termux AND inside vroot!
 BENCH_AND_TORTURE_C = r'''
 #include <stdint.h>
@@ -1914,6 +1931,8 @@ int main(int argc, char **argv) {
             hsrv.close()
             abs_srv.close()
 
+        _compact_cleanup(tmp, STORE_DIR)
+
         # --- TEST 8: Zero-SIGSYS ARM64 ABI + 32B Red-Zone Canary (x1..x30, NZCV, NEON q0..q31, [sp-32..sp-1]) ---
         print("\n[9/11] Verifying Zero-SIGSYS ARM64 ABI, NEON q0..q31, NZCV & 128B Red-Zone Preservation...")
         canary_c = tmp / "abi_canary.c"
@@ -2476,6 +2495,8 @@ void _start(void) {
             run_cmd([sys.executable, str(VRUN_PY), "checkpoints", "rm", "vt-ngx-d1", "vt-ngx-base"], check=False)
             for ck in ("vt-mt-img", "vt-warm-snap"):
                 run_cmd([sys.executable, str(VRUN_PY), "checkpoints", "--rm", ck], check=False)
+
+        _compact_cleanup(tmp, STORE_DIR)
 
         # --- TEST 10: Bare-Metal Adreno/Mali GPU (--gpu) Sandbox Gate + Vulkan Compute (vgpud) ---
         print("\n[11/11] Verifying --gpu Sandbox Gate & Adreno/Mali Vulkan Compute (vgpud + libvulkan_vroot.so)...")

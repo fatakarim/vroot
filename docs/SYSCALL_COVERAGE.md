@@ -18,10 +18,10 @@
 | **Binary Rewriter (`RW_CLASS_LEAF`)** | `src/rewriter.c` (`leaf_syscalls[]`) | **10** | Pure ASM/C fast-path leaf syscalls without full signal/frame pivot |
 | **Binary Rewriter (`RW_CLASS_FAST`)** | `src/rewriter.c` (`fast_syscalls[]` + 4 FD hooks) | **86** (+4 hooks) | Rewritten in-place to 256 KiB stack pool (`0` `SIGSYS` round-trips) |
 | **`--no-rewrite` Inner Seccomp** | `src/vkernel.c` (`trapped_syscalls[]` + cond.) | **111** (+cond.) | Baseline `SECCOMP_RET_TRAP` path |
-| **`--sandbox` / `--hardened` Hard-Denied** | `src/sandbox.c` (`g_sandbox_deny_syscalls[]`) | **81** | Blocked unconditionally in kernel cBPF (`-EPERM`, zero userspace race) |
+| **`--sandbox` / `--hardened` Hard-Denied** | `src/sandbox.c` (`g_sandbox_deny_syscalls[]`) | **83** | Blocked unconditionally in kernel cBPF (`-EPERM`, zero userspace race) |
 | **`--sandbox` Supervisor-Mediated** | `src/sandbox.c` (`notif_syscalls[]`) | **33** | Out-of-process `USER_NOTIF` (`5.9+`) or `SECCOMP_RET_TRACE` (`4.14–5.8`) mediation |
 | **`--sandbox-strict` Allowlist** | `src/sandbox.c` (`strict_allow_syscalls[]`) | **139** | Explicitly permitted native passthrough & in-process syscalls (`ENOSYS` on misses) |
-| **`--sandbox-strict` Outer BPF Total** | `src/sandbox.c` (`build_sandbox_bpf_filter()`) | **256** | Union of `81` denied + `33` mediated + `139` allowed + `3` inline (`clone3, openat2, sendto`) |
+| **`--sandbox-strict` Outer BPF Total** | `src/sandbox.c` (`build_sandbox_bpf_filter()`) | **258** | Union of `83` denied + `33` mediated + `139` allowed + `3` inline (`clone3, openat2, sendto`) |
 | **All Explicit Engine Tables (Union)** | `src/vkernel.c` + `src/rewriter.c` + `src/sandbox.c` | **272** | Total distinct ARM64 syscalls enumerated across all `vroot` virtualizer, rewriter & sandbox tables |
 
 ## 2. Category A — Virtualized & Rewritten Syscalls (`src/vkernel.c` + `src/rewriter.c`)
@@ -60,8 +60,8 @@ All **130** syscalls dispatched by `vroot_dispatch_core()` across its 5 `noinlin
 | `fchownat` | FS Mutate / Metadata | `FAST` (256 KiB vkernel stack) | `trapped_syscalls` | `HARD_DENIED` in kernel BPF (emulated in-process) |
 | `fgetxattr` | FS Mutate / Metadata | `FAST` (256 KiB vkernel stack) | `trapped_syscalls` | `IN_PROCESS_ONLY` (not in `--sandbox-strict` raw BPF allowlist) |
 | `flistxattr` | FS Mutate / Metadata | `FAST` (256 KiB vkernel stack) | `trapped_syscalls` | `IN_PROCESS_ONLY` (not in `--sandbox-strict` raw BPF allowlist) |
-| `fremovexattr` | FS Mutate / Metadata | `FAST` (256 KiB vkernel stack) | `trapped_syscalls` | `IN_PROCESS_ONLY` (not in `--sandbox-strict` raw BPF allowlist) |
-| `fsetxattr` | FS Mutate / Metadata | `FAST` (256 KiB vkernel stack) | `trapped_syscalls` | `IN_PROCESS_ONLY` (not in `--sandbox-strict` raw BPF allowlist) |
+| `fremovexattr` | FS Mutate / Metadata | `FAST` (256 KiB vkernel stack) | `trapped_syscalls` | `HARD_DENIED` (`EPERM` in kernel BPF) |
+| `fsetxattr` | FS Mutate / Metadata | `FAST` (256 KiB vkernel stack) | `trapped_syscalls` | `HARD_DENIED` (`EPERM` in kernel BPF) |
 | `getxattr` | FS Mutate / Metadata | `FAST` (256 KiB vkernel stack) | `trapped_syscalls` | `HARD_DENIED` (`EPERM` in kernel BPF) |
 | `inotify_add_watch` | FS Mutate / Metadata | `FAST` (256 KiB vkernel stack) | `trapped_syscalls` | `MEDIATED` (`USER_NOTIF` / `ptrace` supervisor) |
 | `lgetxattr` | FS Mutate / Metadata | `FAST` (256 KiB vkernel stack) | `trapped_syscalls` | `HARD_DENIED` (`EPERM` in kernel BPF) |
@@ -178,14 +178,14 @@ Under default **Fast Mode** and standard **`--sandbox`**, any standard Linux sys
 
 ## 4. Category C — Hard-Denied in Sandbox & Hardened Fast Mode (`g_sandbox_deny_syscalls[]`)
 
-These **81** syscalls are rejected immediately inside kernel cBPF (`SECCOMP_RET_ERRNO | EPERM`) in `--sandbox`, `--sandbox-strict`, and `--hardened` (`--no-net` fallback) with **zero userspace race window**:
+These **83** syscalls are rejected immediately inside kernel cBPF (`SECCOMP_RET_ERRNO | EPERM`) in `--sandbox`, `--sandbox-strict`, and `--hardened` (`--no-net` fallback) with **zero userspace race window**:
 
 | Risk Group | Action / Note | Syscalls (`__NR_*`) |
 |---|---|---|
 | **Process Inspection, Kernel Modules & Tracing** | `-EPERM` (blocks cross-process memory/fd reading, BPF, perf, userfaultfd) | `bpf`, `delete_module`, `finit_module`, `init_module`, `kcmp`, `kexec_load`, `migrate_pages`, `move_pages`, `name_to_handle_at`, `open_by_handle_at`, `perf_event_open`, `pidfd_getfd`, `pidfd_send_signal`, `process_madvise`, `process_vm_readv`, `process_vm_writev`, `ptrace`, `userfaultfd` |
 | **Mount, Namespace & Rootfs Escapes** | `-EPERM` (blocks host namespace/mount manipulation and raw host chdir) | `chdir`, `chroot`, `fsconfig`, `fsmount`, `fsopen`, `fspick`, `listmount`, `mount`, `mount_setattr`, `move_mount`, `open_tree`, `pivot_root`, `setns`, `statmount`, `umount2`, `unshare` |
 | **In-Process-Only Exec, Host IPC & Async Rings** | `-EPERM` (guest exec runs in `elf_loader.c`; SysV SHM runs in `vshm`; `io_uring` bypasses seccomp) | `execve`, `execveat`, `io_uring_enter`, `io_uring_register`, `io_uring_setup`, `mq_open`, `mq_unlink`, `msgctl`, `msgget`, `msgrcv`, `msgsnd`, `semctl`, `semget`, `semop`, `semtimedop`, `shmat`, `shmctl`, `shmdt`, `shmget` |
-| **Extended Attributes, Host Ownership, Fanotify & Privileged Admin** | `-EPERM` (blocks host xattrs, raw `fchownat`, fanotify, keyrings, quotas, reboots) | `acct`, `add_key`, `fanotify_init`, `fanotify_mark`, `fchownat`, `file_getattr`, `file_setattr`, `getxattr`, `getxattrat`, `keyctl`, `lgetxattr`, `listxattr`, `listxattrat`, `llistxattr`, `lremovexattr`, `lsetxattr`, `quotactl`, `reboot`, `removexattr`, `removexattrat`, `request_key`, `rt_sigqueueinfo`, `rt_tgsigqueueinfo`, `setxattr`, `setxattrat`, `swapoff`, `swapon`, `tkill` |
+| **Extended Attributes, Host Ownership, Fanotify & Privileged Admin** | `-EPERM` (blocks host xattrs, raw `fchownat`, fanotify, keyrings, quotas, reboots) | `acct`, `add_key`, `fanotify_init`, `fanotify_mark`, `fchownat`, `file_getattr`, `file_setattr`, `fremovexattr`, `fsetxattr`, `getxattr`, `getxattrat`, `keyctl`, `lgetxattr`, `listxattr`, `listxattrat`, `llistxattr`, `lremovexattr`, `lsetxattr`, `quotactl`, `reboot`, `removexattr`, `removexattrat`, `request_key`, `rt_sigqueueinfo`, `rt_tgsigqueueinfo`, `setxattr`, `setxattrat`, `swapoff`, `swapon`, `tkill` |
 
 ## 5. Category D — Non-Root & Android Kernel Limits (True Boundaries)
 

@@ -145,6 +145,7 @@ int main(int argc, char **argv) {
     const char *vnet_ip_str = NULL;
     const char *upper_arg = NULL;
     const char *meta_dir_arg = NULL;
+    const char *dedup_dir_arg = NULL;
     const char *ckpt_ctl_arg = NULL;
     const char *restore_arg = NULL;
     int inherit_env = 0;
@@ -183,6 +184,8 @@ int main(int argc, char **argv) {
             upper_arg = argv[++i];
         } else if (strcmp(argv[i], "--meta-dir") == 0 && i + 1 < argc) {
             meta_dir_arg = argv[++i];
+        } else if (strcmp(argv[i], "--dedup-dir") == 0 && i + 1 < argc) {
+            dedup_dir_arg = argv[++i];
         } else if (strcmp(argv[i], "--ckpt-ctl") == 0 && i + 1 < argc) {
             ckpt_ctl_arg = argv[++i];
         } else if (strcmp(argv[i], "--restore") == 0 && i + 1 < argc) {
@@ -399,6 +402,40 @@ int main(int argc, char **argv) {
         } else {
             // L2: Honor saved upper/.vroot_meta ownership/modes even in --read-only mode!
             vmeta_init_ro();
+        }
+    }
+
+    if (dedup_dir_arg && dedup_dir_arg[0]) {
+        struct stat dst;
+        if (lstat(dedup_dir_arg, &dst) != 0 || !S_ISDIR(dst.st_mode)) {
+            fprintf(stderr, "vroot: --dedup-dir must be a non-symlink directory: %s\n", dedup_dir_arg);
+            return 1;
+        }
+        if (!realpath(dedup_dir_arg, g_dedup_dir)) {
+            perror("realpath(dedup-dir)");
+            return 1;
+        }
+        g_dedup_dir_len = strlen(g_dedup_dir);
+        while (g_dedup_dir_len > 1 && g_dedup_dir[g_dedup_dir_len - 1] == '/') {
+            g_dedup_dir[--g_dedup_dir_len] = '\0';
+        }
+        int ov_drf = (strncmp(g_dedup_dir, g_rootfs, g_rootfs_len) == 0 &&
+                      (g_dedup_dir[g_rootfs_len] == '\0' || g_dedup_dir[g_rootfs_len] == '/')) ||
+                     (strncmp(g_rootfs, g_dedup_dir, g_dedup_dir_len) == 0 &&
+                      (g_rootfs[g_dedup_dir_len] == '\0' || g_rootfs[g_dedup_dir_len] == '/'));
+        int ov_dup = (g_upper_len > 0) &&
+                     ((strncmp(g_dedup_dir, g_upper, g_upper_len) == 0 &&
+                       (g_dedup_dir[g_upper_len] == '\0' || g_dedup_dir[g_upper_len] == '/')) ||
+                      (strncmp(g_upper, g_dedup_dir, g_dedup_dir_len) == 0 &&
+                       (g_upper[g_dedup_dir_len] == '\0' || g_upper[g_dedup_dir_len] == '/')));
+        int ov_dmd = (g_meta_dir_len > 0) &&
+                     ((strncmp(g_dedup_dir, g_meta_dir, g_meta_dir_len) == 0 &&
+                       (g_dedup_dir[g_meta_dir_len] == '\0' || g_dedup_dir[g_meta_dir_len] == '/')) ||
+                      (strncmp(g_meta_dir, g_dedup_dir, g_dedup_dir_len) == 0 &&
+                       (g_meta_dir[g_dedup_dir_len] == '\0' || g_meta_dir[g_dedup_dir_len] == '/')));
+        if (ov_drf || ov_dup || ov_dmd) {
+            fprintf(stderr, "vroot: --dedup-dir '%s' must not overlap rootfs, upper, or meta-dir!\n", g_dedup_dir);
+            return 1;
         }
     }
 

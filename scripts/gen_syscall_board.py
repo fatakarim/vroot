@@ -314,8 +314,8 @@ def group_deny_syscalls(deny_list: list[str]) -> list[tuple[str, str, list[str]]
             "Extended Attributes, Host Ownership, Fanotify & Privileged Admin",
             "`-EPERM` (blocks host xattrs, raw `fchownat`, fanotify, keyrings, quotas, reboots)",
             {
-                "setxattr", "lsetxattr", "getxattr", "lgetxattr", "listxattr", "llistxattr",
-                "removexattr", "lremovexattr", "setxattrat", "getxattrat", "listxattrat",
+                "setxattr", "lsetxattr", "fsetxattr", "getxattr", "lgetxattr", "listxattr", "llistxattr",
+                "removexattr", "lremovexattr", "fremovexattr", "setxattrat", "getxattrat", "listxattrat",
                 "removexattrat", "fchownat", "file_getattr", "file_setattr",
                 "fanotify_init", "fanotify_mark", "keyctl", "add_key", "request_key",
                 "quotactl", "acct", "reboot", "swapon", "swapoff", "tkill",
