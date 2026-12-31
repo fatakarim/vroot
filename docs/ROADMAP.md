@@ -1,3 +1,14 @@
+<p align="center">
+  <a href="../README.md"><b><code>← README</code></b></a> ·
+  <a href="ARCHITECTURE.md"><code>Architecture</code></a> ·
+  <a href="SYSCALL_COVERAGE.md"><code>Syscalls</code></a> ·
+  <a href="COMPATIBILITY_AND_BENCHMARKS.md"><code>Benchmarks</code></a> ·
+  <a href="POCKET_SERVER.md"><code>Pocket Server</code></a> ·
+  <b><code>Roadmap</code></b>
+</p>
+
+<img src="assets/divider.svg" width="100%" alt="" />
+
 # `vroot` Roadmap
 
 `vroot` is a single-maintainer ARM64 userspace OCI container engine. Every release focuses on one well-scoped architectural theme gated by `make gate` (6 Fortress static/ELF/ABI/Runtime-ABI invariants), `make fuzz` (152,000 ASan+UBSan iterations across 6 subsystems), `make test-security` (`349+` security/regression tests), GitHub Actions CI, and physical Android hardware checks.

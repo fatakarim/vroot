@@ -1,3 +1,14 @@
+<p align="center">
+  <a href="../README.md"><b><code>← README</code></b></a> ·
+  <a href="ARCHITECTURE.md"><code>Architecture</code></a> ·
+  <a href="SYSCALL_COVERAGE.md"><code>Syscalls</code></a> ·
+  <a href="COMPATIBILITY_AND_BENCHMARKS.md"><code>Benchmarks</code></a> ·
+  <b><code>Hotpath Exp</code></b> ·
+  <a href="ROADMAP.md"><code>Roadmap</code></a>
+</p>
+
+<img src="assets/divider.svg" width="100%" alt="" />
+
 # `vroot` Hot-Path Optimization & Workload Bug-Hunt Log
 
 **Device:** `CPH2631` (Android 16, Snapdragon `bengal`, `cpu0-3@1.90GHz` + `cpu4-7@2.40GHz`, Linux `5.15.197`, 4 KiB page)  

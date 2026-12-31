@@ -1,3 +1,14 @@
+<p align="center">
+  <a href="../README.md"><b><code>← README</code></b></a> ·
+  <a href="ARCHITECTURE.md"><code>Architecture</code></a> ·
+  <a href="SYSCALL_COVERAGE.md"><code>Syscalls</code></a> ·
+  <b><code>Benchmarks</code></b> ·
+  <a href="POCKET_SERVER.md"><code>Pocket Server</code></a> ·
+  <a href="ROADMAP.md"><code>Roadmap</code></a>
+</p>
+
+<img src="assets/divider.svg" width="100%" alt="" />
+
 # Compatibility Matrix & Benchmarks (`v4.4.1`)
 
 This document tracks the hardware/OS verification matrix, tested real-world workloads, and reproducible 5-run benchmark methodology for `vroot`. For architectural background and security boundaries, see [ARCHITECTURE.md](ARCHITECTURE.md) and [SECURITY.md](../SECURITY.md).

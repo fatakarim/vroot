@@ -1,3 +1,14 @@
+<p align="center">
+  <a href="../README.md"><b><code>← README</code></b></a> ·
+  <b><code>Architecture</code></b> ·
+  <a href="SYSCALL_COVERAGE.md"><code>Syscalls</code></a> ·
+  <a href="COMPATIBILITY_AND_BENCHMARKS.md"><code>Benchmarks</code></a> ·
+  <a href="POCKET_SERVER.md"><code>Pocket Server</code></a> ·
+  <a href="ROADMAP.md"><code>Roadmap</code></a>
+</p>
+
+<img src="assets/divider.svg" width="100%" alt="" />
+
 # vroot Architecture & Design Notes
 
 This document explains *why* `vroot` is built the way it is. Everything here is grounded in the source under `src/`. Claims about security are deliberately conservative; read [SECURITY.md](../SECURITY.md) alongside this file.
