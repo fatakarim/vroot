@@ -17,6 +17,6 @@
   <text x="46.6" y="29" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="10.2" font-weight="800" fill="#fbbf24">PERF</text>
   <text x="536" y="31" text-anchor="end" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="13" font-weight="800" fill="#fbbf24">OPEN ↗</text>
 
-  <text x="20" y="61" font-family="'DejaVu Sans', 'Segoe UI', system-ui, -apple-system, Roboto, sans-serif" font-size="22" font-weight="800" fill="#f1f5f9">HOTPATH_EXP.md</text>
-  <text x="20" y="84" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="13" fill="#cbd5e1">v3.2.0 E1–E4 deltas (Py · Node · Go)</text>
+  <text x="20" y="61" font-family="'DejaVu Sans', 'Segoe UI', system-ui, -apple-system, Roboto, sans-serif" font-size="22" font-weight="800" fill="#f1f5f9">Hotpath Experiments</text>
+  <text x="20" y="84" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="13" fill="#cbd5e1">HOTPATH_WORKLOAD_EXPERIMENTS.md · E1–E4</text>
 </svg>

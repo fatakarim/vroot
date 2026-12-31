@@ -63,9 +63,10 @@
 
     <!-- Rotating ARM64 Emblem -->
     <g transform="translate(466, 108)">
-      <circle class="h-rot" r="64" fill="none" stroke="#22d3ee" stroke-width="1.2" stroke-dasharray="10 10" opacity="0.45"/>
-      <circle class="h-rot-rev" r="50" fill="none" stroke="#818cf8" stroke-width="1.4" stroke-dasharray="18 12" opacity="0.55"/>
-      <polygon points="0,-38 33,-19 33,19 0,38 -33,19 -33,-19" fill="#0d1730" stroke="url(#borderGrad)" stroke-width="2.4"/>
+      <circle r="70" fill="url(#hGlow1)" opacity="0.75"/>
+      <circle class="h-rot" r="64" fill="none" stroke="#22d3ee" stroke-width="1.2" stroke-dasharray="10 10" opacity="0.48"/>
+      <circle class="h-rot-rev" r="50" fill="none" stroke="#818cf8" stroke-width="1.4" stroke-dasharray="18 12" opacity="0.6"/>
+      <polygon points="0,-38 33,-19 33,19 0,38 -33,19 -33,-19" fill="#0d1730" stroke="url(#borderGrad)" stroke-width="2.5"/>
       <text y="-2" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="13.5" font-weight="800" fill="#e0f2fe">svc#0</text>
       <text y="15" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="9.5" font-weight="700" fill="#34d399" letter-spacing="1">ARM64</text>
       <g class="h-rot">
@@ -84,13 +85,14 @@
 
     <!-- Huge Wordmark -->
     <text x="22" y="138" font-family="'DejaVu Sans', 'Segoe UI', system-ui, -apple-system, Roboto, sans-serif" font-size="78" font-weight="800" fill="url(#titleGrad)" letter-spacing="-1.5">vroot</text>
+    <rect x="24" y="148" width="212" height="3" rx="1.5" fill="url(#borderGrad)" opacity="0.72"/>
     <text x="262" y="106" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="18" font-weight="800" fill="#34d399">v4.4.1</text>
 
     <!-- Big Tagline -->
     <text x="22" y="182" font-family="'DejaVu Sans', 'Segoe UI', system-ui, -apple-system, Roboto, sans-serif" font-size="21" font-weight="800" fill="#f1f5f9">ARM64 Linux OCI Container Engine</text>
     <text x="22" y="212" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="13.5" fill="#94a3b8">&gt; NOT a VM · NOT QEMU · NOT PRoot</text>
-    <text x="22" y="238" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="13.5" font-weight="700" fill="#22d3ee">  Zero-SIGSYS binary rewriting</text>
-    <rect class="h-blink" x="278" y="225" width="8" height="16" rx="1.5" fill="#22d3ee"/>
+    <text x="22" y="238" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="13.5" font-weight="700" fill="#22d3ee">Zero-SIGSYS binary rewriting</text>
+    <rect class="h-blink" x="256" y="225" width="8" height="16" rx="1.5" fill="#22d3ee"/>
 
     <!-- Top HUD corners -->
     <path d="M 12 36 L 12 14 Q 12 10 16 10 L 38 10" fill="none" stroke="#22d3ee" stroke-width="2" stroke-opacity="0.8"/>

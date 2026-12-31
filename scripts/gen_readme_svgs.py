@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MPL-2.0
 """
-scripts/gen_readme_svgs.py - Generate and verify all 25 mobile-first (560px viewBox)
-animated neon SVGs in docs/assets/ directly from C sources & tests.
+scripts/gen_readme_svgs.py - Generate and verify all mobile-first (560px viewBox)
+animated neon SVGs in docs/assets/ plus the 1280x640 OpenGraph social preview
+directly from C sources & tests.
 
 Dynamic single source of truth (via scripts/gen_syscall_board.py):
   - src/vroot.h    (VROOT_VERSION)
@@ -133,9 +134,10 @@ def render_all(ver: str, vk_n: int, deny_n: int, notif_n: int, strict_allow_n: i
 
     <!-- Rotating ARM64 Emblem -->
     <g transform="translate(466, 108)">
-      <circle class="h-rot" r="64" fill="none" stroke="#22d3ee" stroke-width="1.2" stroke-dasharray="10 10" opacity="0.45"/>
-      <circle class="h-rot-rev" r="50" fill="none" stroke="#818cf8" stroke-width="1.4" stroke-dasharray="18 12" opacity="0.55"/>
-      <polygon points="0,-38 33,-19 33,19 0,38 -33,19 -33,-19" fill="#0d1730" stroke="url(#borderGrad)" stroke-width="2.4"/>
+      <circle r="70" fill="url(#hGlow1)" opacity="0.75"/>
+      <circle class="h-rot" r="64" fill="none" stroke="#22d3ee" stroke-width="1.2" stroke-dasharray="10 10" opacity="0.48"/>
+      <circle class="h-rot-rev" r="50" fill="none" stroke="#818cf8" stroke-width="1.4" stroke-dasharray="18 12" opacity="0.6"/>
+      <polygon points="0,-38 33,-19 33,19 0,38 -33,19 -33,-19" fill="#0d1730" stroke="url(#borderGrad)" stroke-width="2.5"/>
       <text y="-2" text-anchor="middle" font-family="{FONT_MONO}" font-size="13.5" font-weight="800" fill="#e0f2fe">svc#0</text>
       <text y="15" text-anchor="middle" font-family="{FONT_MONO}" font-size="9.5" font-weight="700" fill="#34d399" letter-spacing="1">ARM64</text>
       <g class="h-rot">
@@ -154,13 +156,14 @@ def render_all(ver: str, vk_n: int, deny_n: int, notif_n: int, strict_allow_n: i
 
     <!-- Huge Wordmark -->
     <text x="22" y="138" font-family="{FONT_SANS}" font-size="78" font-weight="800" fill="url(#titleGrad)" letter-spacing="-1.5">vroot</text>
+    <rect x="24" y="148" width="212" height="3" rx="1.5" fill="url(#borderGrad)" opacity="0.72"/>
     <text x="262" y="106" font-family="{FONT_MONO}" font-size="18" font-weight="800" fill="#34d399">{html.escape(ver)}</text>
 
     <!-- Big Tagline -->
     <text x="22" y="182" font-family="{FONT_SANS}" font-size="21" font-weight="800" fill="#f1f5f9">ARM64 Linux OCI Container Engine</text>
     <text x="22" y="212" font-family="{FONT_MONO}" font-size="13.5" fill="#94a3b8">&gt; NOT a VM · NOT QEMU · NOT PRoot</text>
-    <text x="22" y="238" font-family="{FONT_MONO}" font-size="13.5" font-weight="700" fill="#22d3ee">  Zero-SIGSYS binary rewriting</text>
-    <rect class="h-blink" x="278" y="225" width="8" height="16" rx="1.5" fill="#22d3ee"/>
+    <text x="22" y="238" font-family="{FONT_MONO}" font-size="13.5" font-weight="700" fill="#22d3ee">Zero-SIGSYS binary rewriting</text>
+    <rect class="h-blink" x="256" y="225" width="8" height="16" rx="1.5" fill="#22d3ee"/>
 
     <!-- Top HUD corners -->
     <path d="M 12 36 L 12 14 Q 12 10 16 10 L 38 10" fill="none" stroke="#22d3ee" stroke-width="2" stroke-opacity="0.8"/>
@@ -319,20 +322,23 @@ def render_all(ver: str, vk_n: int, deny_n: int, notif_n: int, strict_allow_n: i
       <stop offset="100%" stop-color="#34d399" stop-opacity="0"/>
     </linearGradient>
     <clipPath id="dfClip"><path d="M 1 0 L 559 0 L 559 38 Q 559 55 542 55 L 18 55 Q 1 55 1 38 Z"/></clipPath>
+    <clipPath id="dfRail"><rect x="28" y="49" width="504" height="3" rx="1.5"/></clipPath>
   </defs>
   <style><![CDATA[
     .df-beam {{ animation: dfSweep 4.2s ease-in-out infinite; }}
-    @keyframes dfSweep {{ 0% {{ transform: translateX(-160px); }} 100% {{ transform: translateX(620px); }} }}
+    @keyframes dfSweep {{ 0% {{ transform: translateX(-160px); }} 100% {{ transform: translateX(580px); }} }}
   ]]></style>
   <g clip-path="url(#dfClip)">
     <rect width="{W}" height="56" fill="#080e1c"/>
     <line x1="1" y1="0" x2="559" y2="0" stroke="#1e2d4a" stroke-width="1"/>
-    <rect class="df-beam" x="0" y="50" width="140" height="5" fill="url(#dfWave)"/>
     <text x="18" y="23" font-family="{FONT_MONO}" font-size="11.5" font-weight="700" fill="#34d399">REAL CAPTURE · Android 16 Termux (ARM64)</text>
-    <text x="18" y="42" font-family="{FONT_MONO}" font-size="10.8" fill="#94a3b8">vrun doctor · nginx:alpine 200 · --sandbox blocks mem</text>
+    <text x="18" y="41" font-family="{FONT_MONO}" font-size="10.8" fill="#94a3b8">vrun doctor · nginx:alpine 200 · --sandbox blocks mem</text>
+    <rect x="28" y="49" width="504" height="3" rx="1.5" fill="#132038"/>
+    <g clip-path="url(#dfRail)">
+      <rect class="df-beam" x="0" y="49" width="140" height="3" rx="1.5" fill="url(#dfWave)"/>
+    </g>
   </g>
   <path d="M 1 0 L 1 38 Q 1 55 18 55 L 542 55 Q 559 55 559 38 L 559 0" fill="none" stroke="#24304a" stroke-width="1.8"/>
-  <rect x="36" y="52" width="488" height="2.4" rx="1.2" fill="url(#dfWave)" opacity="0.88"/>
 </svg>
 """)
 
@@ -684,7 +690,7 @@ def render_all(ver: str, vk_n: int, deny_n: int, notif_n: int, strict_allow_n: i
             br.append(f'<line x1="18" y1="{yc + 194}" x2="542" y2="{yc + 194}" stroke="#1c2740" stroke-width="1.3"/>')
         yc += 210
 
-    save("benchmarks.svg", f"""<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="542" viewBox="0 0 {W} 542">
+    save("benchmarks.svg", f"""<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="566" viewBox="0 0 {W} 566">
   <defs>
     <linearGradient id="bBg" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0%" stop-color="#0f172b"/>
@@ -695,13 +701,14 @@ def render_all(ver: str, vk_n: int, deny_n: int, notif_n: int, strict_allow_n: i
       <stop offset="100%" stop-color="#22d3ee"/>
     </linearGradient>
   </defs>
-  <rect width="{W}" height="542" rx="18" fill="#060a14"/>
-  <rect x="6" y="6" width="548" height="530" rx="16" fill="url(#bBg)" stroke="#24304a" stroke-width="1.5"/>
+  <rect width="{W}" height="566" rx="18" fill="#060a14"/>
+  <rect x="6" y="6" width="548" height="554" rx="16" fill="url(#bBg)" stroke="#24304a" stroke-width="1.5"/>
   <rect x="20" y="23" width="5" height="24" rx="2.5" fill="url(#bBar)"/>
   <text x="36" y="42" font-family="{FONT_SANS}" font-size="20" font-weight="800" fill="#f1f5f9">PINNED BENCHMARKS</text>
   <text x="538" y="41" text-anchor="end" font-family="{FONT_MONO}" font-size="11.5" font-weight="700" fill="#34d399">log10 · 5-run</text>
   {''.join(tick_svg)}
   {''.join(br)}
+  <text x="20" y="544" font-family="{FONT_MONO}" font-size="11.2" fill="#94a3b8"><tspan fill="#34d399" font-weight="700">← lower is better</tspan> · pinned taskset -c 4-7 @ 2.40 GHz</text>
 </svg>
 """)
 
@@ -822,9 +829,9 @@ def render_all(ver: str, vk_n: int, deny_n: int, notif_n: int, strict_allow_n: i
     doc_specs = [
         ("doc-arch.svg", "INTERNALS", "ARCHITECTURE.md", "ARM64 ABI · rewriter · vmeta v3 · CRIU v7", "#22d3ee", "#0c253e", 0.0),
         ("doc-syscalls.svg", "GENERATED", "SYSCALL_COVERAGE.md", f"Live tables (vk={vk_n} · {union_n} unique)", "#34d399", "#0b2d28", 0.4),
-        ("doc-compat.svg", "MATRIX", "COMPAT_AND_BENCH.md", "5 devices · 4K/16K/64K · QEMU benches", "#818cf8", "#1d1b46", 0.8),
+        ("doc-compat.svg", "MATRIX", "Compatibility & Bench", "COMPATIBILITY_AND_BENCHMARKS.md · 5 devices", "#818cf8", "#1d1b46", 0.8),
         ("doc-pocket.svg", "RECIPES", "POCKET_SERVER.md", "Compose · AI vwake · savepoint · vswarm", "#a78bfa", "#241942", 1.2),
-        ("doc-hotpath.svg", "PERF", "HOTPATH_EXP.md", "v3.2.0 E1–E4 deltas (Py · Node · Go)", "#fbbf24", "#2f2410", 0.2),
+        ("doc-hotpath.svg", "PERF", "Hotpath Experiments", "HOTPATH_WORKLOAD_EXPERIMENTS.md · E1–E4", "#fbbf24", "#2f2410", 0.2),
         ("doc-roadmap.svg", "PLAN", "ROADMAP.md", f"{ver} done · v4.5.0 R&D backlog", "#38bdf8", "#0c2a44", 0.6),
         ("doc-security.svg", "THREAT", "SECURITY.md", "6 Fortress Gates · --no-net · --gpu", "#fb7185", "#341421", 1.0),
         ("doc-contrib.svg", "COMMUNITY", "CONTRIBUTING.md", "Dev setup · PR guide · docs-check", "#34d399", "#0b2d28", 1.4),
@@ -854,6 +861,138 @@ def render_all(ver: str, vk_n: int, deny_n: int, notif_n: int, strict_allow_n: i
 
   <text x="20" y="61" font-family="{FONT_SANS}" font-size="22" font-weight="800" fill="#f1f5f9">{html.escape(title)}</text>
   <text x="20" y="84" font-family="{FONT_MONO}" font-size="13" fill="#cbd5e1">{html.escape(line1)}</text>
+</svg>
+""")
+
+    # -----------------------------------------------------------------------
+    # 14. FOOTER BANNER (560 x 88) — Closing Neon Deck
+    # -----------------------------------------------------------------------
+    save("footer.svg", f"""<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="88" viewBox="0 0 {W} 88">
+  <defs>
+    <linearGradient id="ftBg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#050914"/>
+      <stop offset="55%" stop-color="#0b132b"/>
+      <stop offset="100%" stop-color="#061422"/>
+    </linearGradient>
+    <linearGradient id="ftBar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#22d3ee"/>
+      <stop offset="50%" stop-color="#818cf8"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <clipPath id="ftClip"><rect x="1" y="1" width="558" height="86" rx="16"/></clipPath>
+    <pattern id="ftGrid" width="28" height="28" patternUnits="userSpaceOnUse">
+      <path d="M 28 0 L 0 0 0 28" fill="none" stroke="#22d3ee" stroke-width="0.5" stroke-opacity="0.06"/>
+    </pattern>
+  </defs>
+  <style><![CDATA[
+    .ft-pulse {{ animation: ftPls 2.8s ease-in-out infinite; }}
+    @keyframes ftPls {{ 0%, 100% {{ opacity: 0.45; }} 50% {{ opacity: 1; }} }}
+  ]]></style>
+  <g clip-path="url(#ftClip)">
+    <rect width="{W}" height="88" fill="url(#ftBg)"/>
+    <rect width="{W}" height="88" fill="url(#ftGrid)"/>
+    <rect x="20" y="1" width="520" height="2.6" rx="1.3" fill="url(#ftBar)" opacity="0.9"/>
+    <circle class="ft-pulse" cx="26" cy="36" r="4.2" fill="#34d399"/>
+    <text x="39" y="41" font-family="{FONT_SANS}" font-size="16" font-weight="800" fill="#f1f5f9">vroot <tspan font-family="{FONT_MONO}" font-size="13.5" fill="#22d3ee">{html.escape(ver)}</tspan></text>
+    <text x="536" y="40" text-anchor="end" font-family="{FONT_MONO}" font-size="11.2" font-weight="700" fill="#34d399">MPL-2.0 · ARM64</text>
+    <text x="22" y="65" font-family="{FONT_MONO}" font-size="11.5" fill="#94a3b8">Built for unrooted Android &amp; Linux · PRs &amp; device reports welcome</text>
+  </g>
+  <rect x="1" y="1" width="558" height="86" rx="16" fill="none" stroke="#24304a" stroke-width="1.6"/>
+</svg>
+""")
+
+    # -----------------------------------------------------------------------
+    # 15. SOCIAL PREVIEW / OPENGRAPH (1280 x 640) — Replaces old branding
+    # -----------------------------------------------------------------------
+    og_chips = [
+        (f"vk={vk_n}", "SYSCALLS", "#34d399"),
+        ("6/6", "FORTRESS", "#818cf8"),
+        (f"{sec_tests_n}+", "SEC TESTS", "#a78bfa"),
+        ("4/4", "SLSA v1", "#22d3ee"),
+    ]
+    og_c_svg = []
+    for i, (val, lbl, col) in enumerate(og_chips):
+        cx = 72 + i * 204
+        og_c_svg.append(f"""
+  <g transform="translate({cx}, 442)">
+    <rect width="186" height="82" rx="14" fill="#0d152a" stroke="#263659" stroke-width="1.6"/>
+    <rect x="18" y="0" width="150" height="3.2" rx="1.6" fill="{col}" opacity="0.95"/>
+    <text x="20" y="40" font-family="{FONT_MONO}" font-size="28" font-weight="800" fill="{col}">{html.escape(val)}</text>
+    <text x="20" y="64" font-family="{FONT_MONO}" font-size="13" font-weight="700" fill="#94a3b8" letter-spacing="1">{html.escape(lbl)}</text>
+  </g>""")
+
+    save("social-preview.svg", f"""<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640">
+  <defs>
+    <linearGradient id="ogBg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#050914"/>
+      <stop offset="52%" stop-color="#0b132b"/>
+      <stop offset="100%" stop-color="#061626"/>
+    </linearGradient>
+    <radialGradient id="ogGlow1" cx="18%" cy="28%" r="52%">
+      <stop offset="0%" stop-color="#22d3ee" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#22d3ee" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="ogGlow2" cx="84%" cy="46%" r="42%">
+      <stop offset="0%" stop-color="#818cf8" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#34d399" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="ogTitle" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#e0f2fe"/>
+      <stop offset="52%" stop-color="#22d3ee"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <linearGradient id="ogBar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#22d3ee"/>
+      <stop offset="50%" stop-color="#818cf8"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <pattern id="ogGrid" width="44" height="44" patternUnits="userSpaceOnUse">
+      <path d="M 44 0 L 0 0 0 44" fill="none" stroke="#22d3ee" stroke-width="0.8" stroke-opacity="0.07"/>
+    </pattern>
+  </defs>
+  <rect width="1280" height="640" fill="url(#ogBg)"/>
+  <rect width="1280" height="640" fill="url(#ogGlow1)"/>
+  <rect width="1280" height="640" fill="url(#ogGlow2)"/>
+  <rect width="1280" height="640" fill="url(#ogGrid)"/>
+  <rect x="20" y="20" width="1240" height="600" rx="28" fill="none" stroke="#24304a" stroke-width="2.4"/>
+  <rect x="72" y="20" width="1136" height="4" rx="2" fill="url(#ogBar)"/>
+
+  <!-- Pill -->
+  <g transform="translate(72, 68)">
+    <rect width="466" height="44" rx="22" fill="#0b1326" stroke="#22d3ee" stroke-width="1.5" stroke-opacity="0.7"/>
+    <circle cx="26" cy="22" r="6" fill="#34d399"/>
+    <text x="46" y="28" font-family="{FONT_MONO}" font-size="16.5" font-weight="700" fill="#e2e8f0">100% NON-ROOT · LINUX 4.14–6.12+ · ARM64</text>
+  </g>
+
+  <!-- Wordmark -->
+  <text x="72" y="252" font-family="{FONT_SANS}" font-size="146" font-weight="800" fill="url(#ogTitle)" letter-spacing="-3">vroot</text>
+  <text x="520" y="182" font-family="{FONT_MONO}" font-size="34" font-weight="800" fill="#34d399">{html.escape(ver)}</text>
+  <rect x="74" y="268" width="386" height="5" rx="2.5" fill="url(#ogBar)" opacity="0.82"/>
+
+  <!-- Tagline -->
+  <text x="72" y="330" font-family="{FONT_SANS}" font-size="34" font-weight="800" fill="#f1f5f9">ARM64 Linux OCI Container Engine</text>
+  <text x="72" y="376" font-family="{FONT_MONO}" font-size="21" fill="#94a3b8">NOT a VM · NOT QEMU · NOT PRoot · <tspan fill="#22d3ee" font-weight="700">Zero-SIGSYS rewriter</tspan></text>
+
+  <!-- 4 Metric Chips -->
+  {''.join(og_c_svg)}
+
+  <!-- Right Emblem -->
+  <g transform="translate(1058, 250)">
+    <circle r="154" fill="url(#ogGlow1)" opacity="0.75"/>
+    <circle r="142" fill="none" stroke="#22d3ee" stroke-width="2" stroke-dasharray="14 14" opacity="0.5"/>
+    <circle r="112" fill="none" stroke="#818cf8" stroke-width="2.4" stroke-dasharray="28 18" opacity="0.65"/>
+    <polygon points="0,-88 76,-44 76,44 0,88 -76,44 -76,-44" fill="#0d1730" stroke="url(#ogBar)" stroke-width="4.8"/>
+    <text y="-4" text-anchor="middle" font-family="{FONT_MONO}" font-size="30" font-weight="800" fill="#e0f2fe">svc#0</text>
+    <text y="30" text-anchor="middle" font-family="{FONT_MONO}" font-size="20" font-weight="700" fill="#34d399" letter-spacing="2.5">ARM64</text>
+    <circle cx="142" cy="0" r="8" fill="#22d3ee"/>
+    <circle cx="-142" cy="0" r="7" fill="#34d399"/>
+    <circle cx="0" cy="-112" r="6" fill="#a78bfa"/>
+  </g>
+
+  <!-- Terminal Bar -->
+  <rect x="72" y="550" width="1136" height="44" rx="12" fill="#080e1c" stroke="#1f2d4a" stroke-width="1.4"/>
+  <text x="96" y="578" font-family="{FONT_MONO}" font-size="18.5" fill="#94a3b8"><tspan fill="#34d399" font-weight="800">$</tspan> vrun run --sandbox -p 8080:80 nginx:alpine</text>
+  <text x="1184" y="578" text-anchor="end" font-family="{FONT_MONO}" font-size="16" font-weight="700" fill="#38bdf8">github.com/fatakarim/vroot</text>
 </svg>
 """)
 
