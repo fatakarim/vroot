@@ -1,3 +1,14 @@
+<p align="center">
+  <a href="../README.md"><b><code>← README</code></b></a> ·
+  <a href="ARCHITECTURE.md"><code>Architecture</code></a> ·
+  <a href="SYSCALL_COVERAGE.md"><code>Syscalls</code></a> ·
+  <a href="COMPATIBILITY_AND_BENCHMARKS.md"><code>Benchmarks</code></a> ·
+  <b><code>Pocket Server</code></b> ·
+  <a href="ROADMAP.md"><code>Roadmap</code></a>
+</p>
+
+<img src="assets/divider.svg" width="100%" alt="" />
+
 # Pocket Server & Edge Homelab Guide
 
 Turn an unrooted (**100% Non-Root**, no VM, no QEMU) ARM64 Android phone (Termux) or ARM64 Linux SBC into a low-power personal OCI container server with Compose stacks, sub-100 ms warm-boot snapshots, and LAN live migration.

@@ -5,26 +5,33 @@
       <stop offset="52%" stop-color="#0b132b"/>
       <stop offset="100%" stop-color="#061626"/>
     </linearGradient>
-    <radialGradient id="ogGlow1" cx="18%" cy="28%" r="52%">
+    <radialGradient id="ogGlow1" cx="22%" cy="38%" r="48%">
+      <stop offset="0%" stop-color="#fbbf24" stop-opacity="0.20"/>
+      <stop offset="100%" stop-color="#fbbf24" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="ogGlow2" cx="78%" cy="42%" r="48%">
       <stop offset="0%" stop-color="#22d3ee" stop-opacity="0.24"/>
-      <stop offset="100%" stop-color="#22d3ee" stop-opacity="0"/>
+      <stop offset="100%" stop-color="#818cf8" stop-opacity="0"/>
     </radialGradient>
-    <radialGradient id="ogGlow2" cx="84%" cy="46%" r="42%">
-      <stop offset="0%" stop-color="#818cf8" stop-opacity="0.28"/>
-      <stop offset="100%" stop-color="#34d399" stop-opacity="0"/>
-    </radialGradient>
-    <linearGradient id="ogTitle" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0%" stop-color="#e0f2fe"/>
-      <stop offset="52%" stop-color="#22d3ee"/>
-      <stop offset="100%" stop-color="#34d399"/>
+    <linearGradient id="ogGold" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#fde68a"/>
+      <stop offset="50%" stop-color="#fbbf24"/>
+      <stop offset="100%" stop-color="#f59e0b"/>
     </linearGradient>
     <linearGradient id="ogBar" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0%" stop-color="#22d3ee"/>
-      <stop offset="50%" stop-color="#818cf8"/>
+      <stop offset="0%" stop-color="#fbbf24"/>
+      <stop offset="38%" stop-color="#22d3ee"/>
+      <stop offset="72%" stop-color="#818cf8"/>
       <stop offset="100%" stop-color="#34d399"/>
     </linearGradient>
+    <linearGradient id="ogWater" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#22d3ee" stop-opacity="0.15"/>
+      <stop offset="35%" stop-color="#22d3ee" stop-opacity="0.95"/>
+      <stop offset="70%" stop-color="#34d399" stop-opacity="0.9"/>
+      <stop offset="100%" stop-color="#34d399" stop-opacity="0.1"/>
+    </linearGradient>
     <pattern id="ogGrid" width="44" height="44" patternUnits="userSpaceOnUse">
-      <path d="M 44 0 L 0 0 0 44" fill="none" stroke="#22d3ee" stroke-width="0.8" stroke-opacity="0.07"/>
+      <path d="M 44 0 L 0 0 0 44" fill="none" stroke="#22d3ee" stroke-width="0.7" stroke-opacity="0.065"/>
     </pattern>
   </defs>
   <rect width="1280" height="640" fill="url(#ogBg)"/>
@@ -34,64 +41,89 @@
   <rect x="20" y="20" width="1240" height="600" rx="28" fill="none" stroke="#24304a" stroke-width="2.4"/>
   <rect x="72" y="20" width="1136" height="4" rx="2" fill="url(#ogBar)"/>
 
-  <!-- Pill -->
-  <g transform="translate(72, 68)">
-    <rect width="466" height="44" rx="22" fill="#0b1326" stroke="#22d3ee" stroke-width="1.5" stroke-opacity="0.7"/>
-    <circle cx="26" cy="22" r="6" fill="#34d399"/>
-    <text x="46" y="28" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="16.5" font-weight="700" fill="#e2e8f0">100% NON-ROOT · LINUX 4.14–6.12+ · ARM64</text>
+  <!-- Top Pill -->
+  <g transform="translate(418, 56)">
+    <rect width="444" height="40" rx="20" fill="#0b1326" stroke="#22d3ee" stroke-width="1.4" stroke-opacity="0.68"/>
+    <circle cx="24" cy="20" r="5.5" fill="#34d399"/>
+    <text x="234" y="25.5" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="14.5" font-weight="700" fill="#e2e8f0">100% NON-ROOT · ARM64 · v4.4.1</text>
   </g>
 
-  <!-- Wordmark -->
-  <text x="72" y="252" font-family="'DejaVu Sans', 'Segoe UI', system-ui, -apple-system, Roboto, sans-serif" font-size="146" font-weight="800" fill="url(#ogTitle)" letter-spacing="-3">vroot</text>
-  <text x="520" y="182" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="34" font-weight="800" fill="#34d399">v4.4.1</text>
-  <rect x="74" y="268" width="386" height="5" rx="2.5" fill="url(#ogBar)" opacity="0.82"/>
+  <!-- Vector Duck Mascot carrying stacked OCI containers -->
+  <g transform="translate(76, 128)">
+    <!-- Beak -->
+    <polygon points="48,54 0,72 52,78" fill="url(#ogGold)" stroke="#f59e0b" stroke-width="1.5" stroke-linejoin="round"/>
+    <!-- Tail -->
+    <path d="M 218,128 Q 256,112 248,144 Q 240,164 206,162 Z" fill="#e2e8f0" stroke="#94a3b8" stroke-width="1.5"/>
+    <!-- Body -->
+    <ellipse cx="146" cy="144" rx="82" ry="48" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1.8"/>
+    <ellipse cx="136" cy="156" rx="58" ry="26" fill="#e2e8f0" opacity="0.6"/>
+    <!-- Head & Neck -->
+    <path d="M 96,118 Q 84,88 86,58 Q 88,24 62,28 Q 36,32 42,66 Q 48,104 66,138 Z" fill="#f1f5f9"/>
+    <circle cx="74" cy="56" r="32" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1.5"/>
+    <!-- Eye -->
+    <circle cx="64" cy="48" r="6" fill="#0f172a"/>
+    <circle cx="62" cy="46" r="2.2" fill="#22d3ee"/>
+    <!-- Stacked neon containers on back -->
+    <!-- Bottom row -->
+    <rect x="108" y="96" width="32" height="24" rx="4" fill="#0ea5e9" stroke="#082f49" stroke-width="1.5"/>
+    <line x1="117" y1="100" x2="117" y2="116" stroke="#bae6fd" stroke-width="1.4" opacity="0.7"/>
+    <line x1="129" y1="100" x2="129" y2="116" stroke="#bae6fd" stroke-width="1.4" opacity="0.7"/>
+    <rect x="143" y="96" width="32" height="24" rx="4" fill="#fb7185" stroke="#4c0519" stroke-width="1.5"/>
+    <line x1="152" y1="100" x2="152" y2="116" stroke="#fecdd3" stroke-width="1.4" opacity="0.7"/>
+    <line x1="164" y1="100" x2="164" y2="116" stroke="#fecdd3" stroke-width="1.4" opacity="0.7"/>
+    <rect x="178" y="96" width="32" height="24" rx="4" fill="#818cf8" stroke="#1e1b4b" stroke-width="1.5"/>
+    <line x1="187" y1="100" x2="187" y2="116" stroke="#c7d2fe" stroke-width="1.4" opacity="0.7"/>
+    <line x1="199" y1="100" x2="199" y2="116" stroke="#c7d2fe" stroke-width="1.4" opacity="0.7"/>
+    <!-- Top row -->
+    <rect x="125" y="70" width="32" height="24" rx="4" fill="#34d399" stroke="#064e3b" stroke-width="1.5"/>
+    <line x1="134" y1="74" x2="134" y2="90" stroke="#a7f3d0" stroke-width="1.4" opacity="0.7"/>
+    <line x1="146" y1="74" x2="146" y2="90" stroke="#a7f3d0" stroke-width="1.4" opacity="0.7"/>
+    <rect x="160" y="70" width="32" height="24" rx="4" fill="#fbbf24" stroke="#451a03" stroke-width="1.5"/>
+    <line x1="169" y1="74" x2="169" y2="90" stroke="#fef3c7" stroke-width="1.4" opacity="0.7"/>
+    <line x1="181" y1="74" x2="181" y2="90" stroke="#fef3c7" stroke-width="1.4" opacity="0.7"/>
+    <!-- Glowing water rail -->
+    <rect x="18" y="188" width="256" height="6" rx="3" fill="url(#ogWater)"/>
+  </g>
 
-  <!-- Tagline -->
-  <text x="72" y="330" font-family="'DejaVu Sans', 'Segoe UI', system-ui, -apple-system, Roboto, sans-serif" font-size="34" font-weight="800" fill="#f1f5f9">ARM64 Linux OCI Container Engine</text>
-  <text x="72" y="376" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="21" fill="#94a3b8">NOT a VM · NOT QEMU · NOT PRoot · <tspan fill="#22d3ee" font-weight="700">Zero-SIGSYS rewriter</tspan></text>
+  <!-- Brand Wordmark: DUCKONTAINER -->
+  <text x="364" y="286" font-family="'DejaVu Sans', 'Segoe UI', system-ui, -apple-system, Roboto, sans-serif" font-size="88" font-weight="800" letter-spacing="-1.5">
+    <tspan fill="url(#ogGold)">DUCK</tspan><tspan fill="#f8fafc">ONTAINER</tspan>
+  </text>
+  <rect x="366" y="302" width="820" height="4.5" rx="2.25" fill="url(#ogBar)" opacity="0.82"/>
 
-  <!-- 4 Metric Chips -->
+  <!-- Tagline & Powered-by line -->
+  <text x="640" y="366" text-anchor="middle" font-family="'DejaVu Sans', 'Segoe UI', system-ui, -apple-system, Roboto, sans-serif" font-size="34" font-weight="800" fill="#f1f5f9">Run OCI containers on Android. No root needed.</text>
+  <text x="640" y="408" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="20" fill="#94a3b8">Rootless · ARM64 · No PRoot · No QEMU · powered by <tspan fill="#22d3ee" font-weight="800">vroot v4.4.1</tspan></text>
+
+  <!-- 4 Synced Metric Chips -->
   
-  <g transform="translate(72, 442)">
-    <rect width="186" height="82" rx="14" fill="#0d152a" stroke="#263659" stroke-width="1.6"/>
-    <rect x="18" y="0" width="150" height="3.2" rx="1.6" fill="#34d399" opacity="0.95"/>
-    <text x="20" y="40" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="28" font-weight="800" fill="#34d399">vk=130</text>
-    <text x="20" y="64" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="13" font-weight="700" fill="#94a3b8" letter-spacing="1">SYSCALLS</text>
+  <g transform="translate(236, 442)">
+    <rect width="186" height="72" rx="14" fill="#0d152a" fill-opacity="0.92" stroke="#263659" stroke-width="1.5"/>
+    <rect x="20" y="0" width="146" height="3" rx="1.5" fill="#34d399" opacity="0.95"/>
+    <text x="93" y="36" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="25" font-weight="800" fill="#34d399">vk=130</text>
+    <text x="93" y="57" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="11.5" font-weight="700" fill="#94a3b8" letter-spacing="1">SYSCALLS</text>
   </g>
-  <g transform="translate(276, 442)">
-    <rect width="186" height="82" rx="14" fill="#0d152a" stroke="#263659" stroke-width="1.6"/>
-    <rect x="18" y="0" width="150" height="3.2" rx="1.6" fill="#818cf8" opacity="0.95"/>
-    <text x="20" y="40" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="28" font-weight="800" fill="#818cf8">6/6</text>
-    <text x="20" y="64" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="13" font-weight="700" fill="#94a3b8" letter-spacing="1">FORTRESS</text>
+  <g transform="translate(440, 442)">
+    <rect width="186" height="72" rx="14" fill="#0d152a" fill-opacity="0.92" stroke="#263659" stroke-width="1.5"/>
+    <rect x="20" y="0" width="146" height="3" rx="1.5" fill="#818cf8" opacity="0.95"/>
+    <text x="93" y="36" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="25" font-weight="800" fill="#818cf8">6/6</text>
+    <text x="93" y="57" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="11.5" font-weight="700" fill="#94a3b8" letter-spacing="1">FORTRESS</text>
   </g>
-  <g transform="translate(480, 442)">
-    <rect width="186" height="82" rx="14" fill="#0d152a" stroke="#263659" stroke-width="1.6"/>
-    <rect x="18" y="0" width="150" height="3.2" rx="1.6" fill="#a78bfa" opacity="0.95"/>
-    <text x="20" y="40" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="28" font-weight="800" fill="#a78bfa">349+</text>
-    <text x="20" y="64" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="13" font-weight="700" fill="#94a3b8" letter-spacing="1">SEC TESTS</text>
+  <g transform="translate(644, 442)">
+    <rect width="186" height="72" rx="14" fill="#0d152a" fill-opacity="0.92" stroke="#263659" stroke-width="1.5"/>
+    <rect x="20" y="0" width="146" height="3" rx="1.5" fill="#a78bfa" opacity="0.95"/>
+    <text x="93" y="36" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="25" font-weight="800" fill="#a78bfa">349+</text>
+    <text x="93" y="57" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="11.5" font-weight="700" fill="#94a3b8" letter-spacing="1">SEC TESTS</text>
   </g>
-  <g transform="translate(684, 442)">
-    <rect width="186" height="82" rx="14" fill="#0d152a" stroke="#263659" stroke-width="1.6"/>
-    <rect x="18" y="0" width="150" height="3.2" rx="1.6" fill="#22d3ee" opacity="0.95"/>
-    <text x="20" y="40" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="28" font-weight="800" fill="#22d3ee">4/4</text>
-    <text x="20" y="64" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="13" font-weight="700" fill="#94a3b8" letter-spacing="1">SLSA v1</text>
-  </g>
-
-  <!-- Right Emblem -->
-  <g transform="translate(1058, 250)">
-    <circle r="154" fill="url(#ogGlow1)" opacity="0.75"/>
-    <circle r="142" fill="none" stroke="#22d3ee" stroke-width="2" stroke-dasharray="14 14" opacity="0.5"/>
-    <circle r="112" fill="none" stroke="#818cf8" stroke-width="2.4" stroke-dasharray="28 18" opacity="0.65"/>
-    <polygon points="0,-88 76,-44 76,44 0,88 -76,44 -76,-44" fill="#0d1730" stroke="url(#ogBar)" stroke-width="4.8"/>
-    <text y="-4" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="30" font-weight="800" fill="#e0f2fe">svc#0</text>
-    <text y="30" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="20" font-weight="700" fill="#34d399" letter-spacing="2.5">ARM64</text>
-    <circle cx="142" cy="0" r="8" fill="#22d3ee"/>
-    <circle cx="-142" cy="0" r="7" fill="#34d399"/>
-    <circle cx="0" cy="-112" r="6" fill="#a78bfa"/>
+  <g transform="translate(848, 442)">
+    <rect width="186" height="72" rx="14" fill="#0d152a" fill-opacity="0.92" stroke="#263659" stroke-width="1.5"/>
+    <rect x="20" y="0" width="146" height="3" rx="1.5" fill="#22d3ee" opacity="0.95"/>
+    <text x="93" y="36" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="25" font-weight="800" fill="#22d3ee">4/4</text>
+    <text x="93" y="57" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="11.5" font-weight="700" fill="#94a3b8" letter-spacing="1">SLSA v1</text>
   </g>
 
-  <!-- Terminal Bar -->
-  <rect x="72" y="550" width="1136" height="44" rx="12" fill="#080e1c" stroke="#1f2d4a" stroke-width="1.4"/>
-  <text x="96" y="578" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="18.5" fill="#94a3b8"><tspan fill="#34d399" font-weight="800">$</tspan> vrun run --sandbox -p 8080:80 nginx:alpine</text>
-  <text x="1184" y="578" text-anchor="end" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="16" font-weight="700" fill="#38bdf8">github.com/fatakarim/vroot</text>
+  <!-- Bottom Terminal Bar -->
+  <rect x="112" y="544" width="1056" height="46" rx="12" fill="#080e1c" stroke="#1f2d4a" stroke-width="1.4"/>
+  <text x="142" y="573" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="19" fill="#cbd5e1"><tspan fill="#fbbf24" font-weight="800">$</tspan> vrun run alpine:latest uname -m</text>
+  <text x="1138" y="573" text-anchor="end" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="16" font-weight="700" fill="#38bdf8">github.com/fatakarim/vroot</text>
 </svg>
