@@ -188,23 +188,14 @@ For Pocket AI server recipes (`vrun wake --image --health-path /health --gpu`), 
 <img src="docs/assets/docs-header.svg" width="100%" alt="Documentation & Guides" />
 
 <p align="center">
-  <a href="docs/ARCHITECTURE.md"><img src="docs/assets/doc-arch.svg" width="49%" alt="ARCHITECTURE.md" /></a>
-  <a href="docs/SYSCALL_COVERAGE.md"><img src="docs/assets/doc-syscalls.svg" width="49%" alt="SYSCALL_COVERAGE.md" /></a>
-</p>
-
-<p align="center">
-  <a href="docs/COMPATIBILITY_AND_BENCHMARKS.md"><img src="docs/assets/doc-compat.svg" width="49%" alt="COMPATIBILITY_AND_BENCHMARKS.md" /></a>
-  <a href="docs/POCKET_SERVER.md"><img src="docs/assets/doc-pocket.svg" width="49%" alt="POCKET_SERVER.md" /></a>
-</p>
-
-<p align="center">
-  <a href="docs/HOTPATH_WORKLOAD_EXPERIMENTS.md"><img src="docs/assets/doc-hotpath.svg" width="49%" alt="HOTPATH_WORKLOAD_EXPERIMENTS.md" /></a>
-  <a href="docs/ROADMAP.md"><img src="docs/assets/doc-roadmap.svg" width="49%" alt="ROADMAP.md" /></a>
-</p>
-
-<p align="center">
-  <a href="SECURITY.md"><img src="docs/assets/doc-security.svg" width="49%" alt="SECURITY.md" /></a>
-  <a href="CONTRIBUTING.md"><img src="docs/assets/doc-contrib.svg" width="49%" alt="CONTRIBUTING.md" /></a>
+  <a href="docs/ARCHITECTURE.md"><img src="docs/assets/doc-arch.svg" width="100%" alt="ARCHITECTURE.md" /></a>
+  <a href="docs/SYSCALL_COVERAGE.md"><img src="docs/assets/doc-syscalls.svg" width="100%" alt="SYSCALL_COVERAGE.md" /></a>
+  <a href="docs/COMPATIBILITY_AND_BENCHMARKS.md"><img src="docs/assets/doc-compat.svg" width="100%" alt="COMPATIBILITY_AND_BENCHMARKS.md" /></a>
+  <a href="docs/POCKET_SERVER.md"><img src="docs/assets/doc-pocket.svg" width="100%" alt="POCKET_SERVER.md" /></a>
+  <a href="docs/HOTPATH_WORKLOAD_EXPERIMENTS.md"><img src="docs/assets/doc-hotpath.svg" width="100%" alt="HOTPATH_WORKLOAD_EXPERIMENTS.md" /></a>
+  <a href="docs/ROADMAP.md"><img src="docs/assets/doc-roadmap.svg" width="100%" alt="ROADMAP.md" /></a>
+  <a href="SECURITY.md"><img src="docs/assets/doc-security.svg" width="100%" alt="SECURITY.md" /></a>
+  <a href="CONTRIBUTING.md"><img src="docs/assets/doc-contrib.svg" width="100%" alt="CONTRIBUTING.md" /></a>
 </p>
 
 <p align="center">

@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="344" viewBox="0 0 1100 344">
+<svg xmlns="http://www.w3.org/2000/svg" width="820" height="444" viewBox="0 0 820 444">
   <defs>
     <linearGradient id="cpBg" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0%" stop-color="#0f172b"/>
@@ -10,61 +10,61 @@
       <stop offset="100%" stop-color="#34d399"/>
     </linearGradient>
   </defs>
-  <rect width="1100" height="344" rx="16" fill="#060a14"/>
-  <rect x="8" y="8" width="1084" height="328" rx="14" fill="url(#cpBg)" stroke="#24304a" stroke-width="1.3"/>
-  <rect x="26" y="24" width="5" height="20" rx="2.5" fill="url(#cpBar)"/>
-  <text x="42" y="40" font-family="'DejaVu Sans', 'Segoe UI', system-ui, -apple-system, Roboto, sans-serif" font-size="17" font-weight="800" fill="#f1f5f9" letter-spacing="0.8">AT A GLANCE  ·  vroot vs PRoot vs Docker</text>
-  <text x="1070" y="40" text-anchor="end" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="11.5" fill="#22d3ee">ARM64 non-root</text>
+  <rect width="820" height="444" rx="18" fill="#060a14"/>
+  <rect x="6" y="6" width="808" height="432" rx="16" fill="url(#cpBg)" stroke="#24304a" stroke-width="1.4"/>
+  <rect x="22" y="24" width="5" height="22" rx="2.5" fill="url(#cpBar)"/>
+  <text x="38" y="42" font-family="'DejaVu Sans', 'Segoe UI', system-ui, -apple-system, Roboto, sans-serif" font-size="19" font-weight="800" fill="#f1f5f9" letter-spacing="0.6">vroot vs PRoot vs Docker</text>
+  <text x="794" y="41" text-anchor="end" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="12" font-weight="700" fill="#22d3ee">ARM64 non-root</text>
 
   <!-- Column headers -->
-  <text x="42" y="84" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="12" font-weight="700" fill="#64748b" letter-spacing="0.8">CAPABILITY</text>
-  <text x="463" y="84" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="14" font-weight="800" fill="#22d3ee">vroot v4.4.1</text>
-  <text x="730" y="84" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="13" font-weight="700" fill="#94a3b8">PRoot</text>
-  <text x="966" y="84" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="13" font-weight="700" fill="#94a3b8">Docker / runc</text>
+  <text x="34" y="94" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="12.5" font-weight="700" fill="#64748b" letter-spacing="0.8">CAPABILITY</text>
+  <text x="330" y="94" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="15.5" font-weight="800" fill="#22d3ee">vroot v4.4.1</text>
+  <text x="532" y="94" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="14" font-weight="700" fill="#94a3b8">PRoot</text>
+  <text x="716" y="94" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="14" font-weight="700" fill="#94a3b8">Docker</text>
 
   
-  <g transform="translate(24, 104)">
-    <rect width="1052" height="38" rx="8" fill="#0c1428" stroke="#1b2844" stroke-width="1"/>
-    <rect x="296" y="1" width="286" height="36" rx="7" fill="#0d2239" opacity="0.68"/>
-    <text x="18" y="24" font-family="'DejaVu Sans', 'Segoe UI', system-ui, -apple-system, Roboto, sans-serif" font-size="14.5" font-weight="700" fill="#f1f5f9">Non-Root Android</text>
-    <text x="439" y="24" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="13" font-weight="700" fill="#34d399">✓  No root / VM</text>
-    <text x="706" y="24" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="12.8" fill="#34d399">✓  Yes</text>
-    <text x="942" y="24" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="12.8" fill="#fb7185">×  Needs root</text>
+  <g transform="translate(18, 118)">
+    <rect width="784" height="51" rx="10" fill="#0c1428" stroke="#1b2844" stroke-width="1.1"/>
+    <rect x="206" y="1" width="212" height="49" rx="9" fill="#0d2239" opacity="0.72"/>
+    <text x="16" y="31" font-family="'DejaVu Sans', 'Segoe UI', system-ui, -apple-system, Roboto, sans-serif" font-size="15.5" font-weight="800" fill="#f1f5f9">Non-Root Android</text>
+    <text x="312" y="31" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="14.2" font-weight="800" fill="#34d399">✓ No root/VM</text>
+    <text x="514" y="31" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="13.8" fill="#34d399">✓ Yes</text>
+    <text x="698" y="31" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="13.8" fill="#fb7185">× Needs root</text>
   </g>
-  <g transform="translate(24, 148)">
-    <rect width="1052" height="38" rx="8" fill="#0a1122" stroke="#1b2844" stroke-width="1"/>
-    <rect x="296" y="1" width="286" height="36" rx="7" fill="#0d2239" opacity="0.68"/>
-    <text x="18" y="24" font-family="'DejaVu Sans', 'Segoe UI', system-ui, -apple-system, Roboto, sans-serif" font-size="14.5" font-weight="700" fill="#f1f5f9">Syscall Dispatch</text>
-    <text x="439" y="24" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="13" font-weight="700" fill="#22d3ee">In-proc + rewriter</text>
-    <text x="706" y="24" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="12.8" fill="#fbbf24">ptrace (2×)</text>
-    <text x="942" y="24" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="12.8" fill="#94a3b8">Namespaces</text>
+  <g transform="translate(18, 178)">
+    <rect width="784" height="51" rx="10" fill="#0a1122" stroke="#1b2844" stroke-width="1.1"/>
+    <rect x="206" y="1" width="212" height="49" rx="9" fill="#0d2239" opacity="0.72"/>
+    <text x="16" y="31" font-family="'DejaVu Sans', 'Segoe UI', system-ui, -apple-system, Roboto, sans-serif" font-size="15.5" font-weight="800" fill="#f1f5f9">Syscalls</text>
+    <text x="312" y="31" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="14.2" font-weight="800" fill="#22d3ee">In-proc + RW</text>
+    <text x="514" y="31" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="13.8" fill="#fbbf24">ptrace 2×</text>
+    <text x="698" y="31" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="13.8" fill="#94a3b8">Namespaces</text>
   </g>
-  <g transform="translate(24, 192)">
-    <rect width="1052" height="38" rx="8" fill="#0c1428" stroke="#1b2844" stroke-width="1"/>
-    <rect x="296" y="1" width="286" height="36" rx="7" fill="#0d2239" opacity="0.68"/>
-    <text x="18" y="24" font-family="'DejaVu Sans', 'Segoe UI', system-ui, -apple-system, Roboto, sans-serif" font-size="14.5" font-weight="700" fill="#f1f5f9">OCI &amp; Compose</text>
-    <text x="439" y="24" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="13" font-weight="700" fill="#34d399">✓  Built-in CLI</text>
-    <text x="706" y="24" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="12.8" fill="#fb7185">×  Tarballs</text>
-    <text x="942" y="24" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="12.8" fill="#34d399">✓  Built-in</text>
+  <g transform="translate(18, 238)">
+    <rect width="784" height="51" rx="10" fill="#0c1428" stroke="#1b2844" stroke-width="1.1"/>
+    <rect x="206" y="1" width="212" height="49" rx="9" fill="#0d2239" opacity="0.72"/>
+    <text x="16" y="31" font-family="'DejaVu Sans', 'Segoe UI', system-ui, -apple-system, Roboto, sans-serif" font-size="15.5" font-weight="800" fill="#f1f5f9">OCI &amp; Compose</text>
+    <text x="312" y="31" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="14.2" font-weight="800" fill="#34d399">✓ Built-in</text>
+    <text x="514" y="31" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="13.8" fill="#fb7185">× Tarballs</text>
+    <text x="698" y="31" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="13.8" fill="#34d399">✓ Built-in</text>
   </g>
-  <g transform="translate(24, 236)">
-    <rect width="1052" height="38" rx="8" fill="#0a1122" stroke="#1b2844" stroke-width="1"/>
-    <rect x="296" y="1" width="286" height="36" rx="7" fill="#0d2239" opacity="0.68"/>
-    <text x="18" y="24" font-family="'DejaVu Sans', 'Segoe UI', system-ui, -apple-system, Roboto, sans-serif" font-size="14.5" font-weight="700" fill="#f1f5f9">Sandbox Mode</text>
-    <text x="439" y="24" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="13" font-weight="700" fill="#22d3ee">✓  USER_NOTIF/ptrace</text>
-    <text x="706" y="24" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="12.8" fill="#fb7185">×  None</text>
-    <text x="942" y="24" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="12.8" fill="#34d399">✓  NS+cgroups</text>
+  <g transform="translate(18, 298)">
+    <rect width="784" height="51" rx="10" fill="#0a1122" stroke="#1b2844" stroke-width="1.1"/>
+    <rect x="206" y="1" width="212" height="49" rx="9" fill="#0d2239" opacity="0.72"/>
+    <text x="16" y="31" font-family="'DejaVu Sans', 'Segoe UI', system-ui, -apple-system, Roboto, sans-serif" font-size="15.5" font-weight="800" fill="#f1f5f9">Sandbox Mode</text>
+    <text x="312" y="31" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="14.2" font-weight="800" fill="#22d3ee">✓ USER_NOTIF</text>
+    <text x="514" y="31" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="13.8" fill="#fb7185">× None</text>
+    <text x="698" y="31" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="13.8" fill="#34d399">✓ NS+cgroups</text>
   </g>
-  <g transform="translate(24, 280)">
-    <rect width="1052" height="38" rx="8" fill="#0c1428" stroke="#1b2844" stroke-width="1"/>
-    <rect x="296" y="1" width="286" height="36" rx="7" fill="#0d2239" opacity="0.68"/>
-    <text x="18" y="24" font-family="'DejaVu Sans', 'Segoe UI', system-ui, -apple-system, Roboto, sans-serif" font-size="14.5" font-weight="700" fill="#f1f5f9">CRIU / Wake / GPU</text>
-    <text x="439" y="24" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="13" font-weight="700" fill="#a78bfa">◐  v7 + vwake + ICD</text>
-    <text x="706" y="24" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="12.8" fill="#fb7185">×  None</text>
-    <text x="942" y="24" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="12.8" fill="#94a3b8">CRIU / NV</text>
+  <g transform="translate(18, 358)">
+    <rect width="784" height="51" rx="10" fill="#0c1428" stroke="#1b2844" stroke-width="1.1"/>
+    <rect x="206" y="1" width="212" height="49" rx="9" fill="#0d2239" opacity="0.72"/>
+    <text x="16" y="31" font-family="'DejaVu Sans', 'Segoe UI', system-ui, -apple-system, Roboto, sans-serif" font-size="15.5" font-weight="800" fill="#f1f5f9">CRIU/Wake/GPU</text>
+    <text x="312" y="31" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="14.2" font-weight="800" fill="#a78bfa">◐ v7+ICD</text>
+    <text x="514" y="31" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="13.8" fill="#fb7185">× None</text>
+    <text x="698" y="31" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="13.8" fill="#94a3b8">CRIU / NV</text>
   </g>
 
-  <!-- Crisp highlight frame around vroot column -->
-  <rect x="320" y="58" width="286" height="266" rx="12" fill="none" stroke="#22d3ee" stroke-width="1.8" stroke-opacity="0.75"/>
-  <rect x="348" y="58" width="230" height="3" rx="1.5" fill="#22d3ee"/>
+  <!-- Highlight frame around vroot column -->
+  <rect x="224" y="66" width="212" height="354" rx="12" fill="none" stroke="#22d3ee" stroke-width="2" stroke-opacity="0.78"/>
+  <rect x="252" y="66" width="156" height="3.2" rx="1.6" fill="#22d3ee"/>
 </svg>
