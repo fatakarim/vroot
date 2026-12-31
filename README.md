@@ -1,7 +1,19 @@
 <div align="center">
 
-<!-- Unified Animated Systems Hero + Live Framed Terminal (seamless single-unit cockpit) -->
-<img src="docs/assets/hero.svg" width="100%" alt="vroot v4.4.1 — Userspace ARM64 Linux OCI Container Engine | CI Passing | MPL-2.0 | SLSA v1 4/4" /><br /><a href="docs/assets/demo.gif"><img src="docs/assets/demo-framed.gif" width="100%" alt="Live terminal demo: vrun doctor, sandboxed nginx:alpine (HTTP 200), vrun top, and --sandbox blocking /proc/self/mem" /></a><br /><img src="docs/assets/demo-footer.svg" width="100%" alt="Live capture on unrooted Android 16 Termux (ARM64)" />
+<!-- 1. Animated Hero Banner (flows into clickable neon badges + description/metrics + live terminal) -->
+<img src="docs/assets/hero.svg" width="100%" alt="vroot v4.4.1 — Userspace ARM64 Linux OCI Container Engine" />
+
+<!-- 2. Individual CLICKABLE Animated Neon Badges -->
+<p align="center">
+  <a href="https://github.com/fatakarim/vroot/actions/workflows/ci.yml"><img src="docs/assets/badge-ci.svg" width="19.2%" alt="CI Passing" /></a>
+  <a href="https://github.com/fatakarim/vroot/releases/latest"><img src="docs/assets/badge-release.svg" width="19.2%" alt="Release v4.4.1" /></a>
+  <a href="#benchmarks--verified-platforms"><img src="docs/assets/badge-arch.svg" width="19.2%" alt="ARM64 Architecture" /></a>
+  <a href="LICENSE"><img src="docs/assets/badge-license.svg" width="19.2%" alt="License MPL-2.0" /></a>
+  <a href="https://github.com/fatakarim/vroot/attestations"><img src="docs/assets/badge-slsa.svg" width="19.2%" alt="SLSA v1 4/4 Attested" /></a>
+</p>
+
+<!-- 3. Seamless Description Deck + Metrics + Live Framed Terminal -->
+<img src="docs/assets/hero-deck.svg" width="100%" alt="Run ARM64 Linux OCI containers on non-root Android & Linux" /><br /><a href="docs/assets/demo.gif"><img src="docs/assets/demo-framed.gif" width="100%" alt="Live terminal demo: vrun doctor, sandboxed nginx:alpine (HTTP 200), vrun top, and --sandbox blocking /proc/self/mem" /></a><br /><img src="docs/assets/demo-footer.svg" width="100%" alt="Live capture on unrooted Android 16 Termux (ARM64)" />
 
 <p>
   <a href="#install--quickstart-arm64"><b><code>Install & Quickstart</code></b></a>

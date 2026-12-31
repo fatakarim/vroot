@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="210" height="40" viewBox="0 0 210 40">
+  <defs>
+    <linearGradient id="bdBg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#111b33"/>
+      <stop offset="100%" stop-color="#091020"/>
+    </linearGradient>
+    <clipPath id="bdClip"><rect x="1" y="1" width="208" height="38" rx="10"/></clipPath>
+  </defs>
+  <style><![CDATA[
+    .bd-run { stroke-dasharray: 56 436; animation: bdRun 4.6s linear 1.20s infinite; }
+    .bd-rad { animation: bdRad 2.2s ease-out infinite; transform-box: fill-box; transform-origin: center; }
+    @keyframes bdRun { from { stroke-dashoffset: 492; } to { stroke-dashoffset: 0; } }
+    @keyframes bdRad { 0% { transform: scale(1); opacity: 0.9; } 100% { transform: scale(2.8); opacity: 0; } }
+  ]]></style>
+  <g clip-path="url(#bdClip)">
+    <rect x="1" y="1" width="208" height="38" rx="10" fill="url(#bdBg)"/>
+    <rect x="1" y="1" width="90" height="38" fill="#1d1b46" opacity="0.88"/>
+    <line x1="91" y1="7" x2="91" y2="33" stroke="#818cf8" stroke-width="0.9" stroke-opacity="0.45"/>
+  </g>
+  <rect x="1" y="1" width="208" height="38" rx="10" fill="none" stroke="#818cf8" stroke-width="1.2" stroke-opacity="0.58"/>
+  <rect class="bd-run" x="1" y="1" width="208" height="38" rx="10" fill="none" stroke="#818cf8" stroke-width="2" stroke-linecap="round"/>
+  <circle cx="15" cy="20" r="3" fill="#818cf8"><animate attributeName="opacity" values="0.45;1;0.45" dur="2.6s" begin="1.20s" repeatCount="indefinite"/></circle>
+  <text x="27" y="24" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="10.2" font-weight="700" fill="#e2e8f0">ARCH</text>
+  <text x="148" y="24" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="10.5" font-weight="800" fill="#818cf8">ARM64</text>
+  <text x="201" y="13" text-anchor="end" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="8" fill="#64748b">↗</text>
+</svg>
