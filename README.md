@@ -204,4 +204,6 @@ For Pocket AI server recipes (`vrun wake --image --health-path /health --gpu`), 
   <sub>Contributions, device reports, and bug reports are welcome — see <a href="CHANGELOG.md"><b>CHANGELOG.md</b></a> · Licensed under <a href="LICENSE"><b>MPL-2.0</b></a></sub>
 </p>
 
+<img src="docs/assets/footer.svg" width="100%" alt="vroot v4.4.1 — Built for unrooted Android & Linux" />
+
 </div>

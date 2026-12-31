@@ -17,6 +17,6 @@
   <text x="54.4" y="29" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="10.2" font-weight="800" fill="#818cf8">MATRIX</text>
   <text x="536" y="31" text-anchor="end" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="13" font-weight="800" fill="#818cf8">OPEN ↗</text>
 
-  <text x="20" y="61" font-family="'DejaVu Sans', 'Segoe UI', system-ui, -apple-system, Roboto, sans-serif" font-size="22" font-weight="800" fill="#f1f5f9">COMPAT_AND_BENCH.md</text>
-  <text x="20" y="84" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="13" fill="#cbd5e1">5 devices · 4K/16K/64K · QEMU benches</text>
+  <text x="20" y="61" font-family="'DejaVu Sans', 'Segoe UI', system-ui, -apple-system, Roboto, sans-serif" font-size="22" font-weight="800" fill="#f1f5f9">Compatibility &amp; Bench</text>
+  <text x="20" y="84" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="13" fill="#cbd5e1">COMPATIBILITY_AND_BENCHMARKS.md · 5 devices</text>
 </svg>
