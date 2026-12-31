@@ -13,6 +13,7 @@ Runs real ARM64 Linux Docker Hub images natively without root, PRoot, or QEMU.
 import argparse
 import base64
 import contextlib
+import errno
 import fcntl
 import getpass
 import hashlib
@@ -997,6 +998,19 @@ def _parse_dedup_pointer(target: str) -> Optional[str]:
     return rel
 
 
+def _os_link_nofollow(src: Path, dst: Path) -> None:
+    link_fn = getattr(os, "link", None)
+    if link_fn is None:
+        raise OSError("os.link unavailable")
+    try:
+        link_fn(src, dst, follow_symlinks=False)
+    except TypeError:
+        lst = os.lstat(src)
+        if stat.S_ISLNK(lst.st_mode):
+            raise OSError(errno.ELOOP, f"refusing symlink link source: {src}")
+        link_fn(src, dst)
+
+
 def _detect_dedup_mode(dedup_dir: Path) -> str:
     raw = os.environ.get("VROOT_DEDUP_MODE", "auto").strip().lower()
     if raw in ("off", "false", "0", "no"):
@@ -1005,15 +1019,14 @@ def _detect_dedup_mode(dedup_dir: Path) -> str:
         return "symlink"
     if raw == "hardlink":
         return "hardlink" if hasattr(os, "link") else "symlink"
-    link_fn = getattr(os, "link", None)
-    if link_fn is None:
+    if getattr(os, "link", None) is None:
         return "symlink"
     dedup_dir.mkdir(parents=True, exist_ok=True)
     probe_a = dedup_dir / f".hl_probe_a.{os.getpid()}.{os.urandom(4).hex()}"
     probe_b = dedup_dir / f".hl_probe_b.{os.getpid()}.{os.urandom(4).hex()}"
     try:
         probe_a.write_bytes(b"v")
-        link_fn(probe_a, probe_b)
+        _os_link_nofollow(probe_a, probe_b)
         return "hardlink"
     except OSError:
         return "symlink"
@@ -1040,27 +1053,38 @@ def _sha256_regular_nofollow(fpath: Path) -> str:
         os.close(fd)
 
 
-def _copy_regular_nofollow_to_pool(src_path: Path, pool_path: Path, mode: int) -> None:
+def _sha256_fd(fd: int) -> str:
+    os.lseek(fd, 0, os.SEEK_SET)
+    h = hashlib.sha256()
+    while True:
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            break
+        h.update(chunk)
+    return h.hexdigest()
+
+
+def _copy_fd_to_pool(rfd: int, pool_path: Path, mode: int, expected_digest: str) -> None:
     pool_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_pool = pool_path.parent / f".tmp.{os.getpid()}.{os.urandom(4).hex()}"
-    rflags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     wflags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-    rfd = os.open(str(src_path), rflags)
+    os.lseek(rfd, 0, os.SEEK_SET)
+    h = hashlib.sha256()
     try:
-        rst = os.fstat(rfd)
-        if not stat.S_ISREG(rst.st_mode):
-            raise ValueError(f"source changed to non-regular file: {src_path}")
         wfd = os.open(str(tmp_pool), wflags, mode | 0o600)
         try:
             while True:
                 buf = os.read(rfd, 65536)
                 if not buf:
                     break
+                h.update(buf)
                 mv = memoryview(buf)
                 written = 0
                 while written < len(buf):
                     n = os.write(wfd, mv[written:])
                     written += n
+            if h.hexdigest() != expected_digest:
+                raise ValueError(f"dedup source changed while copying to pool: {pool_path}")
             os.fchmod(wfd, mode)
             os.fsync(wfd)
         finally:
@@ -1069,6 +1093,17 @@ def _copy_regular_nofollow_to_pool(src_path: Path, pool_path: Path, mode: int) -
     except Exception:
         tmp_pool.unlink(missing_ok=True)
         raise
+
+
+def _copy_regular_nofollow_to_pool(src_path: Path, pool_path: Path, mode: int) -> None:
+    rflags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    rfd = os.open(str(src_path), rflags)
+    try:
+        rst = os.fstat(rfd)
+        if not stat.S_ISREG(rst.st_mode):
+            raise ValueError(f"source changed to non-regular file: {src_path}")
+        digest = _sha256_fd(rfd)
+        _copy_fd_to_pool(rfd, pool_path, mode, digest)
     finally:
         os.close(rfd)
 
@@ -1168,90 +1203,122 @@ def deduplicate_rootfs(
                 if not stat.S_ISREG(fst.st_mode) or fst.st_size < min_bytes:
                     continue
                 stats["scanned_files"] += 1
-                fmode = fst.st_mode & 0o7777
+                rflags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
                 try:
-                    digest = _sha256_regular_nofollow(fpath)
-                except (OSError, ValueError):
+                    rfd = os.open(str(fpath), rflags)
+                except OSError:
                     continue
-                rel_key = f"{digest[:2]}/{digest}_{fmode:04o}"
-                pool_path = ddir_real / rel_key
-                if not _path_within(ddir_real, pool_path) or pool_path.is_symlink():
-                    continue
-
-                pool_exists = False
-                pool_corrupt = False
-                pool_st: Optional[os.stat_result] = None
-                if pool_path.exists():
-                    try:
-                        pool_st = os.lstat(pool_path)
-                        if (
-                            stat.S_ISREG(pool_st.st_mode)
-                            and (pool_st.st_mode & 0o7777) == fmode
-                            and pool_st.st_size == fst.st_size
-                        ):
-                            if (
-                                mode_kind == "hardlink"
-                                and pool_st.st_ino == fst.st_ino
-                                and pool_st.st_dev == fst.st_dev
-                            ):
-                                stats["already_deduped"] += 1
-                                continue
-                            if _sha256_regular_nofollow(pool_path) == digest:
-                                pool_exists = True
-                            else:
-                                pool_corrupt = True
-                        elif stat.S_ISREG(pool_st.st_mode):
-                            pool_corrupt = True
-                        else:
-                            continue
-                    except (OSError, ValueError):
+                try:
+                    rst = os.fstat(rfd)
+                    if not stat.S_ISREG(rst.st_mode) or rst.st_size < min_bytes:
+                        continue
+                    fmode = rst.st_mode & 0o7777
+                    fsize = rst.st_size
+                    fino = rst.st_ino
+                    fdev = rst.st_dev
+                    digest = _sha256_fd(rfd)
+                    rel_key = f"{digest[:2]}/{digest}_{fmode:04o}"
+                    pool_path = ddir_real / rel_key
+                    if not _path_within(ddir_real, pool_path) or pool_path.is_symlink():
                         continue
 
-                already_in_pool = pool_exists or (rel_key in seen_keys)
-                if dry_run:
-                    if already_in_pool:
-                        stats["deduped_files"] += 1
-                        stats["saved_bytes"] += fst.st_size
-                    else:
+                    pool_exists = False
+                    pool_corrupt = False
+                    pool_st: Optional[os.stat_result] = None
+                    if pool_path.exists():
+                        try:
+                            pool_st = os.lstat(pool_path)
+                            if (
+                                stat.S_ISREG(pool_st.st_mode)
+                                and (pool_st.st_mode & 0o7777) == fmode
+                                and pool_st.st_size == fsize
+                            ):
+                                if (
+                                    mode_kind == "hardlink"
+                                    and pool_st.st_ino == fino
+                                    and pool_st.st_dev == fdev
+                                ):
+                                    stats["already_deduped"] += 1
+                                    continue
+                                if _sha256_regular_nofollow(pool_path) == digest:
+                                    pool_exists = True
+                                else:
+                                    pool_corrupt = True
+                            elif stat.S_ISREG(pool_st.st_mode):
+                                pool_corrupt = True
+                            else:
+                                continue
+                        except (OSError, ValueError):
+                            continue
+
+                    already_in_pool = pool_exists or (rel_key in seen_keys)
+                    if dry_run:
+                        if already_in_pool:
+                            stats["deduped_files"] += 1
+                            stats["saved_bytes"] += fsize
+                        else:
+                            seen_keys.add(rel_key)
+                            stats["pool_added"] += 1
+                        continue
+
+                    if not pool_exists:
+                        linked_new = False
+                        if mode_kind == "hardlink" and not pool_corrupt:
+                            pool_path.parent.mkdir(parents=True, exist_ok=True)
+                            tmp_pool = pool_path.parent / f".tmp.{os.getpid()}.{os.urandom(4).hex()}"
+                            try:
+                                _os_link_nofollow(fpath, tmp_pool)
+                                lst = os.lstat(tmp_pool)
+                                if (
+                                    stat.S_ISREG(lst.st_mode)
+                                    and lst.st_dev == fdev
+                                    and lst.st_ino == fino
+                                    and lst.st_size == fsize
+                                    and (lst.st_mode & 0o7777) == fmode
+                                ):
+                                    os.replace(tmp_pool, pool_path)
+                                    seen_keys.add(rel_key)
+                                    stats["pool_added"] += 1
+                                    stats["already_deduped"] += 1
+                                    linked_new = True
+                                else:
+                                    tmp_pool.unlink(missing_ok=True)
+                            except OSError:
+                                tmp_pool.unlink(missing_ok=True)
+                        if linked_new:
+                            continue
+                        _copy_fd_to_pool(rfd, pool_path, fmode, digest)
                         seen_keys.add(rel_key)
                         stats["pool_added"] += 1
-                    continue
 
-                if not pool_exists:
-                    linked_new = False
-                    if mode_kind == "hardlink" and not pool_corrupt:
-                        pool_path.parent.mkdir(parents=True, exist_ok=True)
-                        link_fn = getattr(os, "link", None)
-                        if link_fn is not None:
-                            try:
-                                link_fn(fpath, pool_path)
-                                seen_keys.add(rel_key)
-                                stats["pool_added"] += 1
-                                stats["already_deduped"] += 1
-                                linked_new = True
-                            except OSError:
-                                pass
-                    if linked_new:
+                    # Re-verify target pathname still refers to the hashed inode before replacing
+                    try:
+                        cur_st = os.lstat(fpath)
+                        if (
+                            not stat.S_ISREG(cur_st.st_mode)
+                            or cur_st.st_dev != fdev
+                            or cur_st.st_ino != fino
+                        ):
+                            continue
+                    except OSError:
                         continue
-                    _copy_regular_nofollow_to_pool(fpath, pool_path, fmode)
-                    seen_keys.add(rel_key)
-                    stats["pool_added"] += 1
 
-                tmp_rep = fpath.parent / f".vdedup.{os.getpid()}.{os.urandom(4).hex()}"
-                try:
-                    if mode_kind == "hardlink":
-                        link_fn = getattr(os, "link", None)
-                        if link_fn is None:
-                            raise OSError("os.link unavailable")
-                        link_fn(pool_path, tmp_rep)
-                    else:
-                        os.symlink(f"{DEDUP_SYMLINK_PREFIX}{rel_key}", tmp_rep)
-                    os.replace(tmp_rep, fpath)
-                    stats["deduped_files"] += 1
-                    if already_in_pool:
-                        stats["saved_bytes"] += fst.st_size
-                except OSError:
-                    tmp_rep.unlink(missing_ok=True)
+                    tmp_rep = fpath.parent / f".vdedup.{os.getpid()}.{os.urandom(4).hex()}"
+                    try:
+                        if mode_kind == "hardlink":
+                            _os_link_nofollow(pool_path, tmp_rep)
+                        else:
+                            os.symlink(f"{DEDUP_SYMLINK_PREFIX}{rel_key}", tmp_rep)
+                        os.replace(tmp_rep, fpath)
+                        stats["deduped_files"] += 1
+                        if already_in_pool:
+                            stats["saved_bytes"] += fsize
+                    except OSError:
+                        tmp_rep.unlink(missing_ok=True)
+                except (OSError, ValueError):
+                    continue
+                finally:
+                    os.close(rfd)
     return stats
 
 

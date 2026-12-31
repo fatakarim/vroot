@@ -1621,59 +1621,105 @@ static int canonicalize_host_path(const struct sandbox_policy *pol, int nfd, uin
         }
     }
 
-realpath_resolve:
-    // If follow_last and target exists, realpath() resolves the entire symlink chain in one shot!
-    if (follow_last) {
-        char rp[MAX_PATH];
-        if (realpath(abs_p, rp)) {
-            snprintf(canon_out, csz, "%s", rp);
-            return 0;
-        }
-    }
-
-    // Walk upwards until we find the deepest existing ancestor, realpath() it, then re-attach full tail!
+realpath_resolve: {
+    // AUD-01: When follow_last is set and realpath() fails (e.g. a dangling symlink whose target
+    // does not yet exist), iteratively follow dangling symlinks (capped at 40) so a dangling
+    // symlink inside upper/ or --bind pointing outside the sandbox is canonicalized to its real
+    // target and rejected by sandbox_path_allowed().
     char orig[MAX_PATH * 2];
     snprintf(orig, sizeof(orig), "%s", abs_p);
-    // Strip trailing slashes (except "/")
-    size_t wl = strlen(orig);
-    while (wl > 1 && orig[wl - 1] == '/') orig[--wl] = '\0';
+    int sym_hops = 0;
 
-    char work[MAX_PATH * 2];
-    memcpy(work, orig, wl + 1);
-
-    char *slash = strrchr(work, '/');
-    while (slash) {
-        char par[MAX_PATH * 2];
-        if (slash == work) {
-            snprintf(par, sizeof(par), "/");
-        } else {
-            size_t pl = (size_t)(slash - work);
-            if (pl >= sizeof(par)) pl = sizeof(par) - 1;
-            memcpy(par, work, pl);
-            par[pl] = '\0';
-        }
-        char rp[MAX_PATH];
-        if (realpath(par, rp)) {
-            const char *tail = orig + (size_t)(slash - work) + 1;
-            // Reject any path component equal to ".." in remaining non-existent tail (allows "foo..bar.txt"!)
-            for (const char *tp = tail; *tp; ) {
-                while (*tp == '/') tp++;
-                const char *te = tp;
-                while (*te && *te != '/') te++;
-                if ((te - tp) == 2 && tp[0] == '.' && tp[1] == '.') return -EACCES;
-                tp = te;
+    for (;;) {
+        if (follow_last) {
+            char rp_full[MAX_PATH];
+            if (realpath(orig, rp_full)) {
+                snprintf(canon_out, csz, "%s", rp_full);
+                return 0;
             }
-            int cw = (strcmp(rp, "/") == 0)
-                         ? snprintf(canon_out, csz, "/%s", tail)
-                         : snprintf(canon_out, csz, "%s/%s", rp, tail);
-            if (cw < 0 || (size_t)cw >= csz) return -ENAMETOOLONG;
-            return 0;
         }
-        if (slash == work) break;
-        *slash = '\0';
-        slash = strrchr(work, '/');
+        // Strip trailing slashes (except "/")
+        size_t wl = strlen(orig);
+        while (wl > 1 && orig[wl - 1] == '/') orig[--wl] = '\0';
+
+        char work[MAX_PATH * 2];
+        memcpy(work, orig, wl + 1);
+
+        int resolved_hop = 0;
+        int found_par = 0;
+        char *slash = strrchr(work, '/');
+        while (slash) {
+            char par[MAX_PATH * 2];
+            if (slash == work) {
+                snprintf(par, sizeof(par), "/");
+            } else {
+                size_t pl = (size_t)(slash - work);
+                if (pl >= sizeof(par)) pl = sizeof(par) - 1;
+                memcpy(par, work, pl);
+                par[pl] = '\0';
+            }
+            char rp[MAX_PATH];
+            if (realpath(par, rp)) {
+                found_par = 1;
+                const char *tail = orig + (size_t)(slash - work) + 1;
+                while (*tail == '/') tail++;
+                // Reject any path component equal to ".." in remaining non-existent tail (allows "foo..bar.txt"!)
+                for (const char *tp = tail; *tp; ) {
+                    while (*tp == '/') tp++;
+                    const char *te = tp;
+                    while (*te && *te != '/') te++;
+                    if ((te - tp) == 2 && tp[0] == '.' && tp[1] == '.') return -EACCES;
+                    tp = te;
+                }
+                if (follow_last && tail[0] != '\0') {
+                    const char *comp_end = tail;
+                    while (*comp_end && *comp_end != '/') comp_end++;
+                    size_t comp_len = (size_t)(comp_end - tail);
+                    char cand[MAX_PATH * 2];
+                    int ccw = (strcmp(rp, "/") == 0)
+                                  ? snprintf(cand, sizeof(cand), "/%.*s", (int)comp_len, tail)
+                                  : snprintf(cand, sizeof(cand), "%s/%.*s", rp, (int)comp_len, tail);
+                    if (ccw < 0 || (size_t)ccw >= sizeof(cand)) return -ENAMETOOLONG;
+                    struct stat cst;
+                    if (lstat(cand, &cst) == 0 && S_ISLNK(cst.st_mode)) {
+                        if (++sym_hops > 40) return -ELOOP;
+                        char tgt[MAX_PATH * 2];
+                        ssize_t tn = readlink(cand, tgt, sizeof(tgt) - 1);
+                        if (tn <= 0) return -ENOENT;
+                        tgt[tn] = '\0';
+                        char next_p[MAX_PATH * 2];
+                        int nw;
+                        if (tgt[0] == '/') {
+                            nw = snprintf(next_p, sizeof(next_p), "%s%s", tgt, comp_end);
+                        } else if (strcmp(rp, "/") == 0) {
+                            nw = snprintf(next_p, sizeof(next_p), "/%s%s", tgt, comp_end);
+                        } else {
+                            nw = snprintf(next_p, sizeof(next_p), "%s/%s%s", rp, tgt, comp_end);
+                        }
+                        if (nw < 0 || (size_t)nw >= sizeof(next_p)) return -ENAMETOOLONG;
+                        if (strncmp(next_p, "/proc/", 6) == 0 || strcmp(next_p, "/proc") == 0) {
+                            return -EACCES;
+                        }
+                        snprintf(orig, sizeof(orig), "%s", next_p);
+                        resolved_hop = 1;
+                        break;
+                    }
+                }
+                int cw = (strcmp(rp, "/") == 0)
+                             ? snprintf(canon_out, csz, "/%s", tail)
+                             : snprintf(canon_out, csz, "%s/%s", rp, tail);
+                if (cw < 0 || (size_t)cw >= csz) return -ENAMETOOLONG;
+                return 0;
+            }
+            if (slash == work) break;
+            *slash = '\0';
+            slash = strrchr(work, '/');
+        }
+        if (resolved_hop) continue;
+        if (!found_par) return -ENOENT;
+        return -ENOENT;
     }
-    return -ENOENT;
+}
 }
 
 static int sup_is_magiclink_host(const char *p) {
@@ -3740,6 +3786,35 @@ static __attribute__((noinline)) int sup_eval_proc_sig(
         }
         return 1;
     }
+    case __NR_prctl: {
+        if (a[0] != 1ULL /* PR_SET_PDEATHSIG */) return 0;
+        pid_t tgid = rpid;
+        if (lookup_tgid(nfd, id, rpid, &tgid) != 0) {
+            out->err = -EPERM;
+            return 1;
+        }
+        if (a[1] == 9ULL /* SIGKILL */) {
+            out->kind = SUP_VERDICT_CONTINUE;
+            return 1;
+        }
+        // AUD-02: Prevent root_child_pid (direct child of supervisor) from replacing its
+        // supervisor-assigned PR_SET_PDEATHSIG(SIGKILL) with a catchable/ignorable signal
+        // (e.g. SIGTERM + SIG_IGN), which would let it survive supervisor death under USER_NOTIF.
+        if (tgid == pol->root_child_pid || rpid == pol->root_child_pid) {
+            supervisor_log_block(pol, rpid, "prctl(PR_SET_PDEATHSIG)", "root_child_pid");
+            out->err = -EPERM;
+            return 1;
+        }
+        // Descendant workers (e.g. Postgres 16 backends) may still request fatal-by-default signals.
+        if (a[1] == 3ULL /* SIGQUIT */ || a[1] == 10ULL /* SIGUSR1 */ ||
+            a[1] == 12ULL /* SIGUSR2 */ || a[1] == 15ULL /* SIGTERM */ ||
+            a[1] == 30ULL /* SIGPWR */) {
+            out->kind = SUP_VERDICT_CONTINUE;
+        } else {
+            out->err = -EPERM;
+        }
+        return 1;
+    }
     default:
         return 0;
     }
@@ -4796,6 +4871,7 @@ int install_hardened_fast_filter(int no_net) {
     f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, 0x7e028000U, 0, 1);
     f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM);
     f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
+    // Hardened Fast Mode (no supervisor): allow fatal-by-default PR_SET_PDEATHSIG signals; deny 0/non-fatal, PR_SET_MM, PR_SET_PTRACER.
     f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_prctl, 0, 15);
     f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0]));
     f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 1U /* PR_SET_PDEATHSIG */, 0, 9);
@@ -5010,19 +5086,23 @@ static int build_sandbox_bpf_filter(struct sock_filter *f, size_t f_cap,
     f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, 0x7e028000U, 0, 1);
     f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM);
     f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
-    // H1: Deny PR_SET_PDEATHSIG (cannot clear supervisor death kill), PR_SET_MM, PR_SET_PTRACER!
-    f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_prctl, 0, 15);
+    // H1 / AUD-02: Deny PR_SET_MM & PR_SET_PTRACER; allow PR_SET_PDEATHSIG(SIGKILL) directly,
+    // route fatal-by-default signals (SIGQUIT/USR1/USR2/TERM/PWR) to supervisor so root_child_pid
+    // stays locked to SIGKILL while descendants (e.g. Postgres 16) keep working, and deny all else.
+    f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_prctl, 0, 16);
     f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0]));
-    f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 1U /* PR_SET_PDEATHSIG */, 0, 9);
+    f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 1U /* PR_SET_PDEATHSIG */, 0, 11);
     f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[1]) + 4);
-    f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0U, 0, 9);
+    f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0U, 0, 11);
     f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[1]));
-    f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 3U  /* SIGQUIT */, 8, 0);
-    f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 9U  /* SIGKILL */, 7, 0);
-    f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 10U /* SIGUSR1 */, 6, 0);
-    f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 12U /* SIGUSR2 */, 5, 0);
-    f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 15U /* SIGTERM */, 4, 0);
-    f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 30U /* SIGPWR  */, 3, 2);
+    f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 9U  /* SIGKILL */, 10, 0);
+    f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 3U  /* SIGQUIT */, 5, 0);
+    f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 10U /* SIGUSR1 */, 4, 0);
+    f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 12U /* SIGUSR2 */, 3, 0);
+    f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 15U /* SIGTERM */, 2, 0);
+    f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 30U /* SIGPWR  */, 1, 0);
+    f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JA | BPF_K, 3, 0, 0);
+    f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, notify_action);
     f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 35U /* PR_SET_MM */, 1, 0);
     f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0x59616d61U /* PR_SET_PTRACER */, 0, 1);
     f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM);
@@ -5165,8 +5245,9 @@ struct pt_task_entry {
     pid_t tgid;
     enum pt_task_state state;
     int scratch_slot;    /* 0..PT_SCRATCH_SLOTS-1, or -1 */
-    int holds_barrier;   /* 1 if this in-flight non-blocking openat holds the TOCTOU barrier */
-    int is_bind_track;   /* 1 if bind() exit should record bind_ep on x0 == 0 */
+    int holds_barrier;      /* 1 if this in-flight non-blocking openat/inotify holds the TOCTOU barrier */
+    int holds_fifo_barrier; /* 1 if this in-flight blocking openat holds a path/ancestor FIFO barrier */
+    int is_bind_track;      /* 1 if bind() exit should record bind_ep on x0 == 0 */
     int is_sock_track;   /* 1 if socket() exit should record (tgid, fd)->socktype */
     int is_gptn_track;   /* 1 if ioctl(TIOCGPTN) exit should record own_pts */
     int bind_fd;
@@ -5200,6 +5281,7 @@ struct pt_task_table {
     int last_idx;
     uint32_t slot_busy_mask;
     int in_flight_barrier;
+    int in_flight_fifo_barrier;
     struct pt_pub_sock pub_socks[PT_MAX_PUB_SOCKS];
     int pub_sock_count;
     struct pt_sock_type_ent sock_types[PT_MAX_SOCK_TYPES];
@@ -5418,6 +5500,61 @@ static int pt_is_published_udp_reply(const struct sandbox_policy *pol, const str
     return 0;
 }
 
+static char g_pt_fifo_paths[PT_SCRATCH_SLOTS][MAX_PATH];
+
+static int pt_path_conflicts_fifo(const char *p) {
+    if (!p || !p[0]) return 0;
+    size_t plen = strlen(p);
+    for (int i = 0; i < PT_SCRATCH_SLOTS; i++) {
+        const char *fp = g_pt_fifo_paths[i];
+        if (!fp[0]) continue;
+        size_t flen = strlen(fp);
+        if (strcmp(p, fp) == 0 ||
+            is_under_prefix(fp, p, plen) ||
+            is_under_prefix(p, fp, flen)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int pt_mutating_conflicts_fifo(const struct sandbox_policy *pol,
+                                      const struct pt_task_table *tbl,
+                                      pid_t tid, long nr, const uint64_t a[6]) {
+    if (tbl->in_flight_fifo_barrier <= 0) return 0;
+    char raw[MAX_PATH], canon[MAX_PATH];
+    if (nr == __NR_linkat || nr == __NR_renameat || nr == __NR_renameat2) {
+        if (read_guest_str(-1, 0, tid, a[1], raw, sizeof(raw)) == 0 &&
+            canonicalize_host_path(pol, -1, 0, tid, (int)a[0], raw, 0, canon, sizeof(canon)) == 0 &&
+            pt_path_conflicts_fifo(canon)) {
+            return 1;
+        }
+        if (read_guest_str(-1, 0, tid, a[3], raw, sizeof(raw)) == 0 &&
+            canonicalize_host_path(pol, -1, 0, tid, (int)a[2], raw, 0, canon, sizeof(canon)) == 0 &&
+            pt_path_conflicts_fifo(canon)) {
+            return 1;
+        }
+        return 0;
+    }
+    if (nr == __NR_symlinkat) {
+        if (read_guest_str(-1, 0, tid, a[2], raw, sizeof(raw)) == 0 &&
+            canonicalize_host_path(pol, -1, 0, tid, (int)a[1], raw, 0, canon, sizeof(canon)) == 0 &&
+            pt_path_conflicts_fifo(canon)) {
+            return 1;
+        }
+        return 0;
+    }
+    if (nr == __NR_unlinkat) {
+        if (read_guest_str(-1, 0, tid, a[1], raw, sizeof(raw)) == 0 &&
+            canonicalize_host_path(pol, -1, 0, tid, (int)a[0], raw, 0, canon, sizeof(canon)) == 0 &&
+            pt_path_conflicts_fifo(canon)) {
+            return 1;
+        }
+        return 0;
+    }
+    return 0;
+}
+
 static void pt_enter_rewritten_syscall(struct pt_task_table *tbl, struct pt_task_entry *e,
                                        pid_t tid, const struct vroot_pt_regs *new_regs,
                                        int slot, int holds_barrier,
@@ -5436,6 +5573,11 @@ static void pt_enter_rewritten_syscall(struct pt_task_table *tbl, struct pt_task
     if (holds_barrier) tbl->in_flight_barrier++;
     if (pt_set_regs(tid, new_regs) != 0) {
         // Task died concurrently; clean up immediately
+        if (e->holds_fifo_barrier) {
+            if (slot >= 0 && slot < PT_SCRATCH_SLOTS) g_pt_fifo_paths[slot][0] = '\0';
+            if (tbl->in_flight_fifo_barrier > 0) tbl->in_flight_fifo_barrier--;
+            e->holds_fifo_barrier = 0;
+        }
         pt_free_slot(tbl, slot);
         if (holds_barrier && tbl->in_flight_barrier > 0) tbl->in_flight_barrier--;
         e->state = PT_STATE_RUNNING;
@@ -5451,7 +5593,9 @@ static void pt_handle_seccomp_stop(struct sandbox_policy *pol, struct pt_task_ta
 
 static void pt_drain_waiters(struct sandbox_policy *pol, struct pt_task_table *tbl) {
     // 1) Drain barrier waiters first whenever in_flight_barrier == 0 so mutating dir ops never starve
-    while (tbl->in_flight_barrier == 0 && tbl->barrier_wait_cnt > 0) {
+    //    (bounded to current queue length so waiters still conflicting with a FIFO path barrier stay queued).
+    int b_tries = tbl->barrier_wait_cnt;
+    for (int i = 0; i < b_tries && tbl->in_flight_barrier == 0 && tbl->barrier_wait_cnt > 0; i++) {
         pid_t wtid = pt_dequeue_barrier_waiter(tbl);
         struct pt_task_entry *we = pt_task_find(tbl, wtid);
         if (!we || we->state != PT_STATE_WAIT_BARRIER) continue;
@@ -5476,6 +5620,14 @@ static void pt_task_remove(struct sandbox_policy *pol, struct pt_task_table *tbl
         pt_queue_purge_tid(tbl->slot_wait_q, &tbl->slot_wait_head, &tbl->slot_wait_tail, &tbl->slot_wait_cnt, tid);
     } else if (e->state == PT_STATE_WAIT_BARRIER) {
         pt_queue_purge_tid(tbl->barrier_wait_q, &tbl->barrier_wait_head, &tbl->barrier_wait_tail, &tbl->barrier_wait_cnt, tid);
+    }
+    if (e->holds_fifo_barrier) {
+        if (e->scratch_slot >= 0 && e->scratch_slot < PT_SCRATCH_SLOTS) {
+            g_pt_fifo_paths[e->scratch_slot][0] = '\0';
+        }
+        if (tbl->in_flight_fifo_barrier > 0) tbl->in_flight_fifo_barrier--;
+        e->holds_fifo_barrier = 0;
+        freed_any = 1;
     }
     if (e->scratch_slot >= 0) {
         pt_free_slot(tbl, e->scratch_slot);
@@ -5534,6 +5686,13 @@ static void pt_handle_syscall_exit(struct sandbox_policy *pol, struct pt_task_ta
             for (int r = 1; r <= 5; r++) exit_regs.regs[r] = e->saved_x[r];
             (void)pt_set_regs(tid, &exit_regs);
         }
+    }
+    if (e->holds_fifo_barrier) {
+        if (e->scratch_slot >= 0 && e->scratch_slot < PT_SCRATCH_SLOTS) {
+            g_pt_fifo_paths[e->scratch_slot][0] = '\0';
+        }
+        if (tbl->in_flight_fifo_barrier > 0) tbl->in_flight_fifo_barrier--;
+        e->holds_fifo_barrier = 0;
     }
     if (e->scratch_slot >= 0) {
         pt_free_slot(tbl, e->scratch_slot);
@@ -5632,10 +5791,12 @@ static void pt_handle_seccomp_stop(struct sandbox_policy *pol, struct pt_task_ta
         return;
     }
 
-    // Serialization barrier: defer linkat/symlinkat/renameat*/unlinkat while non-blocking openat is in-flight!
-    if (pt_is_barrier_mutating_nr(nr) && tbl->in_flight_barrier > 0 && e) {
+    // Serialization barrier: defer linkat/symlinkat/renameat*/unlinkat while non-blocking openat/inotify
+    // is in-flight, OR while a blocking FIFO/device openat holds a conflicting path/ancestor barrier!
+    if (pt_is_barrier_mutating_nr(nr) && e &&
+        (tbl->in_flight_barrier > 0 || pt_mutating_conflicts_fifo(pol, tbl, tid, nr, a))) {
         pt_enqueue_barrier_waiter(tbl, e);
-        return; /* task remains stopped until in_flight_barrier drops to 0 */
+        return; /* task remains stopped until conflicting barrier clears */
     }
 
     // 1) Shared Category A (supervisor-emulated FS/metadata) & Category B (clone/kill/tgkill)
@@ -5773,26 +5934,47 @@ static void pt_handle_seccomp_stop(struct sandbox_policy *pol, struct pt_task_ta
             (void)pt_skip_syscall(tid, &regs, -EFAULT);
             break;
         }
-        // Potentially blocking nodes (FIFO / char / block devices) NEVER acquire/hold the TOCTOU barrier!
+        // AUD-03: Only treat nodes as blocking when the open flags can actually block in the kernel.
+        // Blocking FIFO/device opens skip the global barrier (so peer openat() can unblock them)
+        // but hold a path/ancestor FIFO barrier so renameat2(RENAME_EXCHANGE)/unlinkat/symlinkat
+        // cannot swap the path or any parent directory to an outside symlink mid-lookup.
+        int may_block = !(eff_flags & (O_NONBLOCK | O_PATH | O_DIRECTORY | 0x400000 /* __O_TMPFILE */)) &&
+                        ((eff_flags & O_ACCMODE) != O_RDWR);
         int is_blocking = 0;
-        if (!cache_hit) {
+        if (!cache_hit && may_block) {
             struct stat fst;
             is_blocking = (lstat(canon, &fst) == 0 &&
                            (S_ISFIFO(fst.st_mode) || S_ISCHR(fst.st_mode) || S_ISBLK(fst.st_mode)));
         }
         int holds_barrier = !is_blocking;
         memcpy(e->saved_x, a, sizeof(e->saved_x));
+        if (is_blocking) {
+            snprintf(g_pt_fifo_paths[slot], sizeof(g_pt_fifo_paths[slot]), "%s", canon);
+            e->holds_fifo_barrier = 1;
+            tbl->in_flight_fifo_barrier++;
+        }
+        // AUD-01: Force O_NOFOLLOW on non-magiclink canonicalized paths as defense-in-depth
+        // against dangling symlinks or last-component symlink swaps.
+        int run_flags = eff_flags;
+        if (!sup_is_magiclink_host(canon)) run_flags |= O_NOFOLLOW;
         if (nr == __NR_openat2) {
             int new_nr = __NR_openat;
             struct iovec iov_nr = { &new_nr, sizeof(new_nr) };
             if (ptrace(PTRACE_SETREGSET, tid, (void *)(uintptr_t)NT_ARM_SYSTEM_CALL, &iov_nr) != 0) {
+                if (e->holds_fifo_barrier) {
+                    g_pt_fifo_paths[slot][0] = '\0';
+                    if (tbl->in_flight_fifo_barrier > 0) tbl->in_flight_fifo_barrier--;
+                    e->holds_fifo_barrier = 0;
+                }
                 pt_free_slot(tbl, slot);
                 (void)pt_skip_syscall(tid, &regs, -errno);
                 break;
             }
-            regs.regs[2] = (uint64_t)(unsigned long)eff_flags;
+            regs.regs[2] = (uint64_t)(unsigned long)run_flags;
             regs.regs[3] = (uint64_t)(unsigned long)eff_mode;
             regs.regs[8] = (uint64_t)__NR_openat;
+        } else if (run_flags != eff_flags) {
+            regs.regs[2] = (uint64_t)(unsigned long)run_flags;
         }
         regs.regs[0] = (uint64_t)(long)AT_FDCWD;
         regs.regs[1] = slot_addr;
@@ -5826,7 +6008,8 @@ static void pt_handle_seccomp_stop(struct sandbox_policy *pol, struct pt_task_ta
         }
         memcpy(e->saved_x, a, sizeof(e->saved_x));
         regs.regs[1] = slot_addr;
-        pt_enter_rewritten_syscall(tbl, e, tid, &regs, slot, 0, 0, -1, NULL);
+        // AUD-03: inotify_add_watch() is non-blocking; hold the TOCTOU barrier against RENAME_EXCHANGE.
+        pt_enter_rewritten_syscall(tbl, e, tid, &regs, slot, 1, 0, -1, NULL);
         return;
     }
     case __NR_connect:
@@ -6118,6 +6301,7 @@ static void pt_handle_seccomp_stop(struct sandbox_policy *pol, struct pt_task_ta
 static int ptrace_supervisor_loop(struct sandbox_policy *pol, int *reaped_status) {
     struct pt_task_table tbl;
     memset(&tbl, 0, sizeof(tbl));
+    memset(g_pt_fifo_paths, 0, sizeof(g_pt_fifo_paths));
     tbl.max_used_idx = -1;
     tbl.last_idx = -1;
     pt_mem_cache_close_all();
