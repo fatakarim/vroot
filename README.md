@@ -46,6 +46,8 @@
 
 <img src="docs/assets/architecture.svg" width="100%" alt="vroot Zero-SIGSYS Rewriter vs SIGSYS Trap vs PRoot ptrace" />
 
+<img src="docs/assets/subsystems.svg" width="100%" alt="vroot Experimental Subsystems — Sandbox Supervisor, Mini-CRIU v7 + vwake, and Zero-Libc Vulkan ICD" />
+
 `vroot` pairs a native **C + ARM64 assembly virtual kernel** (`vroot`) with a **zero-dependency Python 3 OCI runner** (`vrun`). Unlike `ptrace`-based runners (2 cross-process context switches per syscall) or pure `SECCOMP_RET_TRAP` virtualizers (`SIGSYS` round-trip per syscall), `vroot` rewrites load-time `svc #0` instructions into PC-relative branch islands running on lock-free `256 KiB` private vkernel stacks (`--no-rewrite` keeps pure `SIGSYS`).
 
 ### Feature Maturity Split
@@ -117,6 +119,8 @@ git clone https://github.com/fatakarim/vroot.git && cd vroot && ./install.sh
 
 ## Execution Modes & Security Boundary
 
+<img src="docs/assets/modes.svg" width="100%" alt="Execution Modes Trade-Off — Fast vs Hardened vs Sandbox vs Strict" />
+
 > **Read [SECURITY.md](SECURITY.md) first:** Default Fast Mode runs in-process for **trusted developer workloads only**. `--sandbox` and `--sandbox-strict` provide **best-effort defense-in-depth confinement** and have **not** been formally audited.
 
 | Mode | Kernel Requirement | Filesystem Isolation | Syscall / Network Filter | Performance Profile |
@@ -134,6 +138,8 @@ git clone https://github.com/fatakarim/vroot.git && cd vroot && ./install.sh
 ## Benchmarks & Verified Platforms
 
 <img src="docs/assets/benchmarks.svg" width="100%" alt="Pinned Syscall Benchmarks — vroot vs Native vs PRoot" />
+
+<img src="docs/assets/matrix.svg" width="100%" alt="Hardware, Kernel, GPU & Verified Workload Matrix" />
 
 <details>
 <summary><b>View full 5-run pinned benchmark table (<code>taskset -c 4-7</code> @ 2.40 GHz)</b></summary>
