@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="820" height="62" viewBox="0 0 820 62">
+<svg xmlns="http://www.w3.org/2000/svg" width="560" height="64" viewBox="0 0 560 64">
   <defs>
     <linearGradient id="dhBar" x1="0" y1="0" x2="1" y2="0">
       <stop offset="0%" stop-color="#22d3ee"/>
@@ -10,8 +10,8 @@
       <stop offset="100%" stop-color="#0b1020"/>
     </linearGradient>
   </defs>
-  <rect x="6" y="4" width="808" height="54" rx="13" fill="url(#dhBg)" stroke="#24304a" stroke-width="1.4"/>
-  <rect x="24" y="19" width="5" height="24" rx="2.5" fill="url(#dhBar)"/>
-  <text x="42" y="37" font-family="'DejaVu Sans', 'Segoe UI', system-ui, -apple-system, Roboto, sans-serif" font-size="19" font-weight="800" fill="#f1f5f9" letter-spacing="0.7">DOCUMENTATION &amp; GUIDES</text>
-  <text x="794" y="36" text-anchor="end" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="12.5" font-weight="700" fill="#34d399">8 GUIDES · TAP TO OPEN</text>
+  <rect x="6" y="4" width="548" height="56" rx="14" fill="url(#dhBg)" stroke="#24304a" stroke-width="1.5"/>
+  <rect x="22" y="19" width="5" height="26" rx="2.5" fill="url(#dhBar)"/>
+  <text x="38" y="38" font-family="'DejaVu Sans', 'Segoe UI', system-ui, -apple-system, Roboto, sans-serif" font-size="20" font-weight="800" fill="#f1f5f9">DOCUMENTATION</text>
+  <text x="536" y="37" text-anchor="end" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="12" font-weight="800" fill="#34d399">8 GUIDES · TAP ↗</text>
 </svg>

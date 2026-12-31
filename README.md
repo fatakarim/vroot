@@ -3,13 +3,15 @@
 <!-- 1. Animated Hero Banner (flows into clickable neon badges + description/metrics + live terminal) -->
 <img src="docs/assets/hero.svg" width="100%" alt="vroot v4.4.1 — Userspace ARM64 Linux OCI Container Engine" />
 
-<!-- 2. Individual CLICKABLE Animated Neon Badges -->
+<!-- 2. Individual CLICKABLE Animated Neon Badges (Big 3 + 2 Mobile-First Grid) -->
 <p align="center">
-  <a href="https://github.com/fatakarim/vroot/actions/workflows/ci.yml"><img src="docs/assets/badge-ci.svg" width="19.2%" alt="CI Passing" /></a>
-  <a href="https://github.com/fatakarim/vroot/releases/latest"><img src="docs/assets/badge-release.svg" width="19.2%" alt="Release v4.4.1" /></a>
-  <a href="#benchmarks--verified-platforms"><img src="docs/assets/badge-arch.svg" width="19.2%" alt="ARM64 Architecture" /></a>
-  <a href="LICENSE"><img src="docs/assets/badge-license.svg" width="19.2%" alt="License MPL-2.0" /></a>
-  <a href="https://github.com/fatakarim/vroot/attestations"><img src="docs/assets/badge-slsa.svg" width="19.2%" alt="SLSA v1 4/4 Attested" /></a>
+  <a href="https://github.com/fatakarim/vroot/actions/workflows/ci.yml"><img src="docs/assets/badge-ci.svg" width="32%" alt="CI Passing" /></a>
+  <a href="https://github.com/fatakarim/vroot/releases/latest"><img src="docs/assets/badge-release.svg" width="32%" alt="Release v4.4.1" /></a>
+  <a href="#benchmarks--verified-platforms"><img src="docs/assets/badge-arch.svg" width="32%" alt="ARM64 Architecture" /></a>
+</p>
+<p align="center">
+  <a href="LICENSE"><img src="docs/assets/badge-license.svg" width="48.5%" alt="License MPL-2.0" /></a>
+  <a href="https://github.com/fatakarim/vroot/attestations"><img src="docs/assets/badge-slsa.svg" width="48.5%" alt="SLSA v1 4/4 Attested" /></a>
 </p>
 
 <!-- 3. Seamless Description Deck + Metrics + Live Framed Terminal -->
