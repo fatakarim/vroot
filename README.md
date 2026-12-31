@@ -1,25 +1,10 @@
 <div align="center">
 
-<!-- Animated High-Tech Systems Hero -->
-<img src="docs/assets/hero.svg" width="100%" alt="vroot v4.4.1 — Userspace ARM64 Linux OCI Container Engine" />
-
-<br />
+<!-- Unified Animated Systems Hero + Live Framed Terminal (seamless single-unit cockpit) -->
+<img src="docs/assets/hero.svg" width="100%" alt="vroot v4.4.1 — Userspace ARM64 Linux OCI Container Engine | CI Passing | MPL-2.0 | SLSA v1 4/4" /><br /><a href="docs/assets/demo.gif"><img src="docs/assets/demo-framed.gif" width="100%" alt="Live terminal demo: vrun doctor, sandboxed nginx:alpine (HTTP 200), vrun top, and --sandbox blocking /proc/self/mem" /></a><br /><img src="docs/assets/demo-footer.svg" width="100%" alt="Live capture on unrooted Android 16 Termux (ARM64)" />
 
 <p>
-  <a href="https://github.com/fatakarim/vroot/actions/workflows/ci.yml"><img src="https://github.com/fatakarim/vroot/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-  <a href="https://github.com/fatakarim/vroot/releases/latest"><img src="https://img.shields.io/badge/release-v4.4.1-0B1120?style=flat-square&logo=github&logoColor=22D3EE&labelColor=0B1120&color=0EA5E9" alt="Release v4.4.1" /></a>
-  <img src="https://img.shields.io/badge/arch-ARM64_(aarch64)-0B1120?style=flat-square&logo=arm&logoColor=818CF8&labelColor=0B1120&color=6366F1" alt="ARM64" />
-  <img src="https://img.shields.io/badge/license-MPL--2.0-0B1120?style=flat-square&labelColor=0B1120&color=10B981" alt="MPL-2.0" />
-  <img src="https://img.shields.io/badge/SLSA_v1-4%2F4_attested-0B1120?style=flat-square&labelColor=0B1120&color=34D399" alt="SLSA v1" />
-</p>
-
-<p>
-  <b>Run ARM64 Linux OCI containers</b> (<code>alpine</code>, <code>debian</code>, <code>ubuntu</code>, <code>nginx</code>, <code>postgres</code>, <code>redis</code>, <code>node</code>, <code>traefik</code>)<br />
-  on unrooted Android/Termux or unprivileged Linux — <b>no root, no Magisk, no kernel namespaces, no emulation.</b>
-</p>
-
-<p>
-  <a href="#install--quickstart-arm64"><b><code>Install &amp; Quickstart</code></b></a>
+  <a href="#install--quickstart-arm64"><b><code>Install & Quickstart</code></b></a>
   &nbsp;·&nbsp;
   <a href="#syscall-interception--architecture"><b><code>Architecture</code></b></a>
   &nbsp;·&nbsp;
@@ -29,14 +14,12 @@
   &nbsp;·&nbsp;
   <a href="docs/POCKET_SERVER.md"><b><code>Pocket AI Server</code></b></a>
   &nbsp;·&nbsp;
+  <a href="https://github.com/fatakarim/vroot/actions/workflows/ci.yml"><b><code>CI</code></b></a>
+  &nbsp;·&nbsp;
+  <a href="https://github.com/fatakarim/vroot/releases/latest"><b><code>Releases</code></b></a>
+  &nbsp;·&nbsp;
   <a href="SECURITY.md"><b><code>SECURITY.md</code></b></a>
 </p>
-
-<br />
-
-<img src="docs/assets/demo.gif" alt="vroot running sandboxed nginx:alpine on non-root Android Termux" width="700" />
-<br />
-<sub><em>Live capture on unrooted Android 16 Termux (ARM64): <code>vrun doctor</code>, sandboxed <code>nginx:alpine</code> (HTTP 200), <code>vrun top</code>, and <code>--sandbox</code> blocking <code>/proc/self/mem</code>.</em></sub>
 
 </div>
 
