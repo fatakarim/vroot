@@ -1,0 +1,78 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="560" height="794" viewBox="0 0 560 794">
+  <defs>
+    <linearGradient id="sbBg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0f172b"/>
+      <stop offset="100%" stop-color="#090f1f"/>
+    </linearGradient>
+    <linearGradient id="sbBar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#34d399"/>
+      <stop offset="50%" stop-color="#a78bfa"/>
+      <stop offset="100%" stop-color="#22d3ee"/>
+    </linearGradient>
+  </defs>
+  <style><![CDATA[
+    .sub-laser { stroke-dasharray: 160 1360; animation: sRun 7s linear infinite; }
+    @keyframes sRun { from { stroke-dashoffset: 1520; } to { stroke-dashoffset: 0; } }
+  ]]></style>
+  <rect width="560" height="794" rx="18" fill="#060a14"/>
+  <rect x="6" y="6" width="548" height="782" rx="16" fill="url(#sbBg)" stroke="#24304a" stroke-width="1.5"/>
+  <rect x="20" y="23" width="5" height="24" rx="2.5" fill="url(#sbBar)"/>
+  <text x="36" y="42" font-family="'DejaVu Sans', 'Segoe UI', system-ui, -apple-system, Roboto, sans-serif" font-size="20" font-weight="800" fill="#f1f5f9">EXPERIMENTAL SUBSYSTEMS</text>
+  
+  <g transform="translate(16, 66)">
+    <rect width="528" height="232" rx="14" fill="#0f182e" stroke="#24314f" stroke-width="1.3"/>
+    <rect class="sub-laser" style="animation-delay:0.00s" width="528" height="232" rx="14" fill="none" stroke="#34d399" stroke-width="2.2" stroke-linecap="round"/>
+    <rect x="20" y="0" width="488" height="3" rx="1.5" fill="#34d399" opacity="0.92"/>
+    <text x="18" y="37" font-family="'DejaVu Sans', 'Segoe UI', system-ui, -apple-system, Roboto, sans-serif" font-size="20" font-weight="800" fill="#f1f5f9">--sandbox Supervisor</text>
+    <rect x="436.4" y="16" width="75.6" height="28" rx="14" fill="#0c2d29" stroke="#34d399" stroke-width="1.1"/>
+    <text x="474.2" y="34.5" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="11.2" font-weight="800" fill="#34d399">OPT-IN</text>
+    
+      <rect x="16" y="62" width="496" height="44" rx="10" fill="#0a1224" stroke="#34d399" stroke-width="1.1" stroke-opacity="0.5"/>
+      <text x="30" y="81" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="13.8" font-weight="800" fill="#f1f5f9">1. Guest Process (cBPF)</text>
+      <text x="30" y="98" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="12" fill="#cbd5e1">AUDIT_ARCH_AARCH64 · 83 hard-denies</text><line x1="264" y1="106" x2="264" y2="118" stroke="#34d399" stroke-width="1.8" stroke-opacity="0.78"/><circle cx="264" cy="106" r="3.4" fill="#34d399"><animate attributeName="cy" values="106;118" dur="1.05s" begin="0.00s" repeatCount="indefinite"/></circle>
+      <rect x="16" y="118" width="496" height="44" rx="10" fill="#0a1224" stroke="#34d399" stroke-width="1.1" stroke-opacity="0.5"/>
+      <text x="30" y="137" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="13.8" font-weight="800" fill="#f1f5f9">2. Out-of-process Supervisor</text>
+      <text x="30" y="154" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="12" fill="#cbd5e1">USER_NOTIF (5.9+) · ptrace &lt;5.9</text><line x1="264" y1="162" x2="264" y2="174" stroke="#34d399" stroke-width="1.8" stroke-opacity="0.78"/><circle cx="264" cy="162" r="3.4" fill="#34d399"><animate attributeName="cy" values="162;174" dur="1.05s" begin="0.35s" repeatCount="indefinite"/></circle>
+      <rect x="16" y="174" width="496" height="44" rx="10" fill="#0a1224" stroke="#34d399" stroke-width="1.1" stroke-opacity="0.5"/>
+      <text x="30" y="193" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="13.8" font-weight="800" fill="#f1f5f9">3. Hardened Host Mediation</text>
+      <text x="30" y="210" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="12" fill="#cbd5e1">O_NOFOLLOW · ADDFD · --no-net</text>
+  </g>
+  
+  <g transform="translate(16, 308)">
+    <rect width="528" height="232" rx="14" fill="#0f182e" stroke="#24314f" stroke-width="1.3"/>
+    <rect class="sub-laser" style="animation-delay:1.20s" width="528" height="232" rx="14" fill="none" stroke="#a78bfa" stroke-width="2.2" stroke-linecap="round"/>
+    <rect x="20" y="0" width="488" height="3" rx="1.5" fill="#a78bfa" opacity="0.92"/>
+    <text x="18" y="37" font-family="'DejaVu Sans', 'Segoe UI', system-ui, -apple-system, Roboto, sans-serif" font-size="20" font-weight="800" fill="#f1f5f9">Mini-CRIU v7 + vwake</text>
+    <rect x="427.8" y="16" width="84.2" height="28" rx="14" fill="#221a3d" stroke="#a78bfa" stroke-width="1.1"/>
+    <text x="469.9" y="34.5" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="11.2" font-weight="800" fill="#a78bfa">PREVIEW</text>
+    
+      <rect x="16" y="62" width="496" height="44" rx="10" fill="#0a1224" stroke="#a78bfa" stroke-width="1.1" stroke-opacity="0.5"/>
+      <text x="30" y="81" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="13.8" font-weight="800" fill="#f1f5f9">1. Freeze Process / MTREE</text>
+      <text x="30" y="98" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="12" fill="#cbd5e1">vtid · &lt;=16 procs · socketpair</text><line x1="264" y1="106" x2="264" y2="118" stroke="#a78bfa" stroke-width="1.8" stroke-opacity="0.78"/><circle cx="264" cy="106" r="3.4" fill="#a78bfa"><animate attributeName="cy" values="106;118" dur="1.05s" begin="1.20s" repeatCount="indefinite"/></circle>
+      <rect x="16" y="118" width="496" height="44" rx="10" fill="#0a1224" stroke="#a78bfa" stroke-width="1.1" stroke-opacity="0.5"/>
+      <text x="30" y="137" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="13.8" font-weight="800" fill="#f1f5f9">2. Sign .vckpt v7 Store</text>
+      <text x="30" y="154" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="12" fill="#cbd5e1">HMAC-SHA256 · --parent deltas</text><line x1="264" y1="162" x2="264" y2="174" stroke="#a78bfa" stroke-width="1.8" stroke-opacity="0.78"/><circle cx="264" cy="162" r="3.4" fill="#a78bfa"><animate attributeName="cy" values="162;174" dur="1.05s" begin="1.55s" repeatCount="indefinite"/></circle>
+      <rect x="16" y="174" width="496" height="44" rx="10" fill="#0a1224" stroke="#a78bfa" stroke-width="1.1" stroke-opacity="0.5"/>
+      <text x="30" y="193" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="13.8" font-weight="800" fill="#f1f5f9">3. TCP Hold &amp; Auto-Wake</text>
+      <text x="30" y="210" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="12" fill="#cbd5e1">18 KB C vwake · ~560 kB idle</text>
+  </g>
+  
+  <g transform="translate(16, 550)">
+    <rect width="528" height="232" rx="14" fill="#0f182e" stroke="#24314f" stroke-width="1.3"/>
+    <rect class="sub-laser" style="animation-delay:2.40s" width="528" height="232" rx="14" fill="none" stroke="#22d3ee" stroke-width="2.2" stroke-linecap="round"/>
+    <rect x="20" y="0" width="488" height="3" rx="1.5" fill="#22d3ee" opacity="0.92"/>
+    <text x="18" y="37" font-family="'DejaVu Sans', 'Segoe UI', system-ui, -apple-system, Roboto, sans-serif" font-size="20" font-weight="800" fill="#f1f5f9">--gpu Vulkan Compute</text>
+    <rect x="410.6" y="16" width="101.4" height="28" rx="14" fill="#0c263e" stroke="#22d3ee" stroke-width="1.1"/>
+    <text x="461.3" y="34.5" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="11.2" font-weight="800" fill="#22d3ee">ZERO-LIBC</text>
+    
+      <rect x="16" y="62" width="496" height="44" rx="10" fill="#0a1224" stroke="#22d3ee" stroke-width="1.1" stroke-opacity="0.5"/>
+      <text x="30" y="81" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="13.8" font-weight="800" fill="#f1f5f9">1. libvulkan_vroot.so</text>
+      <text x="30" y="98" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="12" fill="#cbd5e1">57 KB · 0 DT_NEEDED · 0 U syms</text><line x1="264" y1="106" x2="264" y2="118" stroke="#22d3ee" stroke-width="1.8" stroke-opacity="0.78"/><circle cx="264" cy="106" r="3.4" fill="#22d3ee"><animate attributeName="cy" values="106;118" dur="1.05s" begin="2.40s" repeatCount="indefinite"/></circle>
+      <rect x="16" y="118" width="496" height="44" rx="10" fill="#0a1224" stroke="#22d3ee" stroke-width="1.1" stroke-opacity="0.5"/>
+      <text x="30" y="137" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="13.8" font-weight="800" fill="#f1f5f9">2. /run/vgpu.sock + Token</text>
+      <text x="30" y="154" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="12" fill="#cbd5e1">0600 socket · VRAM quotas</text><line x1="264" y1="162" x2="264" y2="174" stroke="#22d3ee" stroke-width="1.8" stroke-opacity="0.78"/><circle cx="264" cy="162" r="3.4" fill="#22d3ee"><animate attributeName="cy" values="162;174" dur="1.05s" begin="2.75s" repeatCount="indefinite"/></circle>
+      <rect x="16" y="174" width="496" height="44" rx="10" fill="#0a1224" stroke="#22d3ee" stroke-width="1.1" stroke-opacity="0.5"/>
+      <text x="30" y="193" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="13.8" font-weight="800" fill="#f1f5f9">3. vgpud DMA-BUF Copy</text>
+      <text x="30" y="210" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="12" fill="#cbd5e1">Adreno Turnip · Mali-G52/G57</text>
+  </g>
+</svg>

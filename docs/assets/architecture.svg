@@ -1,0 +1,86 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="560" height="512" viewBox="0 0 560 512">
+  <defs>
+    <linearGradient id="aBg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0f172b"/>
+      <stop offset="100%" stop-color="#090f1f"/>
+    </linearGradient>
+    <linearGradient id="aBar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#22d3ee"/>
+      <stop offset="50%" stop-color="#818cf8"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+  </defs>
+  <rect width="560" height="512" rx="18" fill="#060a14"/>
+  <rect x="6" y="6" width="548" height="500" rx="16" fill="url(#aBg)" stroke="#24304a" stroke-width="1.5"/>
+  <rect x="20" y="23" width="5" height="24" rx="2.5" fill="url(#aBar)"/>
+  <text x="36" y="42" font-family="'DejaVu Sans', 'Segoe UI', system-ui, -apple-system, Roboto, sans-serif" font-size="20" font-weight="800" fill="#f1f5f9">SYSCALL INTERCEPTION</text>
+  <text x="538" y="41" text-anchor="end" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="11.5" fill="#94a3b8">newfstatat</text>
+  
+  <g transform="translate(16, 68)">
+    <rect width="528" height="122" rx="13" fill="#14111f" stroke="#4c2233" stroke-width="1.2"/>
+    <rect x="0" y="18" width="4.5" height="86" rx="2.25" fill="#fb7185"/>
+    <text x="18" y="34" font-family="'DejaVu Sans', 'Segoe UI', system-ui, -apple-system, Roboto, sans-serif" font-size="18.5" font-weight="800" fill="#fb7185">PRoot (ptrace)</text>
+    <text x="18" y="54" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="12" fill="#94a3b8">2× ctx switches</text>
+    <text x="510" y="42" text-anchor="end" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="22" font-weight="800" fill="#fb7185">384.1 µs</text>
+
+    <rect x="18" y="68" width="144" height="40" rx="9" fill="#0b1326" stroke="#fb7185" stroke-width="1.2" stroke-opacity="0.75"/>
+    <text x="90" y="93" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="13.5" font-weight="700" fill="#e2e8f0">svc #0</text>
+
+    <line x1="162" y1="88" x2="192" y2="88" stroke="#fb7185" stroke-width="2.2" stroke-dasharray="4 4"/>
+    <rect x="192" y="68" width="144" height="40" rx="9" fill="#2a1420" stroke="#fb7185" stroke-width="1.4"/>
+    <text x="264" y="93" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="13.5" font-weight="800" fill="#f8fafc">CTX #1/2</text>
+
+    <line x1="336" y1="88" x2="366" y2="88" stroke="#fb7185" stroke-width="2.2" stroke-dasharray="4 4"/>
+    <rect x="366" y="68" width="144" height="40" rx="9" fill="#0b1326" stroke="#fb7185" stroke-width="1.2" stroke-opacity="0.75"/>
+    <text x="438" y="93" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="13.5" font-weight="700" fill="#e2e8f0">Resume</text>
+
+    <circle cx="162" cy="88" r="4.6" fill="#fb7185">
+      <animate attributeName="cx" values="162;366" dur="4.2s" repeatCount="indefinite"/>
+    </circle>
+  </g>
+  <g transform="translate(16, 202)">
+    <rect width="528" height="122" rx="13" fill="#171622" stroke="#4b3c1f" stroke-width="1.2"/>
+    <rect x="0" y="18" width="4.5" height="86" rx="2.25" fill="#fbbf24"/>
+    <text x="18" y="34" font-family="'DejaVu Sans', 'Segoe UI', system-ui, -apple-system, Roboto, sans-serif" font-size="18.5" font-weight="800" fill="#fbbf24">--no-rewrite</text>
+    <text x="18" y="54" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="12" fill="#94a3b8">pure SIGSYS trap</text>
+    <text x="510" y="42" text-anchor="end" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="22" font-weight="800" fill="#fbbf24">19.57 µs</text>
+
+    <rect x="18" y="68" width="144" height="40" rx="9" fill="#0b1326" stroke="#fbbf24" stroke-width="1.2" stroke-opacity="0.75"/>
+    <text x="90" y="93" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="13.5" font-weight="700" fill="#e2e8f0">svc #0</text>
+
+    <line x1="162" y1="88" x2="192" y2="88" stroke="#fbbf24" stroke-width="2.2" stroke-dasharray="4 4"/>
+    <rect x="192" y="68" width="144" height="40" rx="9" fill="#2a2214" stroke="#fbbf24" stroke-width="1.4"/>
+    <text x="264" y="93" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="13.5" font-weight="800" fill="#f8fafc">SIGSYS</text>
+
+    <line x1="336" y1="88" x2="366" y2="88" stroke="#fbbf24" stroke-width="2.2" stroke-dasharray="4 4"/>
+    <rect x="366" y="68" width="144" height="40" rx="9" fill="#0b1326" stroke="#fbbf24" stroke-width="1.2" stroke-opacity="0.75"/>
+    <text x="438" y="93" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="13.5" font-weight="700" fill="#e2e8f0">sigret</text>
+
+    <circle cx="162" cy="88" r="4.6" fill="#fbbf24">
+      <animate attributeName="cx" values="162;366" dur="2.5s" repeatCount="indefinite"/>
+    </circle>
+  </g>
+  <g transform="translate(16, 336)">
+    <rect width="528" height="122" rx="13" fill="#0d1b30" stroke="#22d3ee" stroke-width="2"/>
+    <rect x="0" y="18" width="4.5" height="86" rx="2.25" fill="#22d3ee"/>
+    <text x="18" y="34" font-family="'DejaVu Sans', 'Segoe UI', system-ui, -apple-system, Roboto, sans-serif" font-size="18.5" font-weight="800" fill="#22d3ee">vroot default</text>
+    <text x="18" y="54" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="12" fill="#94a3b8">Zero-SIGSYS · 49.3×</text>
+    <text x="510" y="42" text-anchor="end" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="22" font-weight="800" fill="#34d399">7.79 µs</text>
+
+    <rect x="18" y="68" width="144" height="40" rx="9" fill="#0b1326" stroke="#22d3ee" stroke-width="1.2" stroke-opacity="0.75"/>
+    <text x="90" y="93" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="13.5" font-weight="700" fill="#e2e8f0">b island</text>
+
+    <line x1="162" y1="88" x2="192" y2="88" stroke="#34d399" stroke-width="2.2" stroke-dasharray="none"/>
+    <rect x="192" y="68" width="144" height="40" rx="9" fill="#0d2a29" stroke="#34d399" stroke-width="1.4"/>
+    <text x="264" y="93" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="13.5" font-weight="800" fill="#f8fafc">vkernel</text>
+
+    <line x1="336" y1="88" x2="366" y2="88" stroke="#34d399" stroke-width="2.2" stroke-dasharray="none"/>
+    <rect x="366" y="68" width="144" height="40" rx="9" fill="#0b1326" stroke="#22d3ee" stroke-width="1.2" stroke-opacity="0.75"/>
+    <text x="438" y="93" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="13.5" font-weight="700" fill="#e2e8f0">Return</text>
+
+    <circle cx="162" cy="88" r="4.6" fill="#34d399">
+      <animate attributeName="cx" values="162;366" dur="1.15s" repeatCount="indefinite"/>
+    </circle>
+  </g>
+  <text x="20" y="489" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="11.5" fill="#94a3b8"><tspan fill="#a78bfa" font-weight="700">OPT-IN:</tspan> --sandbox · --gpu Vulkan · Mini-CRIU v7</text>
+</svg>

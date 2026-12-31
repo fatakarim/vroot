@@ -1,0 +1,113 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="560" height="318" viewBox="0 0 560 318">
+  <defs>
+    <linearGradient id="dkBg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#060b18"/>
+      <stop offset="100%" stop-color="#061220"/>
+    </linearGradient>
+    <linearGradient id="dkBar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#22d3ee"/>
+      <stop offset="50%" stop-color="#818cf8"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <pattern id="dkGrid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#22d3ee" stroke-width="0.6" stroke-opacity="0.06"/>
+    </pattern>
+  </defs>
+  <style><![CDATA[
+    .eq1 { animation: eqb 1.3s ease-in-out 0.0s infinite; transform-box: fill-box; transform-origin: bottom; }
+    .eq2 { animation: eqb 1.3s ease-in-out 0.25s infinite; transform-box: fill-box; transform-origin: bottom; }
+    .eq3 { animation: eqb 1.3s ease-in-out 0.5s infinite; transform-box: fill-box; transform-origin: bottom; }
+    .eq4 { animation: eqb 1.3s ease-in-out 0.75s infinite; transform-box: fill-box; transform-origin: bottom; }
+    @keyframes eqb { 0%, 100% { transform: scaleY(0.3); } 50% { transform: scaleY(1); } }
+  ]]></style>
+  <rect x="1" y="0" width="558" height="318" fill="url(#dkBg)"/>
+  <rect x="1" y="0" width="558" height="318" fill="url(#dkGrid)"/>
+  <line x1="1" y1="0" x2="559" y2="0" stroke="#1e2d4a" stroke-width="1"/>
+
+  <!-- Description Deck -->
+  <g transform="translate(18, 16)">
+    <rect width="524" height="84" rx="12" fill="#0b1326" stroke="#1e2d4a" stroke-width="1.2"/>
+    <rect x="0" y="16" width="4" height="52" rx="2" fill="url(#dkBar)"/>
+    <text x="18" y="30" font-family="'DejaVu Sans', 'Segoe UI', system-ui, -apple-system, Roboto, sans-serif" font-size="14.5" fill="#e2e8f0">Run <tspan font-weight="800" fill="#22d3ee">ARM64 Linux OCI containers</tspan> on</text>
+    <text x="18" y="51" font-family="'DejaVu Sans', 'Segoe UI', system-ui, -apple-system, Roboto, sans-serif" font-size="14.2" fill="#cbd5e1">unrooted Android/Termux or Linux —</text>
+    <text x="18" y="72" font-family="'DejaVu Sans', 'Segoe UI', system-ui, -apple-system, Roboto, sans-serif" font-size="13.8" font-weight="700" fill="#34d399">no root, no Magisk, no namespaces, no VM.</text>
+  </g>
+
+  <!-- Huge 3x2 Metrics Grid -->
+  
+  <g transform="translate(18, 114)">
+    <rect width="168" height="64" rx="12" fill="#0d152a" stroke="#24314f" stroke-width="1.2"/>
+    <rect x="16" y="0" width="136" height="2.8" rx="1.4" fill="#22d3ee" opacity="0.9"/>
+    <text x="16" y="31" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="22" font-weight="800" fill="#22d3ee">v4.4.1</text>
+    <text x="16" y="51" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="11" font-weight="700" fill="#94a3b8" letter-spacing="0.6">RELEASE</text>
+    <circle cx="150" cy="32" r="3.8" fill="#22d3ee">
+      <animate attributeName="opacity" values="0.35;1;0.35" dur="2.6s" begin="0.00s" repeatCount="indefinite"/>
+    </circle>
+  </g>
+  <g transform="translate(196, 114)">
+    <rect width="168" height="64" rx="12" fill="#0d152a" stroke="#24314f" stroke-width="1.2"/>
+    <rect x="16" y="0" width="136" height="2.8" rx="1.4" fill="#34d399" opacity="0.9"/>
+    <text x="16" y="31" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="22" font-weight="800" fill="#34d399">vk=130</text>
+    <text x="16" y="51" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="11" font-weight="700" fill="#94a3b8" letter-spacing="0.6">SYSCALLS</text>
+    <circle cx="150" cy="32" r="3.8" fill="#34d399">
+      <animate attributeName="opacity" values="0.35;1;0.35" dur="2.6s" begin="0.35s" repeatCount="indefinite"/>
+    </circle>
+  </g>
+  <g transform="translate(374, 114)">
+    <rect width="168" height="64" rx="12" fill="#0d152a" stroke="#24314f" stroke-width="1.2"/>
+    <rect x="16" y="0" width="136" height="2.8" rx="1.4" fill="#818cf8" opacity="0.9"/>
+    <text x="16" y="31" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="22" font-weight="800" fill="#818cf8">6/6</text>
+    <text x="16" y="51" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="11" font-weight="700" fill="#94a3b8" letter-spacing="0.6">FORTRESS</text>
+    <circle cx="150" cy="32" r="3.8" fill="#818cf8">
+      <animate attributeName="opacity" values="0.35;1;0.35" dur="2.6s" begin="0.70s" repeatCount="indefinite"/>
+    </circle>
+  </g>
+  <g transform="translate(18, 188)">
+    <rect width="168" height="64" rx="12" fill="#0d152a" stroke="#24314f" stroke-width="1.2"/>
+    <rect x="16" y="0" width="136" height="2.8" rx="1.4" fill="#a78bfa" opacity="0.9"/>
+    <text x="16" y="31" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="22" font-weight="800" fill="#a78bfa">349+</text>
+    <text x="16" y="51" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="11" font-weight="700" fill="#94a3b8" letter-spacing="0.6">SEC TESTS</text>
+    <circle cx="150" cy="32" r="3.8" fill="#a78bfa">
+      <animate attributeName="opacity" values="0.35;1;0.35" dur="2.6s" begin="1.05s" repeatCount="indefinite"/>
+    </circle>
+  </g>
+  <g transform="translate(196, 188)">
+    <rect width="168" height="64" rx="12" fill="#0d152a" stroke="#24314f" stroke-width="1.2"/>
+    <rect x="16" y="0" width="136" height="2.8" rx="1.4" fill="#22d3ee" opacity="0.9"/>
+    <text x="16" y="31" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="22" font-weight="800" fill="#22d3ee">152k</text>
+    <text x="16" y="51" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="11" font-weight="700" fill="#94a3b8" letter-spacing="0.6">FUZZ RUNS</text>
+    <circle cx="150" cy="32" r="3.8" fill="#22d3ee">
+      <animate attributeName="opacity" values="0.35;1;0.35" dur="2.6s" begin="1.40s" repeatCount="indefinite"/>
+    </circle>
+  </g>
+  <g transform="translate(374, 188)">
+    <rect width="168" height="64" rx="12" fill="#0d152a" stroke="#24314f" stroke-width="1.2"/>
+    <rect x="16" y="0" width="136" height="2.8" rx="1.4" fill="#34d399" opacity="0.9"/>
+    <text x="16" y="31" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="22" font-weight="800" fill="#34d399">4/4</text>
+    <text x="16" y="51" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="11" font-weight="700" fill="#94a3b8" letter-spacing="0.6">SLSA v1</text>
+    <circle cx="150" cy="32" r="3.8" fill="#34d399">
+      <animate attributeName="opacity" values="0.35;1;0.35" dur="2.6s" begin="1.75s" repeatCount="indefinite"/>
+    </circle>
+  </g>
+
+  <!-- Terminal Window Top Bar (joins demo-framed.gif flush!) -->
+  <g transform="translate(0, 270)">
+    <rect x="1" y="0" width="558" height="48" fill="#080e1c"/>
+    <line x1="1" y1="0" x2="559" y2="0" stroke="url(#dkBar)" stroke-width="1.6" opacity="0.72"/>
+    <line x1="1" y1="47" x2="559" y2="47" stroke="#1e2d4a" stroke-width="1"/>
+    <circle cx="24" cy="24" r="5.5" fill="#fb7185"/>
+    <circle cx="44" cy="24" r="5.5" fill="#fbbf24"/>
+    <circle cx="64" cy="24" r="5.5" fill="#34d399"/>
+    <text x="84" y="28.5" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="13.2" font-weight="700" fill="#f1f5f9">termux@android16</text>
+    <text x="220" y="28.5" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="13.2" fill="#22d3ee">:~$</text>
+    <g transform="translate(420, 15)">
+      <rect class="eq1" x="0" y="0" width="3.5" height="18" rx="1.5" fill="#22d3ee"/>
+      <rect class="eq2" x="7" y="0" width="3.5" height="18" rx="1.5" fill="#818cf8"/>
+      <rect class="eq3" x="14" y="0" width="3.5" height="18" rx="1.5" fill="#34d399"/>
+      <rect class="eq4" x="21" y="0" width="3.5" height="18" rx="1.5" fill="#22d3ee"/>
+    </g>
+    <text x="454" y="28.5" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="12" font-weight="800" fill="#34d399">LIVE DEMO</text>
+  </g>
+  <line x1="1" y1="0" x2="1" y2="318" stroke="#24304a" stroke-width="1.8"/>
+  <line x1="559" y1="0" x2="559" y2="318" stroke="#24304a" stroke-width="1.8"/>
+</svg>
