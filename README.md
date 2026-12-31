@@ -47,20 +47,11 @@
 
 ### Feature Maturity Split
 
-| Tier | Scope | Key Highlights |
-| :--- | :--- | :--- |
-| **Core Stable** | `vk=130` · `vmeta v3` | Non-root `4K`/`16K`/`64K` ARM64 ELF loader, `SECCOMP_RET_TRAP` virtual kernel (strict 64-bit `x8` guard), Userspace OverlayFS with virtual `chown`/`chmod` & `.vroot_hl` hardlinks (`vmeta v3` ping-pong crash-atomic store) + `--read-only` rootfs, guest `seccomp()` VM, virtual `/proc` PID 1, `--pids-limit`, TTY job control, OCI pull/build/Compose/`doctor`, cross-image dedup, and Unix-socket Docker Engine API daemon (`vrun daemon`). |
-| **Experimental / Opt-In** | `--sandbox` · `--gpu` · `Mini-CRIU v7` | Out-of-process `--sandbox` / `--sandbox-strict` / `--no-net` (`USER_NOTIF` on `5.9+`, cBPF-filtered `ptrace` fallback on `4.14–5.8`), Zero-SIGSYS `svc #0` rewriter (**Fortress Gate 6 ABI isolation**: `-ffixed-x18`, `-ffixed-x28`, `0` NEON clobbers, `0 @plt`), `--anon-exec` (Android `targetSdk 35+`), `Mini-CRIU v7` (HMAC-SHA256 `.vckpt`, `vtid`, multi-process `MTREE`, `savepoint`/`rewind`, `vwake` TCP-hold `--idle-freeze`, `vswarm`), and zero-libc Compute-Only Vulkan ICD (`libvulkan_vroot.so`, `0 DT_NEEDED`/`0 U`, `DMA-BUF` zero-copy, VRAM checkpoint/restore). |
+<img src="docs/assets/maturity.svg" width="100%" alt="Feature Maturity Split — Core Stable vs Experimental / Opt-In" />
 
 ### At a Glance: `vroot` vs. PRoot vs. Docker
 
-| Capability | **`vroot` (v4.4.1)** | **PRoot / `proot-distro`** | **Docker / `runc`** |
-| :--- | :---: | :---: | :---: |
-| **100% Non-Root Android (Termux)** | **Yes** | **Yes** | No (needs root & namespaces) |
-| **Syscall Interception** | In-process `SECCOMP_RET_TRAP` + binary rewriting | Out-of-process `ptrace` (`2×` switches) | Native kernel namespaces |
-| **OCI Images, CoW & Compose** | **Built-in** (`pull`/`run`/`build`/`compose`/`daemon`) | Rootfs tarballs only | **Built-in** |
-| **Optional Confinement (`--sandbox`)** | **Yes** (`USER_NOTIF` `5.9+` / `ptrace` `4.14–5.8`, best-effort) | No | Namespaces + cgroups + seccomp |
-| **Checkpoint / Scale-to-Zero / GPU** | **Experimental** (`Mini-CRIU v7`, `vwake`, `--gpu` VRAM ckpt) | No | CRIU (root) / NVIDIA Toolkit |
+<img src="docs/assets/compare.svg" width="100%" alt="At a Glance — vroot v4.4.1 vs PRoot vs Docker" />
 
 > **Good fit:** Android/Termux developers and unprivileged ARM64 Linux users who want standard OCI images, fast CoW OverlayFS, and a Docker-like CLI without QEMU or `ptrace` overhead.  
 > **Not a good fit:** Untrusted multi-tenant production hosting (use a VM or root namespaces/gVisor), x86_64 hosts (ARM64 only), or full Kubernetes/Swarm orchestration.
@@ -118,12 +109,18 @@ git clone https://github.com/fatakarim/vroot.git && cd vroot && ./install.sh
 
 > **Read [SECURITY.md](SECURITY.md) first:** Default Fast Mode runs in-process for **trusted developer workloads only**. `--sandbox` and `--sandbox-strict` provide **best-effort defense-in-depth confinement** and have **not** been formally audited.
 
+<details>
+<summary><b>View full Execution Modes comparison table</b></summary>
+<br />
+
 | Mode | Kernel Requirement | Filesystem Isolation | Syscall / Network Filter | Performance Profile |
 | :--- | :--- | :--- | :--- | :--- |
 | **Fast Mode** *(default)* | Linux `4.14+` | None (in-process virtualizer) | `AUDIT_ARCH_AARCH64` only | Fastest (`~1.08–1.13×` native `stat`, `~1.0×` CPU) |
 | **Hardened Fast Mode** (`--hardened`) | Linux `4.14+` | **None** (explicitly warned) | `83` kernel hard-denies (`EPERM`); `--no-net` allows `AF_UNIX` + `AF_NETLINK`(`NETLINK_ROUTE`) only | Fast Mode speed (`~1.1×` native) |
 | **Full Sandbox** (`--sandbox`) | Linux `5.9+` (`USER_NOTIF`) / `4.14–5.8` (`ptrace`) | Out-of-process `O_NOFOLLOW` + `ADDFD` / `ptrace` mediation + `--read-only` | `83` hard-denies, `openat2`/`clone3` `ENOSYS`, `socket()` domain/`NETLINK_ROUTE` & `get_robust_list` guards, loopback isolation, `--pids-limit`, `--no-net` | `~18.3×` native `stat` on `USER_NOTIF` (`ptrace` slower on path-heavy ops) |
 | **Strict Sandbox** (`--sandbox-strict`) | Same as Full Sandbox | Same as Full Sandbox | **Default-deny cBPF allowlist** (`139` allowed + `33` mediated + `83` hard-denied; unknown → `ENOSYS`; `--sandbox-audit` logs misses) | Nearly identical to `--sandbox` (`~18.9×` native `stat`) |
+
+</details>
 
 - **Live Syscall Accounting:** **83** kernel hard-denied syscalls + **33** supervisor-mediated syscalls + **139**-syscall `--sandbox-strict` allowlist + `clone3`, `openat2` & `sendto` inline rules = **258** `--sandbox-strict` BPF syscalls; **272** unique across all `vroot` tables — see [docs/SYSCALL_COVERAGE.md](docs/SYSCALL_COVERAGE.md).
 - **Safe Defaults (`v4.4.1`):** `-p 8080:80` binds `127.0.0.1:8080` by default (pass `-p 0.0.0.0:8080:80` for LAN); `vrun build` defaults `RUN` steps to `--sandbox`; `vrun run --sandbox --gpu` keeps raw `/dev/kgsl-3d0` and `/dev/mali0` blocked (`-EACCES`); `vswarm init`/`join` and `vrun ui` bind `127.0.0.1` by default (`vrun ui` fails closed on non-loopback `--host` without `--token`); `vcompose` & `vrootd` auto-enable `--idle-freeze` on Android API 31+ for single-TCP-port containers.
@@ -186,18 +183,26 @@ For Pocket AI server recipes (`vrun wake --image --health-path /health --gpu`), 
 
 <img src="docs/assets/divider.svg" width="100%" alt="" />
 
-## Documentation & License
+<div align="center">
 
-| Guide | Contents |
-| :--- | :--- |
-| **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | ARM64 ABI, binary rewriter, OverlayFS (`vmeta v3`), Mini-CRIU v7, `--sandbox` internals, source map & constraints |
-| **[docs/SYSCALL_COVERAGE.md](docs/SYSCALL_COVERAGE.md)** | Live source-generated syscall tables (`vk=130`) & verified workload compatibility board |
-| **[docs/COMPATIBILITY_AND_BENCHMARKS.md](docs/COMPATIBILITY_AND_BENCHMARKS.md)** | Device/kernel matrix, tested distros, pinned vs. unpinned benchmarks & `v1.2`–`v4.4.1` history |
-| **[docs/POCKET_SERVER.md](docs/POCKET_SERVER.md)** | Homelab Compose stack, Pocket AI `vwake`, `savepoint`/`rewind`, `vrun ui` & `vswarm` LAN migration |
-| **[docs/HOTPATH_WORKLOAD_EXPERIMENTS.md](docs/HOTPATH_WORKLOAD_EXPERIMENTS.md)** | `v3.2.0` hot-path optimization measurements (`python`, `node`, `go`) |
-| **[docs/ROADMAP.md](docs/ROADMAP.md)** | Completed milestones through `v4.4.1` and upcoming `v4.5.0` R&D backlog |
-| **[SECURITY.md](SECURITY.md)** | Threat model, 6 Fortress Gates, `v4.3.1`–`v4.4.1` hardening, `--no-net` & `--gpu` isolation, vulnerability reporting |
+<img src="docs/assets/docs-header.svg" width="100%" alt="Documentation & Guides" />
 
 <p align="center">
-  <sub>Contributions, device reports, and bug reports are welcome — see <a href="CONTRIBUTING.md"><b>CONTRIBUTING.md</b></a> &amp; <a href="CHANGELOG.md"><b>CHANGELOG.md</b></a> · Licensed under <a href="LICENSE"><b>MPL-2.0</b></a></sub>
+  <a href="docs/ARCHITECTURE.md"><img src="docs/assets/doc-arch.svg" width="24%" alt="ARCHITECTURE.md" /></a>
+  <a href="docs/SYSCALL_COVERAGE.md"><img src="docs/assets/doc-syscalls.svg" width="24%" alt="SYSCALL_COVERAGE.md" /></a>
+  <a href="docs/COMPATIBILITY_AND_BENCHMARKS.md"><img src="docs/assets/doc-compat.svg" width="24%" alt="COMPATIBILITY_AND_BENCHMARKS.md" /></a>
+  <a href="docs/POCKET_SERVER.md"><img src="docs/assets/doc-pocket.svg" width="24%" alt="POCKET_SERVER.md" /></a>
 </p>
+
+<p align="center">
+  <a href="docs/HOTPATH_WORKLOAD_EXPERIMENTS.md"><img src="docs/assets/doc-hotpath.svg" width="24%" alt="HOTPATH_WORKLOAD_EXPERIMENTS.md" /></a>
+  <a href="docs/ROADMAP.md"><img src="docs/assets/doc-roadmap.svg" width="24%" alt="ROADMAP.md" /></a>
+  <a href="SECURITY.md"><img src="docs/assets/doc-security.svg" width="24%" alt="SECURITY.md" /></a>
+  <a href="CONTRIBUTING.md"><img src="docs/assets/doc-contrib.svg" width="24%" alt="CONTRIBUTING.md" /></a>
+</p>
+
+<p align="center">
+  <sub>Contributions, device reports, and bug reports are welcome — see <a href="CHANGELOG.md"><b>CHANGELOG.md</b></a> · Licensed under <a href="LICENSE"><b>MPL-2.0</b></a></sub>
+</p>
+
+</div>

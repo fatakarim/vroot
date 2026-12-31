@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="264" height="86" viewBox="0 0 264 86">
+  <defs>
+    <linearGradient id="dcBg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#121c34"/>
+      <stop offset="100%" stop-color="#091020"/>
+    </linearGradient>
+  </defs>
+  <style><![CDATA[
+    .dc-run { stroke-dasharray: 84 608; animation: dcRun 5.2s linear 0.80s infinite; }
+    @keyframes dcRun { from { stroke-dashoffset: 692; } to { stroke-dashoffset: 0; } }
+  ]]></style>
+  <rect x="1" y="1" width="262" height="84" rx="12" fill="url(#dcBg)" stroke="#24314f" stroke-width="1.1"/>
+  <rect class="dc-run" x="1" y="1" width="262" height="84" rx="12" fill="none" stroke="#38bdf8" stroke-width="1.9" stroke-linecap="round"/>
+  <rect x="1" y="18" width="3" height="50" rx="1.5" fill="#38bdf8" opacity="0.9"/>
+
+  <rect x="14" y="13" width="37.2" height="16" rx="8" fill="#0c2a44" stroke="#38bdf8" stroke-width="0.8" stroke-opacity="0.72"/>
+  <text x="32.6" y="24" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="7.8" font-weight="700" fill="#38bdf8">PLAN</text>
+  <text x="251" y="24" text-anchor="end" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="10.5" fill="#64748b">↗</text>
+
+  <text x="14" y="46" font-family="'DejaVu Sans', 'Segoe UI', system-ui, -apple-system, Roboto, sans-serif" font-size="13.2" font-weight="800" fill="#f1f5f9">ROADMAP.md</text>
+  <text x="14" y="62" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="8.6" fill="#94a3b8">Completed through v4.4.1</text>
+  <text x="14" y="75" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="8.6" fill="#64748b">Upcoming v4.5.0 R&amp;D backlog</text>
+</svg>
