@@ -2,6 +2,19 @@
 
 All notable changes to `vroot` / `vrun` are documented in this file.
 
+## [4.4.1] — 2026-12-31 (Security Audit Hotfix — `AUD-01`, `AUD-02`, `AUD-03`, `AUD-05`, `AUD-10`)
+### Security Fixes (PR #54)
+- **P0 Sandbox Escape Fixes (`ptrace` `< 5.9`, `src/sandbox.c`)**:
+  - **`AUD-01` (Dangling symlink `canonicalize_host_path()` + `ptrace` `openat`)**: Iteratively follow dangling symlinks (capped at 40 hops, rejecting `/proc` targets and `..` in non-existent tail) when `follow_last=1` and `realpath()` fails, and force `O_NOFOLLOW` on non-magiclink canonicalized paths in `ptrace` `openat`/`openat2` (keeping `/proc/self/fd/*` and `/dev/stdin` excluded).
+  - **`AUD-03` (Blocking FIFO + `RENAME_EXCHANGE` & `inotify_add_watch`)**: Added per-path/ancestor FIFO barrier (`g_pt_fifo_paths` + `pt_mutating_conflicts_fifo`) so blocking FIFO/device `openat()` defers conflicting `linkat`/`symlinkat`/`renameat*`/`unlinkat` across both sides (`oldpath`/`newpath`) without blocking peer `openat()` or unrelated paths, and enforced `holds_barrier = 1` on `inotify_add_watch`.
+- **`USER_NOTIF` Process Lifecycle Hardening (`AUD-02`, `src/sandbox.c`)**:
+  - Routed fatal-by-default `prctl(PR_SET_PDEATHSIG)` signals (`SIGQUIT`/`USR1`/`USR2`/`TERM`/`PWR`) to the supervisor: all threads of `root_child_pid` (checked via `lookup_tgid()`) are locked to `SIGKILL` (`-EPERM` otherwise), preventing `root_child_pid` from replacing `SIGKILL` with an ignorable signal (e.g. `SIGTERM` + `SIG_IGN`) and surviving supervisor `SIGKILL` under `USER_NOTIF`, while descendant workers (e.g. Postgres 16) retain fatal-by-default signals.
+- **Storage Dedup TOCTOU Hardening (`AUD-05`, `vrun.py`)**:
+  - Added `_os_link_nofollow()` (`follow_symlinks=False` + `ELOOP` guard on fallback), switched `deduplicate_rootfs()` to single-FD `O_NOFOLLOW` hashing/copying (`_sha256_fd()` + `_copy_fd_to_pool()` verifying final digest), verified `(dev, ino, size, mode)` after hardlinking into `tmp_pool`, and re-verified target `(dev, ino)` before `os.replace()`.
+- **Docs & Regression Coverage (`AUD-04`, `AUD-10`)**:
+  - Synced `SECURITY.md` (`openat2` mediated in `--sandbox`, `-ENOSYS` only in `--hardened`, plus `PR_SET_PDEATHSIG` root-vs-descendant policy), updated `reg_pdeathsig` in `tests/test_issue5_hardening.py`, and added `tests/test_v441_audit_hotfix.py` (`6/6` tests across both `USER_NOTIF` and `ptrace`, `0` skipped).
+- **Coverage (`v4.4.1`)**: `vk=130`, `deny=83`, `notif=33`, `strict_allow=139`, `strict_bpf=258`, `union=272`, `sec_tests=349`, Fortress Gates `6/6` (`0 @plt`), `152k` fuzz PASS, `make oracle` `0` drifts, `make test-419` `14/14`.
+
 ## [4.4.0] — 2026-12-30 (Kernel `< 5.9` Speedups, Auto `--idle-freeze`, Cross-Image Dedup & Control-Plane Hardening)
 ### Orchestration & Live Migration
 - **`vswarm` Same-Name Live Migration (PR #39, `vswarm.py`, `vrun.py`)**: Supported live/warm migration onto an existing stopped/stale target container name cleanly without name collisions or orphaned store metadata.
