@@ -307,15 +307,40 @@ int probe_main(long argc, char **argv) {
     }
 
     if (streq(mode, "reg_pdeathsig")) {
-        // Regression test: fatal-by-default SIGPWR(30)/SIGTERM(15) allowed, 0 and SIGCHLD(17) denied
+        // AUD-02 regression test:
+        // - root_child_pid (direct child of supervisor): SIGKILL allowed, SIGPWR/SIGTERM/0/SIGCHLD denied
+        // - forked descendant (e.g. Postgres 16 worker): SIGPWR/SIGTERM allowed, 0/SIGCHLD denied
+        long r_kill = sc6(167 /* prctl */, 1 /* PR_SET_PDEATHSIG */, 9  /* SIGKILL */, 0, 0, 0, 0);
         long r_pwr  = sc6(167 /* prctl */, 1 /* PR_SET_PDEATHSIG */, 30 /* SIGPWR */, 0, 0, 0, 0);
         long r_term = sc6(167 /* prctl */, 1 /* PR_SET_PDEATHSIG */, 15 /* SIGTERM */, 0, 0, 0, 0);
         long r_zero = sc6(167 /* prctl */, 1 /* PR_SET_PDEATHSIG */, 0, 0, 0, 0, 0);
         long r_chld = sc6(167 /* prctl */, 1 /* PR_SET_PDEATHSIG */, 17 /* SIGCHLD */, 0, 0, 0, 0);
-        put_str("pwr="); put_i64(r_pwr);
+        int cpipe[2] = { -1, -1 };
+        (void)sc6(59 /* pipe2 */, (long)cpipe, 0, 0, 0, 0, 0);
+        long pid = sc6(220 /* clone */, 17 /* SIGCHLD */, 0, 0, 0, 0, 0);
+        long vals[4] = { -99, -99, -99, -99 };
+        if (pid == 0) {
+            vals[0] = sc6(167, 1, 30 /* SIGPWR */, 0, 0, 0, 0);
+            vals[1] = sc6(167, 1, 15 /* SIGTERM */, 0, 0, 0, 0);
+            vals[2] = sc6(167, 1, 0, 0, 0, 0, 0);
+            vals[3] = sc6(167, 1, 17 /* SIGCHLD */, 0, 0, 0, 0);
+            (void)sc6(64 /* write */, cpipe[1], (long)vals, (long)sizeof(vals), 0, 0, 0);
+            sc6(94 /* exit_group */, 0, 0, 0, 0, 0, 0);
+        }
+        (void)sc6(63 /* read */, cpipe[0], (long)vals, (long)sizeof(vals), 0, 0, 0);
+        int st = 0;
+        (void)sc6(260 /* wait4 */, pid, (long)&st, 0, 0, 0, 0);
+        if (cpipe[0] >= 0) sc6(57, cpipe[0], 0, 0, 0, 0, 0);
+        if (cpipe[1] >= 0) sc6(57, cpipe[1], 0, 0, 0, 0, 0);
+        put_str("rkill="); put_i64(r_kill);
+        put_str(" pwr="); put_i64(r_pwr);
         put_str(" term="); put_i64(r_term);
         put_str(" zero="); put_i64(r_zero);
         put_str(" chld="); put_i64(r_chld);
+        put_str(" cpwr="); put_i64(vals[0]);
+        put_str(" cterm="); put_i64(vals[1]);
+        put_str(" czero="); put_i64(vals[2]);
+        put_str(" cchld="); put_i64(vals[3]);
         put_str("\n");
         return 0;
     }
@@ -697,10 +722,17 @@ class TestIssue5Hardening(unittest.TestCase):
         r = self._run_probe("reg_pdeathsig", ["--sandbox-strict"])
         self.assertEqual(r.returncode, 0, r.stderr)
         kv = _parse_kv(r.stdout)
-        self.assertEqual(int(kv["pwr"]), 0, r.stdout)
-        self.assertEqual(int(kv["term"]), 0, r.stdout)
+        # root_child_pid locked to SIGKILL (cannot weaken supervisor death kill)
+        self.assertEqual(int(kv["rkill"]), 0, r.stdout)
+        self.assertEqual(int(kv["pwr"]), -1, r.stdout)
+        self.assertEqual(int(kv["term"]), -1, r.stdout)
         self.assertEqual(int(kv["zero"]), -1, r.stdout)
         self.assertEqual(int(kv["chld"]), -1, r.stdout)
+        # descendant workers (e.g. Postgres 16) keep fatal-by-default signals
+        self.assertEqual(int(kv["cpwr"]), 0, r.stdout)
+        self.assertEqual(int(kv["cterm"]), 0, r.stdout)
+        self.assertEqual(int(kv["czero"]), -1, r.stdout)
+        self.assertEqual(int(kv["cchld"]), -1, r.stdout)
 
     def test_reg_ckpt_vma_snapshot_no_transient_poison(self):
         if not self.probe_bin or not VROOT_BIN.exists():
