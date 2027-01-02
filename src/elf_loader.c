@@ -890,6 +890,7 @@ void __attribute__((noreturn)) in_process_execve_trampoline(void) {
             k_strlcpy(g_current_exe, hg, sizeof(g_current_exe));
         }
     }
+    vproc_record_exe(g_current_exe, final_host);
     vseccomp_reset_sigsys_on_exec();
     // Update kernel task comm so `ps` & `/proc/<pid>/status` show `nginx`/`postgres`/`sh` instead of `vroot`!
     {
@@ -962,6 +963,7 @@ void __attribute__((noreturn)) in_process_execve_trampoline(void) {
     // Virtualize /proc/self/cmdline & /proc/<pid>/cmdline with the latest guest argv[]!
     vproc_record_cmdline(g_exec_argv, g_exec_argc);
     vkernel_on_exec_devfull();
+    vkernel_on_exec_vopath_sym();
 
     uint64_t auxv[] = {
         AT_PHDR,   main_elf.phdr_vaddr,

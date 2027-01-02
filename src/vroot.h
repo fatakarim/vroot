@@ -104,6 +104,9 @@ static inline long svc6(long nr, long a0, long a1, long a2, long a3, long a4, lo
 #ifndef __NR_openat2
 #define __NR_openat2 437
 #endif
+#ifndef __NR_pidfd_open
+#define __NR_pidfd_open 434
+#endif
 
 // Linux UAPI <linux/openat2.h> & <linux/close_range.h> constants (aarch64 ABI)
 struct vroot_open_how {
@@ -591,6 +594,14 @@ struct ovl_shm_state {
 struct vproc_cmd_entry {
     pid_t    host_pid;
     uint16_t len;
+    uint8_t  has_exe_stat;
+    uint8_t  _pad0;
+    uint32_t virt_euid;
+    uint32_t virt_egid;
+    uint64_t exe_dev;
+    uint64_t exe_ino;
+    char     exe_guest[256];
+    char     exe_host[512];
     char     data[512];
 };
 
@@ -776,8 +787,14 @@ static inline uintptr_t k_page_up(uintptr_t a) {
     return (a + (uintptr_t)(g_page_size - 1)) & ~(uintptr_t)(g_page_size - 1);
 }
 extern char g_current_exe[MAX_PATH];
+extern char g_current_exe_host[MAX_PATH];
+extern uint64_t g_current_exe_dev;
+extern uint64_t g_current_exe_ino;
+extern int g_current_exe_has_stat;
 extern char g_current_cmdline[4096];
 extern size_t g_current_cmdline_len;
+extern uid_t g_host_uid;
+extern gid_t g_host_gid;
 extern uid_t g_virt_uid, g_virt_euid, g_virt_suid;
 extern gid_t g_virt_gid, g_virt_egid, g_virt_sgid;
 extern struct guest_map g_guest_maps[MAX_GUEST_MAPS];
@@ -861,6 +878,12 @@ long vproc_getdents64(int fd, void *user_buf, size_t user_sz);
 int vproc_try_open_virtual(const char *guest_path, const char *host_path, long open_flags);
 int vproc_is_maps_path(const char *path);
 void vproc_record_cmdline(char *const argv[], int argc);
+void vproc_publish_creds(void);
+void vproc_record_exe(const char *guest_exe, const char *host_exe);
+int vproc_lookup_exe(long target_host_pid, char *out_guest, size_t gsz,
+                     char *out_host, size_t hsz,
+                     uint64_t *dev_out, uint64_t *ino_out, int *has_stat_out);
+int vproc_lookup_creds(pid_t host_pid, uid_t *uid_out, gid_t *gid_out);
 
 // --- src/vtid.c ---
 void vtid_reset_on_fork_or_exec(void);
@@ -909,6 +932,7 @@ void vroot_sigsys_handler(int sig, siginfo_t *info, void *uctx);
 void vroot_sigsys_handler_c(int sig, siginfo_t *info, void *uctx);
 int install_vroot_seccomp(void);
 void vkernel_on_exec_devfull(void);
+void vkernel_on_exec_vopath_sym(void);
 int vkernel_is_devfull_fd(int fd);
 long vkernel_open_virtual_devfull(long flags);
 void vkernel_mark_devfull_fd(int fd);
@@ -981,8 +1005,10 @@ int vmeta_hl_add_link_locked(const char *g2, uint64_t hl_ino);
 uint64_t vmeta_hl_unlink_locked(const char *gpath);
 uint64_t vmeta_rename_hl_locked(const char *old_gpath, const char *new_gpath);
 void vmeta_set_owner_locked(const char *gpath, uid_t uid, gid_t gid);
+void vmeta_set_owner_ex_locked(const char *gpath, uid_t uid, gid_t gid, int is_dir);
 void vmeta_set_mode_locked(const char *gpath, uint32_t mode_bits);
 void vmeta_set_owner(const char *gpath, uid_t uid, gid_t gid);
+void vmeta_set_owner_ex(const char *gpath, uid_t uid, gid_t gid, int is_dir);
 void vmeta_set_mode(const char *gpath, uint32_t mode_bits);
 int vmeta_lookup(const char *gpath, uint32_t *uid_out, uint32_t *gid_out,
                  uint32_t *mode_out, uint32_t *flags_out);

@@ -30,9 +30,15 @@ volatile int g_ovl_dir_active = 0;
 volatile int g_ovl_lock = 0;
 size_t g_page_size = 4096;
 char g_current_exe[MAX_PATH] = "/bin/sh";
+char g_current_exe_host[MAX_PATH] = "";
+uint64_t g_current_exe_dev = 0;
+uint64_t g_current_exe_ino = 0;
+int g_current_exe_has_stat = 0;
 char g_current_cmdline[4096] = "/bin/sh";
 size_t g_current_cmdline_len = 8;
 
+uid_t g_host_uid = 0;
+gid_t g_host_gid = 0;
 uid_t g_virt_uid = 0, g_virt_euid = 0, g_virt_suid = 0;
 gid_t g_virt_gid = 0, g_virt_egid = 0, g_virt_sgid = 0;
 
@@ -526,6 +532,8 @@ int main(int argc, char **argv) {
         }
     }
 
+    g_host_uid = getuid();
+    g_host_gid = getgid();
     size_t vstate_sz = (size_t)k_page_up(sizeof(struct vkernel_state));
     g_vstate = mmap(NULL, vstate_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
     g_altstack_mem = mmap(NULL, ALTSTACK_SZ, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);

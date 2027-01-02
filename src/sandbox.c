@@ -1575,6 +1575,17 @@ static int canonicalize_host_path(const struct sandbox_policy *pol, int nfd, uin
                     goto realpath_resolve;
                 }
                 if (strcmp(comp, "cwd") == 0) {
+                    if (np == base_idx + 1 && !follow_last) {
+                        char cwd_tgt[MAX_PATH];
+                        ssize_t cn = readlink(proc_host, cwd_tgt, sizeof(cwd_tgt) - 1);
+                        if (cn <= 0) return -ENOENT;
+                        if (check_notif_valid(nfd, id) != 0) return -ENOENT;
+                        cwd_tgt[cn] = '\0';
+                        if (sandbox_path_allowed(pol, pid, cwd_tgt, 0) != 1) return -EACCES;
+                        int cw = snprintf(canon_out, csz, "%s", proc_host);
+                        if (cw < 0 || (size_t)cw >= csz) return -ENAMETOOLONG;
+                        return 0;
+                    }
                     snprintf(abs_p, sizeof(abs_p), "%s", proc_host);
                     follow_last = 1;
                     goto realpath_resolve;
@@ -3218,6 +3229,23 @@ static __attribute__((noinline)) int sup_eval_fs_stat(
                 n = (tl > 0) ? (long)((size_t)tl < want ? (size_t)tl : want) : 0;
                 if (n > 0) memcpy(lbuf, tmp, (size_t)n);
             } else {
+                // Defense-in-depth: block raw host readlinkat("/proc/<pid>[/task/<tid>]/exe")
+                // so a raw svc #0 bypass can never leak the host vroot binary path.
+                if (strncmp(canon, "/proc/", 6) == 0 && canon[6] >= '0' && canon[6] <= '9') {
+                    const char *sl = strchr(canon + 6, '/');
+                    if (sl) {
+                        const char *sub = sl;
+                        if (strncmp(sl, "/task/", 6) == 0) {
+                            const char *tsl = strchr(sl + 6, '/');
+                            sub = tsl ? tsl : "";
+                        }
+                        if (strcmp(sub, "/exe") == 0) {
+                            supervisor_log_block(pol, rpid, "readlinkat", canon);
+                            out->err = -EACCES;
+                            return 1;
+                        }
+                    }
+                }
                 int pdir = AT_FDCWD, pdir_owned = 0;
                 char leaf[MAX_PATH];
                 int rsc = safe_resolve_confined(pol, canon, &pdir, &pdir_owned, leaf, sizeof(leaf));

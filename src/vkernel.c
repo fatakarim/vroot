@@ -755,6 +755,9 @@ static const char *vtrace_name(long nr) {
     case __NR_bind: return "bind";
     case __NR_connect: return "connect";
     case __NR_getsockname: return "getsockname";
+    case __NR_getpeername: return "getpeername";
+    case __NR_getsockopt: return "getsockopt";
+    case __NR_pidfd_open: return "pidfd_open";
     case __NR_sendto: return "sendto";
     case __NR_recvfrom: return "recvfrom";
     case __NR_sendmsg: return "sendmsg";
@@ -1168,6 +1171,252 @@ void vkernel_on_exec_devfull(void) {
             }
         }
     }
+}
+
+// Virtual O_PATH|O_NOFOLLOW symlink FD table (Linux 5.15 USER_NOTIF ADDFD rejects O_PATH FDs
+// with -EBADF, and retrying O_RDONLY|O_NOFOLLOW returns -ELOOP on symlinks). Backed by a real
+// confined /dev/null FD so close/dup/poll/fcntl slot allocation stay kernel-coherent with zero CONTINUE.
+#define MAX_VOPATH_SYMS 16
+struct vopath_sym_entry {
+    int in_use;
+    int fd;
+    int cloexec;
+    struct stat st;
+    char target[MAX_PATH];
+};
+static struct vopath_sym_entry g_vopath_syms[MAX_VOPATH_SYMS];
+static volatile int g_vopath_active = 0;
+static volatile int g_vopath_lock = 0;
+
+static void vopath_sym_clear(int fd) {
+    if (fd < 0 || __atomic_load_n(&g_vopath_active, __ATOMIC_ACQUIRE) <= 0) return;
+    uint64_t sm;
+    k_lock_shield(&g_vopath_lock, &sm);
+    for (int i = 0; i < MAX_VOPATH_SYMS; i++) {
+        if (g_vopath_syms[i].in_use && g_vopath_syms[i].fd == fd) {
+            g_vopath_syms[i].in_use = 0;
+            g_vopath_syms[i].fd = -1;
+            __atomic_sub_fetch(&g_vopath_active, 1, __ATOMIC_RELEASE);
+            break;
+        }
+    }
+    k_unlock_shield(&g_vopath_lock, sm);
+}
+
+static void vopath_sym_set_cloexec(int fd, int cloexec) {
+    if (fd < 0 || __atomic_load_n(&g_vopath_active, __ATOMIC_ACQUIRE) <= 0) return;
+    uint64_t sm;
+    k_lock_shield(&g_vopath_lock, &sm);
+    for (int i = 0; i < MAX_VOPATH_SYMS; i++) {
+        if (g_vopath_syms[i].in_use && g_vopath_syms[i].fd == fd) {
+            g_vopath_syms[i].cloexec = cloexec ? 1 : 0;
+            break;
+        }
+    }
+    k_unlock_shield(&g_vopath_lock, sm);
+}
+
+static void vopath_sym_dup(int oldfd, int newfd, int cloexec_mode, int cloexec_val) {
+    if (newfd < 0 || __atomic_load_n(&g_vopath_active, __ATOMIC_ACQUIRE) <= 0) return;
+    if (oldfd == newfd) {
+        if (cloexec_mode) vopath_sym_set_cloexec(newfd, cloexec_val);
+        return;
+    }
+    uint64_t sm;
+    k_lock_shield(&g_vopath_lock, &sm);
+    int src = -1, dst = -1, free_i = -1;
+    for (int i = 0; i < MAX_VOPATH_SYMS; i++) {
+        if (g_vopath_syms[i].in_use) {
+            if (g_vopath_syms[i].fd == oldfd) src = i;
+            if (g_vopath_syms[i].fd == newfd) dst = i;
+        } else if (free_i < 0) {
+            free_i = i;
+        }
+    }
+    if (src < 0) {
+        if (dst >= 0) {
+            g_vopath_syms[dst].in_use = 0;
+            g_vopath_syms[dst].fd = -1;
+            __atomic_sub_fetch(&g_vopath_active, 1, __ATOMIC_RELEASE);
+        }
+    } else {
+        int slot = (dst >= 0) ? dst : free_i;
+        if (slot >= 0) {
+            int was_used = g_vopath_syms[slot].in_use;
+            if (slot != src) k_memcpy(&g_vopath_syms[slot], &g_vopath_syms[src], sizeof(g_vopath_syms[0]));
+            g_vopath_syms[slot].in_use = 1;
+            g_vopath_syms[slot].fd = newfd;
+            g_vopath_syms[slot].cloexec = cloexec_mode ? (cloexec_val ? 1 : 0) : 0;
+            if (!was_used) __atomic_add_fetch(&g_vopath_active, 1, __ATOMIC_RELEASE);
+        }
+    }
+    k_unlock_shield(&g_vopath_lock, sm);
+}
+
+void vkernel_on_exec_vopath_sym(void) {
+    g_vopath_lock = 0;
+    if (__atomic_load_n(&g_vopath_active, __ATOMIC_ACQUIRE) <= 0) return;
+    for (int i = 0; i < MAX_VOPATH_SYMS; i++) {
+        if (g_vopath_syms[i].in_use && g_vopath_syms[i].cloexec) {
+            g_vopath_syms[i].in_use = 0;
+            g_vopath_syms[i].fd = -1;
+            __atomic_sub_fetch(&g_vopath_active, 1, __ATOMIC_RELEASE);
+        }
+    }
+}
+
+static long vopath_sym_open(const char *gpath, const char *hpath, long flags) {
+    if (is_vroot_hl_path(gpath) || is_vroot_internal_sidecar(gpath)) return -EACCES;
+    struct stat lst;
+    if (svc_no_eintr4(__NR_newfstatat, AT_FDCWD, (long)hpath, (long)&lst, AT_SYMLINK_NOFOLLOW) != 0 ||
+        !S_ISLNK(lst.st_mode)) {
+        return -EBADF;
+    }
+    char raw_tgt[MAX_PATH];
+    long rn = svc_no_eintr4(__NR_readlinkat, AT_FDCWD, (long)hpath, (long)raw_tgt, sizeof(raw_tgt) - 1);
+    if (rn < 0) return -EBADF;
+    raw_tgt[rn] = '\0';
+    if (g_dedup_dir_len > 0 && ovl_parse_dedup_target(raw_tgt, (size_t)rn, NULL, 0)) {
+        return -ELOOP;
+    }
+    char out_tgt[MAX_PATH];
+    host_to_guest(raw_tgt, out_tgt, sizeof(out_tgt));
+    long clo = (flags & O_CLOEXEC) ? O_CLOEXEC : 0;
+    long fd = svc4(__NR_openat, AT_FDCWD, (long)"/dev/null", O_RDONLY | clo, 0);
+    if (fd < 0) return fd;
+    uint64_t sm;
+    k_lock_shield(&g_vopath_lock, &sm);
+    int slot = -1;
+    for (int i = 0; i < MAX_VOPATH_SYMS; i++) {
+        if (g_vopath_syms[i].in_use && g_vopath_syms[i].fd == (int)fd) { slot = i; break; }
+        if (!g_vopath_syms[i].in_use && slot < 0) slot = i;
+    }
+    if (slot < 0) {
+        k_unlock_shield(&g_vopath_lock, sm);
+        svc1(__NR_close, fd);
+        return -EMFILE;
+    }
+    int was_used = g_vopath_syms[slot].in_use;
+    g_vopath_syms[slot].in_use = 1;
+    g_vopath_syms[slot].fd = (int)fd;
+    g_vopath_syms[slot].cloexec = clo ? 1 : 0;
+    k_memcpy(&g_vopath_syms[slot].st, &lst, sizeof(lst));
+    k_strlcpy(g_vopath_syms[slot].target, out_tgt, sizeof(g_vopath_syms[slot].target));
+    if (!was_used) __atomic_add_fetch(&g_vopath_active, 1, __ATOMIC_RELEASE);
+    k_unlock_shield(&g_vopath_lock, sm);
+    return fd;
+}
+
+static int vopath_sym_readlink(int fd, char *buf, size_t bufsz, long *out_len) {
+    if (fd < 0 || __atomic_load_n(&g_vopath_active, __ATOMIC_ACQUIRE) <= 0) return 0;
+    int found = 0;
+    char tgt[MAX_PATH];
+    uint64_t sm;
+    k_lock_shield(&g_vopath_lock, &sm);
+    for (int i = 0; i < MAX_VOPATH_SYMS; i++) {
+        if (g_vopath_syms[i].in_use && g_vopath_syms[i].fd == fd) {
+            k_strlcpy(tgt, g_vopath_syms[i].target, sizeof(tgt));
+            found = 1;
+            break;
+        }
+    }
+    k_unlock_shield(&g_vopath_lock, sm);
+    if (!found) return 0;
+    size_t len = k_strlen(tgt);
+    if (len > bufsz) len = bufsz;
+    if (len > 0 && buf) k_memcpy(buf, tgt, len);
+    *out_len = (long)len;
+    return 1;
+}
+
+static int vopath_sym_get_stat(int fd, struct stat *st_out) {
+    if (fd < 0 || __atomic_load_n(&g_vopath_active, __ATOMIC_ACQUIRE) <= 0) return 0;
+    int found = 0;
+    uint64_t sm;
+    k_lock_shield(&g_vopath_lock, &sm);
+    for (int i = 0; i < MAX_VOPATH_SYMS; i++) {
+        if (g_vopath_syms[i].in_use && g_vopath_syms[i].fd == fd) {
+            if (st_out) k_memcpy(st_out, &g_vopath_syms[i].st, sizeof(*st_out));
+            found = 1;
+            break;
+        }
+    }
+    k_unlock_shield(&g_vopath_lock, sm);
+    return found;
+}
+
+static int vk_parse_proc_exe_path(const char *p, long *pid_out, int *is_self_out) {
+    if (!p || k_strncmp(p, "/proc/", 6) != 0) return 0;
+    const char *s = p + 6;
+    if (k_strcmp(s, "self/exe") == 0 || k_strcmp(s, "thread-self/exe") == 0) {
+        *pid_out = 0;
+        *is_self_out = 1;
+        return 1;
+    }
+    if (*s < '0' || *s > '9') return 0;
+    long v = 0;
+    while (*s >= '0' && *s <= '9') {
+        if (v < 100000000L) v = v * 10L + (long)(*s - '0');
+        s++;
+    }
+    if (k_strcmp(s, "/exe") == 0) {
+        *pid_out = v;
+        *is_self_out = 0;
+        return 1;
+    }
+    if (k_strncmp(s, "/task/", 6) == 0 && s[6] >= '0' && s[6] <= '9') {
+        const char *t = s + 6;
+        while (*t >= '0' && *t <= '9') t++;
+        if (k_strcmp(t, "/exe") == 0) {
+            *pid_out = v;
+            *is_self_out = 0;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static long vk_readlink_proc_exe(long qpid, int is_self, char *buf, size_t bufsz) {
+    long hpid = svc1(__NR_getpid, 0);
+    if (!is_self) {
+        if (g_vstate && g_vstate->init_pid > 0) {
+            pid_t hp = vpid_to_host((pid_t)qpid);
+            if (hp <= 0) return -ENOENT;
+            hpid = (long)hp;
+        } else {
+            if (qpid <= 0 || !vproc_pid_in_container(qpid)) return -ENOENT;
+            hpid = qpid;
+        }
+    }
+    char gexe[MAX_PATH], hexe[MAX_PATH];
+    uint64_t edev = 0, eino = 0;
+    int has_stat = 0;
+    gexe[0] = '\0';
+    hexe[0] = '\0';
+    if (!vproc_lookup_exe(hpid, gexe, sizeof(gexe), hexe, sizeof(hexe), &edev, &eino, &has_stat) || !gexe[0]) {
+        return -ENOENT;
+    }
+    int is_deleted = 0;
+    if (has_stat && hexe[0]) {
+        struct stat est;
+        if (svc_no_eintr4(__NR_newfstatat, AT_FDCWD, (long)hexe, (long)&est, 0) != 0 ||
+            (uint64_t)est.st_dev != edev || (uint64_t)est.st_ino != eino) {
+            is_deleted = 1;
+        }
+    }
+    if (!is_deleted && g_upper_len > 0 && is_overlay_path(gexe) && ovl_is_hidden_lower(gexe)) {
+        is_deleted = 1;
+    }
+    char out[MAX_PATH + 16];
+    k_strlcpy(out, gexe, sizeof(out));
+    if (is_deleted) {
+        size_t gl = k_strlen(out);
+        if (gl + 10 < sizeof(out)) k_memcpy(out + gl, " (deleted)", 11);
+    }
+    size_t olen = k_strlen(out);
+    if (olen > bufsz) olen = bufsz;
+    if (olen > 0 && buf) k_memcpy(buf, out, olen);
+    return (long)olen;
 }
 
 static __attribute__((noinline)) void vk_devfull_install_filter(void) {
@@ -1810,6 +2059,7 @@ static __attribute__((noinline)) long vk_ovl_fchownat_locked(
 ) {
     uint64_t sm = vmeta_hl_lock_enter();
     uint64_t hl_ino = vmeta_hl_lookup_path_locked(gpath);
+    int is_dir = 0;
     if (hl_ino == 0) {
         struct stat cst;
         int st_flags = follow ? 0 : AT_SYMLINK_NOFOLLOW;
@@ -1828,8 +2078,9 @@ static __attribute__((noinline)) long vk_ovl_fchownat_locked(
                 return -ENOENT;
             }
         }
+        is_dir = S_ISDIR(cst.st_mode);
     }
-    vmeta_set_owner_locked(gpath, uid, gid);
+    vmeta_set_owner_ex_locked(gpath, uid, gid, is_dir);
     vmeta_hl_lock_exit(sm);
     return 0;
 }
@@ -2220,32 +2471,38 @@ static __attribute__((noinline)) int vk_ops_proc_sig(
         break;
     case __NR_setuid:
         __atomic_store_n(&g_virt_uid, (uid_t)a0, __ATOMIC_RELAXED); __atomic_store_n(&g_virt_euid, (uid_t)a0, __ATOMIC_RELAXED); __atomic_store_n(&g_virt_suid, (uid_t)a0, __ATOMIC_RELAXED);
+        vproc_publish_creds();
         ret = 0;
         break;
     case __NR_setgid:
         __atomic_store_n(&g_virt_gid, (gid_t)a0, __ATOMIC_RELAXED); __atomic_store_n(&g_virt_egid, (gid_t)a0, __ATOMIC_RELAXED); __atomic_store_n(&g_virt_sgid, (gid_t)a0, __ATOMIC_RELAXED);
+        vproc_publish_creds();
         ret = 0;
         break;
     case __NR_setreuid:
         if ((int)a0 != -1) __atomic_store_n(&g_virt_uid, (uid_t)a0, __ATOMIC_RELAXED);
         if ((int)a1 != -1) { __atomic_store_n(&g_virt_euid, (uid_t)a1, __ATOMIC_RELAXED); __atomic_store_n(&g_virt_suid, (uid_t)a1, __ATOMIC_RELAXED); }
+        vproc_publish_creds();
         ret = 0;
         break;
     case __NR_setregid:
         if ((int)a0 != -1) __atomic_store_n(&g_virt_gid, (gid_t)a0, __ATOMIC_RELAXED);
         if ((int)a1 != -1) { __atomic_store_n(&g_virt_egid, (gid_t)a1, __ATOMIC_RELAXED); __atomic_store_n(&g_virt_sgid, (gid_t)a1, __ATOMIC_RELAXED); }
+        vproc_publish_creds();
         ret = 0;
         break;
     case __NR_setresuid:
         if ((int)a0 != -1) __atomic_store_n(&g_virt_uid, (uid_t)a0, __ATOMIC_RELAXED);
         if ((int)a1 != -1) __atomic_store_n(&g_virt_euid, (uid_t)a1, __ATOMIC_RELAXED);
         if ((int)a2 != -1) __atomic_store_n(&g_virt_suid, (uid_t)a2, __ATOMIC_RELAXED);
+        vproc_publish_creds();
         ret = 0;
         break;
     case __NR_setresgid:
         if ((int)a0 != -1) __atomic_store_n(&g_virt_gid, (gid_t)a0, __ATOMIC_RELAXED);
         if ((int)a1 != -1) __atomic_store_n(&g_virt_egid, (gid_t)a1, __ATOMIC_RELAXED);
         if ((int)a2 != -1) __atomic_store_n(&g_virt_sgid, (gid_t)a2, __ATOMIC_RELAXED);
+        vproc_publish_creds();
         ret = 0;
         break;
     case __NR_setfsuid:
@@ -2507,6 +2764,7 @@ static __attribute__((noinline)) int vk_ops_proc_sig(
             ovl_atfork_reset_child();
             g_shm_att_lock = 0;
             g_devfull_lock = 0;
+            g_vopath_lock = 0;
             g_ofd_lock = 0;
             vmeta_reset_local_lock();
             vseccomp_reset_lock();
@@ -3110,13 +3368,15 @@ static __attribute__((noinline)) long vk_handle_close_range(
             int fd = batch[i];
             if (cloexec_only) {
                 (void)svc3(__NR_fcntl, fd, F_SETFD, FD_CLOEXEC);
+                vopath_sym_set_cloexec(fd, 1);
             } else {
                 vproc_dir_close(fd);
                 ovl_dir_close_slot(fd);
+                vopath_sym_clear(fd);
                 if (__atomic_load_n(&g_devfull_active, __ATOMIC_ACQUIRE) > 0) {
                     devfull_fd_clear(fd);
                 }
-                if (svc1(__NR_close, fd) == 0) vofd_clear(fd);
+                if (svc1(__NR_close, fd) == 0) vofd_clear((int)fd);
             }
         }
         if (cnt < 128) break;
@@ -3174,6 +3434,14 @@ static __attribute__((noinline)) int vk_ops_fs_read_fd(
         ret = vk_finish_open_resolved(nr, raw_open_p, p1, sizeof(p1), gpath, a2, a3,
                                       is_fast_path, need_fallback, &early_ret);
         if (early_ret) { *ret_out = ret; return 1; }
+        if (ret == -EBADF && (a2 & (O_PATH | O_NOFOLLOW)) == (O_PATH | O_NOFOLLOW) &&
+            g_vstate && g_vstate->sandbox) {
+            if (is_fast_path) {
+                if (need_fallback) *need_fallback = 1;
+                { *ret_out = 0; return 1; }
+            }
+            ret = vopath_sym_open(gpath, p1, a2);
+        }
         if (ret >= 0 && ret < CKPT_STAGE_FD_BASE) vofd_assign_new((int)ret);
         break;
     }
@@ -3199,6 +3467,14 @@ static __attribute__((noinline)) int vk_ops_fs_read_fd(
                                       open_flags, (long)how.mode,
                                       is_fast_path, need_fallback, &early_ret);
         if (early_ret) { *ret_out = ret; return 1; }
+        if (ret == -EBADF && (open_flags & (O_PATH | O_NOFOLLOW)) == (O_PATH | O_NOFOLLOW) &&
+            g_vstate && g_vstate->sandbox) {
+            if (is_fast_path) {
+                if (need_fallback) *need_fallback = 1;
+                { *ret_out = 0; return 1; }
+            }
+            ret = vopath_sym_open(gpath, p1, open_flags);
+        }
         if (ret >= 0 && ret < CKPT_STAGE_FD_BASE) vofd_assign_new((int)ret);
         break;
     }
@@ -3242,13 +3518,15 @@ static __attribute__((noinline)) int vk_ops_fs_read_fd(
     case __NR_close:
         if (is_fast_path && (__atomic_load_n(&g_ovl_dir_active, __ATOMIC_ACQUIRE) > 0 ||
                              vproc_dir_is_tracked((int)a0) ||
-                             __atomic_load_n(&g_devfull_active, __ATOMIC_ACQUIRE) > 0)) {
+                             __atomic_load_n(&g_devfull_active, __ATOMIC_ACQUIRE) > 0 ||
+                             __atomic_load_n(&g_vopath_active, __ATOMIC_ACQUIRE) > 0)) {
             if (need_fallback) *need_fallback = 1;
             { *ret_out = 0; return 1; }
         }
         if (!is_fast_path) {
             vproc_dir_close((int)a0);
             ovl_dir_close_slot((int)a0);
+            vopath_sym_clear((int)a0);
             if (__atomic_load_n(&g_devfull_active, __ATOMIC_ACQUIRE) > 0) {
                 devfull_fd_clear((int)a0);
             }
@@ -3274,6 +3552,9 @@ static __attribute__((noinline)) int vk_ops_fs_read_fd(
             if (__atomic_load_n(&g_devfull_active, __ATOMIC_ACQUIRE) > 0 && devfull_fd_is_set((int)a0)) {
                 devfull_fd_set((int)ret);
             }
+            if (__atomic_load_n(&g_vopath_active, __ATOMIC_ACQUIRE) > 0) {
+                vopath_sym_dup((int)a0, (int)ret, 1, 0);
+            }
             if (__atomic_load_n(&g_ovl_dir_active, __ATOMIC_ACQUIRE) > 0) {
                 ovl_dir_dup_slot((int)a0, (int)ret);
             }
@@ -3288,6 +3569,9 @@ static __attribute__((noinline)) int vk_ops_fs_read_fd(
                 if (devfull_fd_is_set((int)a0)) devfull_fd_set((int)ret);
                 else devfull_fd_clear((int)ret);
             }
+            if (__atomic_load_n(&g_vopath_active, __ATOMIC_ACQUIRE) > 0) {
+                vopath_sym_dup((int)a0, (int)ret, 1, (a2 & O_CLOEXEC) != 0);
+            }
             if (__atomic_load_n(&g_ovl_dir_active, __ATOMIC_ACQUIRE) > 0) {
                 ovl_dir_dup_slot((int)a0, (int)ret);
             }
@@ -3296,10 +3580,16 @@ static __attribute__((noinline)) int vk_ops_fs_read_fd(
         break;
     case __NR_fcntl:
         ret = svc3(__NR_fcntl, a0, a1, a2);
+        if (ret >= 0 && a1 == F_SETFD && __atomic_load_n(&g_vopath_active, __ATOMIC_ACQUIRE) > 0) {
+            vopath_sym_set_cloexec((int)a0, (a2 & FD_CLOEXEC) != 0);
+        }
         if (ret >= 0 && (a1 == F_DUPFD || a1 == F_DUPFD_CLOEXEC)) {
             vofd_dup((int)a0, (int)ret);
             if (__atomic_load_n(&g_devfull_active, __ATOMIC_ACQUIRE) > 0 && devfull_fd_is_set((int)a0)) {
                 devfull_fd_set((int)ret);
+            }
+            if (__atomic_load_n(&g_vopath_active, __ATOMIC_ACQUIRE) > 0) {
+                vopath_sym_dup((int)a0, (int)ret, 1, a1 == F_DUPFD_CLOEXEC);
             }
             if (__atomic_load_n(&g_ovl_dir_active, __ATOMIC_ACQUIRE) > 0) {
                 ovl_dir_dup_slot((int)a0, (int)ret);
@@ -3325,6 +3615,11 @@ static __attribute__((noinline)) int vk_ops_fs_read_fd(
         char gpath[MAX_PATH];
         gpath[0] = '\0';
         if ((a3 & AT_EMPTY_PATH) && (!a1 || ((const char *)a1)[0] == '\0')) {
+            if (a2 && __atomic_load_n(&g_vopath_active, __ATOMIC_ACQUIRE) > 0 &&
+                vopath_sym_get_stat((int)a0, (struct stat *)a2)) {
+                ret = 0;
+                break;
+            }
             ret = svc_no_eintr4(__NR_newfstatat, a0, a1, a2, a3);
             if (ret == 0 && a2) {
                 struct stat *st = (struct stat *)a2;
@@ -3357,6 +3652,11 @@ static __attribute__((noinline)) int vk_ops_fs_read_fd(
         break;
     }
     case __NR_fstat:
+        if (a1 && __atomic_load_n(&g_vopath_active, __ATOMIC_ACQUIRE) > 0 &&
+            vopath_sym_get_stat((int)a0, (struct stat *)a1)) {
+            ret = 0;
+            break;
+        }
         ret = svc2(__NR_fstat, a0, a1);
         if (ret == 0 && a1) {
             struct stat *st = (struct stat *)a1;
@@ -3375,6 +3675,24 @@ static __attribute__((noinline)) int vk_ops_fs_read_fd(
         char gpath[MAX_PATH];
         gpath[0] = '\0';
         if ((a2 & AT_EMPTY_PATH) && (!a1 || ((const char *)a1)[0] == '\0')) {
+            if (a4 && __atomic_load_n(&g_vopath_active, __ATOMIC_ACQUIRE) > 0) {
+                struct stat vst;
+                if (vopath_sym_get_stat((int)a0, &vst)) {
+                    struct statx *sx = (struct statx *)a4;
+                    k_memset(sx, 0, sizeof(*sx));
+                    sx->stx_mask = 0x000007ffU;
+                    sx->stx_blksize = (uint32_t)vst.st_blksize;
+                    sx->stx_nlink = (uint32_t)vst.st_nlink;
+                    sx->stx_uid = vst.st_uid;
+                    sx->stx_gid = vst.st_gid;
+                    sx->stx_mode = (uint16_t)vst.st_mode;
+                    sx->stx_ino = (uint64_t)vst.st_ino;
+                    sx->stx_size = (uint64_t)vst.st_size;
+                    sx->stx_blocks = (uint64_t)vst.st_blocks;
+                    ret = 0;
+                    break;
+                }
+            }
             ret = svc_no_eintr5(__NR_statx, a0, a1, a2, a3, a4);
             if (ret == 0 && a4) {
                 struct statx *sx = (struct statx *)a4;
@@ -3409,14 +3727,52 @@ static __attribute__((noinline)) int vk_ops_fs_read_fd(
     }
     case __NR_readlinkat: {
         const char *in = (const char *)a1;
-        if (in && (k_strcmp(in, "/proc/self/exe") == 0 || k_strcmp(in, "/proc/thread-self/exe") == 0 ||
-                   (k_strcmp(in, "/proc/1/exe") == 0 && g_vstate && g_vstate->init_pid > 0 &&
-                    svc1(__NR_getpid, 0) == (long)g_vstate->init_pid))) {
-            size_t len = k_strlen(g_current_exe);
-            if (len > (size_t)a3) len = (size_t)a3;
-            k_memcpy((void *)a2, g_current_exe, len);
-            ret = (long)len;
+        if ((ssize_t)a3 <= 0) { ret = -EINVAL; break; }
+        if (in && in[0] == '\0') {
+            long vr = 0;
+            if (vopath_sym_readlink((int)a0, (char *)a2, (size_t)a3, &vr)) {
+                ret = vr;
+                break;
+            }
+            char tmp[MAX_PATH];
+            long n = svc_no_eintr4(__NR_readlinkat, a0, (long)"", (long)tmp, sizeof(tmp) - 1);
+            if (n < 0) { ret = n; break; }
+            tmp[n] = '\0';
+            if (g_dedup_dir_len > 0 && ovl_parse_dedup_target(tmp, (size_t)n, NULL, 0)) {
+                ret = -EINVAL;
+                break;
+            }
+            char out[MAX_PATH];
+            host_to_guest(tmp, out, sizeof(out));
+            if (is_vroot_hl_path(out)) { ret = -EACCES; break; }
+            size_t olen = k_strlen(out);
+            if (olen > (size_t)a3) olen = (size_t)a3;
+            k_memcpy((void *)a2, out, olen);
+            ret = (long)olen;
             break;
+        }
+        {
+            long ex_pid = 0;
+            int ex_self = 0;
+            if (vk_parse_proc_exe_path(in, &ex_pid, &ex_self)) {
+                ret = vk_readlink_proc_exe(ex_pid, ex_self, (char *)a2, (size_t)a3);
+                break;
+            }
+            if (in && (int)a0 >= 0 && in[0] != '/' && k_strcmp(in, "exe") == 0) {
+                char dg[MAX_PATH];
+                if (get_dirfd_guest_path((int)a0, dg, sizeof(dg)) && k_strncmp(dg, "/proc/", 6) == 0) {
+                    char joined[MAX_PATH];
+                    size_t dl = k_strlen(dg);
+                    if (dl + 5 < sizeof(joined)) {
+                        k_memcpy(joined, dg, dl);
+                        k_memcpy(joined + dl, "/exe", 5);
+                        if (vk_parse_proc_exe_path(joined, &ex_pid, &ex_self)) {
+                            ret = vk_readlink_proc_exe(ex_pid, ex_self, (char *)a2, (size_t)a3);
+                            break;
+                        }
+                    }
+                }
+            }
         }
         if (in && (k_strcmp(in, "/proc/self") == 0 || k_strcmp(in, "/proc/thread-self") == 0) &&
             g_vstate && g_vstate->init_pid > 0 && svc1(__NR_getpid, 0) == (long)g_vstate->init_pid) {
@@ -3525,6 +3881,9 @@ static __attribute__((noinline)) int vk_fd_prepare_lower_copyup(
 }
 
 static __attribute__((noinline)) long vk_fd_fchmod(int fd, long raw_mode) {
+    if (__atomic_load_n(&g_vopath_active, __ATOMIC_ACQUIRE) > 0 && vopath_sym_get_stat(fd, NULL)) {
+        return -EBADF;
+    }
     char gpath[MAX_PATH], up_p[MAX_PATH];
     int has_gp = 0;
     int cr = vk_fd_prepare_lower_copyup(fd, up_p, sizeof(up_p), gpath, sizeof(gpath), &has_gp);
@@ -3545,6 +3904,9 @@ static __attribute__((noinline)) long vk_fd_fchmod(int fd, long raw_mode) {
 }
 
 static __attribute__((noinline)) long vk_fd_utimensat(int fd, long ts_ptr, long flags) {
+    if (__atomic_load_n(&g_vopath_active, __ATOMIC_ACQUIRE) > 0 && vopath_sym_get_stat(fd, NULL)) {
+        return -EBADF;
+    }
     if (flags != 0) return -EINVAL;
     char gpath[MAX_PATH], up_p[MAX_PATH];
     int has_gp = 0;
@@ -4088,7 +4450,9 @@ static __attribute__((noinline)) int vk_ops_fs_mutate(
         if ((a4 & AT_EMPTY_PATH) && (!a1 || ((const char *)a1)[0] == '\0')) {
             if (get_dirfd_guest_path((int)a0, gpath, sizeof(gpath))) {
                 if (vk_is_ro_guest(gpath)) { ret = -EROFS; break; }
-                vmeta_set_owner(gpath, (uid_t)a2, (gid_t)a3);
+                struct stat cst;
+                int is_dir = (svc2(__NR_fstat, a0, (long)&cst) == 0 && S_ISDIR(cst.st_mode));
+                vmeta_set_owner_ex(gpath, (uid_t)a2, (gid_t)a3, is_dir);
             }
             ret = 0;
             break;
@@ -4105,7 +4469,7 @@ static __attribute__((noinline)) int vk_ops_fs_mutate(
                 ret = -ENOENT;
                 break;
             }
-            vmeta_set_owner(gpath, (uid_t)a2, (gid_t)a3);
+            vmeta_set_owner_ex(gpath, (uid_t)a2, (gid_t)a3, S_ISDIR(cst.st_mode));
             ret = 0;
         }
         break;
@@ -4114,7 +4478,9 @@ static __attribute__((noinline)) int vk_ops_fs_mutate(
         char gpath[MAX_PATH];
         if (get_dirfd_guest_path((int)a0, gpath, sizeof(gpath))) {
             if (vk_is_ro_guest(gpath)) { ret = -EROFS; break; }
-            vmeta_set_owner(gpath, (uid_t)a1, (gid_t)a2);
+            struct stat cst;
+            int is_dir = (svc2(__NR_fstat, a0, (long)&cst) == 0 && S_ISDIR(cst.st_mode));
+            vmeta_set_owner_ex(gpath, (uid_t)a1, (gid_t)a2, is_dir);
         }
         ret = 0;
         break;
@@ -4390,6 +4756,39 @@ static __attribute__((noinline)) int vk_ops_net(
                 vunix_reverse_sockaddr((struct sockaddr *)a1, (socklen_t *)a2, orig_cap);
             }
         }
+        break;
+    }
+    case __NR_getsockopt: {
+        ret = svc5(__NR_getsockopt, a0, a1, a2, a3, a4);
+#ifndef SO_PEERCRED
+#define SO_PEERCRED 17
+#endif
+        if (ret == 0 && a1 == SOL_SOCKET && a2 == SO_PEERCRED && a3 != 0 && a4 != 0) {
+            struct vk_ucred { pid_t pid; uid_t uid; gid_t gid; };
+            socklen_t len = *(socklen_t *)(uintptr_t)a4;
+            if (len >= (socklen_t)sizeof(struct vk_ucred)) {
+                struct vk_ucred *ucr = (struct vk_ucred *)(uintptr_t)a3;
+                uid_t vuid = __atomic_load_n(&g_virt_euid, __ATOMIC_RELAXED);
+                gid_t vgid = __atomic_load_n(&g_virt_egid, __ATOMIC_RELAXED);
+                (void)vproc_lookup_creds(ucr->pid, &vuid, &vgid);
+                if (ucr->uid == g_host_uid) ucr->uid = vuid;
+                if (ucr->gid == g_host_gid) ucr->gid = vgid;
+                if (ucr->pid > 0 && g_vstate && g_vstate->init_pid > 0) {
+                    pid_t vp = vpid_from_host(ucr->pid);
+                    if (vp > 0) ucr->pid = vp;
+                }
+            }
+        }
+        break;
+    }
+    case __NR_pidfd_open: {
+        long target = a0;
+        if (g_vstate && g_vstate->init_pid > 0 && target > 0) {
+            pid_t hp = vpid_to_host((pid_t)target);
+            if (hp <= 0) { ret = -ESRCH; break; }
+            target = (long)hp;
+        }
+        ret = svc2(__NR_pidfd_open, target, a1);
         break;
     }
 
@@ -5081,11 +5480,11 @@ int install_vroot_seccomp(void) {
         __NR_inotify_add_watch,
         __NR_setxattr, __NR_lsetxattr, __NR_fsetxattr, __NR_getxattr, __NR_lgetxattr, __NR_fgetxattr,
         __NR_listxattr, __NR_llistxattr, __NR_flistxattr, __NR_removexattr, __NR_lremovexattr, __NR_fremovexattr,
-        __NR_bind, __NR_connect, __NR_getsockname, __NR_getpeername,
+        __NR_bind, __NR_connect, __NR_getsockname, __NR_getpeername, __NR_getsockopt,
         __NR_sendto, __NR_recvfrom, __NR_sendmsg, __NR_recvmsg, __NR_sendmmsg, __NR_recvmmsg,
         __NR_shmget, __NR_shmat, __NR_shmdt, __NR_shmctl,
         __NR_prlimit64, __NR_prctl, __NR_seccomp,
-        __NR_rseq, __NR_io_uring_setup, __NR_close_range, __NR_openat2,
+        __NR_rseq, __NR_io_uring_setup, __NR_close_range, __NR_openat2, __NR_pidfd_open,
     };
     const size_t n_trapped = sizeof(trapped_syscalls) / sizeof(trapped_syscalls[0]);
 
