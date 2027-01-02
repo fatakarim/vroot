@@ -848,17 +848,43 @@ static int vproc_synth_mounts(long open_flags) {
     return vproc_make_memfd(mb, pos, open_flags);
 }
 
+static void vproc_append_dev_mm(char *buf, size_t bsz, size_t *pos, const char *path,
+                                unsigned int fb_maj, unsigned int fb_min) {
+    struct stat st;
+    unsigned int maj = fb_maj, min_ = fb_min;
+    if (path && path[0] && svc_no_eintr4(__NR_newfstatat, AT_FDCWD, (long)path, (long)&st, 0) == 0) {
+        uint64_t d = (uint64_t)st.st_dev;
+        maj = (unsigned int)(((d >> 8) & 0xfffU) | ((d >> 32) & ~0xfffU));
+        min_ = (unsigned int)((d & 0xffU) | ((d >> 12) & ~0xffU));
+    }
+    char nb[24];
+    k_utoa((unsigned long)maj, nb);
+    buf_append_str(buf, bsz, pos, nb);
+    buf_append_str(buf, bsz, pos, ":");
+    k_utoa((unsigned long)min_, nb);
+    buf_append_str(buf, bsz, pos, nb);
+}
+
 static int vproc_synth_mountinfo(long open_flags) {
     char mb[512];
     size_t pos = 0;
     mb[0] = '\0';
     int ro = (g_vstate && g_vstate->read_only) ? 1 : 0;
+    const char *root_host = (g_upper_len > 0) ? g_upper : g_rootfs;
+    buf_append_str(mb, sizeof(mb), &pos, "20 1 ");
+    vproc_append_dev_mm(mb, sizeof(mb), &pos, root_host, 0, 20);
     buf_append_str(mb, sizeof(mb), &pos,
-                   ro ? "20 1 0:20 / / ro,relatime - overlay overlay ro\n"
-                      : "20 1 0:20 / / rw,relatime - overlay overlay rw\n");
-    buf_append_str(mb, sizeof(mb), &pos, "21 20 0:21 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw\n");
-    buf_append_str(mb, sizeof(mb), &pos, "22 20 0:22 / /dev rw,nosuid - tmpfs tmpfs rw,mode=755\n");
-    buf_append_str(mb, sizeof(mb), &pos, "23 20 0:23 / /tmp rw,nosuid,nodev - tmpfs tmpfs rw\n");
+                   ro ? " / / ro,relatime - overlay overlay ro\n"
+                      : " / / rw,relatime - overlay overlay rw\n");
+    buf_append_str(mb, sizeof(mb), &pos, "21 20 ");
+    vproc_append_dev_mm(mb, sizeof(mb), &pos, "/proc", 0, 21);
+    buf_append_str(mb, sizeof(mb), &pos, " / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw\n");
+    buf_append_str(mb, sizeof(mb), &pos, "22 20 ");
+    vproc_append_dev_mm(mb, sizeof(mb), &pos, "/dev", 0, 22);
+    buf_append_str(mb, sizeof(mb), &pos, " / /dev rw,nosuid - tmpfs tmpfs rw,mode=755\n");
+    buf_append_str(mb, sizeof(mb), &pos, "23 20 ");
+    vproc_append_dev_mm(mb, sizeof(mb), &pos, (g_upper_len > 0) ? g_upper : "/tmp", 0, 23);
+    buf_append_str(mb, sizeof(mb), &pos, " / /tmp rw,nosuid,nodev - tmpfs tmpfs rw\n");
     return vproc_make_memfd(mb, pos, open_flags);
 }
 

@@ -3593,6 +3593,25 @@ static __attribute__((noinline)) int sup_eval_fs_mutate(
         // C-02 & C-01/C-05: Require write permission on BOTH linkat source (hardlinks share inode!)
         // and destination; reject sock_dir and upper sidecars.
         int al1 = sandbox_path_allowed(pol, rpid, c1, 1);
+        if (al1 == 0 && follow && strncmp(c1, "/proc/", 6) == 0 && c1[6] >= '0' && c1[6] <= '9') {
+            pid_t fpid = (pid_t)atoi(c1 + 6);
+            if (fpid == rpid || sup_pid_in_sandbox(pol, fpid)) {
+                const char *sl = strchr(c1 + 6, '/');
+                if (sl && strncmp(sl, "/fd/", 4) == 0) {
+                    char ftgt[MAX_PATH];
+                    ssize_t fn = readlink(c1, ftgt, sizeof(ftgt) - 1);
+                    if (fn > 10) {
+                        ftgt[fn] = '\0';
+                        if (strcmp(ftgt + fn - 10, " (deleted)") == 0) {
+                            ftgt[fn - 10] = '\0';
+                            if (sandbox_path_allowed(pol, rpid, ftgt, 1) == 1) {
+                                al1 = 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         int al2 = sandbox_path_allowed(pol, rpid, c2, 1);
         if (al1 == 1 && (sup_is_upper_sidecar(pol, c1) || sup_is_vroot_hl_any(pol, c1) ||
                          (pol->sock_dir_len > 0 && is_under_prefix(c1, pol->sock_dir, pol->sock_dir_len)))) al1 = 0;
@@ -3900,6 +3919,20 @@ static __attribute__((noinline)) ssize_t sup_send_one_msg(
                     farr[fi] = bfd;
                 }
                 if (cmsg_err) break;
+            } else if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_CREDENTIALS) {
+                struct { pid_t pid; uid_t uid; gid_t gid; } *ucr;
+                if (clen < CMSG_LEN(sizeof(*ucr))) {
+                    cmsg_err = -EINVAL;
+                    break;
+                }
+                ucr = (void *)CMSG_DATA(cm);
+                pid_t tgid = rpid;
+                (void)lookup_tgid(nfd, id, rpid, &tgid);
+                if (ucr->pid != rpid && ucr->pid != tgid) {
+                    cmsg_err = -EPERM;
+                    break;
+                }
+                ucr->pid = getpid();
             }
             size_t step = CMSG_ALIGN(clen);
             if (step < sizeof(struct cmsghdr) || step > c_tot - c_off) break;

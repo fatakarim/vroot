@@ -155,7 +155,7 @@ void vroot_rewriter_init(void) {
         __NR_mkdirat, __NR_unlinkat, __NR_symlinkat, __NR_linkat, __NR_mknodat,
         __NR_renameat, __NR_renameat2, __NR_fchmodat, __NR_fchmodat2, __NR_fchmod,
         __NR_fchownat, __NR_fchown,
-        __NR_utimensat, __NR_truncate, __NR_statfs, __NR_chdir, __NR_chroot, __NR_getcwd,
+        __NR_utimensat, __NR_truncate, __NR_statfs, __NR_fstatfs, __NR_chdir, __NR_chroot, __NR_getcwd,
         __NR_inotify_add_watch,
         __NR_setxattr, __NR_lsetxattr, __NR_fsetxattr, __NR_getxattr, __NR_lgetxattr, __NR_fgetxattr,
         __NR_listxattr, __NR_llistxattr, __NR_flistxattr, __NR_removexattr, __NR_lremovexattr, __NR_fremovexattr,

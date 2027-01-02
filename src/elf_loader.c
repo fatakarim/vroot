@@ -812,7 +812,7 @@ void __attribute__((noreturn)) in_process_execve_trampoline(void) {
     size_t sb_off = 0;
 
     int shebang_depth = 0;
-    while (shebang_depth < 4) {
+    while (shebang_depth < 5) {
         int fd = (int)svc4(__NR_openat, AT_FDCWD, (long)final_host, O_RDONLY, 0);
         if (fd < 0) break;
         char hdr[256];
@@ -1044,7 +1044,7 @@ static int check_exec_perm(const char *host_p, const char *canon_g) {
 static int validate_exec_format(const char *initial_host) {
     char cur_host[MAX_PATH];
     k_strlcpy(cur_host, initial_host, sizeof(cur_host));
-    for (int depth = 0; depth < 5; depth++) {
+    for (int depth = 0; depth < 6; depth++) {
         int fd = (int)svc4(__NR_openat, AT_FDCWD, (long)cur_host, O_RDONLY | O_CLOEXEC, 0);
         if (fd < 0) return fd;
         unsigned char hdr[256];
@@ -1105,7 +1105,7 @@ static int validate_exec_format(const char *initial_host) {
             return 0;
         }
         if (hdr[0] == '#' && hdr[1] == '!') {
-            if (depth >= 4) return -ELOOP;
+            if (depth >= 5) return -ELOOP;
             hdr[n] = '\0';
             char *p = (char *)hdr + 2;
             while (*p == ' ' || *p == '\t') p++;
@@ -1174,8 +1174,8 @@ int stage_execve(const char *guest_path, char *const argv[], char *const envp[])
         }
     }
 
-    // Reserve room for up to 4 levels of #! interpreter+optarg shifts (8 extra slots)
-    int argc_cap = argc + 9;
+    // Reserve room for up to 5 levels of #! interpreter+optarg shifts (10 extra slots)
+    int argc_cap = argc + 11;
     int envc_cap = envc + 1;
     // Ensure guest initial stack (GUEST_STACK_SZ = 4 MiB) always keeps >= 1 MiB free headroom
     size_t stack_need = str_bytes + (size_t)(argc_cap + envc_cap + 64) * sizeof(uint64_t) + MAX_PATH + 4096;
