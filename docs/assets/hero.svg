@@ -86,7 +86,7 @@
     <!-- Huge Wordmark -->
     <text x="22" y="138" font-family="'DejaVu Sans', 'Segoe UI', system-ui, -apple-system, Roboto, sans-serif" font-size="78" font-weight="800" fill="url(#titleGrad)" letter-spacing="-1.5">vroot</text>
     <rect x="24" y="148" width="212" height="3" rx="1.5" fill="url(#borderGrad)" opacity="0.72"/>
-    <text x="262" y="106" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="18" font-weight="800" fill="#34d399">v4.4.1</text>
+    <text x="262" y="106" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="18" font-weight="800" fill="#34d399">v4.4.2</text>
 
     <!-- Big Tagline -->
     <text x="22" y="182" font-family="'DejaVu Sans', 'Segoe UI', system-ui, -apple-system, Roboto, sans-serif" font-size="21" font-weight="800" fill="#f1f5f9">ARM64 Linux OCI Container Engine</text>

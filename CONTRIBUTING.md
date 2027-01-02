@@ -13,7 +13,7 @@ Pick or propose a starter task using the **[Good First Issue](.github/ISSUE_TEMP
 
 ---
 
-## Codebase Map (`v4.4.1`)
+## Codebase Map (`v4.4.2`)
 
 | Path | Responsibility |
 |---|---|

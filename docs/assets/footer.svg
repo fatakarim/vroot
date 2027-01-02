@@ -24,7 +24,7 @@
     <rect width="560" height="88" fill="url(#ftGrid)"/>
     <rect x="20" y="1" width="520" height="2.6" rx="1.3" fill="url(#ftBar)" opacity="0.9"/>
     <circle class="ft-pulse" cx="26" cy="36" r="4.2" fill="#34d399"/>
-    <text x="39" y="41" font-family="'DejaVu Sans', 'Segoe UI', system-ui, -apple-system, Roboto, sans-serif" font-size="16" font-weight="800" fill="#f1f5f9">vroot <tspan font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="13.5" fill="#22d3ee">v4.4.1</tspan></text>
+    <text x="39" y="41" font-family="'DejaVu Sans', 'Segoe UI', system-ui, -apple-system, Roboto, sans-serif" font-size="16" font-weight="800" fill="#f1f5f9">vroot <tspan font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="13.5" fill="#22d3ee">v4.4.2</tspan></text>
     <text x="536" y="40" text-anchor="end" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="11.2" font-weight="700" fill="#34d399">MPL-2.0 · ARM64</text>
     <text x="22" y="65" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="11.5" fill="#94a3b8">Built for unrooted Android &amp; Linux · PRs &amp; device reports welcome</text>
   </g>
