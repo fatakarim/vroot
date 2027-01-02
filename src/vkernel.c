@@ -1266,12 +1266,14 @@ void vkernel_on_exec_vopath_sym(void) {
 }
 
 static long vopath_sym_open(const char *gpath, const char *hpath, long flags) {
+    if (flags & O_DIRECTORY) return -ENOTDIR;
     if (is_vroot_hl_path(gpath) || is_vroot_internal_sidecar(gpath)) return -EACCES;
     struct stat lst;
     if (svc_no_eintr4(__NR_newfstatat, AT_FDCWD, (long)hpath, (long)&lst, AT_SYMLINK_NOFOLLOW) != 0 ||
         !S_ISLNK(lst.st_mode)) {
         return -EBADF;
     }
+    apply_vmeta_stat(gpath, &lst);
     char raw_tgt[MAX_PATH];
     long rn = svc_no_eintr4(__NR_readlinkat, AT_FDCWD, (long)hpath, (long)raw_tgt, sizeof(raw_tgt) - 1);
     if (rn < 0) return -EBADF;
@@ -1518,24 +1520,81 @@ static void vunix_record_map(const char *host_sock, const char *guest_sock, int 
             g_vstate->unix_map_next++;
         }
         g_vstate->vunix_maps[slot].is_bound = 0;
+        g_vstate->vunix_maps[slot].bind_host_pid = 0;
     }
     k_strlcpy(g_vstate->vunix_maps[slot].host_path, host_sock, sizeof(g_vstate->vunix_maps[slot].host_path));
     k_strlcpy(g_vstate->vunix_maps[slot].guest_path, guest_sock, sizeof(g_vstate->vunix_maps[slot].guest_path));
-    if (is_bound) g_vstate->vunix_maps[slot].is_bound = 1;
+    if (is_bound) {
+        g_vstate->vunix_maps[slot].is_bound = 1;
+        g_vstate->vunix_maps[slot].bind_host_pid = (pid_t)svc1(__NR_getpid, 0);
+    }
     k_unlock_shared_shield(&g_vstate->unix_lock, _sm_505);
 }
 
 static void vunix_mark_bound(const char *host_sock) {
     if (!g_vstate || !host_sock || !host_sock[0]) return;
+    pid_t me = (pid_t)svc1(__NR_getpid, 0);
     uint64_t _sm_536; k_lock_shared_shield(&g_vstate->unix_lock, &_sm_536);
     for (int i = 0; i < MAX_VUNIX_MAPS; i++) {
         if (g_vstate->vunix_maps[i].host_path[0] &&
             k_strcmp(g_vstate->vunix_maps[i].host_path, host_sock) == 0) {
             g_vstate->vunix_maps[i].is_bound = 1;
+            g_vstate->vunix_maps[i].bind_host_pid = me;
             break;
         }
     }
     k_unlock_shared_shield(&g_vstate->unix_lock, _sm_536);
+}
+
+static void vunix_record_peer_connect(const char *host_sock) {
+    if (!g_vstate || !host_sock || !host_sock[0]) return;
+    pid_t me = (pid_t)svc1(__NR_getpid, 0);
+    uid_t vu = __atomic_load_n(&g_virt_euid, __ATOMIC_RELAXED);
+    gid_t vg = __atomic_load_n(&g_virt_egid, __ATOMIC_RELAXED);
+    uint64_t _sm_p; k_lock_shared_shield(&g_vstate->unix_lock, &_sm_p);
+    int slot = g_vstate->unix_peer_next % MAX_VUNIX_PEERS;
+    g_vstate->unix_peer_next = (g_vstate->unix_peer_next + 1) % MAX_VUNIX_PEERS;
+    k_strlcpy(g_vstate->vunix_peers[slot].host_path, host_sock, sizeof(g_vstate->vunix_peers[slot].host_path));
+    g_vstate->vunix_peers[slot].client_host_pid = me;
+    g_vstate->vunix_peers[slot].client_vuid = vu;
+    g_vstate->vunix_peers[slot].client_vgid = vg;
+    k_unlock_shared_shield(&g_vstate->unix_lock, _sm_p);
+}
+
+static int vunix_lookup_peer_connect(const char *host_sock, pid_t *pid_out, uid_t *uid_out, gid_t *gid_out) {
+    if (!g_vstate || !host_sock || !host_sock[0]) return 0;
+    int found = 0;
+    uint64_t _sm_p; k_lock_shared_shield(&g_vstate->unix_lock, &_sm_p);
+    int next = g_vstate->unix_peer_next;
+    for (int k = 1; k <= MAX_VUNIX_PEERS; k++) {
+        int idx = (next - k + MAX_VUNIX_PEERS) % MAX_VUNIX_PEERS;
+        const struct vunix_peer_entry *pe = &g_vstate->vunix_peers[idx];
+        if (pe->client_host_pid > 0 && k_strcmp(pe->host_path, host_sock) == 0) {
+            if (pid_out) *pid_out = pe->client_host_pid;
+            if (uid_out) *uid_out = pe->client_vuid;
+            if (gid_out) *gid_out = pe->client_vgid;
+            found = 1;
+            break;
+        }
+    }
+    k_unlock_shared_shield(&g_vstate->unix_lock, _sm_p);
+    return found;
+}
+
+static int vunix_lookup_bound_pid(const char *host_sock, pid_t *pid_out) {
+    if (!g_vstate || !host_sock || !host_sock[0]) return 0;
+    int found = 0;
+    uint64_t _sm_b; k_lock_shared_shield(&g_vstate->unix_lock, &_sm_b);
+    for (int i = 0; i < MAX_VUNIX_MAPS; i++) {
+        if (g_vstate->vunix_maps[i].is_bound && g_vstate->vunix_maps[i].bind_host_pid > 0 &&
+            k_strcmp(g_vstate->vunix_maps[i].host_path, host_sock) == 0) {
+            if (pid_out) *pid_out = g_vstate->vunix_maps[i].bind_host_pid;
+            found = 1;
+            break;
+        }
+    }
+    k_unlock_shared_shield(&g_vstate->unix_lock, _sm_b);
+    return found;
 }
 
 static void vunix_remove_map(const char *host_sock) {
@@ -1547,6 +1606,7 @@ static void vunix_remove_map(const char *host_sock) {
             g_vstate->vunix_maps[i].host_path[0] = '\0';
             g_vstate->vunix_maps[i].guest_path[0] = '\0';
             g_vstate->vunix_maps[i].is_bound = 0;
+            g_vstate->vunix_maps[i].bind_host_pid = 0;
             break;
         }
     }
@@ -3782,6 +3842,14 @@ static __attribute__((noinline)) int vk_ops_fs_read_fd(
         }
         char gpath[MAX_PATH];
         int rc = resolve_path((int)a0, in, p1, sizeof(p1), gpath, sizeof(gpath), 0);
+        if (rc == 0) {
+            long ex_pid = 0;
+            int ex_self = 0;
+            if (vk_parse_proc_exe_path(gpath, &ex_pid, &ex_self)) {
+                ret = vk_readlink_proc_exe(ex_pid, ex_self, (char *)a2, (size_t)a3);
+                break;
+            }
+        }
         if (rc == 0 && is_vroot_hl_path(gpath)) { ret = -EACCES; break; }
         if (rc == 0) rc = vproc_check_guest_path(gpath);
         if (rc < 0) { ret = rc; break; }
@@ -4448,6 +4516,15 @@ static __attribute__((noinline)) int vk_ops_fs_mutate(
         char gpath[MAX_PATH];
         int follow = !((a4 & AT_SYMLINK_NOFOLLOW) != 0);
         if ((a4 & AT_EMPTY_PATH) && (!a1 || ((const char *)a1)[0] == '\0')) {
+            if (__atomic_load_n(&g_vopath_active, __ATOMIC_ACQUIRE) > 0 &&
+                vopath_sym_get_stat((int)a0, NULL)) {
+                ret = -EBADF;
+                break;
+            }
+            {
+                long fl = svc2(__NR_fcntl, a0, F_GETFL);
+                if (fl >= 0 && (fl & O_PATH)) { ret = -EBADF; break; }
+            }
             if (get_dirfd_guest_path((int)a0, gpath, sizeof(gpath))) {
                 if (vk_is_ro_guest(gpath)) { ret = -EROFS; break; }
                 struct stat cst;
@@ -4475,6 +4552,15 @@ static __attribute__((noinline)) int vk_ops_fs_mutate(
         break;
     }
     case __NR_fchown: {
+        if (__atomic_load_n(&g_vopath_active, __ATOMIC_ACQUIRE) > 0 &&
+            vopath_sym_get_stat((int)a0, NULL)) {
+            ret = -EBADF;
+            break;
+        }
+        {
+            long fl = svc2(__NR_fcntl, a0, F_GETFL);
+            if (fl >= 0 && (fl & O_PATH)) { ret = -EBADF; break; }
+        }
         char gpath[MAX_PATH];
         if (get_dirfd_guest_path((int)a0, gpath, sizeof(gpath))) {
             if (vk_is_ro_guest(gpath)) { ret = -EROFS; break; }
@@ -4712,6 +4798,10 @@ static __attribute__((noinline)) int vk_ops_net(
                         svc_no_eintr3(__NR_unlinkat, AT_FDCWD, (long)nsu.sun_path, 0);
                     }
                     ret = svc3(nr, a0, (long)&nsu, nlen);
+                    if (nr == __NR_connect && (ret == 0 || ret == -EINPROGRESS) &&
+                        g_vstate && g_vstate->sandbox) {
+                        vunix_record_peer_connect(nsu.sun_path);
+                    }
                     if (nr == __NR_bind && ret == 0) {
                         // Create 0-byte placeholder at guest path with O_EXCL so stat (S_ISSOCK)/chmod/rename/unlink succeed!
                         if (g_upper_len > 0 && is_overlay_path(p2)) {
@@ -4770,9 +4860,39 @@ static __attribute__((noinline)) int vk_ops_net(
                 struct vk_ucred *ucr = (struct vk_ucred *)(uintptr_t)a3;
                 uid_t vuid = __atomic_load_n(&g_virt_euid, __ATOMIC_RELAXED);
                 gid_t vgid = __atomic_load_n(&g_virt_egid, __ATOMIC_RELAXED);
-                (void)vproc_lookup_creds(ucr->pid, &vuid, &vgid);
-                if (ucr->uid == g_host_uid) ucr->uid = vuid;
-                if (ucr->gid == g_host_gid) ucr->gid = vgid;
+                if (g_vstate && g_vstate->sandbox && g_vstate->sandbox_sup_pid > 0 &&
+                    ucr->pid == g_vstate->sandbox_sup_pid) {
+                    struct sockaddr_un su;
+                    socklen_t slen = sizeof(su);
+                    k_memset(&su, 0, sizeof(su));
+                    pid_t peer_hp = 0;
+                    int resolved = 0;
+                    if (svc3(__NR_getsockname, a0, (long)&su, (long)&slen) == 0 &&
+                        su.sun_family == AF_UNIX && slen > (socklen_t)offsetof(struct sockaddr_un, sun_path) &&
+                        su.sun_path[0] != '\0') {
+                        resolved = vunix_lookup_peer_connect(su.sun_path, &peer_hp, &vuid, &vgid);
+                    }
+                    if (!resolved) {
+                        slen = sizeof(su);
+                        k_memset(&su, 0, sizeof(su));
+                        if (svc3(__NR_getpeername, a0, (long)&su, (long)&slen) == 0 &&
+                            su.sun_family == AF_UNIX && slen > (socklen_t)offsetof(struct sockaddr_un, sun_path) &&
+                            su.sun_path[0] != '\0' &&
+                            vunix_lookup_bound_pid(su.sun_path, &peer_hp)) {
+                            (void)vproc_lookup_creds(peer_hp, &vuid, &vgid);
+                            resolved = 1;
+                        }
+                    }
+                    if (resolved && peer_hp > 0) {
+                        ucr->pid = peer_hp;
+                        if (ucr->uid == g_host_uid) ucr->uid = vuid;
+                        if (ucr->gid == g_host_gid) ucr->gid = vgid;
+                    }
+                } else {
+                    (void)vproc_lookup_creds(ucr->pid, &vuid, &vgid);
+                    if (ucr->uid == g_host_uid) ucr->uid = vuid;
+                    if (ucr->gid == g_host_gid) ucr->gid = vgid;
+                }
                 if (ucr->pid > 0 && g_vstate && g_vstate->init_pid > 0) {
                     pid_t vp = vpid_from_host(ucr->pid);
                     if (vp > 0) ucr->pid = vp;

@@ -83,6 +83,15 @@ try:
     assert self_exe.startswith("/usr/local/bin/python3"), f"self_exe={self_exe!r}"
     pid_exe = os.readlink(f"/proc/{os.getpid()}/exe")
     assert pid_exe == self_exe, f"pid_exe={pid_exe!r} self_exe={self_exe!r}"
+    assert os.readlink("/proc//self/exe") == self_exe, "double-slash /proc//self/exe mismatch"
+    assert os.readlink(f"/proc//{os.getpid()}/exe") == self_exe, "double-slash /proc//<pid>/exe mismatch"
+    old_cwd = os.getcwd()
+    try:
+        os.chdir(f"/proc/{os.getpid()}")
+        rel_exe = os.readlink("exe")
+        assert rel_exe == self_exe, f"relative /proc/<pid> exe mismatch: {rel_exe!r}"
+    finally:
+        os.chdir(old_cwd)
     assert "vroot-exp" not in pid_exe and "/vroot" not in pid_exe, f"host leak: {pid_exe!r}"
 
     dst = os.path.join(d, "sh")
@@ -160,18 +169,46 @@ print("NO_HOST_EXE_LEAK")
         if not self.py_rf:
             self.skipTest("python:3-alpine rootfs not available")
         script = r"""
-import os, socket, struct
+import os, shutil, socket, struct, tempfile, time
 s1, s2 = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
 try:
     pid, uid, gid = struct.unpack("iii", s2.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
     assert (uid, gid) == (0, 0), f"expected (0,0) got ({pid},{uid},{gid})"
     assert pid == os.getpid(), f"expected pid={os.getpid()} got={pid}"
-    # Verify updated virtual creds propagate to SO_PEERCRED? Check geteuid parity
     assert os.geteuid() == 0 and os.getegid() == 0
-    print("IPC05_OK")
 finally:
     s1.close()
     s2.close()
+
+# Cross-process SO_PEERCRED: child drops to virtual 1000:2000, connects to parent Unix socket
+d = tempfile.mkdtemp(prefix="ipc5_", dir="/tmp")
+sp = os.path.join(d, "s")
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+try:
+    srv.bind(sp)
+    srv.listen(1)
+    cpid = os.fork()
+    if cpid == 0:
+        srv.close()
+        os.setresgid(2000, 2000, 2000)
+        os.setresuid(1000, 1000, 1000)
+        cli = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        cli.connect(sp)
+        time.sleep(0.2)
+        cli.close()
+        os._exit(0)
+    conn, _ = srv.accept()
+    try:
+        p2, u2, g2 = struct.unpack("iii", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        assert (p2, u2, g2) == (cpid, 1000, 2000), f"cross-proc SO_PEERCRED expected ({cpid},1000,2000) got ({p2},{u2},{g2})"
+    finally:
+        conn.close()
+    _, st = os.waitpid(cpid, 0)
+    assert os.waitstatus_to_exitcode(st) == 0
+    print("IPC05_OK")
+finally:
+    srv.close()
+    shutil.rmtree(d, ignore_errors=True)
 """
         cases: list[tuple[str, list[str], str | None, bool]] = [
             ("fast", [], None, False),
@@ -301,6 +338,13 @@ try:
 
         st = os.fstat(fd)
         assert stat.S_ISLNK(st.st_mode), f"expected S_IFLNK got {oct(st.st_mode)}"
+        assert (st.st_uid, st.st_gid) == (0, 0), f"expected virtual (0,0) on fstat(vopath) got ({st.st_uid},{st.st_gid})"
+        r_fc = int(libc.syscall(55, fd, 0, 0))
+        e_fc = ctypes.get_errno() if r_fc == -1 else 0
+        assert r_fc == -1 and e_fc == errno.EBADF, f"raw fchown on O_PATH symlink expected -EBADF got rc={r_fc} errno={e_fc}"
+        r_fca = int(libc.syscall(54, fd, b"", 0, 0, 0x1000))
+        e_fca = ctypes.get_errno() if r_fca == -1 else 0
+        assert r_fca == -1 and e_fca == errno.EBADF, f"raw fchownat(AT_EMPTY_PATH) on O_PATH symlink expected -EBADF got rc={r_fca} errno={e_fca}"
 
         fd2 = os.dup(fd)
         try:

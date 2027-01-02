@@ -605,10 +605,20 @@ struct vproc_cmd_entry {
     char     data[512];
 };
 
+#define MAX_VUNIX_PEERS 32
+
 struct vunix_map {
     char host_path[108];
     char guest_path[108];
     int  is_bound;
+    pid_t bind_host_pid;
+};
+
+struct vunix_peer_entry {
+    char  host_path[108];
+    pid_t client_host_pid;
+    uid_t client_vuid;
+    gid_t client_vgid;
 };
 
 struct vnet_bound_entry {
@@ -654,6 +664,9 @@ struct vkernel_state {
     char _pad_unix[56];
     int unix_map_next;
     struct vunix_map vunix_maps[MAX_VUNIX_MAPS];
+    pid_t sandbox_sup_pid;
+    int unix_peer_next;
+    struct vunix_peer_entry vunix_peers[MAX_VUNIX_PEERS];
     volatile uint64_t vnet_lock __attribute__((aligned(64)));
     char _pad_vnet[56];
     int vnet_bound_next;

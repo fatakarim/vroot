@@ -663,7 +663,23 @@ static void vproc_publish_cmdline_slot(void) {
         if (hp == 0 && free_slot < 0) free_slot = i;
         else if (hp > 0 && dead_slot < 0 && svc2(__NR_kill, hp, 0) == -ESRCH) dead_slot = i;
     }
-    if (slot < 0) slot = (free_slot >= 0) ? free_slot : ((dead_slot >= 0) ? dead_slot : 0);
+    if (slot < 0) {
+        if (free_slot >= 0) {
+            slot = free_slot;
+        } else if (dead_slot >= 0) {
+            slot = dead_slot;
+        } else {
+            pid_t init_pid = g_vstate->init_pid;
+            slot = 1 + (int)((unsigned int)my_pid % (unsigned int)(MAX_VPROC_CMDS - 1));
+            if (init_pid > 0 && g_vstate->vpids[0].host_pid == init_pid &&
+                g_vstate->vproc_cmds[slot].host_pid == init_pid) {
+                slot = (slot + 1) % MAX_VPROC_CMDS;
+            }
+            if (g_vstate->vproc_cmds[slot].host_pid == init_pid && init_pid > 0) {
+                slot = (slot + 1) % MAX_VPROC_CMDS;
+            }
+        }
+    }
     struct vproc_cmd_entry *e = &g_vstate->vproc_cmds[slot];
     e->host_pid = my_pid;
     e->len = (uint16_t)clen;

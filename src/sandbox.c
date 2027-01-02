@@ -6637,6 +6637,7 @@ int enter_sandbox_supervisor(int no_net, int sandbox_mode) {
 
     pid_t sup_pid = getpid();
     pol.sup_pid = sup_pid;
+    if (g_vstate) g_vstate->sandbox_sup_pid = sup_pid;
     int sup_tty_fd = -1, sup_had_fg_tty = 0, sup_have_termios = 0;
     pid_t sup_orig_pgid = -1;
     struct termios sup_orig_termios;
