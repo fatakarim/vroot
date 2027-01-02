@@ -148,7 +148,7 @@ git clone https://github.com/fatakarim/vroot.git && cd vroot && ./install.sh
 
 </details>
 
-- **Verified Platforms:** **5 physical Android ARM64 devices** spanning Linux `4.14.186`–`6.12.58` (Snapdragon Adreno 610 & MediaTek Mali-G52/G57, incl. `v4.3.1` full physical pass on `4.19.191` `ptrace` + Mali-G57 MC2), GitHub Actions `ubuntu-24.04-arm` (`Ubuntu 24.04`, `Debian 12`, `Alpine 3.21`, `152k` ASan+UBSan fuzz, `365+` security tests via `make test-security`, `make gate` `6/6`), and headless QEMU ARM64 (`16 KiB` `6.12`, `64 KiB` `6.8`, `5.4`, `4.19`).
+- **Verified Platforms:** **5 physical Android ARM64 devices** spanning Linux `4.14.186`–`6.12.58` (Snapdragon Adreno 610 & MediaTek Mali-G52/G57, incl. `v4.3.1` full physical pass on `4.19.191` `ptrace` + Mali-G57 MC2), GitHub Actions `ubuntu-24.04-arm` (`Ubuntu 24.04`, `Debian 12`, `Alpine 3.21`, `152k` ASan+UBSan fuzz, `369+` security tests via `make test-security`, `make gate` `6/6`), and headless QEMU ARM64 (`16 KiB` `6.12`, `64 KiB` `6.8`, `5.4`, `4.19`).
 - **Verified Workloads:** `alpine:latest` (`apk`), `debian:stable-slim` (`apt-get` + `dpkg`), 3-tier Compose (`postgres:16-alpine` + `redis:alpine` + `nginx:alpine`), `node:alpine`, `python:3-alpine`, `golang:alpine`, `traefik:v3.2`, Termux:X11 GUI, Vulkan Compute (`vulkaninfo` / `llama.cpp-vulkan`), and JVM 21 PaperMC + Geyser/Floodgate.
 - See **[docs/COMPATIBILITY_AND_BENCHMARKS.md](docs/COMPATIBILITY_AND_BENCHMARKS.md)** or submit a [Device Compatibility Report](.github/ISSUE_TEMPLATE/device-report.yml).
 

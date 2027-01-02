@@ -37,11 +37,15 @@ volatile uint64_t g_rw_fast_hits = 0;
 struct rw_island {
     uintptr_t base;
     uint32_t used_stubs;
+    uintptr_t min_pc;
+    uintptr_t max_pc;
 };
 
 static struct rw_island g_rw_islands[RW_MAX_ISLANDS];
 static int g_rw_island_count = 0;
 static volatile int g_rw_lock = 0;
+// Serializes guest mprotect/mremap/mmap-rewrite transitions (lock order: g_rw_vma_lock -> g_rw_lock).
+static volatile int g_rw_vma_lock = 0;
 
 static inline uint32_t arm64_encode_b(uintptr_t pc, uintptr_t target) {
     int64_t diff = (int64_t)target - (int64_t)pc;
@@ -87,6 +91,7 @@ void vroot_rewriter_init(void) {
     k_memset(g_vk_stack_used, 0, sizeof(g_vk_stack_used));
     g_rw_island_count = 0;
     g_rw_lock = 0;
+    g_rw_vma_lock = 0;
     g_rw_patched_sites = 0;
     g_rw_fast_hits = 0;
 
@@ -134,12 +139,12 @@ void vroot_rewriter_init(void) {
 
     // Mark all 100% reentrant virtualized syscalls as RW_CLASS_FAST (Zero-SIGSYS!)
     // Deliberately keep clone, clone3, execve, execveat, rt_sigreturn, rt_sigaction,
-    // rt_sigprocmask, getdents64, wait4, waitid, shmget/shmat/shmdt/shmctl as RW_CLASS_FALLBACK (0)
-    // so they run via kernel-masked SIGSYS with 100% untouched sp/ucontext (and blocking waits
-    // remain checkpointable at their clean guest svc #0 PC!).
+    // rt_sigprocmask, kill/tgkill/tkill/rt_tgsigqueueinfo, getdents64, wait4, waitid,
+    // shmget/shmat/shmdt/shmctl as RW_CLASS_FALLBACK (0) so they run via kernel-masked SIGSYS
+    // with untouched sp/ucontext (synchronous self-signals never land on g_vk_stack_arena!).
     static const uint32_t fast_syscalls[] = {
-        __NR_getppid, __NR_getpgid, __NR_setpgid, __NR_getsid, __NR_kill, __NR_tgkill,
-        __NR_gettid, __NR_set_tid_address, __NR_tkill, __NR_rt_tgsigqueueinfo,
+        __NR_getppid, __NR_getpgid, __NR_setpgid, __NR_getsid,
+        __NR_gettid, __NR_set_tid_address,
         __NR_sched_getaffinity, __NR_sched_setaffinity, __NR_sigaltstack,
         __NR_sched_getparam, __NR_sched_setparam,
         __NR_sched_getscheduler, __NR_sched_setscheduler,
@@ -174,12 +179,13 @@ void vroot_rewriter_init(void) {
         g_syscall_class[__NR_dup3] = RW_CLASS_FAST;
     }
 
-    // Hook mmap & mprotect (only enters C if prot & PROT_EXEC!) to auto-rewrite shared libraries
+    // Hook mmap (exec-only fast check) and route ALL mprotect/mremap calls through C so
+    // g_rw_vma_lock serializes W^X transitions and mremap unpatches moved b-stub sites.
     g_syscall_class[__NR_mmap] = RW_CLASS_EXEC_HOOK;
-    g_syscall_class[__NR_mprotect] = RW_CLASS_EXEC_HOOK;
+    g_syscall_class[__NR_mprotect] = RW_CLASS_FAST;
+    g_syscall_class[__NR_mremap] = RW_CLASS_FAST;
     if (g_vstate && g_vstate->anon_exec) {
         g_syscall_class[__NR_munmap] = RW_CLASS_FAST;
-        g_syscall_class[__NR_mremap] = RW_CLASS_FAST;
     }
 }
 
@@ -388,6 +394,7 @@ void vroot_rewriter_on_guest_seccomp(void) {
 
 void vroot_rewriter_reset_lock(void) {
     g_rw_lock = 0;
+    g_rw_vma_lock = 0;
 }
 
 void vroot_rewriter_reset_on_exec(void) {
@@ -397,10 +404,13 @@ void vroot_rewriter_reset_on_exec(void) {
             svc2(__NR_munmap, (long)g_rw_islands[i].base, (long)RW_ISLAND_SZ);
             g_rw_islands[i].base = 0;
             g_rw_islands[i].used_stubs = 0;
+            g_rw_islands[i].min_pc = 0;
+            g_rw_islands[i].max_pc = 0;
         }
     }
     g_rw_island_count = 0;
     g_rw_lock = 0;
+    g_rw_vma_lock = 0;
     k_memset(g_vk_stack_used, 0, sizeof(g_vk_stack_used));
     k_memset(g_rw_anon_elfs, 0, sizeof(g_rw_anon_elfs));
     g_rw_anon_lock = 0;
@@ -416,8 +426,10 @@ uint32_t vroot_rw_island_size(void) { return RW_ISLAND_SZ; }
 void vroot_rw_register_restored_island(uintptr_t base) {
     int cnt = __atomic_load_n(&g_rw_island_count, __ATOMIC_ACQUIRE);
     if (cnt < RW_MAX_ISLANDS && base) {
-        __atomic_store_n(&g_rw_islands[cnt].base, base, __ATOMIC_RELEASE);
         g_rw_islands[cnt].used_stubs = RW_MAX_STUBS_PER_ISL;
+        g_rw_islands[cnt].min_pc = 0;
+        g_rw_islands[cnt].max_pc = (uintptr_t)-1;
+        __atomic_store_n(&g_rw_islands[cnt].base, base, __ATOMIC_RELEASE);
         __atomic_store_n(&g_rw_island_count, cnt + 1, __ATOMIC_RELEASE);
     }
 }
@@ -474,6 +486,8 @@ static int find_or_alloc_island(uintptr_t near_addr) {
 
     int idx = g_rw_island_count;
     g_rw_islands[idx].used_stubs = 0;
+    g_rw_islands[idx].min_pc = (uintptr_t)-1;
+    g_rw_islands[idx].max_pc = 0;
     __atomic_store_n(&g_rw_islands[idx].base, chosen, __ATOMIC_RELEASE);
     __atomic_store_n(&g_rw_island_count, idx + 1, __ATOMIC_RELEASE);
     return idx;
@@ -613,6 +627,8 @@ static size_t vroot_rewrite_region_prot_chunk(uintptr_t start, size_t len, int r
 
         // Atomically replace `svc #0` with `b stub_i`
         __atomic_store_n((uint32_t *)pc, b_to_stub, __ATOMIC_RELEASE);
+        if (pc < g_rw_islands[cur_isl].min_pc) g_rw_islands[cur_isl].min_pc = pc;
+        if (pc + 4 > g_rw_islands[cur_isl].max_pc) g_rw_islands[cur_isl].max_pc = pc + 4;
         g_rw_islands[cur_isl].used_stubs++;
         patched++;
     }
@@ -700,84 +716,93 @@ static __attribute__((noinline)) int rw_rewrite_elf_shdr_exec(uintptr_t addr, si
             uint64_t ov_lo = (sec_lo > win_lo) ? sec_lo : win_lo;
             uint64_t ov_hi = (sec_hi < win_hi) ? sec_hi : win_hi;
             if (ov_hi > ov_lo && (ov_hi - ov_lo) >= 4) {
-                vroot_rewrite_region_prot(addr + (uintptr_t)(ov_lo - win_lo),
-                                          (size_t)(ov_hi - ov_lo), restore_prot);
+                vroot_rewrite_region_prot_ex(addr + (uintptr_t)(ov_lo - win_lo),
+                                             (size_t)(ov_hi - ov_lo), restore_prot, 1);
             }
         }
     }
     return saw_exec_shdr;
 }
 
-static void rewrite_mapped_exec(uintptr_t addr, size_t map_len, long prot, long flags, long fd, long offset) {
-    if (!(prot & PROT_EXEC) || !(prot & PROT_READ) || map_len < 4) return;
-    // Never patch MAP_SHARED mappings in-place (would corrupt backing file or sibling processes).
-    if (flags & MAP_SHARED) return;
-    int restore_prot = (int)(prot & (PROT_READ | PROT_WRITE | PROT_EXEC));
-    size_t scan_len = map_len;
-    int is_file = !(flags & MAP_ANONYMOUS) && fd >= 0;
-    size_t file_sz = 0;
+static __attribute__((noinline)) int rw_rewrite_elf_phdr_exec(uintptr_t addr, size_t scan_len, int restore_prot,
+                                                              long fd, size_t file_sz, size_t map_off,
+                                                              const Elf64_Ehdr *eh) {
+    if (eh->e_ident[0] != ELFMAG0 || eh->e_ident[1] != ELFMAG1 ||
+        eh->e_ident[2] != ELFMAG2 || eh->e_ident[3] != ELFMAG3 ||
+        eh->e_ident[EI_CLASS] != ELFCLASS64 || eh->e_machine != EM_AARCH64) {
+        return 0;
+    }
+    if (eh->e_phoff == 0 || eh->e_phnum == 0 || eh->e_phnum > 256 ||
+        eh->e_phentsize != sizeof(Elf64_Phdr)) {
+        return 0;
+    }
+    uint64_t ph_bytes = (uint64_t)eh->e_phnum * sizeof(Elf64_Phdr);
+    if (eh->e_phoff >= file_sz || ph_bytes > file_sz - eh->e_phoff) return 0;
 
-    if (is_file) {
-        struct stat st;
-        if (svc2(__NR_fstat, fd, (long)&st) != 0 || st.st_size <= 0) return;
-        if (offset < 0 || (uint64_t)offset >= (uint64_t)st.st_size) return;
-        file_sz = (size_t)st.st_size;
-        size_t avail = file_sz - (size_t)offset;
-        if (avail < scan_len) scan_len = avail;
-        if (scan_len < 4) return;
+    uint64_t win_lo = (uint64_t)map_off;
+    uint64_t win_hi = win_lo + (uint64_t)scan_len;
+    for (uint16_t base = 0; base < eh->e_phnum; base += 32) {
+        Elf64_Phdr chunk[32];
+        uint16_t cnt = (uint16_t)(eh->e_phnum - base);
+        if (cnt > 32) cnt = 32;
+        size_t bytes = (size_t)cnt * sizeof(Elf64_Phdr);
+        long off = (long)(eh->e_phoff + (uint64_t)base * sizeof(Elf64_Phdr));
+        long r = svc4(__NR_pread64, fd, (long)chunk, (long)bytes, off);
+        if (r != (long)bytes) return 0;
 
-        if (file_sz >= sizeof(Elf64_Ehdr)) {
-            Elf64_Ehdr eh_buf;
-            int have_eh = 0;
-            if (offset == 0 && scan_len >= sizeof(Elf64_Ehdr)) {
-                k_memcpy(&eh_buf, (const void *)addr, sizeof(eh_buf));
-                have_eh = 1;
-            } else {
-                long rr = svc4(__NR_pread64, fd, (long)&eh_buf, sizeof(eh_buf), 0);
-                if (rr == (long)sizeof(eh_buf)) have_eh = 1;
+        for (uint16_t i = 0; i < cnt; i++) {
+            if (chunk[i].p_type != PT_LOAD || !(chunk[i].p_flags & PF_X) || chunk[i].p_filesz < 4) {
+                continue;
             }
-            if (have_eh && rw_rewrite_elf_shdr_exec(addr, scan_len, restore_prot,
-                                                    fd, file_sz, (size_t)offset, &eh_buf)) {
-                return;
-            }
-        }
-
-        // Stripped ELF without section headers at file offset 0: fall back to PF_X PT_LOAD p_filesz!
-        if (offset == 0 && scan_len >= sizeof(Elf64_Ehdr)) {
-            const uint8_t *base = (const uint8_t *)addr;
-            if (base[0] == ELFMAG0 && base[1] == ELFMAG1 && base[2] == ELFMAG2 && base[3] == ELFMAG3 &&
-                base[EI_CLASS] == ELFCLASS64) {
-                const Elf64_Ehdr *eh = (const Elf64_Ehdr *)base;
-                uint64_t ph_bytes = (uint64_t)eh->e_phnum * sizeof(Elf64_Phdr);
-                if (eh->e_machine == EM_AARCH64 && eh->e_phentsize == sizeof(Elf64_Phdr) &&
-                    eh->e_phnum > 0 && eh->e_phnum <= 256 &&
-                    eh->e_phoff <= scan_len && ph_bytes <= scan_len - eh->e_phoff) {
-                    const Elf64_Phdr *ph = (const Elf64_Phdr *)(base + eh->e_phoff);
-                    uintptr_t min_v = (uintptr_t)-1;
-                    for (int i = 0; i < eh->e_phnum; i++) {
-                        if (ph[i].p_type == PT_LOAD) {
-                            uintptr_t lo = k_page_down(ph[i].p_vaddr);
-                            if (lo < min_v) min_v = lo;
-                        }
-                    }
-                    if (min_v != (uintptr_t)-1) {
-                        for (int i = 0; i < eh->e_phnum; i++) {
-                            if (ph[i].p_type != PT_LOAD || !(ph[i].p_flags & PF_X) || ph[i].p_filesz < 4) continue;
-                            // Only scan segments whose vaddr offset matches file offset inside this initial mapping
-                            uint64_t rel_v = ph[i].p_vaddr - min_v;
-                            if (rel_v == ph[i].p_offset && rel_v <= scan_len &&
-                                ph[i].p_filesz <= scan_len - rel_v) {
-                                vroot_rewrite_region_prot(addr + (uintptr_t)rel_v, (size_t)ph[i].p_filesz, restore_prot);
-                            }
-                        }
-                        return;
-                    }
-                }
+            uint64_t seg_lo = chunk[i].p_offset;
+            uint64_t seg_hi = seg_lo + chunk[i].p_filesz;
+            if (seg_hi <= seg_lo) continue;
+            uint64_t ov_lo = (seg_lo > win_lo) ? seg_lo : win_lo;
+            uint64_t ov_hi = (seg_hi < win_hi) ? seg_hi : win_hi;
+            if (ov_hi > ov_lo && (ov_hi - ov_lo) >= 4) {
+                vroot_rewrite_region_prot_ex(addr + (uintptr_t)(ov_lo - win_lo),
+                                             (size_t)(ov_hi - ov_lo), restore_prot, 1);
             }
         }
     }
+    return 1;
+}
 
-    vroot_rewrite_region_prot(addr, scan_len, restore_prot);
+static void rewrite_mapped_exec(uintptr_t addr, size_t map_len, long prot, long flags, long fd, long offset) {
+    if (!(prot & PROT_EXEC) || !(prot & PROT_READ) || map_len < 4) return;
+    // Never patch MAP_SHARED mappings or anonymous/JIT pages in-place (VROOT-2: avoids
+    // corrupting literal 0xD4000001 constants; unpatched svc #0 stays 100% trapped via SIGSYS).
+    if ((flags & MAP_SHARED) || (flags & MAP_ANONYMOUS) || fd < 0) return;
+    int restore_prot = (int)(prot & (PROT_READ | PROT_WRITE | PROT_EXEC));
+    size_t scan_len = map_len;
+
+    struct stat st;
+    if (svc2(__NR_fstat, fd, (long)&st) != 0 || st.st_size <= 0) return;
+    if (offset < 0 || (uint64_t)offset >= (uint64_t)st.st_size) return;
+    size_t file_sz = (size_t)st.st_size;
+    size_t avail = file_sz - (size_t)offset;
+    if (avail < scan_len) scan_len = avail;
+    if (scan_len < 4 || file_sz < sizeof(Elf64_Ehdr)) return;
+
+    Elf64_Ehdr eh_buf;
+    int have_eh = 0;
+    if (offset == 0 && scan_len >= sizeof(Elf64_Ehdr)) {
+        k_memcpy(&eh_buf, (const void *)addr, sizeof(eh_buf));
+        have_eh = 1;
+    } else {
+        long rr = svc4(__NR_pread64, fd, (long)&eh_buf, sizeof(eh_buf), 0);
+        if (rr == (long)sizeof(eh_buf)) have_eh = 1;
+    }
+    if (!have_eh) return;
+
+    uint64_t vma_sm = 0;
+    k_lock_shield(&g_rw_vma_lock, &vma_sm);
+    if (!rw_rewrite_elf_shdr_exec(addr, scan_len, restore_prot,
+                                  fd, file_sz, (size_t)offset, &eh_buf)) {
+        (void)rw_rewrite_elf_phdr_exec(addr, scan_len, restore_prot,
+                                       fd, file_sz, (size_t)offset, &eh_buf);
+    }
+    k_unlock_shield(&g_rw_vma_lock, vma_sm);
 }
 
 static uintptr_t rw_parse_hex(const char **pp) {
@@ -830,6 +855,10 @@ static __attribute__((noinline)) int rw_rewrite_anon_elf_range(uintptr_t ov_lo, 
                     if (svc4(__NR_pread64, fd, (long)&eh_buf, sizeof(eh_buf), 0) == (long)sizeof(eh_buf)) {
                         handled = rw_rewrite_elf_shdr_exec(ov_lo, scan_len, restore_prot,
                                                            fd, file_sz, map_off, &eh_buf);
+                        if (!handled) {
+                            handled = rw_rewrite_elf_phdr_exec(ov_lo, scan_len, restore_prot,
+                                                               fd, file_sz, map_off, &eh_buf);
+                        }
                     }
                 }
             }
@@ -842,7 +871,7 @@ static __attribute__((noinline)) int rw_rewrite_anon_elf_range(uintptr_t ov_lo, 
         uintptr_t slo = (copy.spans[s].lo > ov_lo) ? copy.spans[s].lo : ov_lo;
         uintptr_t shi = (copy.spans[s].hi < ov_hi) ? copy.spans[s].hi : ov_hi;
         if (shi > slo) {
-            vroot_rewrite_region_prot(slo, (size_t)(shi - slo), restore_prot);
+            vroot_rewrite_region_prot_ex(slo, (size_t)(shi - slo), restore_prot, 1);
         }
     }
     return 1;
@@ -854,14 +883,10 @@ static __attribute__((noinline)) void rw_rewrite_mprotect_exec(uintptr_t addr, s
     if (req_hi <= req_lo) return;
 
     int mfd = (int)svc_maps_open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
-    if (mfd < 0) {
-        vroot_rewrite_region_prot(addr, len, restore_prot);
-        return;
-    }
+    if (mfd < 0) return;
 
-    uintptr_t covered_end = req_lo;
     char rbuf[2048];
-    char line[512];
+    char line[MAX_PATH + 128];
     size_t lpos = 0;
     int overflow = 0;
     int done = 0;
@@ -892,23 +917,14 @@ static __attribute__((noinline)) void rw_rewrite_mprotect_exec(uintptr_t addr, s
             if (vma_hi <= req_lo) continue;
             if (vma_lo >= req_hi) { done = 1; break; }
 
-            // Skip spaces + perms; advance covered_end past MAP_SHARED so gap/tail rewrites
-            // never patch shared mappings in-place.
             while (*p == ' ') p++;
             int is_shared = (p[0] && p[1] && p[2] && p[3] == 's');
+            if (is_shared) continue;
             uintptr_t ov_lo = (req_lo > vma_lo) ? req_lo : vma_lo;
             uintptr_t ov_hi = (req_hi < vma_hi) ? req_hi : vma_hi;
-            if (ov_lo > covered_end) {
-                vroot_rewrite_region_prot(covered_end, (size_t)(ov_lo - covered_end), restore_prot);
-            }
-            if (is_shared) {
-                if (ov_hi > covered_end) covered_end = ov_hi;
-                continue;
-            }
             while (*p && *p != ' ') p++;
             while (*p == ' ') p++;
             uintptr_t vma_off = rw_parse_hex(&p);
-            // Skip dev + inode
             for (int f = 0; f < 2; f++) {
                 while (*p == ' ') p++;
                 while (*p && *p != ' ') p++;
@@ -916,7 +932,7 @@ static __attribute__((noinline)) void rw_rewrite_mprotect_exec(uintptr_t addr, s
             while (*p == ' ') p++;
 
             int handled = 0;
-            if (!was_ovf && *p == '/') {
+            if (!was_ovf && *p == '/' && k_strncmp(p, "/memfd:", 7) != 0) {
                 int fd = (int)svc4(__NR_openat, AT_FDCWD, (long)p, O_RDONLY | O_CLOEXEC, 0);
                 if (fd >= 0) {
                     struct stat st;
@@ -931,6 +947,10 @@ static __attribute__((noinline)) void rw_rewrite_mprotect_exec(uintptr_t addr, s
                             if (svc4(__NR_pread64, fd, (long)&eh_buf, sizeof(eh_buf), 0) == (long)sizeof(eh_buf)) {
                                 handled = rw_rewrite_elf_shdr_exec(ov_lo, scan_len, restore_prot,
                                                                    fd, file_sz, map_off, &eh_buf);
+                                if (!handled) {
+                                    handled = rw_rewrite_elf_phdr_exec(ov_lo, scan_len, restore_prot,
+                                                                       fd, file_sz, map_off, &eh_buf);
+                                }
                             }
                         }
                     }
@@ -938,19 +958,174 @@ static __attribute__((noinline)) void rw_rewrite_mprotect_exec(uintptr_t addr, s
                 }
             }
             if (!handled && g_vstate && g_vstate->anon_exec) {
-                handled = rw_rewrite_anon_elf_range(ov_lo, ov_hi, restore_prot);
+                (void)rw_rewrite_anon_elf_range(ov_lo, ov_hi, restore_prot);
             }
-            if (!handled) {
-                vroot_rewrite_region_prot(ov_lo, (size_t)(ov_hi - ov_lo), restore_prot);
-            }
-            if (ov_hi > covered_end) covered_end = ov_hi;
         }
     }
 
     svc1(__NR_close, mfd);
-    if (covered_end < req_hi) {
-        vroot_rewrite_region_prot(covered_end, (size_t)(req_hi - covered_end), restore_prot);
+}
+
+static inline uint64_t rw_decode_guest_ip(uintptr_t stub_ret);
+
+struct rw_vma_ent {
+    uintptr_t lo;
+    uintptr_t hi;
+    int prot;
+    int _pad;
+};
+
+static __attribute__((noinline)) void rw_unpatch_range_locked(uintptr_t lo, uintptr_t hi) {
+    if (lo >= hi || __atomic_load_n(&g_rw_patched_sites, __ATOMIC_ACQUIRE) == 0) return;
+
+    uint64_t rw_sm = 0;
+    k_lock_shield(&g_rw_lock, &rw_sm);
+
+    int cnt = g_rw_island_count;
+    int any_overlap = 0;
+    for (int i = 0; i < cnt; i++) {
+        if (g_rw_islands[i].base && g_rw_islands[i].used_stubs > 0 &&
+            g_rw_islands[i].min_pc < hi && g_rw_islands[i].max_pc > lo) {
+            any_overlap = 1;
+            break;
+        }
     }
+    if (!any_overlap) {
+        k_unlock_shield(&g_rw_lock, rw_sm);
+        return;
+    }
+
+    struct rw_vma_ent vmas[32];
+    int n_vmas = 0;
+    int mfd = (int)svc_maps_open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+    if (mfd >= 0) {
+        char rbuf[2048];
+        char line[256];
+        size_t lpos = 0;
+        int done = 0;
+        while (!done && n_vmas < 32) {
+            long nr = svc3(__NR_read, mfd, (long)rbuf, sizeof(rbuf));
+            if (nr <= 0) break;
+            for (long i = 0; i < nr && !done && n_vmas < 32; i++) {
+                char ch = rbuf[i];
+                if (ch != '\n') {
+                    if (lpos + 1 < sizeof(line)) line[lpos++] = ch;
+                    continue;
+                }
+                line[lpos] = '\0';
+                lpos = 0;
+                const char *p = line;
+                uintptr_t vlo = rw_parse_hex(&p);
+                if (*p != '-') continue;
+                p++;
+                uintptr_t vhi = rw_parse_hex(&p);
+                if (*p != ' ' || vhi <= vlo) continue;
+                if (vhi <= lo) continue;
+                if (vlo >= hi) { done = 1; break; }
+                while (*p == ' ') p++;
+                if (p[0] && p[1] && p[2] && p[3] == 's') continue;
+                int vp = 0;
+                if (p[0] == 'r') vp |= PROT_READ;
+                if (p[1] == 'w') vp |= PROT_WRITE;
+                if (p[2] == 'x') vp |= PROT_EXEC;
+                vmas[n_vmas].lo = vlo;
+                vmas[n_vmas].hi = vhi;
+                vmas[n_vmas].prot = vp;
+                n_vmas++;
+            }
+        }
+        svc1(__NR_close, mfd);
+    }
+    if (n_vmas == 0) {
+        k_unlock_shield(&g_rw_lock, rw_sm);
+        return;
+    }
+
+    uintptr_t cur_page = 0;
+    int cur_orig_prot = 0;
+    int cur_writable = 0;
+    for (int i = 0; i < cnt; i++) {
+        uintptr_t ib = g_rw_islands[i].base;
+        uint32_t ust = g_rw_islands[i].used_stubs;
+        if (!ib || ust == 0 || g_rw_islands[i].min_pc >= hi || g_rw_islands[i].max_pc <= lo) continue;
+        for (uint32_t s = 0; s < ust; s++) {
+            uintptr_t stub = ib + RW_ISLAND_HDR_SZ + (uintptr_t)s * RW_STUB_SZ;
+            uint64_t ret_ip = rw_decode_guest_ip(stub + 12);
+            if (ret_ip < 4) continue;
+            uintptr_t pc = (uintptr_t)(ret_ip - 4);
+            if (pc < lo || pc >= hi) continue;
+
+            int vp = -1;
+            for (int vi = 0; vi < n_vmas; vi++) {
+                if (pc >= vmas[vi].lo && pc < vmas[vi].hi) { vp = vmas[vi].prot; break; }
+            }
+            if (vp < 0 || !(vp & PROT_READ)) continue;
+            uint32_t expect_b = arm64_encode_b(pc, stub);
+            if (!expect_b || *(const uint32_t *)pc != expect_b) continue;
+
+            uintptr_t page = k_page_down(pc);
+            if (!cur_writable || page != cur_page) {
+                if (cur_writable) {
+                    __builtin___clear_cache((char *)cur_page, (char *)(cur_page + g_page_size));
+                    if (!(cur_orig_prot & PROT_WRITE)) {
+                        svc3(__NR_mprotect, (long)cur_page, (long)g_page_size, cur_orig_prot);
+                    }
+                    cur_writable = 0;
+                }
+                if (!(vp & PROT_WRITE)) {
+                    if (svc3(__NR_mprotect, (long)page, (long)g_page_size,
+                             vp | PROT_READ | PROT_WRITE) != 0) {
+                        continue;
+                    }
+                }
+                cur_page = page;
+                cur_orig_prot = vp;
+                cur_writable = 1;
+            }
+            __atomic_store_n((uint32_t *)pc, ARM64_INSN_SVC0, __ATOMIC_RELEASE);
+        }
+    }
+    if (cur_writable) {
+        __builtin___clear_cache((char *)cur_page, (char *)(cur_page + g_page_size));
+        if (!(cur_orig_prot & PROT_WRITE)) {
+            svc3(__NR_mprotect, (long)cur_page, (long)g_page_size, cur_orig_prot);
+        }
+    }
+    k_unlock_shield(&g_rw_lock, rw_sm);
+}
+
+long vroot_rw_handle_mprotect(long a0, long a1, long a2) {
+    uint64_t vma_sm = 0;
+    k_lock_shield(&g_rw_vma_lock, &vma_sm);
+    long ret = svc3(__NR_mprotect, a0, a1, a2);
+    if (ret == 0 && !(g_vstate && g_vstate->no_rewrite) &&
+        (a2 & (PROT_READ | PROT_EXEC)) == (PROT_READ | PROT_EXEC) && a0 != 0 && a1 > 0) {
+        rw_rewrite_mprotect_exec((uintptr_t)a0, (size_t)k_page_up((uintptr_t)a1),
+                                 (int)(a2 & (PROT_READ | PROT_WRITE | PROT_EXEC)));
+    }
+    k_unlock_shield(&g_rw_vma_lock, vma_sm);
+    return ret;
+}
+
+long vroot_rw_handle_mremap(long a0, long a1, long a2, long a3, long a4) {
+    uint64_t vma_sm = 0;
+    k_lock_shield(&g_rw_vma_lock, &vma_sm);
+    if (!(g_vstate && g_vstate->no_rewrite) && a0 != 0 && a1 > 0) {
+        uintptr_t old_lo = (uintptr_t)a0;
+        uintptr_t old_hi = old_lo + (size_t)k_page_up((uintptr_t)a1);
+        if (old_hi > old_lo) rw_unpatch_range_locked(old_lo, old_hi);
+    }
+    long ret = svc5(__NR_mremap, a0, a1, a2, a3, a4);
+    k_unlock_shield(&g_rw_vma_lock, vma_sm);
+    if (!(ret < 0 && ret > -4096) && g_vstate && g_vstate->anon_exec) {
+        if (a0 != 0 && a1 > 0) {
+            vroot_rw_invalidate_anon_range((uintptr_t)a0, (uintptr_t)a0 + (size_t)k_page_up((uintptr_t)a1));
+        }
+        if (ret != 0 && a2 > 0) {
+            vroot_rw_invalidate_anon_range((uintptr_t)ret, (uintptr_t)ret + (size_t)k_page_up((uintptr_t)a2));
+        }
+    }
+    return ret;
 }
 
 static inline int rw_needs_sandbox_sigshield(long nr, long a2) {
@@ -1053,13 +1228,8 @@ long vroot_rewriter_dispatch(long nr, long a0, long a1, long a2, long a3, long a
                 return sc_ret;
             }
         }
-        long ret = svc3(__NR_mprotect, a0, a1, a2);
-        if (ret == 0 && (a2 & (PROT_READ | PROT_EXEC)) == (PROT_READ | PROT_EXEC) && a0 != 0 && a1 > 0) {
-            rw_rewrite_mprotect_exec((uintptr_t)a0, (size_t)a1,
-                                     (int)(a2 & (PROT_READ | PROT_WRITE | PROT_EXEC)));
-        }
         *need_fallback = 0;
-        return ret;
+        return vroot_rw_handle_mprotect(a0, a1, a2);
     }
 
     if (__builtin_expect(vseccomp_active(), 0)) {
