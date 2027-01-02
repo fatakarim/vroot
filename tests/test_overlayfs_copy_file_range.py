@@ -143,6 +143,8 @@ int32_t vtid_main_vtid(void) { return 1; }
 int32_t vtid_main_host_tid(void) { return (int32_t)getpid(); }
 int32_t vtid_to_host(int32_t vtid) { return vtid; }
 pid_t vpid_to_host(pid_t vpid) { return vpid; }
+pid_t vpid_from_host(pid_t hpid) { return hpid; }
+int vpid_is_tracked_host(pid_t hpid) { (void)hpid; return 0; }
 
 #include "../src/overlayfs.c"
 
