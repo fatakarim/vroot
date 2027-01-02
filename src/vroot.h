@@ -967,6 +967,7 @@ int ckpt_is_restore_stack_addr(uintptr_t addr);
 void vkernel_reset_sigactions_on_exec(void);
 int vkernel_ckpt_get_sigaction(int sig, void *ka_out);
 void vkernel_ckpt_set_sigaction(int sig, const void *ka_in);
+void vkernel_mark_guest_altstack_used(void);
 int vroot_vma_overlaps_protected(uintptr_t start, uintptr_t end);
 void vmeta_reset_local_lock(void);
 void vseccomp_reset_lock(void);
@@ -1096,6 +1097,8 @@ uint32_t vroot_rw_island_size(void);
 void vroot_rw_register_restored_island(uintptr_t base);
 void vroot_rw_register_anon_elf(uintptr_t vma_lo, uintptr_t vma_hi, size_t map_off,
                                 int use_vaddr, uintptr_t load_bias, int fd, size_t file_sz);
+long vroot_rw_handle_mprotect(long a0, long a1, long a2);
+long vroot_rw_handle_mremap(long a0, long a1, long a2, long a3, long a4);
 void vroot_rw_invalidate_anon_range(uintptr_t lo, uintptr_t hi);
 
 // --- src/checkpoint.c (Rootless Live Checkpoint & Restore / Mini-CRIU) ---

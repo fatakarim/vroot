@@ -6,7 +6,7 @@
 ## How to Read These Numbers (Reality Check)
 
 - **`vroot` is a fast userspace ARM64 container & isolation runtime — NOT a VM, NOT PRoot `ptrace` for Fast Mode, and NOT a "Termux v2".**
-- **Virtualized (`133` syscalls) != Total Supported Syscalls:** In default **Fast Mode** (and standard `--sandbox`), standard POSIX syscalls that do not touch paths, virtual UID/GID/PIDs, `/proc`, or `vshm` (`read`, `write`, `mmap`, `futex`, `epoll_*`, `timerfd_*`, `getrandom`, `pthread` primitives, etc.) **pass straight through to the host Linux kernel** natively.
+- **Virtualized (`134` syscalls) != Total Supported Syscalls:** In default **Fast Mode** (and standard `--sandbox`), standard POSIX syscalls that do not touch paths, virtual UID/GID/PIDs, `/proc`, or `vshm` (`read`, `write`, `mmap`, `futex`, `epoll_*`, `timerfd_*`, `getrandom`, `pthread` primitives, etc.) **pass straight through to the host Linux kernel** natively.
 - Where real apps hit walls is almost always one of three places: **(1)** missing entries in the opt-in **`--sandbox-strict` allowlist**, **(2)** **non-root Android/SELinux/kernel privilege limits** (no `CAP_SYS_ADMIN`, no namespaces, no ICMP raw sockets), or **(3)** **specific flags/semantics** inside virtualized handlers (e.g., multi-process `Mini-CRIU`, `FUTEX_LOCK_PI`, or `--sandbox` loopback isolation).
 - Found an app blocked by `--sandbox-strict`? Run `vrun run --sandbox-audit ...` and open a **[Sandbox Strict Audit Report](../.github/ISSUE_TEMPLATE/sandbox-audit-report.yml)** — no C edits needed.
 
@@ -14,9 +14,9 @@
 
 | Subsystem / Table | Source Location | Unique Syscalls | Meaning |
 |---|---|---:|---|
-| **Virtualized Userspace Kernel** | `src/vkernel.c` (`vroot_dispatch_core` -> 5 `vk_ops_*`) | **133** | Emulated/translated in userspace (OverlayFS, `vmeta`, virtual IDs/PIDs, `vproc`, `vshm`, loopback/VNET) |
+| **Virtualized Userspace Kernel** | `src/vkernel.c` (`vroot_dispatch_core` -> 5 `vk_ops_*`) | **134** | Emulated/translated in userspace (OverlayFS, `vmeta`, virtual IDs/PIDs, `vproc`, `vshm`, loopback/VNET) |
 | **Binary Rewriter (`RW_CLASS_LEAF`)** | `src/rewriter.c` (`leaf_syscalls[]`) | **10** | Pure ASM/C fast-path leaf syscalls without full signal/frame pivot |
-| **Binary Rewriter (`RW_CLASS_FAST`)** | `src/rewriter.c` (`fast_syscalls[]` + 4 FD hooks) | **89** (+4 hooks) | Rewritten in-place to 256 KiB stack pool (`0` `SIGSYS` round-trips) |
+| **Binary Rewriter (`RW_CLASS_FAST`)** | `src/rewriter.c` (`fast_syscalls[]` + 4 FD hooks) | **85** (+4 hooks) | Rewritten in-place to 256 KiB stack pool (`0` `SIGSYS` round-trips) |
 | **`--no-rewrite` Inner Seccomp** | `src/vkernel.c` (`trapped_syscalls[]` + cond.) | **114** (+cond.) | Baseline `SECCOMP_RET_TRAP` path |
 | **`--sandbox` / `--hardened` Hard-Denied** | `src/sandbox.c` (`g_sandbox_deny_syscalls[]`) | **83** | Blocked unconditionally in kernel cBPF (`-EPERM`, zero userspace race) |
 | **`--sandbox` Supervisor-Mediated** | `src/sandbox.c` (`notif_syscalls[]`) | **33** | Out-of-process `USER_NOTIF` (`5.9+`) or `SECCOMP_RET_TRACE` (`4.14–5.8`) mediation |
@@ -26,7 +26,7 @@
 
 ## 2. Category A — Virtualized & Rewritten Syscalls (`src/vkernel.c` + `src/rewriter.c`)
 
-All **133** syscalls dispatched by `vroot_dispatch_core()` across its 5 `noinline` domain handlers (`vk_ops_fs_read_fd`: 24, `vk_ops_fs_mutate`: 27, `vk_ops_proc_sig`: 65, `vk_ops_net`: 13, `vk_ops_ipc_shm`: 4):
+All **134** syscalls dispatched by `vroot_dispatch_core()` across its 5 `noinline` domain handlers (`vk_ops_fs_read_fd`: 24, `vk_ops_fs_mutate`: 27, `vk_ops_proc_sig`: 66, `vk_ops_net`: 13, `vk_ops_ipc_shm`: 4):
 
 | Syscall (`__NR_*`) | `vkernel.c` Domain | Rewriter Class (`src/rewriter.c`) | `--no-rewrite` | `--sandbox` / `--sandbox-strict` Outer Policy |
 |---|---|---|---|---|
@@ -104,20 +104,21 @@ All **133** syscalls dispatched by `vroot_dispatch_core()` across its 5 `noinlin
 | `gettid` | Process / Signals / IDs | `FAST` (256 KiB vkernel stack) | `trapped_syscalls` | `STRICT_ALLOW` |
 | `getuid` | Process / Signals / IDs | `LEAF` (pure ASM/direct leaf) | `trapped_syscalls` | `STRICT_ALLOW` |
 | `ioctl` | Process / Signals / IDs | `SIGSYS_FALLBACK` (`SECCOMP_RET_TRAP`) | Conditional trap | `STRICT_ALLOW` (`TIOCSTI`/`TIOCLINUX` denied) |
-| `kill` | Process / Signals / IDs | `FAST` (256 KiB vkernel stack) | `trapped_syscalls` | `MEDIATED` (scalar PID lineage check) |
+| `kill` | Process / Signals / IDs | `SIGSYS_FALLBACK` (`SECCOMP_RET_TRAP`) | `trapped_syscalls` | `MEDIATED` (scalar PID lineage check) |
 | `membarrier` | Process / Signals / IDs | `SIGSYS_FALLBACK` (`SECCOMP_RET_TRAP`) | Rewriter / Fast only (conditional) | `STRICT_ALLOW` |
 | `mlock` | Process / Signals / IDs | `SIGSYS_FALLBACK` (`SECCOMP_RET_TRAP`) | Rewriter / Fast only (conditional) | `STRICT_ALLOW` |
 | `mlockall` | Process / Signals / IDs | `SIGSYS_FALLBACK` (`SECCOMP_RET_TRAP`) | Rewriter / Fast only (conditional) | `IN_PROCESS_ONLY` (not in `--sandbox-strict` raw BPF allowlist) |
 | `mmap` | Process / Signals / IDs | `CONDITIONAL` (`RW_CLASS_EXEC_HOOK`) | Conditional trap | `STRICT_ALLOW` (`ptrace` guards scratch pool) |
 | `mount` | Process / Signals / IDs | `LEAF` (pure ASM/direct leaf) | `trapped_syscalls` | `HARD_DENIED` (`EPERM` in kernel BPF) |
-| `mremap` | Process / Signals / IDs | `CONDITIONAL` (`RW_CLASS_FAST`) | Rewriter / Fast only (conditional) | `STRICT_ALLOW` (`ptrace` guards scratch pool) |
+| `mprotect` | Process / Signals / IDs | `CONDITIONAL` (`RW_CLASS_FAST`) | Conditional trap | `STRICT_ALLOW` (`ptrace` guards scratch pool) |
+| `mremap` | Process / Signals / IDs | `CONDITIONAL` (`RW_CLASS_FAST`) | Conditional trap | `STRICT_ALLOW` (`ptrace` guards scratch pool) |
 | `munmap` | Process / Signals / IDs | `CONDITIONAL` (`RW_CLASS_FAST`) | Rewriter / Fast only (conditional) | `STRICT_ALLOW` (`ptrace` guards scratch pool) |
 | `prctl` | Process / Signals / IDs | `FAST` (256 KiB vkernel stack) | `trapped_syscalls` | `STRICT_ALLOW` (`PR_SET_MM`/`PTRACER` & unsafe `PDEATHSIG` denied) |
 | `prlimit64` | Process / Signals / IDs | `FAST` (256 KiB vkernel stack) | `trapped_syscalls` | `MEDIATED` (`USER_NOTIF` / `ptrace` supervisor) |
 | `rseq` | Process / Signals / IDs | `SIGSYS_FALLBACK` (`SECCOMP_RET_TRAP`) | `trapped_syscalls` | `STRICT_ALLOW` |
 | `rt_sigaction` | Process / Signals / IDs | `SIGSYS_FALLBACK` (`SECCOMP_RET_TRAP`) | `trapped_syscalls` | `STRICT_ALLOW` |
 | `rt_sigprocmask` | Process / Signals / IDs | `SIGSYS_FALLBACK` (`SECCOMP_RET_TRAP`) | `trapped_syscalls` | `STRICT_ALLOW` |
-| `rt_tgsigqueueinfo` | Process / Signals / IDs | `FAST` (256 KiB vkernel stack) | `trapped_syscalls` | `HARD_DENIED` (`EPERM` in kernel BPF) |
+| `rt_tgsigqueueinfo` | Process / Signals / IDs | `SIGSYS_FALLBACK` (`SECCOMP_RET_TRAP`) | `trapped_syscalls` | `HARD_DENIED` (`EPERM` in kernel BPF) |
 | `sched_getaffinity` | Process / Signals / IDs | `FAST` (256 KiB vkernel stack) | `trapped_syscalls` | `STRICT_ALLOW` |
 | `sched_getparam` | Process / Signals / IDs | `FAST` (256 KiB vkernel stack) | `trapped_syscalls` | `STRICT_ALLOW` |
 | `sched_getscheduler` | Process / Signals / IDs | `FAST` (256 KiB vkernel stack) | `trapped_syscalls` | `STRICT_ALLOW` |
@@ -140,8 +141,8 @@ All **133** syscalls dispatched by `vroot_dispatch_core()` across its 5 `noinlin
 | `setreuid` | Process / Signals / IDs | `FAST` (256 KiB vkernel stack) | `trapped_syscalls` | `IN_PROCESS_ONLY` (not in `--sandbox-strict` raw BPF allowlist) |
 | `setuid` | Process / Signals / IDs | `FAST` (256 KiB vkernel stack) | `trapped_syscalls` | `IN_PROCESS_ONLY` (not in `--sandbox-strict` raw BPF allowlist) |
 | `sigaltstack` | Process / Signals / IDs | `FAST` (256 KiB vkernel stack) | `trapped_syscalls` | `STRICT_ALLOW` |
-| `tgkill` | Process / Signals / IDs | `FAST` (256 KiB vkernel stack) | `trapped_syscalls` | `MEDIATED` (scalar PID lineage check) |
-| `tkill` | Process / Signals / IDs | `FAST` (256 KiB vkernel stack) | `trapped_syscalls` | `HARD_DENIED` (`EPERM` in kernel BPF) |
+| `tgkill` | Process / Signals / IDs | `SIGSYS_FALLBACK` (`SECCOMP_RET_TRAP`) | `trapped_syscalls` | `MEDIATED` (scalar PID lineage check) |
+| `tkill` | Process / Signals / IDs | `SIGSYS_FALLBACK` (`SECCOMP_RET_TRAP`) | `trapped_syscalls` | `HARD_DENIED` (`EPERM` in kernel BPF) |
 | `umount2` | Process / Signals / IDs | `LEAF` (pure ASM/direct leaf) | `trapped_syscalls` | `HARD_DENIED` (`EPERM` in kernel BPF) |
 | `uname` | Process / Signals / IDs | `FAST` (256 KiB vkernel stack) | `trapped_syscalls` | `STRICT_ALLOW` |
 | `wait4` | Process / Signals / IDs | `SIGSYS_FALLBACK` (`SECCOMP_RET_TRAP`) | `trapped_syscalls` | `STRICT_ALLOW` |
@@ -171,7 +172,7 @@ Under default **Fast Mode** and standard **`--sandbox`**, any standard Linux sys
 | Functional Area | Count | Strict-Allow Syscalls (`*` = also has `vkernel.c` hook) |
 |---|---:|---|
 | **File, FD & I/O** | 38 | `close*`, `close_range*`, `copy_file_range`, `dup*`, `dup3*`, `fadvise64`, `fallocate`, `fchdir`, `fchown*`, `fcntl*`, `fdatasync`, `flock`, `fstat*`, `fstatfs*`, `fsync`, `ftruncate`, `getcwd*`, `getdents64*`, `inotify_init1`, `inotify_rm_watch`, `ioctl*`, `lseek*`, `pread64`, `preadv`, `preadv2`, `pwrite64*`, `pwritev*`, `pwritev2*`, `read`, `readahead`, `readv`, `sendfile`, `splice`, `sync_file_range`, `tee`, `umask`, `write*`, `writev*` |
-| **Memory Management & VM** | 13 | `brk*`, `madvise`, `membarrier*`, `memfd_create`, `mincore`, `mlock*`, `mlock2`, `mmap*`, `mprotect`, `mremap*`, `msync`, `munlock`, `munmap*` |
+| **Memory Management & VM** | 13 | `brk*`, `madvise`, `membarrier*`, `memfd_create`, `mincore`, `mlock*`, `mlock2`, `mmap*`, `mprotect*`, `mremap*`, `msync`, `munlock`, `munmap*` |
 | **Threads, Scheduling & Synchronization** | 19 | `clone*`, `exit`, `exit_group`, `futex`, `get_robust_list`, `getcpu`, `restart_syscall`, `rseq*`, `sched_get_priority_max`, `sched_get_priority_min`, `sched_getaffinity*`, `sched_getparam*`, `sched_getscheduler*`, `sched_rr_get_interval`, `sched_yield`, `set_robust_list*`, `set_tid_address*`, `wait4*`, `waitid*` |
 | **Time, Clocks, Timers & Event Multiplexing** | 25 | `clock_getres`, `clock_gettime`, `clock_nanosleep`, `epoll_create1`, `epoll_ctl`, `epoll_pwait`, `epoll_pwait2`, `eventfd2`, `getitimer`, `gettimeofday`, `nanosleep`, `pipe2`, `ppoll`, `pselect6`, `setitimer`, `signalfd4`, `timer_create`, `timer_delete`, `timer_getoverrun`, `timer_gettime`, `timer_settime`, `timerfd_create`, `timerfd_gettime`, `timerfd_settime`, `times` |
 | **Signals, Process Info, Random & Limits** | 31 | `capget*`, `getegid*`, `geteuid*`, `getgid*`, `getgroups*`, `getpgid*`, `getpid*`, `getppid*`, `getpriority*`, `getrandom`, `getresgid*`, `getresuid*`, `getrlimit`, `getrusage`, `getsid*`, `gettid*`, `getuid*`, `prctl*`, `rt_sigaction*`, `rt_sigpending`, `rt_sigprocmask*`, `rt_sigreturn`, `rt_sigsuspend`, `rt_sigtimedwait`, `seccomp*`, `setpgid*`, `setrlimit`, `setsid`, `sigaltstack*`, `sysinfo`, `uname*` |

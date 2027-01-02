@@ -6699,6 +6699,12 @@ static __attribute__((noinline)) int restore_proc_v6_slice(
     }
 
     // 3b. Restore guest rt_sigaction dispositions (after guest code VMAs are mapped, before resuming!)
+    for (uint32_t t = 0; t < g_restore_hdr.thread_count && t < MAX_CKPT_THREADS; t++) {
+        if (!(g_restore_altstacks[t].ss_flags & SS_DISABLE) && g_restore_altstacks[t].ss_sp != 0) {
+            vkernel_mark_guest_altstack_used();
+            break;
+        }
+    }
     for (uint32_t i = 0; i < v7_ext.sigact_count; i++) {
         int sig = sigacts[i].signum;
         if (sig < 1 || sig > 64 || ckpt_sig_is_internal(sig)) continue;

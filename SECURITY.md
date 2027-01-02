@@ -6,7 +6,7 @@
 
 | Version | Supported | Notes |
 |---|---|---|
-| **`4.4.x`** (`v4.4.2`) | **Yes (Active)** | Current release with 6 Fortress Gates (`vk=133`, `deny=83`, `strict_bpf=258`, `union=273`, `sec_tests=365`), Wave 1 & Wave 2 POSIX/security hardening (PR #60–#61), `AUD-01/02/03/05/10` fixes, OCI/UI/schema & dedup confinement, and `< 5.9` `ptrace` optimizations |
+| **`4.4.x`** (`v4.4.2`) | **Yes (Active)** | Current release with 6 Fortress Gates (`vk=134`, `deny=83`, `strict_bpf=258`, `union=273`, `sec_tests=369`), Wave 1 & Wave 2 POSIX/security hardening (PR #60–#61), `AUD-01/02/03/05/10` fixes, OCI/UI/schema & dedup confinement, and `< 5.9` `ptrace` optimizations |
 | `<= 4.3.x` | End of life | Upgrade to `v4.4.2` |
 
 ---
@@ -94,7 +94,7 @@ Inspecting guest memory and replying with `CONTINUE` is vulnerable to multithrea
 
 ## Regression Testing vs Security Guarantees
 
-`make gate` (**6 static/ABI/ELF/Gate-6 Fortress gates**), `make test-security` (`365+` automated security & regression tests across `tests/test_*.py`), the 11-part suite in `test_vroot.py`, and the **152,000-case ASan+UBSan CI fuzzers** (`fuzz_vroot` 50k, `fuzz_elf` 30k, `fuzz_sandbox` 30k, `fuzz_checkpoint` 20k, `fuzz_vproc` 20k, `fuzz_vgpud` 2k) are **self-authored regression suites** used to prevent accidental regressions in `src/sandbox.c`, `src/elf_loader.c`, `src/checkpoint.c`, `src/vproc.c`, and `src/vgpud.c`. Passing these tests does **not** prove the absence of undiscovered bypasses or kernel bugs.
+`make gate` (**6 static/ABI/ELF/Gate-6 Fortress gates**), `make test-security` (`369+` automated security & regression tests across `tests/test_*.py`), the 11-part suite in `test_vroot.py`, and the **152,000-case ASan+UBSan CI fuzzers** (`fuzz_vroot` 50k, `fuzz_elf` 30k, `fuzz_sandbox` 30k, `fuzz_checkpoint` 20k, `fuzz_vproc` 20k, `fuzz_vgpud` 2k) are **self-authored regression suites** used to prevent accidental regressions in `src/sandbox.c`, `src/elf_loader.c`, `src/checkpoint.c`, `src/vproc.c`, and `src/vgpud.c`. Passing these tests does **not** prove the absence of undiscovered bypasses or kernel bugs.
 
 ## Reporting Vulnerabilities
 

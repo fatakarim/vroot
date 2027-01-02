@@ -1574,8 +1574,8 @@ static void vunix_mark_bound(const char *host_sock) {
     k_unlock_shared_shield(&g_vstate->unix_lock, _sm_536);
 }
 
-static void vunix_record_peer_connect(const char *host_sock) {
-    if (!g_vstate || !host_sock || !host_sock[0]) return;
+static int vunix_record_peer_connect(const char *host_sock, pid_t *hpid_out) {
+    if (!g_vstate || !host_sock || !host_sock[0]) return -1;
     pid_t me = (pid_t)svc1(__NR_getpid, 0);
     uid_t vu = __atomic_load_n(&g_virt_euid, __ATOMIC_RELAXED);
     gid_t vg = __atomic_load_n(&g_virt_egid, __ATOMIC_RELAXED);
@@ -1586,6 +1586,18 @@ static void vunix_record_peer_connect(const char *host_sock) {
     g_vstate->vunix_peers[slot].client_host_pid = me;
     g_vstate->vunix_peers[slot].client_vuid = vu;
     g_vstate->vunix_peers[slot].client_vgid = vg;
+    k_unlock_shared_shield(&g_vstate->unix_lock, _sm_p);
+    if (hpid_out) *hpid_out = me;
+    return slot;
+}
+
+static void vunix_clear_peer_connect(int slot, pid_t host_pid) {
+    if (!g_vstate || slot < 0 || slot >= MAX_VUNIX_PEERS || host_pid <= 0) return;
+    uint64_t _sm_p; k_lock_shared_shield(&g_vstate->unix_lock, &_sm_p);
+    if (g_vstate->vunix_peers[slot].client_host_pid == host_pid) {
+        g_vstate->vunix_peers[slot].client_host_pid = 0;
+        g_vstate->vunix_peers[slot].host_path[0] = '\0';
+    }
     k_unlock_shared_shield(&g_vstate->unix_lock, _sm_p);
 }
 
@@ -2595,6 +2607,7 @@ struct vk_k_sigaction {
 
 static struct vk_k_sigaction g_guest_sigact[65];
 static volatile int g_guest_sigact_lock = 0;
+static volatile int g_guest_used_altstack = 0;
 
 static void vroot_sig_trampoline(int sig, siginfo_t *info, void *uctx) {
     if (sig <= 0 || sig > 64) return;
@@ -2633,11 +2646,32 @@ static void vroot_sig_trampoline(int sig, siginfo_t *info, void *uctx) {
 
 void vkernel_reset_sigactions_on_exec(void) {
     g_guest_sigact_lock = 0;
+    g_guest_used_altstack = 0;
     for (int sig = 1; sig <= 64; sig++) {
         if (g_guest_sigact[sig].handler != (void *)SIG_IGN) {
             k_memset(&g_guest_sigact[sig], 0, sizeof(g_guest_sigact[sig]));
         }
     }
+}
+
+static void vk_on_guest_enable_altstack(void) {
+    if (__atomic_exchange_n(&g_guest_used_altstack, 1, __ATOMIC_ACQ_REL) != 0) return;
+    uint64_t sm;
+    k_lock_shield(&g_guest_sigact_lock, &sm);
+    for (int sig = 1; sig <= 64; sig++) {
+        struct vk_k_sigaction *gs = &g_guest_sigact[sig];
+        if (!gs->handler || gs->handler == (void *)SIG_DFL || gs->handler == (void *)SIG_IGN) continue;
+        if (!(gs->flags & SA_ONSTACK)) continue;
+        struct vk_k_sigaction reg_ksa = *gs;
+        reg_ksa.mask &= ~(1ULL << (SIGSYS - 1));
+        reg_ksa.mask &= ~(1ULL << (VROOT_CKPT_SIG - 1));
+        reg_ksa.mask &= ~(1ULL << (VROOT_KILL_THREAD_SIG - 1));
+        reg_ksa.handler = (void *)vroot_sig_trampoline;
+        reg_ksa.flags = (reg_ksa.flags | SA_SIGINFO) & ~(unsigned long)SA_RESTORER;
+        reg_ksa.restorer = NULL;
+        (void)svc4(__NR_rt_sigaction, sig, (long)&reg_ksa, 0, 8);
+    }
+    k_unlock_shield(&g_guest_sigact_lock, sm);
 }
 
 static long vk_rt_sigaction_impl(int sig, const void *act, void *oldact, size_t sigsetsize) {
@@ -2652,7 +2686,7 @@ static long vk_rt_sigaction_impl(int sig, const void *act, void *oldact, size_t 
         reg_ksa.mask &= ~(1ULL << (VROOT_CKPT_SIG - 1));
         reg_ksa.mask &= ~(1ULL << (VROOT_KILL_THREAD_SIG - 1));
         if (in_ksa.handler != (void *)SIG_DFL && in_ksa.handler != (void *)SIG_IGN &&
-            (in_ksa.flags & SA_SIGINFO)) {
+            (in_ksa.flags & (SA_SIGINFO | SA_ONSTACK)) != 0) {
             wrap = 1;
             reg_ksa.handler = (void *)vroot_sig_trampoline;
             reg_ksa.flags = (reg_ksa.flags | SA_SIGINFO) & ~(unsigned long)SA_RESTORER;
@@ -2662,6 +2696,11 @@ static long vk_rt_sigaction_impl(int sig, const void *act, void *oldact, size_t 
     k_memset(&kern_old, 0, sizeof(kern_old));
     uint64_t sm;
     k_lock_shield(&g_guest_sigact_lock, &sm);
+    if (wrap && (in_ksa.flags & SA_ONSTACK) &&
+        !__atomic_load_n(&g_guest_used_altstack, __ATOMIC_ACQUIRE)) {
+        // Keep SA_ONSTACK signals off vroot's hidden 16 KiB boot_ss until guest registers a real altstack.
+        reg_ksa.flags &= ~(unsigned long)SA_ONSTACK;
+    }
     prev_saved = g_guest_sigact[sig];
     long r = svc4(__NR_rt_sigaction, sig, act ? (long)&reg_ksa : 0,
                   oldact ? (long)&kern_old : 0, (long)sigsetsize);
@@ -2697,6 +2736,10 @@ int vkernel_ckpt_get_sigaction(int sig, void *ka_out) {
 void vkernel_ckpt_set_sigaction(int sig, const void *ka_in) {
     if (sig <= 0 || sig > 64 || !ka_in) return;
     (void)vk_rt_sigaction_impl(sig, ka_in, NULL, 8);
+}
+
+void vkernel_mark_guest_altstack_used(void) {
+    vk_on_guest_enable_altstack();
 }
 
 static __attribute__((noinline)) int vk_ops_proc_sig(
@@ -3230,7 +3273,7 @@ static __attribute__((noinline)) int vk_ops_proc_sig(
                 }
             }
         }
-        if (ret == 0 && orig_stack != 0) {
+        if (ret == 0 && orig_stack != 0 && !(flags & CLONE_VM)) {
             // Newly forked process (isolated CoW memory!) may use a tiny posix_spawn child_stack:
             // arm private g_altstack_mem for this child until its execve() resets SS_DISABLE!
             // CRITICAL: Linux arm64 sys_rt_sigreturn() calls restore_altstack(&uc->uc_stack),
@@ -3385,6 +3428,7 @@ static __attribute__((noinline)) int vk_ops_proc_sig(
                     vtid_set_guest_altstack((uint64_t)(uintptr_t)nss->ss_sp,
                                             (uint64_t)nss->ss_size,
                                             (int32_t)(nss->ss_flags & ~SS_ONSTACK));
+                    vk_on_guest_enable_altstack();
                     if (uc != NULL) {
                         uc->uc_stack.ss_sp = nss->ss_sp;
                         uc->uc_stack.ss_flags = nss->ss_flags;
@@ -3435,16 +3479,11 @@ static __attribute__((noinline)) int vk_ops_proc_sig(
             vroot_rw_invalidate_anon_range((uintptr_t)a0, (uintptr_t)a0 + (size_t)k_page_up((uintptr_t)a1));
         }
         break;
+    case __NR_mprotect:
+        ret = vroot_rw_handle_mprotect(a0, a1, a2);
+        break;
     case __NR_mremap:
-        ret = svc5(__NR_mremap, a0, a1, a2, a3, a4);
-        if (!(ret < 0 && ret > -4096) && g_vstate && g_vstate->anon_exec) {
-            if (a0 != 0 && a1 > 0) {
-                vroot_rw_invalidate_anon_range((uintptr_t)a0, (uintptr_t)a0 + (size_t)k_page_up((uintptr_t)a1));
-            }
-            if (ret != 0 && a2 > 0) {
-                vroot_rw_invalidate_anon_range((uintptr_t)ret, (uintptr_t)ret + (size_t)k_page_up((uintptr_t)a2));
-            }
-        }
+        ret = vroot_rw_handle_mremap(a0, a1, a2, a3, a4);
         break;
     case __NR_rseq:
     case 425: // __NR_io_uring_setup
@@ -5191,10 +5230,14 @@ static __attribute__((noinline)) int vk_ops_net(
                         }
                         svc_no_eintr3(__NR_unlinkat, AT_FDCWD, (long)nsu.sun_path, 0);
                     }
+                    int peer_slot = -1;
+                    pid_t peer_hp = 0;
+                    if (nr == __NR_connect && g_vstate && g_vstate->sandbox) {
+                        peer_slot = vunix_record_peer_connect(nsu.sun_path, &peer_hp);
+                    }
                     ret = svc3(nr, a0, (long)&nsu, nlen);
-                    if (nr == __NR_connect && (ret == 0 || ret == -EINPROGRESS) &&
-                        g_vstate && g_vstate->sandbox) {
-                        vunix_record_peer_connect(nsu.sun_path);
+                    if (peer_slot >= 0 && ret < 0 && ret != -EINPROGRESS) {
+                        vunix_clear_peer_connect(peer_slot, peer_hp);
                     }
                     if (nr == __NR_bind && ret == 0) {
                         // Create 0-byte placeholder at guest path with O_EXCL so stat (S_ISSOCK)/chmod/rename/unlink succeed!
@@ -6094,6 +6137,12 @@ int install_vroot_seccomp(void) {
         f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[1]));
         f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0x540FU, 1, 0);
         f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0x5410U, 0, 1);
+        f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP);
+    }
+    if (!g_vstate || !g_vstate->no_rewrite) {
+        f[idx++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
+        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_mprotect, 1, 0);
+        f[idx++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_mremap, 0, 1);
         f[idx++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP);
     }
     if (g_vstate && g_vstate->anon_exec) {

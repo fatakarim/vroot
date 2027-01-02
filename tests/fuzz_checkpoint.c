@@ -97,6 +97,7 @@ void vkernel_mark_devfull_fd(int fd) { (void)fd; }
 void vkernel_clear_devfull_fd(int fd) { (void)fd; }
 int vkernel_ckpt_get_sigaction(int sig, void *ka_out) { (void)sig; (void)ka_out; return -1; }
 void vkernel_ckpt_set_sigaction(int sig, const void *ka_in) { (void)sig; (void)ka_in; }
+void vkernel_mark_guest_altstack_used(void) {}
 int vmeta_parse_hl_gpath(const char *gpath, uint64_t *ino_out) {
     (void)gpath; if (ino_out) *ino_out = 0; return 0;
 }
