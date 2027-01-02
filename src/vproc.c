@@ -648,7 +648,7 @@ static int vproc_synth_status(const char *host_path, long open_flags) {
 }
 
 static void vproc_publish_cmdline_slot(void) {
-    if (!g_vstate || g_current_cmdline_len == 0) return;
+    if (!g_vstate || (g_current_cmdline_len == 0 && !g_current_exe[0])) return;
     pid_t my_pid = (pid_t)svc1(__NR_getpid, 0);
     if (my_pid <= 0) return;
     size_t clen = g_current_cmdline_len;
@@ -663,12 +663,122 @@ static void vproc_publish_cmdline_slot(void) {
         if (hp == 0 && free_slot < 0) free_slot = i;
         else if (hp > 0 && dead_slot < 0 && svc2(__NR_kill, hp, 0) == -ESRCH) dead_slot = i;
     }
-    if (slot < 0) slot = (free_slot >= 0) ? free_slot : ((dead_slot >= 0) ? dead_slot : 0);
-    g_vstate->vproc_cmds[slot].host_pid = my_pid;
-    g_vstate->vproc_cmds[slot].len = (uint16_t)clen;
-    k_memcpy(g_vstate->vproc_cmds[slot].data, g_current_cmdline, clen);
-    if (clen > 0) g_vstate->vproc_cmds[slot].data[clen - 1] = '\0';
+    if (slot < 0) {
+        if (free_slot >= 0) {
+            slot = free_slot;
+        } else if (dead_slot >= 0) {
+            slot = dead_slot;
+        } else {
+            pid_t init_pid = g_vstate->init_pid;
+            slot = 1 + (int)((unsigned int)my_pid % (unsigned int)(MAX_VPROC_CMDS - 1));
+            if (init_pid > 0 && g_vstate->vpids[0].host_pid == init_pid &&
+                g_vstate->vproc_cmds[slot].host_pid == init_pid) {
+                slot = (slot + 1) % MAX_VPROC_CMDS;
+            }
+            if (g_vstate->vproc_cmds[slot].host_pid == init_pid && init_pid > 0) {
+                slot = (slot + 1) % MAX_VPROC_CMDS;
+            }
+        }
+    }
+    struct vproc_cmd_entry *e = &g_vstate->vproc_cmds[slot];
+    e->host_pid = my_pid;
+    e->len = (uint16_t)clen;
+    if (clen > 0) {
+        k_memcpy(e->data, g_current_cmdline, clen);
+        e->data[clen - 1] = '\0';
+    }
+    e->virt_euid = (uint32_t)__atomic_load_n(&g_virt_euid, __ATOMIC_RELAXED);
+    e->virt_egid = (uint32_t)__atomic_load_n(&g_virt_egid, __ATOMIC_RELAXED);
+    e->has_exe_stat = (uint8_t)(g_current_exe_has_stat ? 1 : 0);
+    e->exe_dev = g_current_exe_dev;
+    e->exe_ino = g_current_exe_ino;
+    k_strlcpy(e->exe_guest, g_current_exe, sizeof(e->exe_guest));
+    k_strlcpy(e->exe_host, g_current_exe_host, sizeof(e->exe_host));
     k_unlock_shared_shield(&g_vstate->cmd_lock, _sm_496);
+}
+
+void vproc_record_exe(const char *guest_exe, const char *host_exe) {
+    if (guest_exe && guest_exe[0]) {
+        k_strlcpy(g_current_exe, guest_exe, sizeof(g_current_exe));
+    }
+    if (host_exe && host_exe[0]) {
+        k_strlcpy(g_current_exe_host, host_exe, sizeof(g_current_exe_host));
+        struct stat est;
+        if (svc_no_eintr4(__NR_newfstatat, AT_FDCWD, (long)g_current_exe_host, (long)&est, 0) == 0) {
+            g_current_exe_dev = (uint64_t)est.st_dev;
+            g_current_exe_ino = (uint64_t)est.st_ino;
+            g_current_exe_has_stat = 1;
+        } else {
+            g_current_exe_dev = 0;
+            g_current_exe_ino = 0;
+            g_current_exe_has_stat = 0;
+        }
+    } else {
+        g_current_exe_host[0] = '\0';
+        g_current_exe_dev = 0;
+        g_current_exe_ino = 0;
+        g_current_exe_has_stat = 0;
+    }
+    vproc_publish_cmdline_slot();
+}
+
+void vproc_publish_creds(void) {
+    vproc_publish_cmdline_slot();
+}
+
+int vproc_lookup_exe(long target_host_pid, char *out_guest, size_t gsz,
+                     char *out_host, size_t hsz,
+                     uint64_t *dev_out, uint64_t *ino_out, int *has_stat_out) {
+    long my_pid = svc1(__NR_getpid, 0);
+    if (target_host_pid == 0 || target_host_pid == my_pid) {
+        if (!g_current_exe[0]) return 0;
+        if (out_guest && gsz > 0) k_strlcpy(out_guest, g_current_exe, gsz);
+        if (out_host && hsz > 0) k_strlcpy(out_host, g_current_exe_host, hsz);
+        if (dev_out) *dev_out = g_current_exe_dev;
+        if (ino_out) *ino_out = g_current_exe_ino;
+        if (has_stat_out) *has_stat_out = g_current_exe_has_stat;
+        return 1;
+    }
+    if (!g_vstate) return 0;
+    int found = 0;
+    uint64_t _sm_exe; k_lock_shared_shield(&g_vstate->cmd_lock, &_sm_exe);
+    for (int i = 0; i < MAX_VPROC_CMDS; i++) {
+        const struct vproc_cmd_entry *e = &g_vstate->vproc_cmds[i];
+        if ((long)e->host_pid == target_host_pid && e->exe_guest[0]) {
+            if (out_guest && gsz > 0) k_strlcpy(out_guest, e->exe_guest, gsz);
+            if (out_host && hsz > 0) k_strlcpy(out_host, e->exe_host, hsz);
+            if (dev_out) *dev_out = e->exe_dev;
+            if (ino_out) *ino_out = e->exe_ino;
+            if (has_stat_out) *has_stat_out = (int)e->has_exe_stat;
+            found = 1;
+            break;
+        }
+    }
+    k_unlock_shared_shield(&g_vstate->cmd_lock, _sm_exe);
+    return found;
+}
+
+int vproc_lookup_creds(pid_t host_pid, uid_t *uid_out, gid_t *gid_out) {
+    pid_t my_pid = (pid_t)svc1(__NR_getpid, 0);
+    if (host_pid == 0 || host_pid == my_pid) {
+        if (uid_out) *uid_out = __atomic_load_n(&g_virt_euid, __ATOMIC_RELAXED);
+        if (gid_out) *gid_out = __atomic_load_n(&g_virt_egid, __ATOMIC_RELAXED);
+        return 1;
+    }
+    if (!g_vstate || host_pid <= 0) return 0;
+    int found = 0;
+    uint64_t _sm_cr; k_lock_shared_shield(&g_vstate->cmd_lock, &_sm_cr);
+    for (int i = 0; i < MAX_VPROC_CMDS; i++) {
+        const struct vproc_cmd_entry *e = &g_vstate->vproc_cmds[i];
+        if (e->host_pid == host_pid) {
+            if (uid_out) *uid_out = (uid_t)e->virt_euid;
+            if (gid_out) *gid_out = (gid_t)e->virt_egid;
+            found = 1;
+            break;
+        }
+    }
+    k_unlock_shared_shield(&g_vstate->cmd_lock, _sm_cr);
+    return found;
 }
 
 void vproc_record_cmdline(char *const argv[], int argc) {

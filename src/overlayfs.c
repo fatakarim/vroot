@@ -191,6 +191,34 @@ int host_to_guest(const char *host, char *guest, size_t gsz) {
         else k_strlcpy(guest, host + g_upper_len, gsz);
         return 1;
     }
+    // Reverse-map /proc/<host_pid>[/...] -> /proc/<vpid>[/...] when --pid1 is active
+    if (g_vstate && g_vstate->init_pid > 0 &&
+        k_strncmp(host, "/proc/", 6) == 0 && host[6] >= '0' && host[6] <= '9') {
+        const char *p = host + 6;
+        uint64_t val = 0;
+        while (*p >= '0' && *p <= '9') {
+            if (val < 100000000ULL) val = val * 10ULL + (uint64_t)(*p - '0');
+            p++;
+        }
+        if (val > 0 && (*p == '\0' || *p == '/')) {
+            pid_t hp = (pid_t)val;
+            if (hp == g_vstate->init_pid || vpid_is_tracked_host(hp)) {
+                pid_t vp = vpid_from_host(hp);
+                if (vp > 0) {
+                    char vb[24];
+                    k_utoa((unsigned long)vp, vb);
+                    size_t pl = 6;
+                    size_t vl = k_strlen(vb);
+                    if (pl + vl + 1 < gsz) {
+                        k_memcpy(guest, "/proc/", pl);
+                        k_memcpy(guest + pl, vb, vl);
+                        k_strlcpy(guest + pl + vl, p, gsz - (pl + vl));
+                        return 1;
+                    }
+                }
+            }
+        }
+    }
     if (k_strncmp(host, g_rootfs, g_rootfs_len) == 0 &&
         (host[g_rootfs_len] == '\0' || host[g_rootfs_len] == '/')) {
         if (host[g_rootfs_len] == '\0') k_strlcpy(guest, "/", gsz);

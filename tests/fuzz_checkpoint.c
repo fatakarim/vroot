@@ -35,6 +35,8 @@ struct ovl_shm_state *g_ovl_shm = NULL;
 void *g_exec_stage_buf = NULL;
 size_t g_exec_stage_sz = 0;
 char g_current_exe[MAX_PATH] = "/bin/sh";
+void vproc_record_exe(const char *guest_exe, const char *host_exe) { (void)guest_exe; (void)host_exe; }
+void vproc_publish_creds(void) {}
 uid_t g_virt_uid = 0, g_virt_euid = 0, g_virt_suid = 0;
 gid_t g_virt_gid = 0, g_virt_egid = 0, g_virt_sgid = 0;
 

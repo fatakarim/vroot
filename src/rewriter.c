@@ -159,9 +159,9 @@ void vroot_rewriter_init(void) {
         __NR_inotify_add_watch,
         __NR_setxattr, __NR_lsetxattr, __NR_fsetxattr, __NR_getxattr, __NR_lgetxattr, __NR_fgetxattr,
         __NR_listxattr, __NR_llistxattr, __NR_flistxattr, __NR_removexattr, __NR_lremovexattr, __NR_fremovexattr,
-        __NR_bind, __NR_connect, __NR_getsockname, __NR_getpeername,
+        __NR_bind, __NR_connect, __NR_getsockname, __NR_getpeername, __NR_getsockopt,
         __NR_sendto, __NR_recvfrom, __NR_sendmsg, __NR_recvmsg, __NR_sendmmsg, __NR_recvmmsg,
-        __NR_prlimit64, __NR_prctl, __NR_seccomp,
+        __NR_prlimit64, __NR_prctl, __NR_seccomp, __NR_pidfd_open,
     };
     for (size_t i = 0; i < sizeof(fast_syscalls) / sizeof(fast_syscalls[0]); i++) {
         if (fast_syscalls[i] < 512) g_syscall_class[fast_syscalls[i]] = RW_CLASS_FAST;

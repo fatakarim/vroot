@@ -1093,7 +1093,7 @@ uint64_t vmeta_hl_unlink_locked(const char *gpath) {
     return 0;
 }
 
-void vmeta_set_owner_locked(const char *gpath, uid_t uid, gid_t gid) {
+void vmeta_set_owner_ex_locked(const char *gpath, uid_t uid, gid_t gid, int is_dir) {
     if (!g_vmeta_hdr || g_vmeta_readonly || !gpath || !gpath[0]) return;
     if (g_vstate && g_vstate->read_only) return;
     if (uid == (uid_t)-1 && gid == (gid_t)-1) return;
@@ -1133,20 +1133,36 @@ void vmeta_set_owner_locked(const char *gpath, uid_t uid, gid_t gid) {
                 g_vmeta_slots[pos].gid = (uint32_t)gid;
                 g_vmeta_slots[pos].flags |= VMETA_HAS_GID;
             }
+            if (!is_dir && (g_vmeta_slots[pos].flags & VMETA_HAS_MODE)) {
+                // Match Linux should_remove_suid(): clear S_ISUID always, and clear S_ISGID
+                // on non-directories when S_IXGRP (00010) is set.
+                uint32_t m = g_vmeta_slots[pos].mode;
+                m &= ~04000U;
+                if (m & 00010U) m &= ~02000U;
+                g_vmeta_slots[pos].mode = m;
+            }
         }
     }
 }
 
-void vmeta_set_owner(const char *gpath, uid_t uid, gid_t gid) {
+void vmeta_set_owner_locked(const char *gpath, uid_t uid, gid_t gid) {
+    vmeta_set_owner_ex_locked(gpath, uid, gid, 0);
+}
+
+void vmeta_set_owner_ex(const char *gpath, uid_t uid, gid_t gid, int is_dir) {
     if (!g_vmeta_hdr || g_vmeta_readonly || !gpath || !gpath[0]) return;
     if (g_vstate && g_vstate->read_only) return;
     if (uid == (uid_t)-1 && gid == (gid_t)-1) return;
 
     uint64_t sm = k_async_sig_shield_enter();
     vmeta_lock();
-    vmeta_set_owner_locked(gpath, uid, gid);
+    vmeta_set_owner_ex_locked(gpath, uid, gid, is_dir);
     vmeta_unlock();
     k_async_sig_shield_exit(sm);
+}
+
+void vmeta_set_owner(const char *gpath, uid_t uid, gid_t gid) {
+    vmeta_set_owner_ex(gpath, uid, gid, 0);
 }
 
 void vmeta_set_mode_locked(const char *gpath, uint32_t mode_bits) {

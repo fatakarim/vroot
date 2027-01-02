@@ -100,7 +100,7 @@
   <g transform="translate(236, 442)">
     <rect width="186" height="72" rx="14" fill="#0d152a" fill-opacity="0.92" stroke="#263659" stroke-width="1.5"/>
     <rect x="20" y="0" width="146" height="3" rx="1.5" fill="#34d399" opacity="0.95"/>
-    <text x="93" y="36" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="25" font-weight="800" fill="#34d399">vk=130</text>
+    <text x="93" y="36" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="25" font-weight="800" fill="#34d399">vk=132</text>
     <text x="93" y="57" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="11.5" font-weight="700" fill="#94a3b8" letter-spacing="1">SYSCALLS</text>
   </g>
   <g transform="translate(440, 442)">
@@ -112,7 +112,7 @@
   <g transform="translate(644, 442)">
     <rect width="186" height="72" rx="14" fill="#0d152a" fill-opacity="0.92" stroke="#263659" stroke-width="1.5"/>
     <rect x="20" y="0" width="146" height="3" rx="1.5" fill="#a78bfa" opacity="0.95"/>
-    <text x="93" y="36" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="25" font-weight="800" fill="#a78bfa">349+</text>
+    <text x="93" y="36" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="25" font-weight="800" fill="#a78bfa">356+</text>
     <text x="93" y="57" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="11.5" font-weight="700" fill="#94a3b8" letter-spacing="1">SEC TESTS</text>
   </g>
   <g transform="translate(848, 442)">

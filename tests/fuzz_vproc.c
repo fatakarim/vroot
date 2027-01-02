@@ -22,6 +22,13 @@ size_t g_page_size = 4096;
 struct vkernel_state *g_vstate = NULL;
 char g_current_cmdline[4096] = "/usr/bin/python3\0";
 size_t g_current_cmdline_len = 17;
+char g_current_exe[MAX_PATH] = "/usr/bin/python3";
+char g_current_exe_host[MAX_PATH] = "";
+uint64_t g_current_exe_dev = 0;
+uint64_t g_current_exe_ino = 0;
+int g_current_exe_has_stat = 0;
+uid_t g_virt_euid = 0;
+gid_t g_virt_egid = 0;
 
 long real_svc6(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
     return syscall(nr, a0, a1, a2, a3, a4, a5);

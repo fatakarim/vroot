@@ -6675,6 +6675,15 @@ static __attribute__((noinline)) int restore_proc_v6_slice(
     __atomic_store_n(&g_virt_sgid, g_restore_hdr.virt_sgid, __ATOMIC_RELAXED);
     k_strlcpy(g_current_exe, g_restore_hdr.current_exe, sizeof(g_current_exe));
     {
+        char rh[MAX_PATH];
+        if (resolve_path(AT_FDCWD, g_current_exe, rh, sizeof(rh), NULL, 0, 1) == 0) {
+            vproc_record_exe(g_current_exe, rh);
+        } else {
+            vproc_record_exe(g_current_exe, "");
+        }
+        vproc_publish_creds();
+    }
+    {
         const char *comm = g_current_exe;
         for (const char *q = g_current_exe; *q; q++) if (*q == '/') comm = q + 1;
         svc5(__NR_prctl, PR_SET_NAME, (long)comm, 0, 0, 0);
