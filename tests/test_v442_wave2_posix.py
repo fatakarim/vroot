@@ -103,9 +103,12 @@ finally:
     s1.close()
     s2.close()
 
-# 2. Non-root child spoofing uid=0 must be rejected with EPERM
+# 2. Non-root child spoofing uid=0 must be rejected with EPERM; plain sendmsg must NOT bleed root creds
+p_r, p_w = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+p_r.setsockopt(socket.SOL_SOCKET, SO_PASSCRED, 1)
 pid = os.fork()
 if pid == 0:
+    p_r.close()
     os.setresgid(2000, 2000, 2000)
     os.setresuid(1000, 1000, 1000)
     a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -114,12 +117,54 @@ if pid == 0:
             a.sendmsg([b"x"], [(socket.SOL_SOCKET, SCM_CREDENTIALS, struct.pack("iii", os.getpid(), 0, 0))])
             os._exit(2)
         except OSError as e:
-            os._exit(0 if e.errno == errno.EPERM else (10 + min(e.errno, 50)))
+            if e.errno != errno.EPERM:
+                os._exit(10 + min(e.errno, 50))
+        p_w.sendmsg([b"p"], [])
+        os._exit(0)
     finally:
         a.close()
         b.close()
+        p_w.close()
+p_w.close()
+_, panc, _, _ = p_r.recvmsg(16, socket.CMSG_SPACE(12))
+p_r.close()
 _, st = os.waitpid(pid, 0)
 assert os.waitstatus_to_exitcode(st) == 0, f"spoof check failed code={os.waitstatus_to_exitcode(st)}"
+pgot = None
+for lvl, typ, data in panc:
+    if lvl == socket.SOL_SOCKET and typ == SCM_CREDENTIALS:
+        pgot = struct.unpack("iii", data[:12])
+assert pgot == (pid, 1000, 2000), f"plain sendmsg cred bleed: expected {(pid, 1000, 2000)} got {pgot}"
+
+# 3. Oversized SCM_CREDENTIALS cmsg (> 4096B) via raw __NR_sendmsg must be rejected with EINVAL
+#    (bypass musl's sendmsg() userland cmsg cap which fails with ENOMEM before the syscall).
+o1, o2 = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+try:
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.syscall.restype = ctypes.c_long
+    big_len = socket.CMSG_SPACE(4112)
+    raw_cmsg = bytearray(big_len)
+    struct.pack_into("Qii", raw_cmsg, 0, socket.CMSG_LEN(4112), socket.SOL_SOCKET, SCM_CREDENTIALS)
+    struct.pack_into("iii", raw_cmsg, socket.CMSG_LEN(0), os.getpid(), 0, 0)
+    dbuf = ctypes.create_string_buffer(b"z", 1)
+    iov = (ctypes.c_uint64 * 2)(ctypes.addressof(dbuf), 1)
+    cbuf = ctypes.create_string_buffer(bytes(raw_cmsg), len(raw_cmsg))
+    class _MsgHdr(ctypes.Structure):
+        _fields_ = [
+            ("msg_name", ctypes.c_void_p), ("msg_namelen", ctypes.c_uint32), ("pad1", ctypes.c_uint32),
+            ("msg_iov", ctypes.c_void_p), ("msg_iovlen", ctypes.c_uint64),
+            ("msg_control", ctypes.c_void_p), ("msg_controllen", ctypes.c_uint64),
+            ("msg_flags", ctypes.c_int), ("pad2", ctypes.c_int),
+        ]
+    mh = _MsgHdr(None, 0, 0, ctypes.addressof(iov), 1, ctypes.addressof(cbuf), len(raw_cmsg), 0, 0)
+    rc_big = int(libc.syscall(211, o1.fileno(), ctypes.byref(mh), 0))
+    assert rc_big == -1 and ctypes.get_errno() == errno.EINVAL, (
+        f"oversized SCM_CREDENTIALS expected EINVAL got rc={rc_big} errno={ctypes.get_errno()}"
+    )
+finally:
+    o1.close()
+    o2.close()
 print("IPC06_OK")
 """
         cases: list[tuple[str, list[str], str | None, bool]] = [
@@ -160,6 +205,14 @@ try:
         assert os.lseek(fd, 0, os.SEEK_CUR) == 3, "linkat fallback disturbed src_fd seek offset"
     finally:
         os.close(fd)
+    # Regular linked RO file (/etc/passwd) must NOT be copy-materialized via linkat /proc/self/fd/N
+    ro_fd = os.open("/etc/passwd", os.O_RDONLY)
+    no_copy = os.path.join(d, "no_copy")
+    try:
+        r_ro = int(libc.syscall(37, -100, f"/proc/self/fd/{ro_fd}".encode(), -100, no_copy.encode(), 0x400))
+        assert r_ro != 0 and not os.path.exists(no_copy), f"ro fd unexpectedly materialized rc={r_ro}"
+    finally:
+        os.close(ro_fd)
     print("PROC08_OK")
 finally:
     shutil.rmtree(d, ignore_errors=True)
@@ -196,6 +249,16 @@ try:
     raise AssertionError("cross-bind link unexpectedly succeeded")
 except OSError as e:
     assert e.errno == errno.EXDEV, f"link expected EXDEV got {e.errno}"
+fd_b1 = os.open("/mnt/b1/src.txt", os.O_RDONLY)
+try:
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.syscall.restype = ctypes.c_long
+    r_fd = int(libc.syscall(37, -100, f"/proc/self/fd/{fd_b1}".encode(), -100, b"/mnt/b2/hl_fd.txt", 0x400))
+    assert r_fd == -1 and ctypes.get_errno() == errno.EXDEV, f"fd cross-bind expected EXDEV got rc={r_fd} err={ctypes.get_errno()}"
+    assert not os.path.exists("/mnt/b2/hl_fd.txt")
+finally:
+    os.close(fd_b1)
 assert os.path.exists("/mnt/b1/src.txt")
 print("MNT04_OK")
 """
@@ -425,6 +488,10 @@ s.close()
             ["--map-port", "80:0"],
             ["--map-port", "80:80:not_an_ip"],
             ["--map-port", "-1:80"],
+            ["--map-port", "80:8080abc"],
+            ["--map-port", "80:8080:"],
+            ["--map-port", "80:8080:127.0.0.1:"],
+            ["--map-port", "+80:8080"],
         ]
         for args in bad_cases:
             with self.subTest(args=args):

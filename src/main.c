@@ -133,6 +133,18 @@ static void close_inherited_host_fds(int keep_fd) {
     }
 }
 
+static int parse_u16_port_strict(const char *s, size_t len, uint16_t *out) {
+    if (!s || len == 0 || len > 5) return 0;
+    unsigned long val = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (s[i] < '0' || s[i] > '9') return 0;
+        val = val * 10UL + (unsigned long)(s[i] - '0');
+    }
+    if (val < 1UL || val > 65535UL) return 0;
+    *out = (uint16_t)val;
+    return 1;
+}
+
 int main(int argc, char **argv) {
     {
         long ps = sysconf(_SC_PAGESIZE);
@@ -274,22 +286,19 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--map-port") == 0 && i + 1 < argc) {
             // format: GUEST:HOST (defaults to 127.0.0.1) or GUEST:HOST:BIND_IP (e.g. 80:8080:0.0.0.0)
             const char *spec = argv[++i];
-            unsigned int gp = 0, hp = 0;
-            char bip[64];
-            char trailing = '\0';
-            bip[0] = '\0';
-            int nscan = sscanf(spec, "%u:%u:%63[^:]:%c", &gp, &hp, bip, &trailing);
-            if (nscan < 2 || nscan > 3 || gp < 1 || gp > 65535 || hp < 1 || hp > 65535) {
+            uint16_t gp = 0, hp = 0;
+            const char *c1 = strchr(spec, ':');
+            const char *c2 = c1 ? strchr(c1 + 1, ':') : NULL;
+            if (!c1 || (c2 && strchr(c2 + 1, ':') != NULL) ||
+                !parse_u16_port_strict(spec, (size_t)(c1 - spec), &gp) ||
+                !parse_u16_port_strict(c1 + 1, c2 ? (size_t)(c2 - (c1 + 1)) : strlen(c1 + 1), &hp)) {
                 fprintf(stderr, "vroot: invalid --map-port spec '%s' (expected GUEST:HOST[:BIND_IP], ports 1..65535)\n", spec);
-                return 1;
-            }
-            if (strchr(spec, '-') != NULL) {
-                fprintf(stderr, "vroot: invalid --map-port spec '%s' (negative port)\n", spec);
                 return 1;
             }
             struct in_addr ina;
             ina.s_addr = htonl(INADDR_LOOPBACK);
-            if (nscan == 3) {
+            if (c2) {
+                const char *bip = c2 + 1;
                 if (!bip[0] || inet_pton(AF_INET, bip, &ina) != 1) {
                     fprintf(stderr, "vroot: invalid --map-port bind IP '%s'\n", bip);
                     return 1;
@@ -299,8 +308,8 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "vroot: too many --map-port entries (max %d)\n", MAX_PORT_MAPS);
                 return 1;
             }
-            pmaps[pmap_count].guest_port = (uint16_t)gp;
-            pmaps[pmap_count].host_port = (uint16_t)hp;
+            pmaps[pmap_count].guest_port = gp;
+            pmaps[pmap_count].host_port = hp;
             pmaps[pmap_count].bind_ip = ina.s_addr;
             pmap_count++;
         } else if (strcmp(argv[i], "--bind") == 0 && i + 1 < argc) {

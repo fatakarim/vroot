@@ -15,6 +15,9 @@
 #ifndef SCM_CREDENTIALS
 #define SCM_CREDENTIALS 2
 #endif
+#ifndef SO_DOMAIN
+#define SO_DOMAIN 39
+#endif
 #ifndef __NR_memfd_create
 #define __NR_memfd_create 279
 #endif
@@ -1622,8 +1625,8 @@ static int vunix_lookup_bound_pid(const char *host_sock, pid_t *pid_out) {
     return found;
 }
 
-static void vunix_record_scm_cred(pid_t host_pid, uid_t vuid, gid_t vgid) {
-    if (!g_vstate || host_pid <= 0) return;
+static int vunix_record_scm_cred(pid_t host_pid, uid_t vuid, gid_t vgid) {
+    if (!g_vstate || host_pid <= 0) return -1;
     uint64_t _sm; k_lock_shared_shield(&g_vstate->unix_lock, &_sm);
     int slot = g_vstate->unix_scm_next % MAX_VUNIX_SCM;
     g_vstate->unix_scm_next = (g_vstate->unix_scm_next + 1) % MAX_VUNIX_SCM;
@@ -1631,6 +1634,42 @@ static void vunix_record_scm_cred(pid_t host_pid, uid_t vuid, gid_t vgid) {
     g_vstate->vunix_scms[slot].vuid = vuid;
     g_vstate->vunix_scms[slot].vgid = vgid;
     k_unlock_shared_shield(&g_vstate->unix_lock, _sm);
+    return slot;
+}
+
+static void vunix_clear_scm_cred(int slot, pid_t host_pid) {
+    if (!g_vstate || slot < 0 || slot >= MAX_VUNIX_SCM || host_pid <= 0) return;
+    uint64_t _sm; k_lock_shared_shield(&g_vstate->unix_lock, &_sm);
+    if (g_vstate->vunix_scms[slot].host_pid == host_pid) {
+        g_vstate->vunix_scms[slot].host_pid = 0;
+    }
+    k_unlock_shared_shield(&g_vstate->unix_lock, _sm);
+}
+
+static int vk_fd_is_unix_sock(int fd) {
+    if (fd < 0) return 0;
+    int dom = -1;
+    socklen_t dl = sizeof(dom);
+    return (svc5(__NR_getsockopt, fd, SOL_SOCKET, SO_DOMAIN, (long)&dom, (long)&dl) == 0 &&
+            dom == AF_UNIX);
+}
+
+static int vk_cmsg_has_scm_creds(const struct msghdr *msg) {
+    if (!msg || !msg->msg_control || msg->msg_controllen < sizeof(struct cmsghdr)) return 0;
+    size_t ctot = (size_t)msg->msg_controllen;
+    if (ctot > 65536U) ctot = 65536U;
+    const size_t align = sizeof(size_t);
+    size_t off = 0;
+    while (off + sizeof(struct cmsghdr) <= ctot) {
+        const struct cmsghdr *cm = (const struct cmsghdr *)((const uint8_t *)msg->msg_control + off);
+        size_t clen = (size_t)cm->cmsg_len;
+        if (clen < sizeof(struct cmsghdr) || clen > ctot - off) break;
+        if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_CREDENTIALS) return 1;
+        size_t step = (clen + align - 1U) & ~(align - 1U);
+        if (step < sizeof(struct cmsghdr) || step > ctot - off) break;
+        off += step;
+    }
+    return 0;
 }
 
 static int vunix_lookup_scm_cred(pid_t *pid_io, uid_t *uid_out, gid_t *gid_out) {
@@ -1702,28 +1741,16 @@ static int vk_parse_self_fd_path(const char *gpath, int *fd_out) {
     return 1;
 }
 
-static int vk_rewrite_send_scm_creds(const struct msghdr *msg, uint8_t *ctrl_buf, size_t cap, int *changed_out) {
+static int vk_rewrite_send_scm_creds(const struct msghdr *msg, uint8_t *ctrl_buf, size_t cap,
+                                     int *changed_out, int *slot_out, pid_t *hpid_out) {
     struct vk_ucred { pid_t pid; uid_t uid; gid_t gid; };
     *changed_out = 0;
-    if (!msg || !msg->msg_control || msg->msg_controllen < sizeof(struct cmsghdr)) return 0;
+    if (slot_out) *slot_out = -1;
+    if (hpid_out) *hpid_out = 0;
+    if (!vk_cmsg_has_scm_creds(msg)) return 0;
     size_t ctot = (size_t)msg->msg_controllen;
-    if (ctot > cap) return 0;
+    if (ctot > cap) return -EINVAL;
     const size_t align = sizeof(size_t);
-    int has_scm = 0;
-    size_t off = 0;
-    while (off + sizeof(struct cmsghdr) <= ctot) {
-        const struct cmsghdr *cm = (const struct cmsghdr *)((const uint8_t *)msg->msg_control + off);
-        size_t clen = (size_t)cm->cmsg_len;
-        if (clen < sizeof(struct cmsghdr) || clen > ctot - off) break;
-        if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_CREDENTIALS) {
-            has_scm = 1;
-            break;
-        }
-        size_t step = (clen + align - 1U) & ~(align - 1U);
-        if (step < sizeof(struct cmsghdr) || step > ctot - off) break;
-        off += step;
-    }
-    if (!has_scm) return 0;
     k_memcpy(ctrl_buf, msg->msg_control, ctot);
     pid_t my_h = (pid_t)svc1(__NR_getpid, 0);
     pid_t my_v = (g_vstate && g_vstate->init_pid > 0) ? vpid_from_host(my_h) : my_h;
@@ -1734,7 +1761,7 @@ static int vk_rewrite_send_scm_creds(const struct msghdr *msg, uint8_t *ctrl_buf
     gid_t veg = __atomic_load_n(&g_virt_egid, __ATOMIC_RELAXED);
     gid_t vsg = __atomic_load_n(&g_virt_sgid, __ATOMIC_RELAXED);
     const size_t hdr_len = (sizeof(struct cmsghdr) + align - 1U) & ~(align - 1U);
-    off = 0;
+    size_t off = 0;
     while (off + sizeof(struct cmsghdr) <= ctot) {
         struct cmsghdr *cm = (struct cmsghdr *)(ctrl_buf + off);
         size_t clen = (size_t)cm->cmsg_len;
@@ -1754,7 +1781,9 @@ static int vk_rewrite_send_scm_creds(const struct msghdr *msg, uint8_t *ctrl_buf
             ucr->uid = g_host_uid;
             ucr->gid = g_host_gid;
             if (g_vstate && g_vstate->sandbox) {
-                vunix_record_scm_cred(my_h, orig_uid, orig_gid);
+                int sl = vunix_record_scm_cred(my_h, orig_uid, orig_gid);
+                if (slot_out) *slot_out = sl;
+                if (hpid_out) *hpid_out = my_h;
             }
             *changed_out = 1;
         }
@@ -2324,7 +2353,7 @@ static __attribute__((noinline)) long vk_ovl_fchmodat_locked(
 
 static __attribute__((noinline)) long vk_linkat_materialize_fd(int self_fd, const char *dst_path) {
     struct stat ost;
-    if (svc2(__NR_fstat, self_fd, (long)&ost) != 0 || !S_ISREG(ost.st_mode)) {
+    if (svc2(__NR_fstat, self_fd, (long)&ost) != 0 || !S_ISREG(ost.st_mode) || ost.st_nlink != 0) {
         return -ENOENT;
     }
     int wfd = (int)svc4(__NR_openat, AT_FDCWD, (long)dst_path,
@@ -2335,12 +2364,12 @@ static __attribute__((noinline)) long vk_linkat_materialize_fd(int self_fd, cons
     off_t off = 0;
     long copy_err = 0;
     for (;;) {
-        long nr_r = svc4(__NR_pread64, self_fd, (long)cbuf, (long)sizeof(cbuf), (long)off);
+        long nr_r = svc_no_eintr4(__NR_pread64, self_fd, (long)cbuf, (long)sizeof(cbuf), (long)off);
         if (nr_r == 0) break;
         if (nr_r < 0) { copy_err = nr_r; break; }
         long wr_off = 0;
         while (wr_off < nr_r) {
-            long nw = svc3(__NR_write, wfd, (long)(cbuf + wr_off), nr_r - wr_off);
+            long nw = svc_no_eintr3(__NR_write, wfd, (long)(cbuf + wr_off), nr_r - wr_off);
             if (nw <= 0) { copy_err = (nw < 0) ? nw : -EIO; break; }
             wr_off += nw;
         }
@@ -2353,6 +2382,42 @@ static __attribute__((noinline)) long vk_linkat_materialize_fd(int self_fd, cons
         return copy_err;
     }
     return 0;
+}
+
+static __attribute__((noinline)) long vk_linkat_self_fd(
+    int self_fd, const char *p1, char *p2, size_t p2_sz, const char *g2, long flags
+) {
+    char fd_gpath[MAX_PATH];
+    if (get_dirfd_guest_path(self_fd, fd_gpath, sizeof(fd_gpath))) {
+        size_t flen = k_strlen(fd_gpath);
+        if (flen > 10 && k_strcmp(fd_gpath + flen - 10, " (deleted)") == 0) {
+            fd_gpath[flen - 10] = '\0';
+        }
+        if (vk_is_ro_guest(fd_gpath)) return -EROFS;
+        if (vk_guest_mount_id(fd_gpath) != vk_guest_mount_id(g2)) return -EXDEV;
+    }
+    int dst_ovl = (g_upper_len > 0 && is_overlay_path(g2));
+    if (dst_ovl) {
+        char up2[MAX_PATH], lo2[MAX_PATH];
+        ovl_join(g_upper, g_upper_len, g2, up2, sizeof(up2));
+        ovl_join(g_rootfs, g_rootfs_len, g2, lo2, sizeof(lo2));
+        if (ovl_lstat_exists(up2, NULL) || (!ovl_is_hidden_lower(g2) && ovl_lstat_exists(lo2, NULL))) {
+            return -EEXIST;
+        }
+        if (!ovl_parent_exists(g2)) return -ENOENT;
+        ovl_mkdir_parents(up2);
+        k_strlcpy(p2, up2, p2_sz);
+    }
+    long r = svc_no_eintr5(__NR_linkat, AT_FDCWD, (long)p1, AT_FDCWD, (long)p2, flags);
+    if (r == -EACCES || r == -EPERM || r == -EXDEV || r == -ENOENT) {
+        long mrc = vk_linkat_materialize_fd(self_fd, p2);
+        if (mrc == 0 || mrc != -ENOENT) r = mrc;
+    }
+    if (r == 0) {
+        if (dst_ovl) ovl_clear_whiteout(g2);
+        ovl_bump_gen();
+    }
+    return r;
 }
 
 static __attribute__((noinline)) long vk_ovl_fchownat_locked(
@@ -2425,6 +2490,8 @@ static __attribute__((noinline)) long vk_handle_sendmmsg(long a0, long a1, long 
         struct sockaddr_in s4[32];
         struct sockaddr_in6 s6[32];
         uint8_t scm_buf[4][512];
+        int scm_slots[4] = { -1, -1, -1, -1 };
+        pid_t scm_hpids[4] = { 0, 0, 0, 0 };
         int scm_used = 0;
         int any_mod = 0;
         unsigned int vlen = (unsigned int)a2;
@@ -2458,24 +2525,50 @@ static __attribute__((noinline)) long vk_handle_sendmmsg(long a0, long a1, long 
                     }
                 }
             }
-            if (m->msg_control && m->msg_controllen > 0 && scm_used < 4 && m->msg_controllen <= sizeof(scm_buf[0])) {
-                int scm_chg = 0;
-                int src = vk_rewrite_send_scm_creds(m, scm_buf[scm_used], sizeof(scm_buf[0]), &scm_chg);
-                if (src < 0) return src;
-                if (scm_chg) {
-                    m->msg_control = scm_buf[scm_used];
-                    scm_used++;
-                    any_mod = 1;
+            if (m->msg_control && m->msg_controllen > 0) {
+                if (vk_cmsg_has_scm_creds(m) &&
+                    (scm_used >= 4 || m->msg_controllen > sizeof(scm_buf[0]))) {
+                    for (int si = 0; si < scm_used; si++) vunix_clear_scm_cred(scm_slots[si], scm_hpids[si]);
+                    return -EINVAL;
+                }
+                if (scm_used < 4 && m->msg_controllen <= sizeof(scm_buf[0])) {
+                    int scm_chg = 0;
+                    int src = vk_rewrite_send_scm_creds(m, scm_buf[scm_used], sizeof(scm_buf[0]),
+                                                        &scm_chg, &scm_slots[scm_used], &scm_hpids[scm_used]);
+                    if (src < 0) {
+                        for (int si = 0; si < scm_used; si++) vunix_clear_scm_cred(scm_slots[si], scm_hpids[si]);
+                        return src;
+                    }
+                    if (scm_chg) {
+                        m->msg_control = scm_buf[scm_used];
+                        scm_used++;
+                        any_mod = 1;
+                    }
                 }
             }
         }
+        int rec_slot = -1;
+        pid_t rec_hp = 0;
+        if (scm_used == 0 && g_vstate && g_vstate->sandbox && vk_fd_is_unix_sock((int)a0)) {
+            rec_hp = (pid_t)svc1(__NR_getpid, 0);
+            rec_slot = vunix_record_scm_cred(
+                rec_hp,
+                __atomic_load_n(&g_virt_euid, __ATOMIC_RELAXED),
+                __atomic_load_n(&g_virt_egid, __ATOMIC_RELAXED));
+        }
         if (any_mod) {
             long r = svc4(__NR_sendmmsg, a0, (long)copy, a2, a3);
-            if (r > 0) {
+            if (r < 0) {
+                for (int si = 0; si < scm_used; si++) vunix_clear_scm_cred(scm_slots[si], scm_hpids[si]);
+                vunix_clear_scm_cred(rec_slot, rec_hp);
+            } else if (r > 0) {
                 for (long k = 0; k < r; k++) vec[k].msg_len = copy[k].msg_len;
             }
             return r;
         }
+        long r = svc4(__NR_sendmmsg, a0, a1, a2, a3);
+        if (r < 0) vunix_clear_scm_cred(rec_slot, rec_hp);
+        return r;
     }
     return svc4(__NR_sendmmsg, a0, a1, a2, a3);
 }
@@ -4570,28 +4663,7 @@ static __attribute__((noinline)) int vk_ops_fs_mutate(
             break;
         }
         if (is_self_fd_link) {
-            int dst_ovl = (g_upper_len > 0 && is_overlay_path(g2));
-            if (dst_ovl) {
-                char up2[MAX_PATH], lo2[MAX_PATH];
-                ovl_join(g_upper, g_upper_len, g2, up2, sizeof(up2));
-                ovl_join(g_rootfs, g_rootfs_len, g2, lo2, sizeof(lo2));
-                if (ovl_lstat_exists(up2, NULL) || (!ovl_is_hidden_lower(g2) && ovl_lstat_exists(lo2, NULL))) {
-                    ret = -EEXIST;
-                    break;
-                }
-                if (!ovl_parent_exists(g2)) { ret = -ENOENT; break; }
-                ovl_mkdir_parents(up2);
-                k_strlcpy(p2, up2, sizeof(p2));
-            }
-            ret = svc_no_eintr5(__NR_linkat, AT_FDCWD, (long)p1, AT_FDCWD, (long)p2, a4);
-            if (ret == -EACCES || ret == -EPERM || ret == -EXDEV || ret == -ENOENT) {
-                long mrc = vk_linkat_materialize_fd(self_fd, p2);
-                if (mrc == 0 || mrc != -ENOENT) ret = mrc;
-            }
-            if (ret == 0) {
-                if (dst_ovl) ovl_clear_whiteout(g2);
-                ovl_bump_gen();
-            }
+            ret = vk_linkat_self_fd(self_fd, p1, p2, sizeof(p2), g2, a4);
             break;
         }
         // C-02: Copy up lower overlay source before hardlinking so linkat() NEVER shares an inode
@@ -5373,20 +5445,34 @@ static __attribute__((noinline)) int vk_ops_net(
                     }
                 }
             }
-            if (msg->msg_control && msg->msg_controllen > 0 && msg->msg_controllen <= 4096) {
+            int scm_chg = 0;
+            int scm_slot = -1;
+            pid_t scm_hp = 0;
+            if (msg->msg_control && msg->msg_controllen > 0) {
                 uint8_t ctrl_buf[4096];
-                int scm_chg = 0;
-                int src = vk_rewrite_send_scm_creds(msg, ctrl_buf, sizeof(ctrl_buf), &scm_chg);
+                int src = vk_rewrite_send_scm_creds(msg, ctrl_buf, sizeof(ctrl_buf),
+                                                    &scm_chg, &scm_slot, &scm_hp);
                 if (src < 0) { ret = src; break; }
                 if (scm_chg) {
                     m2.msg_control = ctrl_buf;
                     mod = 1;
                 }
             }
+            if (!scm_chg && g_vstate && g_vstate->sandbox && vk_fd_is_unix_sock((int)a0)) {
+                scm_hp = (pid_t)svc1(__NR_getpid, 0);
+                scm_slot = vunix_record_scm_cred(
+                    scm_hp,
+                    __atomic_load_n(&g_virt_euid, __ATOMIC_RELAXED),
+                    __atomic_load_n(&g_virt_egid, __ATOMIC_RELAXED));
+            }
             if (mod) {
                 ret = svc3(__NR_sendmsg, a0, (long)&m2, a2);
+                if (ret < 0) vunix_clear_scm_cred(scm_slot, scm_hp);
                 break;
             }
+            ret = svc3(__NR_sendmsg, a0, a1, a2);
+            if (ret < 0) vunix_clear_scm_cred(scm_slot, scm_hp);
+            break;
         }
         ret = svc3(__NR_sendmsg, a0, a1, a2);
         break;

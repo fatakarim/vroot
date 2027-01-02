@@ -3592,50 +3592,91 @@ static __attribute__((noinline)) int sup_eval_fs_mutate(
         if (rc2 < 0) { out->err = rc2; return 1; }
         // C-02 & C-01/C-05: Require write permission on BOTH linkat source (hardlinks share inode!)
         // and destination; reject sock_dir and upper sidecars.
+        int pinned_src_fd = -1;
         int al1 = sandbox_path_allowed(pol, rpid, c1, 1);
-        if (al1 == 0 && follow && strncmp(c1, "/proc/", 6) == 0 && c1[6] >= '0' && c1[6] <= '9') {
-            pid_t fpid = (pid_t)atoi(c1 + 6);
-            if (fpid == rpid || sup_pid_in_sandbox(pol, fpid)) {
-                const char *sl = strchr(c1 + 6, '/');
-                if (sl && strncmp(sl, "/fd/", 4) == 0) {
-                    char ftgt[MAX_PATH];
-                    ssize_t fn = readlink(c1, ftgt, sizeof(ftgt) - 1);
-                    if (fn > 10) {
-                        ftgt[fn] = '\0';
-                        if (strcmp(ftgt + fn - 10, " (deleted)") == 0) {
-                            ftgt[fn - 10] = '\0';
-                            if (sandbox_path_allowed(pol, rpid, ftgt, 1) == 1) {
-                                al1 = 1;
+        if (nfd >= 0 && al1 == 0 && follow && strncmp(c1, "/proc/", 6) == 0 &&
+            c1[6] >= '0' && c1[6] <= '9') {
+            const char *p = c1 + 6;
+            long fpid_l = 0;
+            while (*p >= '0' && *p <= '9') {
+                if (fpid_l < 100000000L) fpid_l = fpid_l * 10L + (long)(*p - '0');
+                p++;
+            }
+            if (fpid_l > 0 && strncmp(p, "/fd/", 4) == 0 && p[4] >= '0' && p[4] <= '9') {
+                const char *fp = p + 4;
+                long gfd_l = 0;
+                while (*fp >= '0' && *fp <= '9') {
+                    if (gfd_l < 1000000L) gfd_l = gfd_l * 10L + (long)(*fp - '0');
+                    fp++;
+                }
+                pid_t fpid = (pid_t)fpid_l;
+                if (*fp == '\0' && (fpid == rpid || sup_pid_in_sandbox(pol, fpid))) {
+                    int bfd = dup_guest_fd(nfd, id, fpid, (int)gfd_l, 0);
+                    if (bfd >= 0) {
+                        struct stat bst;
+                        char selfp[64], ftgt[MAX_PATH];
+                        snprintf(selfp, sizeof(selfp), "/proc/self/fd/%d", bfd);
+                        ssize_t fn = -1;
+                        if (fstat(bfd, &bst) == 0 && S_ISREG(bst.st_mode) && bst.st_nlink == 0) {
+                            fn = readlink(selfp, ftgt, sizeof(ftgt) - 1);
+                        }
+                        if (fn > 10) {
+                            ftgt[fn] = '\0';
+                            if (strcmp(ftgt + fn - 10, " (deleted)") == 0) {
+                                ftgt[fn - 10] = '\0';
+                                if (sandbox_path_allowed(pol, rpid, ftgt, 1) == 1 &&
+                                    !sup_is_upper_sidecar(pol, ftgt) &&
+                                    !sup_is_vroot_hl_any(pol, ftgt) &&
+                                    !(pol->sock_dir_len > 0 && is_under_prefix(ftgt, pol->sock_dir, pol->sock_dir_len)) &&
+                                    !(pol->dedup_dir_len > 0 && is_under_prefix(ftgt, pol->dedup_dir, pol->dedup_dir_len))) {
+                                    al1 = 1;
+                                    pinned_src_fd = bfd;
+                                    bfd = -1;
+                                }
                             }
                         }
+                        if (bfd >= 0) close(bfd);
                     }
                 }
             }
         }
         int al2 = sandbox_path_allowed(pol, rpid, c2, 1);
-        if (al1 == 1 && (sup_is_upper_sidecar(pol, c1) || sup_is_vroot_hl_any(pol, c1) ||
-                         (pol->sock_dir_len > 0 && is_under_prefix(c1, pol->sock_dir, pol->sock_dir_len)))) al1 = 0;
+        if (pinned_src_fd < 0 && al1 == 1 &&
+            (sup_is_upper_sidecar(pol, c1) || sup_is_vroot_hl_any(pol, c1) ||
+             (pol->sock_dir_len > 0 && is_under_prefix(c1, pol->sock_dir, pol->sock_dir_len)))) al1 = 0;
         if (al2 == 1 && (sup_is_upper_sidecar(pol, c2) || sup_is_vroot_hl_any(pol, c2) ||
                          (pol->sock_dir_len > 0 && is_under_prefix(c2, pol->sock_dir, pol->sock_dir_len)))) al2 = 0;
         if (al1 != 1 || al2 != 1) {
+            if (pinned_src_fd >= 0) close(pinned_src_fd);
             int err = (al1 == 0 || al2 == 0) ? -EACCES : ((al2 < 0) ? al2 : al1);
             if (err == -EACCES || pol->debug) supervisor_log_block(pol, rpid, "linkat", c1);
             out->err = err;
             return 1;
         }
-        if (check_notif_valid(nfd, id) != 0) { out->err = -ENOENT; return 1; }
+        if (check_notif_valid(nfd, id) != 0) {
+            if (pinned_src_fd >= 0) close(pinned_src_fd);
+            out->err = -ENOENT;
+            return 1;
+        }
         int pdir1 = AT_FDCWD, pdir1_owned = 0, pdir2 = AT_FDCWD, pdir2_owned = 0;
         char leaf1[MAX_PATH], leaf2[MAX_PATH];
-        int rsc1 = safe_resolve_confined(pol, c1, &pdir1, &pdir1_owned, leaf1, sizeof(leaf1));
-        if (rsc1 < 0) { out->err = rsc1; return 1; }
+        if (pinned_src_fd >= 0) {
+            snprintf(leaf1, sizeof(leaf1), "/proc/self/fd/%d", pinned_src_fd);
+        } else {
+            int rsc1 = safe_resolve_confined(pol, c1, &pdir1, &pdir1_owned, leaf1, sizeof(leaf1));
+            if (rsc1 < 0) { out->err = rsc1; return 1; }
+        }
         int rsc2 = safe_resolve_confined(pol, c2, &pdir2, &pdir2_owned, leaf2, sizeof(leaf2));
         if (rsc2 < 0) {
+            if (pinned_src_fd >= 0) close(pinned_src_fd);
             if (pdir1_owned) close(pdir1);
             out->err = rsc2;
             return 1;
         }
-        int lfl = (int)a[4] & ~(pdir1 != AT_FDCWD ? AT_SYMLINK_FOLLOW : 0);
+        int lfl = (pinned_src_fd >= 0) ? AT_SYMLINK_FOLLOW
+                                       : ((int)a[4] & ~(pdir1 != AT_FDCWD ? AT_SYMLINK_FOLLOW : 0));
         if (linkat(pdir1, leaf1, pdir2, leaf2, lfl) != 0) out->err = -errno;
+        if (pinned_src_fd >= 0) close(pinned_src_fd);
         if (pdir1_owned) close(pdir1);
         if (pdir2_owned) close(pdir2);
         return 1;
