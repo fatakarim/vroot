@@ -8,6 +8,16 @@
 #include "vroot.h"
 #include "vgpu_proto.h"
 #include <sys/wait.h>
+#include <sys/vfs.h>
+#ifndef ST_RDONLY
+#define ST_RDONLY 1UL
+#endif
+#ifndef SCM_CREDENTIALS
+#define SCM_CREDENTIALS 2
+#endif
+#ifndef SO_DOMAIN
+#define SO_DOMAIN 39
+#endif
 #ifndef __NR_memfd_create
 #define __NR_memfd_create 279
 #endif
@@ -37,6 +47,23 @@ static uint16_t map_guest_to_host_port(uint16_t gport) {
         return (uint16_t)(gport + DEFAULT_PORT_OFFSET);
     }
     return gport;
+}
+
+static int vk_has_explicit_port_map(uint16_t gport) {
+    if (!g_vstate) return 0;
+    for (int i = 0; i < g_vstate->port_map_count; i++) {
+        if (g_vstate->port_maps[i].guest_port == gport) return 1;
+    }
+    return 0;
+}
+
+static int vk_should_remap_loopback_port(uint16_t port, uint32_t ipv4_net, int is_v6) {
+    if (port == 53 && !vk_has_explicit_port_map(53)) {
+        // Never hijack systemd-resolved stub (127.0.0.53:53) or when --no-dns-remap is set
+        if (!is_v6 && ipv4_net == htonl(0x7f000035U)) return 0;
+        if (g_vstate && g_vstate->no_dns_remap) return 0;
+    }
+    return 1;
 }
 
 static int vk_is_v6_loopback_addr(const struct in6_addr *a) {
@@ -746,6 +773,7 @@ static const char *vtrace_name(long nr) {
     case __NR_utimensat: return "utimensat";
     case __NR_truncate: return "truncate";
     case __NR_statfs: return "statfs";
+    case __NR_fstatfs: return "fstatfs";
     case __NR_chdir: return "chdir";
     case __NR_getcwd: return "getcwd";
     case __NR_execve: return "execve";
@@ -1597,6 +1625,215 @@ static int vunix_lookup_bound_pid(const char *host_sock, pid_t *pid_out) {
     return found;
 }
 
+static int vunix_record_scm_cred(pid_t host_pid, uid_t vuid, gid_t vgid) {
+    if (!g_vstate || host_pid <= 0) return -1;
+    uint64_t _sm; k_lock_shared_shield(&g_vstate->unix_lock, &_sm);
+    int slot = g_vstate->unix_scm_next % MAX_VUNIX_SCM;
+    g_vstate->unix_scm_next = (g_vstate->unix_scm_next + 1) % MAX_VUNIX_SCM;
+    g_vstate->vunix_scms[slot].host_pid = host_pid;
+    g_vstate->vunix_scms[slot].vuid = vuid;
+    g_vstate->vunix_scms[slot].vgid = vgid;
+    k_unlock_shared_shield(&g_vstate->unix_lock, _sm);
+    return slot;
+}
+
+static void vunix_clear_scm_cred(int slot, pid_t host_pid) {
+    if (!g_vstate || slot < 0 || slot >= MAX_VUNIX_SCM || host_pid <= 0) return;
+    uint64_t _sm; k_lock_shared_shield(&g_vstate->unix_lock, &_sm);
+    if (g_vstate->vunix_scms[slot].host_pid == host_pid) {
+        g_vstate->vunix_scms[slot].host_pid = 0;
+    }
+    k_unlock_shared_shield(&g_vstate->unix_lock, _sm);
+}
+
+static int vk_fd_is_unix_sock(int fd) {
+    if (fd < 0) return 0;
+    int dom = -1;
+    socklen_t dl = sizeof(dom);
+    return (svc5(__NR_getsockopt, fd, SOL_SOCKET, SO_DOMAIN, (long)&dom, (long)&dl) == 0 &&
+            dom == AF_UNIX);
+}
+
+static int vk_cmsg_has_scm_creds(const struct msghdr *msg) {
+    if (!msg || !msg->msg_control || msg->msg_controllen < sizeof(struct cmsghdr)) return 0;
+    size_t ctot = (size_t)msg->msg_controllen;
+    if (ctot > 65536U) ctot = 65536U;
+    const size_t align = sizeof(size_t);
+    size_t off = 0;
+    while (off + sizeof(struct cmsghdr) <= ctot) {
+        const struct cmsghdr *cm = (const struct cmsghdr *)((const uint8_t *)msg->msg_control + off);
+        size_t clen = (size_t)cm->cmsg_len;
+        if (clen < sizeof(struct cmsghdr) || clen > ctot - off) break;
+        if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_CREDENTIALS) return 1;
+        size_t step = (clen + align - 1U) & ~(align - 1U);
+        if (step < sizeof(struct cmsghdr) || step > ctot - off) break;
+        off += step;
+    }
+    return 0;
+}
+
+static int vunix_lookup_scm_cred(pid_t *pid_io, uid_t *uid_out, gid_t *gid_out) {
+    if (!g_vstate) return 0;
+    int found = 0;
+    uint64_t _sm; k_lock_shared_shield(&g_vstate->unix_lock, &_sm);
+    int next = g_vstate->unix_scm_next;
+    for (int k = 1; k <= MAX_VUNIX_SCM; k++) {
+        int idx = (next - k + MAX_VUNIX_SCM) % MAX_VUNIX_SCM;
+        const struct vunix_scm_entry *se = &g_vstate->vunix_scms[idx];
+        if (se->host_pid > 0) {
+            if (pid_io) *pid_io = se->host_pid;
+            if (uid_out) *uid_out = se->vuid;
+            if (gid_out) *gid_out = se->vgid;
+            found = 1;
+            break;
+        }
+    }
+    k_unlock_shared_shield(&g_vstate->unix_lock, _sm);
+    return found;
+}
+
+static int vk_guest_mount_id(const char *gpath) {
+    if (!g_vstate || g_vstate->bind_count <= 0 || !gpath || !gpath[0]) return -1;
+    int best = -1;
+    size_t best_len = 0;
+    for (int i = 0; i < g_vstate->bind_count; i++) {
+        size_t gl = g_vstate->binds[i].guest_len;
+        if (gl > best_len &&
+            k_strncmp(gpath, g_vstate->binds[i].guest_prefix, gl) == 0 &&
+            (gpath[gl] == '\0' || gpath[gl] == '/')) {
+            best = i;
+            best_len = gl;
+        }
+    }
+    return best;
+}
+
+static int vk_parse_self_fd_path(const char *gpath, int *fd_out) {
+    if (!gpath || k_strncmp(gpath, "/proc/", 6) != 0) return 0;
+    const char *p = gpath + 6;
+    const char *rest = NULL;
+    if (k_strncmp(p, "self/fd/", 8) == 0) {
+        rest = p + 8;
+    } else if (k_strncmp(p, "thread-self/fd/", 15) == 0) {
+        rest = p + 15;
+    } else if (*p >= '0' && *p <= '9') {
+        long val = 0;
+        while (*p >= '0' && *p <= '9') {
+            if (val < 100000000L) val = val * 10L + (long)(*p - '0');
+            p++;
+        }
+        if (k_strncmp(p, "/fd/", 4) != 0) return 0;
+        long my_h = svc1(__NR_getpid, 0);
+        long my_v = (g_vstate && g_vstate->init_pid > 0) ? (long)vpid_from_host((pid_t)my_h) : my_h;
+        if (val != my_h && val != my_v) return 0;
+        rest = p + 4;
+    } else {
+        return 0;
+    }
+    if (!rest || *rest < '0' || *rest > '9') return 0;
+    long fd = 0;
+    while (*rest >= '0' && *rest <= '9') {
+        if (fd < 1000000L) fd = fd * 10L + (long)(*rest - '0');
+        rest++;
+    }
+    if (*rest != '\0' || fd < 0) return 0;
+    if (fd_out) *fd_out = (int)fd;
+    return 1;
+}
+
+static int vk_rewrite_send_scm_creds(const struct msghdr *msg, uint8_t *ctrl_buf, size_t cap,
+                                     int *changed_out, int *slot_out, pid_t *hpid_out) {
+    struct vk_ucred { pid_t pid; uid_t uid; gid_t gid; };
+    *changed_out = 0;
+    if (slot_out) *slot_out = -1;
+    if (hpid_out) *hpid_out = 0;
+    if (!vk_cmsg_has_scm_creds(msg)) return 0;
+    size_t ctot = (size_t)msg->msg_controllen;
+    if (ctot > cap) return -EINVAL;
+    const size_t align = sizeof(size_t);
+    k_memcpy(ctrl_buf, msg->msg_control, ctot);
+    pid_t my_h = (pid_t)svc1(__NR_getpid, 0);
+    pid_t my_v = (g_vstate && g_vstate->init_pid > 0) ? vpid_from_host(my_h) : my_h;
+    uid_t vu = __atomic_load_n(&g_virt_uid, __ATOMIC_RELAXED);
+    uid_t veu = __atomic_load_n(&g_virt_euid, __ATOMIC_RELAXED);
+    uid_t vsu = __atomic_load_n(&g_virt_suid, __ATOMIC_RELAXED);
+    gid_t vg = __atomic_load_n(&g_virt_gid, __ATOMIC_RELAXED);
+    gid_t veg = __atomic_load_n(&g_virt_egid, __ATOMIC_RELAXED);
+    gid_t vsg = __atomic_load_n(&g_virt_sgid, __ATOMIC_RELAXED);
+    const size_t hdr_len = (sizeof(struct cmsghdr) + align - 1U) & ~(align - 1U);
+    size_t off = 0;
+    while (off + sizeof(struct cmsghdr) <= ctot) {
+        struct cmsghdr *cm = (struct cmsghdr *)(ctrl_buf + off);
+        size_t clen = (size_t)cm->cmsg_len;
+        if (clen < sizeof(struct cmsghdr) || clen > ctot - off) break;
+        if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_CREDENTIALS) {
+            if (clen < hdr_len + sizeof(struct vk_ucred)) return -EINVAL;
+            struct vk_ucred *ucr = (struct vk_ucred *)(ctrl_buf + off + hdr_len);
+            if (veu != 0) {
+                int pid_ok = (ucr->pid == my_h || ucr->pid == my_v);
+                int uid_ok = (ucr->uid == vu || ucr->uid == veu || ucr->uid == vsu);
+                int gid_ok = (ucr->gid == vg || ucr->gid == veg || ucr->gid == vsg);
+                if (!pid_ok || !uid_ok || !gid_ok) return -EPERM;
+            }
+            uid_t orig_uid = ucr->uid;
+            gid_t orig_gid = ucr->gid;
+            ucr->pid = my_h;
+            ucr->uid = g_host_uid;
+            ucr->gid = g_host_gid;
+            if (g_vstate && g_vstate->sandbox) {
+                int sl = vunix_record_scm_cred(my_h, orig_uid, orig_gid);
+                if (slot_out) *slot_out = sl;
+                if (hpid_out) *hpid_out = my_h;
+            }
+            *changed_out = 1;
+        }
+        size_t step = (clen + align - 1U) & ~(align - 1U);
+        if (step < sizeof(struct cmsghdr) || step > ctot - off) break;
+        off += step;
+    }
+    return 0;
+}
+
+static void vk_unmap_recv_scm_creds(struct msghdr *msg) {
+    struct vk_ucred { pid_t pid; uid_t uid; gid_t gid; };
+    if (!msg || !msg->msg_control || msg->msg_controllen < sizeof(struct cmsghdr)) return;
+    size_t ctot = (size_t)msg->msg_controllen;
+    const size_t align = sizeof(size_t);
+    const size_t hdr_len = (sizeof(struct cmsghdr) + align - 1U) & ~(align - 1U);
+    size_t off = 0;
+    while (off + sizeof(struct cmsghdr) <= ctot) {
+        struct cmsghdr *cm = (struct cmsghdr *)((uint8_t *)msg->msg_control + off);
+        size_t clen = (size_t)cm->cmsg_len;
+        if (clen < sizeof(struct cmsghdr) || clen > ctot - off) break;
+        if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_CREDENTIALS &&
+            clen >= hdr_len + sizeof(struct vk_ucred)) {
+            struct vk_ucred *ucr = (struct vk_ucred *)((uint8_t *)msg->msg_control + off + hdr_len);
+            uid_t vuid = __atomic_load_n(&g_virt_euid, __ATOMIC_RELAXED);
+            gid_t vgid = __atomic_load_n(&g_virt_egid, __ATOMIC_RELAXED);
+            if (g_vstate && g_vstate->sandbox && g_vstate->sandbox_sup_pid > 0 &&
+                ucr->pid == g_vstate->sandbox_sup_pid) {
+                pid_t orig_hp = ucr->pid;
+                if (vunix_lookup_scm_cred(&orig_hp, &vuid, &vgid)) {
+                    ucr->pid = orig_hp;
+                    if (ucr->uid == g_host_uid) ucr->uid = vuid;
+                    if (ucr->gid == g_host_gid) ucr->gid = vgid;
+                }
+            } else {
+                (void)vproc_lookup_creds(ucr->pid, &vuid, &vgid);
+                if (ucr->uid == g_host_uid) ucr->uid = vuid;
+                if (ucr->gid == g_host_gid) ucr->gid = vgid;
+            }
+            if (ucr->pid > 0 && g_vstate && g_vstate->init_pid > 0) {
+                pid_t vp = vpid_from_host(ucr->pid);
+                if (vp > 0) ucr->pid = vp;
+            }
+        }
+        size_t step = (clen + align - 1U) & ~(align - 1U);
+        if (step < sizeof(struct cmsghdr) || step > ctot - off) break;
+        off += step;
+    }
+}
+
 static void vunix_remove_map(const char *host_sock) {
     if (!g_vstate || !host_sock || !host_sock[0] || g_vstate->unix_map_next == 0) return;
     uint64_t _sm_549; k_lock_shared_shield(&g_vstate->unix_lock, &_sm_549);
@@ -2114,6 +2351,75 @@ static __attribute__((noinline)) long vk_ovl_fchmodat_locked(
     return ret;
 }
 
+static __attribute__((noinline)) long vk_linkat_materialize_fd(int self_fd, const char *dst_path) {
+    struct stat ost;
+    if (svc2(__NR_fstat, self_fd, (long)&ost) != 0 || !S_ISREG(ost.st_mode) || ost.st_nlink != 0) {
+        return -ENOENT;
+    }
+    int wfd = (int)svc4(__NR_openat, AT_FDCWD, (long)dst_path,
+                        O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC,
+                        (ost.st_mode & 0777) | 0600);
+    if (wfd < 0) return wfd;
+    char cbuf[8192];
+    off_t off = 0;
+    long copy_err = 0;
+    for (;;) {
+        long nr_r = svc_no_eintr4(__NR_pread64, self_fd, (long)cbuf, (long)sizeof(cbuf), (long)off);
+        if (nr_r == 0) break;
+        if (nr_r < 0) { copy_err = nr_r; break; }
+        long wr_off = 0;
+        while (wr_off < nr_r) {
+            long nw = svc_no_eintr3(__NR_write, wfd, (long)(cbuf + wr_off), nr_r - wr_off);
+            if (nw <= 0) { copy_err = (nw < 0) ? nw : -EIO; break; }
+            wr_off += nw;
+        }
+        if (copy_err < 0) break;
+        off += (off_t)nr_r;
+    }
+    svc1(__NR_close, wfd);
+    if (copy_err < 0) {
+        (void)svc_no_eintr3(__NR_unlinkat, AT_FDCWD, (long)dst_path, 0);
+        return copy_err;
+    }
+    return 0;
+}
+
+static __attribute__((noinline)) long vk_linkat_self_fd(
+    int self_fd, const char *p1, char *p2, size_t p2_sz, const char *g2, long flags
+) {
+    char fd_gpath[MAX_PATH];
+    if (get_dirfd_guest_path(self_fd, fd_gpath, sizeof(fd_gpath))) {
+        size_t flen = k_strlen(fd_gpath);
+        if (flen > 10 && k_strcmp(fd_gpath + flen - 10, " (deleted)") == 0) {
+            fd_gpath[flen - 10] = '\0';
+        }
+        if (vk_is_ro_guest(fd_gpath)) return -EROFS;
+        if (vk_guest_mount_id(fd_gpath) != vk_guest_mount_id(g2)) return -EXDEV;
+    }
+    int dst_ovl = (g_upper_len > 0 && is_overlay_path(g2));
+    if (dst_ovl) {
+        char up2[MAX_PATH], lo2[MAX_PATH];
+        ovl_join(g_upper, g_upper_len, g2, up2, sizeof(up2));
+        ovl_join(g_rootfs, g_rootfs_len, g2, lo2, sizeof(lo2));
+        if (ovl_lstat_exists(up2, NULL) || (!ovl_is_hidden_lower(g2) && ovl_lstat_exists(lo2, NULL))) {
+            return -EEXIST;
+        }
+        if (!ovl_parent_exists(g2)) return -ENOENT;
+        ovl_mkdir_parents(up2);
+        k_strlcpy(p2, up2, p2_sz);
+    }
+    long r = svc_no_eintr5(__NR_linkat, AT_FDCWD, (long)p1, AT_FDCWD, (long)p2, flags);
+    if (r == -EACCES || r == -EPERM || r == -EXDEV || r == -ENOENT) {
+        long mrc = vk_linkat_materialize_fd(self_fd, p2);
+        if (mrc == 0 || mrc != -ENOENT) r = mrc;
+    }
+    if (r == 0) {
+        if (dst_ovl) ovl_clear_whiteout(g2);
+        ovl_bump_gen();
+    }
+    return r;
+}
+
 static __attribute__((noinline)) long vk_ovl_fchownat_locked(
     const char *gpath, char *p1, size_t p1_sz, int follow, uid_t uid, gid_t gid
 ) {
@@ -2183,6 +2489,10 @@ static __attribute__((noinline)) long vk_handle_sendmmsg(long a0, long a1, long 
         struct mmsghdr copy[32];
         struct sockaddr_in s4[32];
         struct sockaddr_in6 s6[32];
+        uint8_t scm_buf[4][512];
+        int scm_slots[4] = { -1, -1, -1, -1 };
+        pid_t scm_hpids[4] = { 0, 0, 0, 0 };
+        int scm_used = 0;
         int any_mod = 0;
         unsigned int vlen = (unsigned int)a2;
         for (unsigned int k = 0; k < vlen; k++) {
@@ -2194,7 +2504,8 @@ static __attribute__((noinline)) long vk_handle_sendmmsg(long a0, long a1, long 
                     k_memcpy(&s4[k], m->msg_name, sizeof(s4[k]));
                     uint16_t port = ntohs(s4[k].sin_port);
                     uint16_t mp = map_guest_to_host_port(port);
-                    if (mp != port && ((ntohl(s4[k].sin_addr.s_addr) >> 24) == 127)) {
+                    if (mp != port && ((ntohl(s4[k].sin_addr.s_addr) >> 24) == 127) &&
+                        vk_should_remap_loopback_port(port, s4[k].sin_addr.s_addr, 0)) {
                         s4[k].sin_port = htons(mp);
                         m->msg_name = &s4[k];
                         m->msg_namelen = sizeof(s4[k]);
@@ -2205,7 +2516,8 @@ static __attribute__((noinline)) long vk_handle_sendmmsg(long a0, long a1, long 
                     uint16_t port = ntohs(s6[k].sin6_port);
                     uint16_t mp = map_guest_to_host_port(port);
                     // M-07: Validate full IPv6 ::1 (all 15 leading zeros) and ::ffff:127/8!
-                    if (mp != port && vk_is_v6_loopback_addr(&s6[k].sin6_addr)) {
+                    if (mp != port && vk_is_v6_loopback_addr(&s6[k].sin6_addr) &&
+                        vk_should_remap_loopback_port(port, 0, 1)) {
                         s6[k].sin6_port = htons(mp);
                         m->msg_name = &s6[k];
                         m->msg_namelen = sizeof(s6[k]);
@@ -2213,14 +2525,50 @@ static __attribute__((noinline)) long vk_handle_sendmmsg(long a0, long a1, long 
                     }
                 }
             }
+            if (m->msg_control && m->msg_controllen > 0) {
+                if (vk_cmsg_has_scm_creds(m) &&
+                    (scm_used >= 4 || m->msg_controllen > sizeof(scm_buf[0]))) {
+                    for (int si = 0; si < scm_used; si++) vunix_clear_scm_cred(scm_slots[si], scm_hpids[si]);
+                    return -EINVAL;
+                }
+                if (scm_used < 4 && m->msg_controllen <= sizeof(scm_buf[0])) {
+                    int scm_chg = 0;
+                    int src = vk_rewrite_send_scm_creds(m, scm_buf[scm_used], sizeof(scm_buf[0]),
+                                                        &scm_chg, &scm_slots[scm_used], &scm_hpids[scm_used]);
+                    if (src < 0) {
+                        for (int si = 0; si < scm_used; si++) vunix_clear_scm_cred(scm_slots[si], scm_hpids[si]);
+                        return src;
+                    }
+                    if (scm_chg) {
+                        m->msg_control = scm_buf[scm_used];
+                        scm_used++;
+                        any_mod = 1;
+                    }
+                }
+            }
+        }
+        int rec_slot = -1;
+        pid_t rec_hp = 0;
+        if (scm_used == 0 && g_vstate && g_vstate->sandbox && vk_fd_is_unix_sock((int)a0)) {
+            rec_hp = (pid_t)svc1(__NR_getpid, 0);
+            rec_slot = vunix_record_scm_cred(
+                rec_hp,
+                __atomic_load_n(&g_virt_euid, __ATOMIC_RELAXED),
+                __atomic_load_n(&g_virt_egid, __ATOMIC_RELAXED));
         }
         if (any_mod) {
             long r = svc4(__NR_sendmmsg, a0, (long)copy, a2, a3);
-            if (r > 0) {
+            if (r < 0) {
+                for (int si = 0; si < scm_used; si++) vunix_clear_scm_cred(scm_slots[si], scm_hpids[si]);
+                vunix_clear_scm_cred(rec_slot, rec_hp);
+            } else if (r > 0) {
                 for (long k = 0; k < r; k++) vec[k].msg_len = copy[k].msg_len;
             }
             return r;
         }
+        long r = svc4(__NR_sendmmsg, a0, a1, a2, a3);
+        if (r < 0) vunix_clear_scm_cred(rec_slot, rec_hp);
+        return r;
     }
     return svc4(__NR_sendmmsg, a0, a1, a2, a3);
 }
@@ -3669,6 +4017,17 @@ static __attribute__((noinline)) int vk_ops_fs_read_fd(
         if (ret == -EACCES && k_strcmp(gpath, "/proc/stat") == 0 && (a2 & (W_OK | X_OK)) == 0) {
             ret = 0;
         }
+        if (ret == -EACCES && (a2 & X_OK) && g_vstate && g_vstate->anon_exec) {
+            struct stat ast;
+            if (svc_no_eintr4(__NR_newfstatat, AT_FDCWD, (long)p1, (long)&ast,
+                              follow ? 0 : AT_SYMLINK_NOFOLLOW) == 0 && S_ISREG(ast.st_mode)) {
+                apply_vmeta_stat(gpath, &ast);
+                if ((ast.st_mode & 0111) != 0 &&
+                    ((a2 & ~X_OK) == 0 || svc_no_eintr3(__NR_faccessat, AT_FDCWD, (long)p1, a2 & ~X_OK) == 0)) {
+                    ret = 0;
+                }
+            }
+        }
         break;
     }
     case __NR_newfstatat: {
@@ -3871,6 +4230,30 @@ static __attribute__((noinline)) int vk_ops_fs_read_fd(
         int rc = resolve_path(AT_FDCWD, (const char *)a0, p1, sizeof(p1), gpath, sizeof(gpath), 1);
         if (rc == 0 && is_vroot_hl_path(gpath)) { ret = -EACCES; break; }
         ret = (rc < 0) ? rc : svc_no_eintr2(__NR_statfs, (long)p1, a1);
+        if (ret == 0 && a1) {
+            if (g_upper_len > 0 && is_overlay_path(gpath)) {
+                (void)svc_no_eintr2(__NR_statfs, (long)g_upper, a1);
+            }
+            if (vk_is_ro_guest(gpath)) {
+                ((struct statfs *)(uintptr_t)a1)->f_flags |= ST_RDONLY;
+            }
+        }
+        break;
+    }
+    case __NR_fstatfs: {
+        ret = svc2(__NR_fstatfs, a0, a1);
+        if (ret == 0 && a1) {
+            char gpath[MAX_PATH];
+            gpath[0] = '\0';
+            if (get_dirfd_guest_path((int)a0, gpath, sizeof(gpath))) {
+                if (g_upper_len > 0 && is_overlay_path(gpath)) {
+                    (void)svc_no_eintr2(__NR_statfs, (long)g_upper, a1);
+                }
+                if (vk_is_ro_guest(gpath)) {
+                    ((struct statfs *)(uintptr_t)a1)->f_flags |= ST_RDONLY;
+                }
+            }
+        }
         break;
     }
     case __NR_chdir: {
@@ -4273,6 +4656,16 @@ static __attribute__((noinline)) int vk_ops_fs_mutate(
         if (rc2 < 0) { ret = rc2; break; }
         if (is_vroot_internal_sidecar(g1) || is_vroot_internal_sidecar(g2)) { ret = -EACCES; break; }
         if (vk_is_ro_guest(g1) || vk_is_ro_guest(g2)) { ret = -EROFS; break; }
+        int self_fd = -1;
+        int is_self_fd_link = (follow && vk_parse_self_fd_path(g1, &self_fd));
+        if (!is_self_fd_link && vk_guest_mount_id(g1) != vk_guest_mount_id(g2)) {
+            ret = -EXDEV;
+            break;
+        }
+        if (is_self_fd_link) {
+            ret = vk_linkat_self_fd(self_fd, p1, p2, sizeof(p2), g2, a4);
+            break;
+        }
         // C-02: Copy up lower overlay source before hardlinking so linkat() NEVER shares an inode
         // with the read-only OCI base image!
         int link_src_ovl = (g_upper_len > 0 && is_overlay_path(g1));
@@ -4341,6 +4734,7 @@ static __attribute__((noinline)) int vk_ops_fs_mutate(
         if (rc2 < 0) { ret = rc2; break; }
         if (is_vroot_internal_sidecar(g1) || is_vroot_internal_sidecar(g2)) { ret = -EACCES; break; }
         if (vk_is_ro_guest(g1) || vk_is_ro_guest(g2)) { ret = -EROFS; break; }
+        if (vk_guest_mount_id(g1) != vk_guest_mount_id(g2)) { ret = -EXDEV; break; }
         int is_exchange = (nr == __NR_renameat2 && (a4 & 2U /* RENAME_EXCHANGE */) != 0);
         int is_noreplace = (nr == __NR_renameat2 && (a4 & 1U /* RENAME_NOREPLACE */) != 0);
         if (g_upper_len > 0 && (is_overlay_path(g1) || is_overlay_path(g2))) {
@@ -4654,7 +5048,7 @@ static __attribute__((noinline)) int vk_ops_net(
                 }
                 // Remap port < 1024 on bind, OR on connect to ANY 127.x.x.x loopback/VNET container IP!
                 int is_loopback_net = ((ntohl(sin.sin_addr.s_addr) >> 24) == 127);
-                if (mapped != port && (nr == __NR_bind || is_loopback_net)) {
+                if (mapped != port && (nr == __NR_bind || (is_loopback_net && vk_should_remap_loopback_port(port, sin.sin_addr.s_addr, 0)))) {
                     // For inter-container connect to ANOTHER container's 127.10.x.y:80, use +10000 offset
                     // instead of our own container's -p host mapping!
                     if (nr == __NR_connect && port < 1024 && g_vstate &&
@@ -4757,7 +5151,7 @@ static __attribute__((noinline)) int vk_ops_net(
                                             sin6.sin6_addr.s6_addr[12] == 127);
                 for (int k = 0; k < 10; k++) if (sin6.sin6_addr.s6_addr[k] != 0) is_v4mapped_loopback = 0;
 
-                if (mapped != port && (nr == __NR_bind || is_v6_loopback || is_v4mapped_loopback)) {
+                if (mapped != port && (nr == __NR_bind || ((is_v6_loopback || is_v4mapped_loopback) && vk_should_remap_loopback_port(port, 0, 1)))) {
                     if (nr == __NR_connect && port < 1024 && is_v4mapped_loopback) {
                         sin6.sin6_port = htons((uint16_t)(port + DEFAULT_PORT_OFFSET));
                     } else {
@@ -4922,7 +5316,8 @@ static __attribute__((noinline)) int vk_ops_net(
                 k_memcpy(&sin, (const void *)a4, sizeof(sin));
                 uint16_t port = ntohs(sin.sin_port);
                 uint16_t mapped = map_guest_to_host_port(port);
-                if (mapped != port && ((ntohl(sin.sin_addr.s_addr) >> 24) == 127)) {
+                if (mapped != port && ((ntohl(sin.sin_addr.s_addr) >> 24) == 127) &&
+                    vk_should_remap_loopback_port(port, sin.sin_addr.s_addr, 0)) {
                     sin.sin_port = htons(mapped);
                     ret = svc6(__NR_sendto, a0, a1, a2, a3, (long)&sin, (long)sizeof(sin));
                     break;
@@ -4932,7 +5327,8 @@ static __attribute__((noinline)) int vk_ops_net(
                 k_memcpy(&sin6, (const void *)a4, sizeof(sin6));
                 uint16_t port = ntohs(sin6.sin6_port);
                 uint16_t mapped = map_guest_to_host_port(port);
-                if (mapped != port && vk_is_v6_loopback_addr(&sin6.sin6_addr)) {
+                if (mapped != port && vk_is_v6_loopback_addr(&sin6.sin6_addr) &&
+                    vk_should_remap_loopback_port(port, 0, 1)) {
                     sin6.sin6_port = htons(mapped);
                     ret = svc6(__NR_sendto, a0, a1, a2, a3, (long)&sin6, (long)sizeof(sin6));
                     break;
@@ -5000,56 +5396,83 @@ static __attribute__((noinline)) int vk_ops_net(
                     vunix_reverse_sockaddr((struct sockaddr *)msg->msg_name, &msg->msg_namelen, orig_cap);
                 }
             }
+            vk_unmap_recv_scm_creds(msg);
         }
         break;
     }
     case __NR_sendmsg: {
         if (a1) {
             struct msghdr *msg = (struct msghdr *)a1;
+            struct msghdr m2 = *msg;
+            int mod = 0;
+            struct sockaddr_in sin;
+            struct sockaddr_in6 sin6;
+            struct sockaddr_un nsu;
             if (msg->msg_name && msg->msg_namelen >= sizeof(sa_family_t)) {
                 sa_family_t fam = ((const struct sockaddr *)msg->msg_name)->sa_family;
                 if (fam == AF_INET && msg->msg_namelen >= sizeof(struct sockaddr_in)) {
-                    struct sockaddr_in sin;
                     k_memcpy(&sin, msg->msg_name, sizeof(sin));
                     uint16_t port = ntohs(sin.sin_port);
                     uint16_t mapped = map_guest_to_host_port(port);
-                    if (mapped != port && ((ntohl(sin.sin_addr.s_addr) >> 24) == 127)) {
+                    if (mapped != port && ((ntohl(sin.sin_addr.s_addr) >> 24) == 127) &&
+                        vk_should_remap_loopback_port(port, sin.sin_addr.s_addr, 0)) {
                         sin.sin_port = htons(mapped);
-                        struct msghdr m2 = *msg;
                         m2.msg_name = &sin;
                         m2.msg_namelen = sizeof(sin);
-                        ret = svc3(__NR_sendmsg, a0, (long)&m2, a2);
-                        break;
+                        mod = 1;
                     }
                 } else if (fam == AF_INET6 && msg->msg_namelen >= sizeof(struct sockaddr_in6)) {
-                    struct sockaddr_in6 sin6;
                     k_memcpy(&sin6, msg->msg_name, sizeof(sin6));
                     uint16_t port = ntohs(sin6.sin6_port);
                     uint16_t mapped = map_guest_to_host_port(port);
-                    if (mapped != port && vk_is_v6_loopback_addr(&sin6.sin6_addr)) {
+                    if (mapped != port && vk_is_v6_loopback_addr(&sin6.sin6_addr) &&
+                        vk_should_remap_loopback_port(port, 0, 1)) {
                         sin6.sin6_port = htons(mapped);
-                        struct msghdr m2 = *msg;
                         m2.msg_name = &sin6;
                         m2.msg_namelen = sizeof(sin6);
-                        ret = svc3(__NR_sendmsg, a0, (long)&m2, a2);
-                        break;
+                        mod = 1;
                     }
                 } else if (fam == AF_UNIX && msg->msg_namelen > offsetof(struct sockaddr_un, sun_path)) {
                     const struct sockaddr_un *su = (const struct sockaddr_un *)msg->msg_name;
                     if (su->sun_path[0] != '\0') {
-                        struct sockaddr_un nsu;
                         socklen_t nlen = 0;
                         int trc = vunix_translate_addr(su, msg->msg_namelen, 0,
                                                        &nsu, &nlen, p2, sizeof(p2), p1, sizeof(p1));
                         if (trc < 0) { ret = trc; break; }
-                        struct msghdr m2 = *msg;
                         m2.msg_name = &nsu;
                         m2.msg_namelen = nlen;
-                        ret = svc3(__NR_sendmsg, a0, (long)&m2, a2);
-                        break;
+                        mod = 1;
                     }
                 }
             }
+            int scm_chg = 0;
+            int scm_slot = -1;
+            pid_t scm_hp = 0;
+            if (msg->msg_control && msg->msg_controllen > 0) {
+                uint8_t ctrl_buf[4096];
+                int src = vk_rewrite_send_scm_creds(msg, ctrl_buf, sizeof(ctrl_buf),
+                                                    &scm_chg, &scm_slot, &scm_hp);
+                if (src < 0) { ret = src; break; }
+                if (scm_chg) {
+                    m2.msg_control = ctrl_buf;
+                    mod = 1;
+                }
+            }
+            if (!scm_chg && g_vstate && g_vstate->sandbox && vk_fd_is_unix_sock((int)a0)) {
+                scm_hp = (pid_t)svc1(__NR_getpid, 0);
+                scm_slot = vunix_record_scm_cred(
+                    scm_hp,
+                    __atomic_load_n(&g_virt_euid, __ATOMIC_RELAXED),
+                    __atomic_load_n(&g_virt_egid, __ATOMIC_RELAXED));
+            }
+            if (mod) {
+                ret = svc3(__NR_sendmsg, a0, (long)&m2, a2);
+                if (ret < 0) vunix_clear_scm_cred(scm_slot, scm_hp);
+                break;
+            }
+            ret = svc3(__NR_sendmsg, a0, a1, a2);
+            if (ret < 0) vunix_clear_scm_cred(scm_slot, scm_hp);
+            break;
         }
         ret = svc3(__NR_sendmsg, a0, a1, a2);
         break;
@@ -5078,6 +5501,7 @@ static __attribute__((noinline)) int vk_ops_net(
                         }
                     }
                 }
+                vk_unmap_recv_scm_creds(m);
             }
         }
         break;
@@ -5596,7 +6020,7 @@ int install_vroot_seccomp(void) {
         __NR_mkdirat, __NR_unlinkat, __NR_symlinkat, __NR_linkat, __NR_mknodat,
         __NR_renameat, __NR_renameat2, __NR_fchmodat, __NR_fchmodat2, __NR_fchmod,
         __NR_fchownat, __NR_fchown,
-        __NR_utimensat, __NR_truncate, __NR_statfs, __NR_chdir, __NR_getcwd,
+        __NR_utimensat, __NR_truncate, __NR_statfs, __NR_fstatfs, __NR_chdir, __NR_getcwd,
         __NR_inotify_add_watch,
         __NR_setxattr, __NR_lsetxattr, __NR_fsetxattr, __NR_getxattr, __NR_lgetxattr, __NR_fgetxattr,
         __NR_listxattr, __NR_llistxattr, __NR_flistxattr, __NR_removexattr, __NR_lremovexattr, __NR_fremovexattr,

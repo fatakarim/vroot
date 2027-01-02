@@ -133,6 +133,18 @@ static void close_inherited_host_fds(int keep_fd) {
     }
 }
 
+static int parse_u16_port_strict(const char *s, size_t len, uint16_t *out) {
+    if (!s || len == 0 || len > 5) return 0;
+    unsigned long val = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (s[i] < '0' || s[i] > '9') return 0;
+        val = val * 10UL + (unsigned long)(s[i] - '0');
+    }
+    if (val < 1UL || val > 65535UL) return 0;
+    *out = (uint16_t)val;
+    return 1;
+}
+
 int main(int argc, char **argv) {
     {
         long ps = sysconf(_SC_PAGESIZE);
@@ -169,6 +181,7 @@ int main(int argc, char **argv) {
     int hardened_fast = 0;
     int sandbox_mode = SANDBOX_MODE_DEFAULT;
     int no_net = 0;
+    int no_dns_remap = 0;
     int read_only = 0;
     int pids_limit = 0;
     struct port_map pmaps[MAX_PORT_MAPS];
@@ -227,47 +240,78 @@ int main(int argc, char **argv) {
             hardened_fast = 1;
         } else if (strcmp(argv[i], "--no-net") == 0) {
             no_net = 1;
+        } else if (strcmp(argv[i], "--no-dns-remap") == 0) {
+            no_dns_remap = 1;
         } else if (strcmp(argv[i], "--read-only") == 0) {
             read_only = 1;
         } else if (strcmp(argv[i], "--pids-limit") == 0 && i + 1 < argc) {
-            int pl = atoi(argv[++i]);
-            if (pl > 0) pids_limit = pl;
+            const char *val = argv[++i];
+            char *endp = NULL;
+            errno = 0;
+            long pl = strtol(val, &endp, 10);
+            if (errno != 0 || !val[0] || endp == val || *endp != '\0' || pl <= 0 || pl > 1000000L) {
+                fprintf(stderr, "vroot: invalid --pids-limit '%s' (expected positive integer)\n", val);
+                return 1;
+            }
+            pids_limit = (int)pl;
         } else if (strcmp(argv[i], "--allow-loopback") == 0 && i + 1 < argc) {
-            unsigned int lp = 0;
-            if (sscanf(argv[++i], "%u", &lp) == 1 && lp >= 1 && lp <= 65535 &&
-                allow_lb_count < MAX_LOOPBACK_PORTS) {
+            const char *val = argv[++i];
+            char *endp = NULL;
+            errno = 0;
+            long lp = strtol(val, &endp, 10);
+            if (errno != 0 || !val[0] || endp == val || *endp != '\0' || lp < 1 || lp > 65535) {
+                fprintf(stderr, "vroot: invalid --allow-loopback port '%s' (expected 1..65535)\n", val);
+                return 1;
+            }
+            if (allow_lb_count < MAX_LOOPBACK_PORTS) {
                 allow_lb[allow_lb_count++] = (uint16_t)lp;
             }
         } else if (strcmp(argv[i], "--vwake-reattach") == 0 && i + 1 < argc) {
-            unsigned int rp = 0;
-            if (sscanf(argv[++i], "%u", &rp) == 1 && rp >= 1 && rp <= 65535) {
-                g_vwake_reattach_port = (uint16_t)rp;
-                int seen = 0;
-                for (int k = 0; k < allow_lb_count; k++) {
-                    if (allow_lb[k] == (uint16_t)rp) { seen = 1; break; }
-                }
-                if (!seen && allow_lb_count < MAX_LOOPBACK_PORTS) {
-                    allow_lb[allow_lb_count++] = (uint16_t)rp;
-                }
+            const char *val = argv[++i];
+            char *endp = NULL;
+            errno = 0;
+            long rp = strtol(val, &endp, 10);
+            if (errno != 0 || !val[0] || endp == val || *endp != '\0' || rp < 1 || rp > 65535) {
+                fprintf(stderr, "vroot: invalid --vwake-reattach port '%s' (expected 1..65535)\n", val);
+                return 1;
+            }
+            g_vwake_reattach_port = (uint16_t)rp;
+            int seen = 0;
+            for (int k = 0; k < allow_lb_count; k++) {
+                if (allow_lb[k] == (uint16_t)rp) { seen = 1; break; }
+            }
+            if (!seen && allow_lb_count < MAX_LOOPBACK_PORTS) {
+                allow_lb[allow_lb_count++] = (uint16_t)rp;
             }
         } else if (strcmp(argv[i], "--map-port") == 0 && i + 1 < argc) {
             // format: GUEST:HOST (defaults to 127.0.0.1) or GUEST:HOST:BIND_IP (e.g. 80:8080:0.0.0.0)
-            unsigned int gp = 0, hp = 0;
-            char bip[64];
-            bip[0] = '\0';
-            int nscan = sscanf(argv[++i], "%u:%u:%63s", &gp, &hp, bip);
-            if (nscan >= 2 && pmap_count < MAX_PORT_MAPS) {
-                pmaps[pmap_count].guest_port = (uint16_t)gp;
-                pmaps[pmap_count].host_port = (uint16_t)hp;
-                pmaps[pmap_count].bind_ip = htonl(INADDR_LOOPBACK);
-                if (nscan == 3 && bip[0]) {
-                    struct in_addr ina;
-                    if (inet_pton(AF_INET, bip, &ina) == 1) {
-                        pmaps[pmap_count].bind_ip = ina.s_addr;
-                    }
-                }
-                pmap_count++;
+            const char *spec = argv[++i];
+            uint16_t gp = 0, hp = 0;
+            const char *c1 = strchr(spec, ':');
+            const char *c2 = c1 ? strchr(c1 + 1, ':') : NULL;
+            if (!c1 || (c2 && strchr(c2 + 1, ':') != NULL) ||
+                !parse_u16_port_strict(spec, (size_t)(c1 - spec), &gp) ||
+                !parse_u16_port_strict(c1 + 1, c2 ? (size_t)(c2 - (c1 + 1)) : strlen(c1 + 1), &hp)) {
+                fprintf(stderr, "vroot: invalid --map-port spec '%s' (expected GUEST:HOST[:BIND_IP], ports 1..65535)\n", spec);
+                return 1;
             }
+            struct in_addr ina;
+            ina.s_addr = htonl(INADDR_LOOPBACK);
+            if (c2) {
+                const char *bip = c2 + 1;
+                if (!bip[0] || inet_pton(AF_INET, bip, &ina) != 1) {
+                    fprintf(stderr, "vroot: invalid --map-port bind IP '%s'\n", bip);
+                    return 1;
+                }
+            }
+            if (pmap_count >= MAX_PORT_MAPS) {
+                fprintf(stderr, "vroot: too many --map-port entries (max %d)\n", MAX_PORT_MAPS);
+                return 1;
+            }
+            pmaps[pmap_count].guest_port = gp;
+            pmaps[pmap_count].host_port = hp;
+            pmaps[pmap_count].bind_ip = ina.s_addr;
+            pmap_count++;
         } else if (strcmp(argv[i], "--bind") == 0 && i + 1 < argc) {
             // format: HOST_PATH:GUEST_PATH[:ro|:rw]
             const char *spec = argv[++i];
@@ -607,6 +651,7 @@ int main(int argc, char **argv) {
     g_vstate->sandbox = enable_sandbox;
     g_vstate->sandbox_mode = sandbox_mode;
     g_vstate->no_net = no_net;
+    g_vstate->no_dns_remap = no_dns_remap;
     g_vstate->read_only = read_only;
     g_vstate->pids_limit = pids_limit;
     if (pids_limit > 0) {

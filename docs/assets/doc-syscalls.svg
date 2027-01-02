@@ -18,5 +18,5 @@
   <text x="536" y="31" text-anchor="end" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="13" font-weight="800" fill="#34d399">OPEN ↗</text>
 
   <text x="20" y="61" font-family="'DejaVu Sans', 'Segoe UI', system-ui, -apple-system, Roboto, sans-serif" font-size="22" font-weight="800" fill="#f1f5f9">SYSCALL_COVERAGE.md</text>
-  <text x="20" y="84" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="13" fill="#cbd5e1">Live tables (vk=132 · 273 unique)</text>
+  <text x="20" y="84" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="13" fill="#cbd5e1">Live tables (vk=133 · 273 unique)</text>
 </svg>
