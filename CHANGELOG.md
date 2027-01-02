@@ -2,6 +2,30 @@
 
 All notable changes to `vroot` / `vrun` are documented in this file.
 
+## [4.4.2] — 2027-01-02 (POSIX Compatibility & Hardening — uProot 4-Report Suite Waves 1 & 2)
+### POSIX & Security Fixes — Wave 1 (PR #60)
+- **`/proc/*/exe` Virtualization & Host-Leak Prevention (`proc_02`)**: Virtualized `/proc/{self,thread-self,<pid>,task/<tid>}/exe` (incl. `/proc//<pid>/exe`, relative paths, `" (deleted)"` unlink/inode-replace/whiteout suffixes, and reverse `/proc/<host_pid>` -> `/proc/<vpid>` mapping) and blocked raw `svc #0` bypasses in `src/sandbox.c`.
+- **`SO_PEERCRED` Virtualization (`ipc_05`)**: Added `__NR_getsockopt` `SO_PEERCRED` virtual PID/UID/GID translation across Fast, Upper, PID 1, and `USER_NOTIF` (`sandbox_sup_pid`, `bind_host_pid`, `vunix_peers[32]`).
+- **`chown` SUID/SGID Clearing (`cred_06`)**: Added `should_remove_suid` handling in `vmeta_set_owner_ex[_locked]` (clears SUID/SGID on regular files, preserves directory SGID).
+- **`--pid1` `pidfd_open` Translation (`M08_pid1`)**: Translated virtual PIDs on `__NR_pidfd_open` (`434`) for `subprocess` waiting under `--pid1`.
+- **`O_PATH` Symlink & `-EBADF` Consistency (`vfs_01`)**: Fixed `readlinkat(fd, "")` via `g_vopath_syms[16]` + `apply_vmeta_stat` + `O_DIRECTORY` `-ENOTDIR`, and added `-EBADF` guards on raw `fchown`/`fchownat(AT_EMPTY_PATH)`/`fchmod`/`utimensat`.
+- **Fail-Closed `/proc/*/cwd` & `init_pid` Guard (`proc_03`)**: Allowed validated `/proc/*/cwd` readlink/lstat inside `src/sandbox.c` and guarded `vproc_cmds[]` against evicting `init_pid`.
+
+### POSIX Compatibility & Pre-Merge Audit Hardening — Wave 2 (PR #61)
+- **`SCM_CREDENTIALS` & `SO_PASSCRED` (`ipc_06`)**: Virtualized `SCM_CREDENTIALS` across `sendmsg`/`sendmmsg`/`recvmsg`/`recvmmsg` (`vunix_scm_entry` ring), validated/rewrote sender PID in `USER_NOTIF` (`-EPERM` on spoof), rejected oversized control buffers (`> 4096 B` `sendmsg`, `> 512 B` / `>= 4` slots `sendmmsg`) with `-EINVAL`, and recorded implicit `AF_UNIX` sender credentials (with error rollback) to prevent `SO_PASSCRED` credential bleed.
+- **`O_TMPFILE` `linkat` Materialization & Zero-TOCTOU Pinning (`proc_08`)**: Outlined `vk_linkat_self_fd()` + `vk_linkat_materialize_fd()` (`O_CREAT|O_EXCL|O_WRONLY|O_NOFOLLOW`, `st_nlink == 0`, `EINTR`-safe `pread64`/`write` preserving seek offset); pinned `USER_NOTIF` `linkat /proc/<pid>/fd/<N>` via `dup_guest_fd()` before `fstat`/`readlink` + sidecar/`.vroot_hl`/`sock_dir`/`dedup_dir` checks (eliminating FD-swap TOCTOU; `ptrace` falls back cleanly to `vkernel.c`).
+- **Cross-Bind `EXDEV` (`mnt_04`)**: Enforced `-EXDEV` via `vk_guest_mount_id()` on cross-bind `renameat`/`renameat2` and `linkat` (including `/proc/self/fd/<N>`).
+- **Shebang Recursion Depth (`exec_04`)**: Fixed off-by-one depth limit in `src/elf_loader.c` (5 layers succeed, 6 return `-ELOOP`, `argc_cap = argc + 11`).
+- **`statfs` / `fstatfs` & `ST_RDONLY` (`NEW-3`)**: Queried overlay upper mount on overlay paths, OR'd `ST_RDONLY` on read-only paths, and trapped `__NR_fstatfs` (`44`) in `src/vkernel.c` & `src/rewriter.c`.
+- **`mountinfo` Device ID (`mnt_07`)**: Emitted real `st_dev` `major:minor` in `src/vproc.c:vproc_synth_mountinfo()`.
+- **`noexec` `X_OK` w/ `--anon-exec` (`dog_06`)**: Permitted `faccessat`/`faccessat2(..., X_OK)` on regular files with virtual/host `+x` (`apply_vmeta_stat`) when `--anon-exec` is active and remaining access bits pass.
+- **DNS Loopback Remap (`dog_04`)**: Skipped auto-remap for `127.0.0.53:53` and added `--no-dns-remap` across `connect`/`sendto`/`sendmsg`/`sendmmsg`.
+- **Strict CLI & `--map-port` Validation (`deb_05`)**: Strict integer/range/colon-split validation returning `rc=1` for `--pids-limit`, `--allow-loopback`, `--vwake-reattach`, and `--map-port` (rejecting trailing garbage, empty fields, signs, and extra colons).
+
+### Documentation, Visuals & Verification (PR #56–#61)
+- Polished README/docs, added deterministic `scripts/gen_readme_svgs.py` (`27` SVGs) enforced in `ci.yml`, and added `tests/test_v442_wave1_posix.py` (`7` tests) + `tests/test_v442_wave2_posix.py` (`9` tests).
+- Metrics: `vk=133`, `deny=83`, `notif=33`, `strict_allow=139`, `strict_bpf=258`, `union=273`, `sec_tests=365`, `27 SVGs`, Fortress Gates `6/6` (`0 @plt` across `403` post-guest functions, Gate 2 `vkernel.c=24944B`), `152k` fuzz PASS, `make oracle` `0` drifts across 6 modes, `make test-419` `14/14`.
+
 ## [4.4.1] — 2026-12-31 (Security Audit Hotfix — `AUD-01`, `AUD-02`, `AUD-03`, `AUD-05`, `AUD-10`)
 ### Security Fixes (PR #54)
 - **P0 Sandbox Escape Fixes (`ptrace` `< 5.9`, `src/sandbox.c`)**:

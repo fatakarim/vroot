@@ -1,4 +1,4 @@
-# Security Policy & Threat Model (`v4.4.1`)
+# Security Policy & Threat Model (`v4.4.2`)
 
 `vroot` provides two execution modes (plus `--hardened` Fast Mode) with distinct trust boundaries. Because **100% non-root Android** does not grant Linux user/mount/network namespaces or cgroups v2, **neither mode should be treated as a formally audited, VM-grade sandbox for hostile untrusted binaries.**
 
@@ -6,8 +6,8 @@
 
 | Version | Supported | Notes |
 |---|---|---|
-| **`4.4.x`** (`v4.4.1`) | **Yes (Active)** | Current security hotfix release with 6 Fortress Gates (`deny=83`, `strict_bpf=258`), `AUD-01/02/03/05/10` fixes, OCI/UI/schema & dedup confinement, and `< 5.9` `ptrace` optimizations |
-| `<= 4.3.x` | End of life | Upgrade to `v4.4.1` |
+| **`4.4.x`** (`v4.4.2`) | **Yes (Active)** | Current release with 6 Fortress Gates (`vk=133`, `deny=83`, `strict_bpf=258`, `union=273`, `sec_tests=365`), Wave 1 & Wave 2 POSIX/security hardening (PR #60–#61), `AUD-01/02/03/05/10` fixes, OCI/UI/schema & dedup confinement, and `< 5.9` `ptrace` optimizations |
+| `<= 4.3.x` | End of life | Upgrade to `v4.4.2` |
 
 ---
 
@@ -53,7 +53,11 @@ Inspecting guest memory and replying with `CONTINUE` is vulnerable to multithrea
    - `clone` (ONLY when `--pids-limit <N>` is enabled): Scalar task-quota gate only — supervisor counts live processes and `CLONE_THREAD` threads inside the sandbox directly via `/proc/<tgid>/task` and returns `-EAGAIN` when `live >= limit`, or replies with `CONTINUE` when under quota (no guest memory/path pointers inspected, so no new TOCTOU surface is introduced; `clone3` remains hard-denied with `-ENOSYS`).
    - *Residual surface note*: Bind-mounted host directories (`--bind`) shared concurrently with external host processes are still subject to normal host filesystem races outside the container's control; for `fchmodat`/`fchmodat2`, `src/sandbox.c` pins targets via `openat(pdir, leaf, O_PATH | O_NOFOLLOW | O_CLOEXEC)` -> `fstat(!S_ISLNK)` -> `/proc/self/fd/<tfd>` across both backends so concurrent symlink swaps cannot redirect mode changes onto host targets. Both `USER_NOTIF` (`5.9+`, via `dup_guest_fd()` + `/proc/self/fd/<sfd>`) and `ptrace` (`< 5.9`, via supervisor `openat("/proc/<tid>/fd/<gfd>", O_PATH | O_CLOEXEC)` pinning + `/proc/self/fd/<pfd>` `fchmodat`/`utimensat`, rejecting `O_PATH`/symlink guest FDs with `-EBADF`) close the multithreaded `CLONE_FILES` FD-swap race on `fchmod(fd)`, `fchmodat2(fd, "", ..., AT_EMPTY_PATH)`, and `utimensat(fd, NULL, ...)`.
 
-### Supply-Chain, Artifact Integrity & `v4.3.1`–`v4.4.1` Hardening Gates
+### Supply-Chain, Artifact Integrity & `v4.3.1`–`v4.4.2` Hardening Gates
+
+- **`v4.4.2` POSIX Compatibility & Hardening (PR #60–#61, `sec_tests=365`)**:
+  - **Wave 1 (`PR #60`)**: Virtualized `/proc/{self,thread-self,<pid>,task/<tid>}/exe` (incl. `" (deleted)"` & reverse `/proc/<host_pid>` mapping), `SO_PEERCRED` (`__NR_getsockopt` + `USER_NOTIF` `vunix_peers`), `chown` SUID/SGID clearing, `--pid1` `pidfd_open` translation, `O_PATH` `readlinkat(fd, "")` + `-EBADF` guards on raw `fchown`/`fchmod`/`utimensat`, and fail-closed `/proc/*/cwd` sandbox readlink/lstat.
+  - **Wave 2 + 4 Pre-Merge Audit Fixes (`PR #61`)**: Zero-TOCTOU `dup_guest_fd()` pinning & `st_nlink == 0` / sidecar / `dedup_dir` checks on `USER_NOTIF` `linkat /proc/<pid>/fd/<N>` (PTRACE falls back safely to `EINTR`-safe `O_TMPFILE` materialization), `SCM_CREDENTIALS` virtualization with oversized `-EINVAL` rejection & implicit `AF_UNIX` sender cred recording (preventing `SO_PASSCRED` bleed), cross-bind `EXDEV` (incl. `/proc/self/fd`) & RO guards, shebang depth `5/6`, `statfs`/`fstatfs` `ST_RDONLY`, `mountinfo` real `st_dev`, `noexec` `X_OK` w/ `--anon-exec`, `127.0.0.53:53` / `--no-dns-remap`, and strict CLI/`--map-port` validation.
 
 - **`v4.4.1` Security Audit Hotfix (`AUD-01/02/03/05/10`, PR #54)**:
   - Fixed `canonicalize_host_path()` dangling-symlink resolution (cap 40 hops, rejecting `/proc` targets & `..` in tail) + forced `O_NOFOLLOW` on non-magiclink `ptrace` `openat`/`openat2` (`AUD-01`), locked `root_child_pid` TGID/RPID `PR_SET_PDEATHSIG` to `SIGKILL` while keeping worker compatibility (`AUD-02`), added per-path/ancestor FIFO barrier `g_pt_fifo_paths` + `inotify_add_watch` `holds_barrier = 1` (`AUD-03`), hardened `vrun.py` dedup via `_os_link_nofollow()` + single-FD `O_NOFOLLOW` hashing/copying (`AUD-05`), and synced `SECURITY.md` (`AUD-10`, `sec_tests=349`).

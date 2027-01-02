@@ -21,6 +21,6 @@
   <rect class="bd-run" x="1.5" y="1.5" width="179" height="51" rx="13" fill="none" stroke="#22d3ee" stroke-width="2.2" stroke-linecap="round"/>
   <circle cx="14" cy="27" r="3.4" fill="#22d3ee"><animate attributeName="opacity" values="0.45;1;0.45" dur="2.6s" begin="0.60s" repeatCount="indefinite"/></circle>
   <text x="26" y="32" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="13.5" font-weight="700" fill="#e2e8f0">REL</text>
-  <text x="131.0" y="32" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="14" font-weight="800" fill="#22d3ee">v4.4.1</text>
+  <text x="131.0" y="32" text-anchor="middle" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="14" font-weight="800" fill="#22d3ee">v4.4.2</text>
   <text x="172" y="17" text-anchor="end" font-family="'DejaVu Sans Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace" font-size="10.5" fill="#94a3b8">↗</text>
 </svg>

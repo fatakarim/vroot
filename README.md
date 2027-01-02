@@ -1,12 +1,12 @@
 <div align="center">
 
 <!-- 1. Animated Hero Banner (flows into clickable neon badges + description/metrics + live terminal) -->
-<img src="docs/assets/hero.svg" width="100%" alt="vroot v4.4.1 — Userspace ARM64 Linux OCI Container Engine" />
+<img src="docs/assets/hero.svg" width="100%" alt="vroot v4.4.2 — Userspace ARM64 Linux OCI Container Engine" />
 
 <!-- 2. Individual CLICKABLE Animated Neon Badges (Big 3 + 2 Mobile-First Grid) -->
 <p align="center">
   <a href="https://github.com/fatakarim/vroot/actions/workflows/ci.yml"><img src="docs/assets/badge-ci.svg" width="32%" alt="CI Passing" /></a>
-  <a href="https://github.com/fatakarim/vroot/releases/latest"><img src="docs/assets/badge-release.svg" width="32%" alt="Release v4.4.1" /></a>
+  <a href="https://github.com/fatakarim/vroot/releases/latest"><img src="docs/assets/badge-release.svg" width="32%" alt="Release v4.4.2" /></a>
   <a href="#benchmarks--verified-platforms"><img src="docs/assets/badge-arch.svg" width="32%" alt="ARM64 Architecture" /></a>
 </p>
 <p align="center">
@@ -53,7 +53,7 @@
 
 ### At a Glance: `vroot` vs. PRoot vs. Docker
 
-<img src="docs/assets/compare.svg" width="100%" alt="At a Glance — vroot v4.4.1 vs PRoot vs Docker" />
+<img src="docs/assets/compare.svg" width="100%" alt="At a Glance — vroot v4.4.2 vs PRoot vs Docker" />
 
 > **Good fit:** Android/Termux developers and unprivileged ARM64 Linux users who want standard OCI images, fast CoW OverlayFS, and a Docker-like CLI without QEMU or `ptrace` overhead.  
 > **Not a good fit:** Untrusted multi-tenant production hosting (use a VM or root namespaces/gVisor), x86_64 hosts (ARM64 only), or full Kubernetes/Swarm orchestration.
@@ -71,11 +71,11 @@ vrun run -d --sandbox --name web -p 8080:80 nginx:alpine                        
 curl -sI http://127.0.0.1:8080/ | head -n 1                                          # Verify HTTP 200 OK
 ```
 
-### Prebuilt Verified Releases (`v4.4.1` · `SHA256SUMS` · `4/4` SLSA v1)
+### Prebuilt Verified Releases (`v4.4.2` · `SHA256SUMS` · `4/4` SLSA v1)
 
 **Android / Termux ARM64 (`.deb`, Bionic NDK API 26, `16 KiB` aligned):**
 ```bash
-TAG="v4.4.1"
+TAG="v4.4.2"
 BASE="https://github.com/fatakarim/vroot/releases/download/${TAG}"
 curl -fsSLO "${BASE}/vroot-${TAG}-termux-aarch64.deb" && curl -fsSLO "${BASE}/SHA256SUMS"
 grep "vroot-${TAG}-termux-aarch64.deb" SHA256SUMS | sha256sum -c -
@@ -89,7 +89,7 @@ pkg install -y python && dpkg -i "vroot-${TAG}-termux-aarch64.deb"
 
 **Universal Linux ARM64:**
 ```bash
-TAG="v4.4.1"
+TAG="v4.4.2"
 BASE="https://github.com/fatakarim/vroot/releases/download/${TAG}"
 curl -fsSLO "${BASE}/vroot-${TAG}-linux-aarch64.tar.gz" && curl -fsSLO "${BASE}/SHA256SUMS"
 grep "vroot-${TAG}-linux-aarch64.tar.gz" SHA256SUMS | sha256sum -c -
@@ -125,7 +125,7 @@ git clone https://github.com/fatakarim/vroot.git && cd vroot && ./install.sh
 </details>
 
 - **Live Syscall Accounting:** **83** kernel hard-denied syscalls + **33** supervisor-mediated syscalls + **139**-syscall `--sandbox-strict` allowlist + `clone3`, `openat2` & `sendto` inline rules = **258** `--sandbox-strict` BPF syscalls; **273** unique across all `vroot` tables — see [docs/SYSCALL_COVERAGE.md](docs/SYSCALL_COVERAGE.md).
-- **Safe Defaults (`v4.4.1`):** `-p 8080:80` binds `127.0.0.1:8080` by default (pass `-p 0.0.0.0:8080:80` for LAN); `vrun build` defaults `RUN` steps to `--sandbox`; `vrun run --sandbox --gpu` keeps raw `/dev/kgsl-3d0` and `/dev/mali0` blocked (`-EACCES`); `vswarm init`/`join` and `vrun ui` bind `127.0.0.1` by default (`vrun ui` fails closed on non-loopback `--host` without `--token`); `vcompose` & `vrootd` auto-enable `--idle-freeze` on Android API 31+ for single-TCP-port containers.
+- **Safe Defaults (`v4.4.2`):** `-p 8080:80` binds `127.0.0.1:8080` by default (pass `-p 0.0.0.0:8080:80` for LAN); `vrun build` defaults `RUN` steps to `--sandbox`; `vrun run --sandbox --gpu` keeps raw `/dev/kgsl-3d0` and `/dev/mali0` blocked (`-EACCES`); `vswarm init`/`join` and `vrun ui` bind `127.0.0.1` by default (`vrun ui` fails closed on non-loopback `--host` without `--token`); `vcompose` & `vrootd` auto-enable `--idle-freeze` on Android API 31+ for single-TCP-port containers.
 
 <img src="docs/assets/divider.svg" width="100%" alt="" />
 
@@ -204,6 +204,6 @@ For Pocket AI server recipes (`vrun wake --image --health-path /health --gpu`), 
   <sub>Contributions, device reports, and bug reports are welcome — see <a href="CHANGELOG.md"><b>CHANGELOG.md</b></a> · Licensed under <a href="LICENSE"><b>MPL-2.0</b></a></sub>
 </p>
 
-<img src="docs/assets/footer.svg" width="100%" alt="vroot v4.4.1 — Built for unrooted Android & Linux" />
+<img src="docs/assets/footer.svg" width="100%" alt="vroot v4.4.2 — Built for unrooted Android & Linux" />
 
 </div>
